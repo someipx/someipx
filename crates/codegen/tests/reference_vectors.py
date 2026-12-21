@@ -114,7 +114,7 @@ static void count_free(void *p) { if (p) --live_allocations; free(p); }
 #define free count_free
 #include "SCHEMA.c"
 """.replace("SCHEMA.c", schema+".c")
-        (tmp / 'vectors.c').write_text(wrappers + '\n'.join(source))
+        (tmp / 'vectors.c').write_text(wrappers + '\n'.join(source) + '\n')
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-pedantic', '-Wall', '-Wextra', '-Werror',
                         '-I', directory, tmp / 'vectors.c', '-o', tmp / 'vectors'], check=True)
         subprocess.run([tmp / 'vectors'], check=True)

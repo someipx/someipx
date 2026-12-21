@@ -52,6 +52,8 @@ SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runt
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 ```
 
+The ETS session wrap fixture sends its initial Offer after the receiver drains stale multicast traffic. The local direct event test waits for both subscriptions to become `Active` before checking the first publication.
+
 ### 2.2 Local End-to-End & Fault Injection (`tests/integration/`)
 <a id="22-local-e2e-and-fault-injection"></a>
 

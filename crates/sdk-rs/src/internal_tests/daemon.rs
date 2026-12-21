@@ -2427,7 +2427,7 @@ fn direct_ff_and_event_without_rr_auto_direct_and_granular_unsubscribe() {
             |_| {},
         )
         .unwrap();
-    let _sub_central = caller_central
+    let sub_central = caller_central
         .subscribe(
             &tok_central,
             0x8001,
@@ -2437,6 +2437,10 @@ fn direct_ff_and_event_without_rr_auto_direct_and_granular_unsubscribe() {
             |_| {},
         )
         .unwrap();
+
+    // Both subscriptions must be active before expecting the first publication on each.
+    sub_direct.wait_active_blocking(WAIT).unwrap();
+    sub_central.wait_active_blocking(WAIT).unwrap();
 
     let (incoming, results) = provider.publication_slots_for_test();
     let block_incoming = || {

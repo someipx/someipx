@@ -16,6 +16,8 @@
 
 GitHub Actions 提供[按提交发布 SDK](validation/local.md#在-github-actions-发布-sdk)的手动入口。
 
+ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步初始 Offer 和首次通知的发送时机。
+
 ### 1.1 当前已知限制与未完成事项
 
 **本机直连与守护进程重启。** 已在 macOS 验证普通本机请求响应的在线授权、集中回退、控制连接断开时的撤销和重新授权，并在 Linux x86_64 与 ARM64 完成[本机跨进程调用基线](validation/performance.md#1-本机跨进程调用基线)。Linux 重启恢复验证以及恢复时的并发注册、权限收紧和部分服务恢复仍需补测。

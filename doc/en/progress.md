@@ -16,6 +16,8 @@ The core daemon-centric and local-direct communication stack is implemented and 
 
 GitHub Actions provides a manual workflow for [publishing the SDK from a commit](validation/local.md#publishing-the-sdk-with-github-actions).
 
+The [local regression](validation/local.md) synchronizes the initial Offer in the ETS wrap fixture and the first notification in the direct event test.
+
 ### 1.1 Known Limits and Open Items
 
 **Local direct transport & daemon restart.** Verified on macOS (online grant, centralized fallback, revoke on control loss, re-grant) and benchmarked on Linux `x86_64` and `ARM64` ([local IPC baseline](validation/performance.md#1-local-ipc-baseline)). Linux restart recovery, concurrent registration races on recovery, tightened permissions, and partial service recovery still need additional tests.

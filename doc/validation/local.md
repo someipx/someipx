@@ -52,6 +52,8 @@ SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runt
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 ```
 
+ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 Offer。本机直连事件测试等待两条订阅均进入 `Active` 后再核对首次发布，避免把订阅建立期间的报文当成已生效后的通知。
+
 ### 2.2 本地端到端与故障注入（`tests/integration/`）
 <a id="22-本地端到端与故障注入testsintegration"></a>
 

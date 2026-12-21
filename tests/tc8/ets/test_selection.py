@@ -42,18 +42,23 @@ class Selection(unittest.TestCase):
             server.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(HOST))
             server.settimeout(2.0)
             sd_port = server.getsockname()[1]
-            report = []
-            disc = Discovery(stack, sd_port, report)
+
+            class SessionDiscovery(Discovery):
+                def offer(self, sock, udp, tcp):
+                    # session_wrap drains stale multicast before waiting for a fresh Offer.
+                    # A one-shot announcement from the responder thread can race that drain.
+                    server.sendto(
+                        wire.discovery([offer_entry], offer_options, session=1, flags=0xc0),
+                        (GROUP, sd_port),
+                    )
+                    return super().offer(sock, udp, tcp)
+
+            disc = SessionDiscovery(stack, sd_port, [])
             disc.start(152)
 
             seen_find_sessions = []
 
             def responder():
-                # Initial Offer to synchronize session_wrap before Find #1.
-                server.sendto(
-                    wire.discovery([offer_entry], offer_options, session=1, flags=0xc0),
-                    (GROUP, sd_port),
-                )
                 unicast_session = 0
                 multicast_session = 1
                 sent_half_cycle_multicast = False
