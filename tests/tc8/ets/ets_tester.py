@@ -62,14 +62,21 @@ def wait_tcp_ready(ctl, ipc, local_addr, timeout=3.0):
     """Wait until the daemon has accepted and registered this inbound TCP socket."""
     peer = f'{local_addr[0]}:{local_addr[1]}'
     deadline = monotonic() + timeout
+    last_inbound = []
     while monotonic() < deadline:
         raw = subprocess.check_output([str(ctl), '--socket', str(ipc), 'status'], timeout=5)
-        active = json.loads(raw)['Ok']['Snapshot']['value']['connections']['active']
+        connections = json.loads(raw)['Ok']['Snapshot']['value']['connections']
+        active = connections['active']
+        last_inbound = [(c.get('peer'), c.get('state')) for c in active
+                        if c.get('role') == 'inbound' and c.get('transport') == 'tcp']
         if any(c.get('role') == 'inbound' and c.get('transport') == 'tcp'
                and c.get('state') == 'ready' and c.get('peer') == peer for c in active):
             return
         sleep(0.01)
-    raise TimeoutError(f'daemon did not register inbound TCP peer {peer} within {timeout}s')
+    raise TimeoutError(
+        f'daemon did not register inbound TCP peer {peer} within {timeout}s '
+        f'(active inbound tcp={last_inbound})'
+    )
 
 
 def execute(case, ports, ctl, ipc, exchanges, wrap_peer=None):

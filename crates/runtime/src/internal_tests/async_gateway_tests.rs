@@ -2556,3 +2556,29 @@ async fn tcp_short_reads_rearm_and_shutdown_interrupts_a_partial_frame() {
         assert!(notification_lifetime(&service_key, peer, &Transport::Tcp).is_none());
     }
 }
+
+#[test]
+fn tcp_accept_error_classification_keeps_listener_alive_on_transient_errors() {
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::WouldBlock,
+    ] {
+        assert_eq!(
+            classify_accept_error(&io::Error::from(kind)),
+            AcceptErrorAction::Retry
+        );
+    }
+    #[cfg(unix)]
+    for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(code)),
+            AcceptErrorAction::Backoff
+        );
+    }
+    assert_eq!(
+        classify_accept_error(&io::Error::from(io::ErrorKind::InvalidInput)),
+        AcceptErrorAction::Fatal
+    );
+}

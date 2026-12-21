@@ -2144,6 +2144,36 @@ async fn dtls_connection(
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptErrorAction {
+    /// Peer aborted/reset before `accept` completed or syscall interrupted; keep listening.
+    Retry,
+    /// Descriptor or buffer exhaustion; back off briefly without dropping the listener.
+    Backoff,
+    /// Listener descriptor itself is invalid; stop this worker for recovery.
+    Fatal,
+}
+
+fn classify_accept_error(error: &io::Error) -> AcceptErrorAction {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) {
+        return AcceptErrorAction::Retry;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    ) {
+        return AcceptErrorAction::Backoff;
+    }
+    AcceptErrorAction::Fatal
+}
+
 struct EndpointConfig {
     epoch: u64,
     interface: String,
@@ -2240,8 +2270,16 @@ async fn endpoint_work(
             raw.set_nonblocking(true)?;
             if drain {
                 for _ in 0..4096 {
-                    if raw.accept().is_err() {
-                        break;
+                    match raw.accept() {
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => break,
                     }
                     tokio::task::yield_now().await;
                 }
@@ -2256,7 +2294,23 @@ async fn endpoint_work(
                     Some(_) = children.join_next(), if !children.is_empty() => {
                     },
                     accepted = listener.accept() => {
-                        let (stream, peer) = accepted?;
+                        let (stream, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(error) => match classify_accept_error(&error) {
+                                AcceptErrorAction::Retry => continue,
+                                AcceptErrorAction::Backoff => {
+                                    log::warn!(target: "network.listener", "TCP accept backoff addr={addr} error={error}");
+                                    tokio::select! {
+                                        biased;
+                                        _ = crate::endpoint_pool::wait_invalidated(|| binding()) => break,
+                                        _ = stop.changed() => break,
+                                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                                    }
+                                    continue;
+                                }
+                                AcceptErrorAction::Fatal => return Err(error),
+                            },
+                        };
                         if children.len() >= 64 {
                             continue;
                         }
