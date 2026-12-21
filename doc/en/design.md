@@ -1,0 +1,239 @@
+# someipx System Architecture & Design
+
+English | [简体中文](../design.md)
+
+This document describes the architecture, key mechanisms, and core design trade-offs of someipx.
+<!-- repository-only:start -->
+For product requirements see [requirements.md](../requirements.md) (Chinese), and for per-requirement status see [progress.md](../progress.md) (Chinese).
+<!-- repository-only:end -->
+
+---
+
+## 1. Design Goals and Core Principles
+
+someipx is a high-performance automotive Ethernet SOME/IP communication protocol stack and SDK composed of a resident communication daemon (`someipxd`) and application-side SDK libraries. The daemon centrally owns host network protocol state, while independent business processes connect over local IPC for service discovery, events, method calls, and field access.
+
+Core architectural principles:
+
+1. **Single owner of host network protocol state**: Application processes never open network sockets, run SOME/IP-SD timers, or cache network connection state. All wire framing, TP reassembly, routing, and connection multiplexing belong to `someipxd`.
+2. **Owner-scoped resource management**: The daemon manages control sessions, registrations, and centralized traffic. Application SDKs manage local direct channels, direct in-flight calls, and local buffers. Control and direct disconnects are handled independently.
+3. **Explicitly separated communication states**: Service discovery availability, transport readiness, subscription acknowledgment, payload delivery, and call completion are distinct states represented by explicit events rather than collapsed into one coarse status.
+4. **Separate recovery for network vs. process restarts**: Network recovery preserves active application intent. After a daemon restart, applications re-establish control sessions and re-register handlers and active offers; historical calls and unacknowledged replies are never replayed automatically.
+5. **OS-independent protocol core**: Wire codecs (`crates/wire`) are pure Rust with zero OS dependencies, enabling deterministic unit testing with virtual monotonic clocks and byte vectors.
+6. **Bounded queues and buffers everywhere**: Network buffers, IPC queues, callback lanes, TP reassembly buffers, and log queues all enforce explicit ceilings, applying backpressure (`ResourceExhausted` or data-loss alerts) rather than unbounded memory growth.
+
+---
+
+## 2. System Components and Workspace Organization
+
+### 2.1 Processes and Components
+
+- **`someipxd` daemon**: Background core handling config validation, local IPC server, SOME/IP-SD, socket multiplexing, TP segmentation/reassembly, TLS/DTLS channels, and runtime metrics.
+- **`someipxctl` CLI**: Read-only local diagnostic utility for offline config checks, runtime snapshots, and microsecond-level per-stage latency tracing without modifying application code.
+- **Rust SDK (`someipx-sdk`)**: Async and blocking Rust API centered on `Application`, encapsulating IPC, local direct transport, E2E protection, and callback dispatch.
+- **C SDK (`someipx-sdk-c`)**: C99 typed header and shared/static libraries transferring raw byte payloads without parsing business structs.
+- **Code Generator (`someipx-gen`)**: Generates standalone Rust and C99 codecs from `.sidl` schemas and `profiles.toml` wire profiles.
+
+The diagram below illustrates process boundaries and communication paths at runtime: eligible same-host traffic flows directly over `socketpair` channels bypassing the daemon, while control operations, Fields, collaborative services, and remote traffic traverse `someipxd`.
+
+![someipx Runtime Architecture: Process Boundaries and Communication Paths](../diagrams/runtime-architecture.drawio.svg)
+
+### 2.2 Workspace Crate Layers
+
+The diagram and table below show crate layering from a developer perspective:
+
+![someipx Workspace Crate Layers and Shared Foundations](../diagrams/workspace-layers.drawio.svg)
+
+| Crate Path | Responsibilities & Boundaries |
+| --- | --- |
+| `crates/wire` | OS-independent Rust SOME/IP & SOME/IP-SD codecs, primitive codecs, TP reassembly, and byte-budget accounting |
+| `crates/codegen` | `.sidl` schema & `profiles.toml` parser and Rust/C99 serializer generator |
+| `crates/ipc` | Binary local IPC between daemon and applications (control, centralized data, and direct channels) |
+| `crates/config` | Strict TOML config parser, multi-file conflict checker, and atomic effective config compiler |
+| `crates/platform` | OS abstraction layer: domain-bound UDP/TCP/multicast sockets (including non-loopback NIC binding on macOS/Linux and Linux multicast isolation), NIC enumeration, route notifications, thread CPU timing, and OpenSSL-backed async TLS/DTLS |
+| `crates/transport` | SOME/IP-SD state machine, destination/interface-aware UDP datagram sockets, and Linux batch UDP (`recvmmsg`/`sendmmsg`) helpers |
+| `crates/runtime` | Daemon core runtime: sessions, routing, subscriptions, call tracking, and capacity enforcement |
+| `crates/sdk-rs` | Rust application SDK |
+| `crates/sdk-c` | C99 bindings for C/C++ applications |
+| `crates/observability` | Async rotating file logging and runtime metrics |
+
+---
+
+## 3. Application Attachment, Sessions, and Resource Ownership
+
+### 3.1 Control Session and Direct Transport Lifecycles
+
+The daemon distinguishes every attachment by boot ID, session ID, and monotonically increasing connection ID. `ServiceToken` represents a consumer's live grant to use a service. On Unix, when a single local provider serves a service and both peers are local applications, ordinary RR methods, FF methods, and events (including E2E-protected members) automatically attach over a local direct channel. Fields, multi-application collaborative services, remote services, initial pre-attach windows, and non-Unix hosts continue on the centralized daemon data lane.
+
+The daemon verifies peer kernel credentials (`uid`, `gid`, `pid`, `instance_token`), service completeness, and method ownership. Direct grants are valid only within the active control session.
+
+### 3.2 Establishing and Revoking Local Direct Channels
+
+`someipxd` tracks method ownership by `(domain, service, instance, major, method)`. When granting direct transport, it creates a connected Unix stream `socketpair` and sends `DirectAttach` first to the provider and then to the caller—each peer receives only its own descriptor without listening sockets or credential handshakes. The daemon retains its local descriptor copy until the peer sends `DirectAttachAck` (or until revocation, disconnect, or a 5-second timeout) so kernels such as macOS cannot prematurely tear down in-flight `SCM_RIGHTS` descriptors. If either side fails to accept the grant, the other receives revocation or EOF.
+
+The control lane reads frames via `recvmsg`: the receiver reads the first byte separately so only a grant frame's first byte may carry a single `SCM_RIGHTS` descriptor, while the sender avoids resending ancillary data after a partial write. Direct channels reuse IPC framing and length validation with bounded per-channel send and receive queues.
+
+The daemon records a pending grant under the runtime lock, creates and configures the `socketpair` outside the lock, and re-checks grant validity under the lock before dispatching descriptors. RR and FF methods share the token's direct connection; events reuse the same mechanism with independent per-subscription grants so closing an event channel never interrupts method calls on the same token. Direct FF sends complete upon local queue admission and coalesce up to 8 frames per write under backlog.
+
+For events, the publisher passes already-delivered direct subscription handles alongside the event to the daemon, which skips those handles and fans out only to remaining local and remote subscribers. Direct sends do not wait for per-message ACKs; Field notifications always use the centralized path.
+
+Because `DirectAttach` may arrive before a `ServiceToken` creation reply, callers route by `(session, token_handle, method)` and fall back to the centralized lane until attached. Already-submitted requests never reroute on disconnect. On `stop_offer`, revocation, or disconnect, the SDK closes the entrance gate so queued requests cannot enter business handlers and fails pending callers cleanly.
+
+`someipxd` notifies surviving peers via `DirectDetach`; SDKs also notify the daemon to revoke grants upon direct disconnect. Explicit deferred replies confirm only after reserving result capacity and submitting the response.
+
+### 3.3 Control Disconnect and Recovery
+
+Normal operation uses no grant heartbeats, periodic renewals, or time-based grant expiry. SDKs detect control loss via connection events and reconnect with backoff only after disconnect. Call timeouts, protocol timers, and SD TTLs keep running.
+
+| Event | Handling |
+| --- | --- |
+| Unexpected control disconnect | SDK clears all direct grants and service tokens; daemon revokes grants on surviving peers |
+| Direct disconnect, app exit, or capability loss | Close affected entrances and fail pending waits while keeping committed results; cannot re-attach while offline; daemon reconciles StopOffer, StopSubscribe, and releases |
+| Explicit release, revocation, or graceful shutdown | Close local entrance and fail pending waits; peer observes revocation or EOF |
+| Daemon recovery | Establish new control session and re-verify credentials/permissions; old calls never replay |
+
+After reconnecting, the SDK restores ordinary method registrations, Fields (sending each Field's locally cached latest business value with `RegisterField` without double-registering Field setters as ordinary methods), and active offers. Providers maintain one authoritative latest-value cache per registered Field covering initial values, `publish_field` updates, and committed Setter results so the restarted daemon and subscribers synchronize automatically. New handles commit only if the session remains live and local registrations did not change during reconciliation; consumers acquire fresh tokens.
+
+---
+
+## 4. Strict Configuration and Atomic Activation
+
+Provider and consumer configs share one identity/version/member schema while restricting role-specific deployment fields (only static remote services take peer addresses; dynamic consumers take endpoints from compatible Offers). Runtime lookup keys on `(domain, service_id, instance_id, major)`; `minor` enforces the consumer's minimum compatible version.
+
+Compilation and activation rules:
+- **Reject unknown fields**: Typos fail fast at parse time.
+- **Multi-source merge without silent overrides**: Multiple `--config` files and per-app submitted configs merge in memory; conflicting keys fail startup/connect rather than letting later files win.
+- **Unified timing synthesis**: Service-level `offer_timing` overrides merge field-by-field with domain defaults before conflict checks, TTL validation, SD scheduling, and offline inspection.
+- **Shared compiler**: `someipxctl config check` and `someipxd` share the exact same config compiler; deployment additionally reserves ports and loads TLS material.
+- **Atomic port reservation**: All declared sockets bind before activation; any failure rolls back the entire load cleanly.
+
+---
+
+## 5. Service Provisioning, Discovery, and Lifecycles
+
+### 5.1 Interface Monitoring and Domain Online State
+
+The daemon watches native OS routing events (`PF_ROUTE` on macOS, `NETLINK_ROUTE` on Linux) alongside a low-frequency fallback poll (or short polling where event notifications are unavailable). Route events act strictly as wakeups to re-enumerate interfaces; online state is determined from actual enumerated addresses and `UP` flags. When a domain's interface drops or changes address, affected endpoints stop promptly and service availability updates.
+
+### 5.2 All-or-Nothing Service Readiness
+
+Because multiple local processes may cooperatively implement a single service instance, the daemon enforces strict completeness:
+- `offer_service()` registers only that application's intent;
+- **Only when every declared Method has a registered handler, every declared Field has an initial value, and all required sockets are bound** does the service become Available and broadcast SOME/IP-SD Offers;
+- If any required capability disappears (e.g., a process crashes), the daemon withdraws the service immediately with StopOffer.
+
+### 5.3 Discovery Timing and Half-Cycle Optimization
+
+SOME/IP-SD follows AUTOSAR timing rules:
+- **Initial Wait**: Random initial delay during which incoming Finds are ignored until the host stabilizes.
+- **Half-Cycle Multicast (`PRS_SOMEIPSD_00423`)**: In Main Phase, when a Find arrives:
+  - If `< cyclic_offer_ms / 2` has elapsed since the last actual Offer, reply via unicast to the requester;
+  - If `>= cyclic_offer_ms / 2` has elapsed, reply via multicast and reset the cyclic timer.
+
+---
+
+## 6. Event Publish/Subscribe
+
+- **Eventgroup mapping**: Applications subscribe by Event ID; SDK and daemon map them to configured Eventgroups automatically.
+- **Shared subscription coalescing**: Multiple local consumers subscribing to the same Eventgroup share a single wire subscription; incoming network events fan out locally inside the daemon.
+- **ACK endpoint vs. event destination isolation**: SD Endpoint Options may specify where ACKs go, but providers validate event destinations against the Subscribe source IP and the domain's `allowed_subscriber_addresses` whitelist; fixed server-configured multicast endpoints ignore client-requested multicast addresses.
+- **Peer reboot recovery**: On detecting peer reboot, the daemon clears stale routes and cached Field initial values before admitting the new Offer, and waits for new receive endpoints to bind before sending Subscribe.
+- **ACK validation and initial values**: Dynamic subscriptions turn `Active` only after a valid peer ACK, triggering Field initial-value delivery (also re-sent when a collaborative local service regains readiness).
+- **Ordered replies across consecutive Stop/Subscribe**: On receiving a unicast message containing StopSubscribe, queued outbound replies flush first so rapid Stop/Subscribe sequences do not turn deliverable ACKs into NACKs; under true backpressure, registration IDs prevent stale ACKs or initial-value tasks from attaching to a newer subscription.
+
+---
+
+## 7. Method Call Model: One Call, One Outcome
+
+Methods support Request-Response (RR) and Fire-and-Forget (FF):
+- **Single-outcome guarantee**: Centralized calls are tracked by the daemon; direct calls are tracked by the caller SDK per `(connection_generation, op_id)`. Reply, timeout, cancel, revocation, and disconnect race for the same pending slot; replies arriving before full request send cannot complete a call, and once an outcome commits it can never be overwritten.
+- **Remote proxy replies**: Network responses deliver directly into the daemon's call logic without redundant proxy ACKs.
+- **Late-reply isolation**: Responses arriving after a `Timeout` are dropped by operation ID without affecting subsequent calls.
+- **Explicit `Response` vs. `Error`**: Both Rust and C SDKs preserve the wire distinction between normal `RESPONSE` (even with non-zero return codes) and `ERROR` messages carrying extended error details.
+
+---
+
+## 8. Fields
+
+Fields unify state storage and change notifications:
+- **Getter**: Unprotected Field Getters are served directly from daemon cache for low latency; E2E-protected Field Getters route to the provider SDK to verify the request and protect the cached response.
+- **Setter**: Serialized to the owning provider application; upon success (and valid E2E check/length when protected), updates the cache and broadcasts a notification.
+- **Notifier**: Broadcasts updates to all subscribers and synchronizes the latest cached value to new subscribers on activation.
+
+---
+
+## 9. Transport and Automatic SOME/IP-TP Segmentation
+
+- **Automatic TP segmentation and reassembly**:
+  - UDP/DTLS automatically enables SOME/IP-TP. Payloads `<= 1400` bytes (adjusted for DTLS overhead) go as a single datagram; larger payloads segment into 1,392-byte chunks (16-byte aligned for non-final segments).
+  - The reassembler tolerates bounded out-of-order segments and delivers complete payloads only. In-order segments append into one pre-reserved buffer handed directly to the upper layer without per-segment allocations or extra copies (peak: payload length + 128 B). Out-of-order segments share one reservation tracking received bytes plus 128 B metadata per segment, shrinking to exact final length on completion so high-offset segments never amplify memory usage.
+  - The reassembler tracks the earliest deadline to avoid full-table scans on every packet. Per `PRS_SOMEIP_00742` and `PRS_SOMEIP_00750`, only one active Session ID is kept per `(source, client, method)`; a newer Session ID supersedes an incomplete earlier one and logs `network.tp` / increments `tp_session_superseded`.
+- **Idle direct writes and Linux batch UDP I/O**: When queues are idle, plaintext non-segmented UDP frames and plaintext TCP frames attempt immediate non-blocking writes (`Rc<TcpStream>` vectored writes for TCP, queueing only unwritten tails on partial write). On Linux, UDP receives batch up to 16 datagrams via `recvmmsg` (parsing single-message datagrams zero-copy in place), and UDP TP bursts and multi-target single-packet notifications submit batches via `sendmmsg`.
+- **Business socket buffers**: Domain buffer settings apply on UDP/DTLS bind and before TCP/TLS listen/connect (re-applied post-connect on macOS before traffic or TLS handshake since macOS may adjust buffers during TCP handshake). Failed reservations never alter active sockets.
+- **Multi-target notifications and fairness**: Per-connection send queues are isolated. The event bridge caches unicast target lists by config and SD subscription revision; under backlog or TP bursts, targets share immutable segment descriptors while writing per-channel Session IDs at send time (yielding after 24 consecutive datagrams). On backpressure rejection, the next publish resumes round-robin from the blocked target to prevent tail starvation.
+- **TLS/DTLS contexts and cipher policy**: Certificates, keys, and CRLs load and validate atomically before activation. TLS and DTLS enforce hostname/IP verification and share an explicit weak-algorithm exclusion list (no NULL, anonymous auth, MD5, DES/3DES, RC4, IDEA, SEED, DSS, SRP, or PSK). Each context has a unique ID so trust updates never reuse stale connections.
+- **TCP stream framing**: Length-delimited stream decoder reusing a 16 KiB read buffer per connection (no TP over TCP); DTLS retains a 64 KiB buffer to prevent datagram truncation.
+
+---
+
+## 10. Threading Model and Callback Lane Isolation
+
+`someipxd` runs a fixed-size worker pool (default 4, configurable 1–16) for network I/O and IPC sessions. Each network domain pins to one worker, and application sessions prefer their declared domain's worker so same-domain local and network paths often write inline on the same thread. Config, NIC, binding, offer, and subscription changes wake dependent tasks via watch/notify signals with low-frequency fallback checks.
+
+![someipx Threading Model and Callback Lane Isolation](../diagrams/thread-model.drawio.svg)
+
+Inside the application SDK (`crates/sdk-rs/src/pools.rs`), connect creates 3 pools by default (5–7 threads) and lazily creates the subscription pool on first subscribe (2 threads, 7–9 total), with independent item/byte ceilings and serialized per-handler queues:
+- **I/O pool (`io`, default 1, configurable 1–16)**: Single-threaded Tokio event loops driving IPC, direct channels, and timers; with multiple workers, control, data, and direct sockets distribute round-robin and register on their assigned loop.
+- **Business callback pool (`biz`, 2–4 threads based on CPU count)**: Method handlers, Field setters, and event notifications.
+- **Control callback pool (`ctl`, 2 threads)**: Shared by **discovery**, **explicit call results**, and **diagnostic alerts**, each with an independent capacity ceiling.
+- **Subscription callback pool (`sub`, 2 threads, lazy)**: Executes subscription state callbacks separately until shutdown.
+
+I/O threads decode and check admission before handing work to callback pools—user callbacks never run on I/O threads. Idle callback workers wake directly via condition variables; under load, tasks queue while preserving per-handler FIFO order. Rust `call().await` and `post().await` notify awaiting futures directly without traversing callback pools.
+
+One deadline task per control session manages both centralized and direct call timeouts, holding only weak references to direct connections and releasing session locks before removing expired entries. On timeout with E2E enabled, the SDK feeds `NoNewData` into the local state machine immediately and returns `Timeout` with the updated `e2e` status.
+
+### 10.1 Local Fast Paths and High-Rate Event Scheduling
+
+Event publishes reserve result capacity up front and occupy business queue slots only when queueing is required. When an event is already registered, no prior publishes are queued, and the administration lock is immediately available, the calling thread verifies the offer generation and writes directly to local direct subscribers; the daemon skips those already-delivered handles for remaining targets. Queued publishes re-check the offer generation before executing so stale events from before a `stop_offer` never leak to a restarted offer.
+
+Shutdown tasks signal worker exit even if the caller times out or drops the future. Callback workers yield after 16 consecutive tasks on one handler to prevent starvation. In the C SDK (`crates/sdk-c/src/application.rs`), completion guards inside callbacks automatically decrement in-flight counts on drop during pool shutdown so `sx_app_deinit` never deadlocks and C callbacks never run after close.
+
+When sending IPC frames, idle channels attempt an immediate non-blocking vectored write (assembling header + metadata on the stack) and arm write timers only if blocked; readers/writers yield after 8 consecutive ready frames. Inside `someipxd`, high-rate event publish/receive paths drain directly without triggering config snapshots or SD reconciliation; command deduplication uses fixed bitmaps. Both SDK and daemon raise Unix domain socket data-lane buffers to 512 KiB when defaults are smaller (so 64 KiB + framed headers fit comfortably), keeping control lanes at OS defaults.
+
+---
+
+## 11. Resource Ceilings and Backpressure
+
+Every IPC connection reserves payload bytes by frame length before reading the body and releases them when the last payload reference drops, with a bounded per-connection freelist (up to 8 buffers, max 2 MiB total) for identical-size 4 KiB–1 MiB frames while small frames use thread-local allocation.
+
+The daemon bounds sessions, registrations, centralized calls, discovery entries, and network buffers independently—inbound network sessions have a separate 512-slot budget from the 128-slot local application/proxy budget. Centralized timeouts pop in deadline order without full scans. Direct peers enforce their own pending-call and buffer limits without consuming daemon call slots. In the C SDK, each `sx_app` instance maintains its own isolated 8 MiB input staging budget and rejection tracker.
+
+---
+
+## 12. Observability and Diagnostics
+
+- **Reserved diagnostic slots**: `someipxctl` uses dedicated connection slots (up to 2 concurrent snapshots on reserved connections; up to 16 across app sessions) so operators can inspect state even when business session slots are full. Snapshot JSON serializes outside the global runtime lock.
+- **Read-only runtime snapshots**: `someipxctl status` reports health, connections, and in-flight work; direct-channel stats are fetched on demand.
+- **Offline fault correlation**: Disconnects, reconnects, grant checks, and direct failures are logged with shared `boot`, `session`, `grant_id`, `generation`, and `operation`/`trace_id` fields; repeated resource rejections are rate-limited.
+- **Microsecond stage profiling**: `someipxctl trace` captures P50/P95/P99 stage breakdowns for daemon-forwarded calls without touching business code (direct calls are excluded).
+- **Structured rotating logs**: Wall-clock timestamp, monotonic `elapsed_ms`, `pid`, and `tid` are captured on the originating thread and flushed asynchronously to rotating log files.
+
+---
+
+## 13. Typed Business Payloads and Code Generation
+
+Both `someipxd` and the SDK transfer opaque byte slices only; typed serialization is generated statically by `someipx-gen` in three layers:
+
+1. **Schema (`.sidl`)**: Language-neutral enums, structs, and unions decoupled from Service IDs and wire rules, supporting `bool`, `uint8`–`uint64`, `int8`–`int64`, `float32`, `float64`, `string`/`string<N>`, `bytes`, `T[N]`, `T[]`, and 12-bit tagged TLV structs with `optional` fields.
+2. **Wire profiles (`profiles.toml`)**: Project-wide endianness, alignment, string encoding, and length/selector widths (`--profile`, optional `--c-prefix`, and `--override` for bitfields or element bounds).
+3. **Generated code & ownership**: Produces Rust code depending only on `someipx_wire::codec` and standalone C99 `.h`/`.c` files whose decoders transfer dynamic ownership to the output struct and clean up partial allocations automatically on error.
+
+### 13.1 Application-Side E2E Protection
+
+All 12 E2E profiles (`p04m`, `p07m`, `p08m`, `p44m`, plus `p04`, `p05`, `p06`, `p07`, `p08`, `p11`, `p22`, `p44`), sequence counters, and reception state machines execute inside the application SDK (`crates/sdk-rs/src/e2e.rs`), inherited automatically by the C99 SDK. `someipxd` validates config and cross-app `source_id` uniqueness only—it never parses E2E headers or computes CRCs while forwarding.
+
+IPC and local direct `socketpair` frames carry real protected payloads. General profiles additionally carry an 8-byte `wire_prefix` (`message[8..16]`: Client ID, Session ID, Protocol Version, Interface Version, Message Type, Return Code); unprotected and method-profile members carry zero `wire_prefix` overhead. When forwarding general-profile remote calls, the daemon preserves `client_id`/`session_id` and captures the raw `wire_prefix` before return-code normalization so clients can detect wire tampering.
+
+On connect, each session gets a unique non-zero `local_client_id` for local general-profile calls; remote general-profile `client_id`s are allocated from the domain pool only when declared. TCP/TLS `client_id`s recycle immediately on release; UDP/DTLS `client_id`s enter a monotonic cooldown (`>= 120s`, covering recent call timeouts plus margin) to avoid collisions with late replies.
+
+Events and Field updates are protected once by the provider SDK (`client_id = 0`, monotonic non-zero `session_id`) and fanned out unchanged by the daemon (reusing shared TP segment buffers across UDP subscribers without recomputing CRCs). Each application owns its own receive windows and optional state machines; on call timeout, the SDK feeds `NoNewData` locally and returns `Timeout` + `e2e` immediately. See [Standards Conformance](standards.md#4-e2e-protection-scope) for exact wire coverage.

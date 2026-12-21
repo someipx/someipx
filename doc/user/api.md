@@ -1,5 +1,7 @@
 # 应用 API 参考（Rust 与 C）
 
+[English](../en/user/api.md) | 简体中文
+
 [返回用户手册](README.md) · [快速开始](quickstart.md) · [业务概念](concepts.md) · [配置参考](configuration.md)
 
 someipx 面向业务应用提供了一致的通信入口 `Application`：

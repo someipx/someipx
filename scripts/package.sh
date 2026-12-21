@@ -83,7 +83,7 @@ stage=$(mktemp -d "target/package/.stage-XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 out="$stage/$name"
 mkdir "$out"
-cp README.md LICENSE-MIT LICENSE-APACHE "$out/"
+cp README.md README.zh-CN.md LICENSE-MIT LICENSE-APACHE "$out/"
 mkdir -p "$out/bin" "$out/lib" "$out/include" "$out/rust/crates" "$out/doc"
 cp "$release_dir/someipxd$exe" "$release_dir/someipxctl$exe" "$release_dir/someipx-gen$exe" "$out/bin/"
 cp "$release_dir/examples/tc8_ets$exe" "$out/bin/"
@@ -106,7 +106,9 @@ def package_text(text):
     return re.sub(r'<!-- repository-only:start -->\n.*?<!-- repository-only:end -->\n?', '', text, flags=re.S)
 
 readme = package_text(Path('README.md').read_text())
-(out / 'README.md').write_text(readme.replace('# someipx\n', '# someipx SDK 交付包\n', 1))
+(out / 'README.md').write_text(readme.replace('# someipx\n', '# someipx SDK Package\n', 1))
+readme_zh = package_text(Path('README.zh-CN.md').read_text())
+(out / 'README.zh-CN.md').write_text(readme_zh.replace('# someipx\n', '# someipx SDK 交付包\n', 1))
 
 def copy_sources(source, destination, patterns):
     source = Path(source)
@@ -125,9 +127,17 @@ copy_sources('crates/codegen/tests', out / 'rust/crates/codegen/tests',
              ('*.rs', '*.py', '*.c', 'codec_vectors.json'))
 copy_sources('examples', out / 'examples', ('**/*.c', '**/*.h', '**/*.rs', '**/*.toml', '**/*.sidl'))
 copy_sources('doc', out / 'doc', ('design.md', 'standards.md'))
-for folder, patterns in (('user', ('*.md',)), ('diagrams', ('*.drawio.svg',))):
+copy_sources('doc/en', out / 'doc/en', ('design.md', 'standards.md'))
+for folder, patterns in (('user', ('*.md',)), ('en/user', ('*.md',)), ('diagrams', ('*.drawio.svg',))):
     copy_sources(f'doc/{folder}', out / f'doc/{folder}', patterns)
-for packaged_doc in ('doc/user/README.md', 'doc/design.md', 'doc/standards.md'):
+for packaged_doc in (
+    'doc/user/README.md',
+    'doc/design.md',
+    'doc/standards.md',
+    'doc/en/user/README.md',
+    'doc/en/design.md',
+    'doc/en/standards.md',
+):
     target_doc = out / packaged_doc
     target_doc.write_text(package_text(target_doc.read_text()))
 SOURCES

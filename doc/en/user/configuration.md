@@ -1,0 +1,321 @@
+# Configuration Reference (`schema_version = 1`)
+
+English | [简体中文](../../user/configuration.md)
+
+[User Manual](README.md) · [Application API](api.md) · [Operations & Troubleshooting](operations.md)
+
+someipx uses TOML to declare network domains, service interfaces, remote topologies, and security profiles. Configuration can be loaded globally by `someipxd` at startup or submitted per application during `Application::connect`. Validate multi-file configs offline before deployment with [`someipxctl config check FILE...`](cli.md#offline-configuration-validation-before-deployment).
+
+---
+
+## Reference Templates
+
+When the peer broadcasts SOME/IP-SD Offers, the consumer only needs to declare the service and members it uses; without SD, specify the peer's static address and ports explicitly.
+
+### Template 1: Local Loopback Development & Debugging
+Ideal for single-host development. Uses the loopback interface (`lo0` on macOS, `lo` on Linux) with SD and UDP methods enabled.
+
+```toml
+schema_version = 1
+
+# 1. Network domain
+[[domains]]
+name = "local"
+interface = "lo0"           # Use "lo" on Linux
+address = "127.0.0.1"
+
+# Service Discovery (SOME/IP-SD) multicast settings
+[domains.discovery]
+target = "224.224.224.245:30490"
+
+# 2. Locally provided service
+[[services]]
+domain = "local"
+service_id = 0x1234
+instance_id = 1
+major = 1
+minor = 0
+udp_port = 30501
+
+[[services.methods]]
+id = 1
+transport = "udp"
+fire_and_forget = false     # Request-Response (RR) method
+
+[[services.events]]
+id = 0x8001
+transport = "udp"
+groups = [1]
+```
+
+### Template 2: Dual-Host Ethernet with TLS Security
+For physical Ethernet communication between two ECUs using TCP and TLS.
+
+```toml
+schema_version = 1
+
+[[domains]]
+name = "vehicle_ethernet"
+interface = "eth0"
+address = "192.168.1.10"
+client_id_prefix = { value = 0x12, bits = 8 } # Fix top 8 bits to 0x12; daemon allocates bottom 8 bits
+
+# Security profile
+[[security_profiles]]
+name = "tls_profile"
+trust_file = "/etc/someipx/certs/ca.pem"
+certificate_file = "/etc/someipx/certs/node.crt"
+private_key_file = "/etc/someipx/certs/node.key"
+server_name = "ecu.vehicle.local"
+
+# Locally provided TLS service
+[[services]]
+domain = "vehicle_ethernet"
+service_id = 0x5678
+instance_id = 1
+major = 1
+tcp_port = 30601
+security = "tls_profile"
+
+[[services.methods]]
+id = 1
+transport = "tls"
+fire_and_forget = false
+
+# Remote service dependency
+[[remote_services]]
+address = "192.168.1.20"
+domain = "vehicle_ethernet"
+service_id = 0x9abc
+instance_id = 1
+major = 1
+tcp_port = 30602
+security = "tls_profile"
+[[remote_services.methods]]
+id = 1
+transport = "tls"
+```
+
+---
+
+## Validation Rules and Lifecycle
+
+1. **Multi-source merge with conflict detection**: `someipxd` accepts multiple `--config FILE` arguments, and each application can submit its own config at connect time. All sources are merged and validated together. Conflicting definitions for the same key are rejected—**later files never silently overwrite earlier ones**.
+2. **Strict schema**: Files must be UTF-8. Unknown fields are rejected at every table level so typos fail fast rather than being silently ignored.
+3. **Atomic port reservation**: When activating config, the daemon binds all declared endpoints. If any port is already occupied, the entire config load rolls back atomically.
+4. **Path resolution**: Certificate paths (`trust_file`, `certificate_file`, etc.) are opened by `someipxd`. Use absolute paths in production to avoid working-directory ambiguity.
+
+---
+
+## Host-Wide Logging Configuration
+<a id="host-wide-logging-configuration"></a>
+
+Host-wide logging uses a separate file at `/etc/someipx/logging.toml` (or `~/.config/someipx/logging.toml` for local dev). Both `someipxd` and SDK applications load it automatically on startup:
+
+```toml
+[logging]
+directory = "/var/log/someipx"    # Log output directory
+max_file_bytes = 16777216         # Per-file rotation threshold (16 MiB), minimum 64 KiB
+keep_files = 3                    # Total rotated files to keep (including active file)
+```
+
+- When the active file reaches `max_file_bytes`, it rotates (`someipxd.log.1`, `someipxd.log.2`, ...) and deletes older files beyond `keep_files`.
+- See [Logs and Diagnostics](operations.md#logs-and-diagnostics) for log format and tracing guidance.
+
+---
+
+## Core Schema Reference
+
+### 1. Network Domains: `[[domains]]`
+
+| Field | Type | Required / Default | Description & Constraints |
+| --- | --- | --- | --- |
+| `name` | string | Required | Unique domain identifier (e.g., `"can_gw"`, `"infotainment"`) referenced by services |
+| `interface` | string | Required | OS network interface name; for VLANs, create the OS subinterface first (e.g., `eth0.100`) and use its name and address |
+| `address` | string | Required | Local unicast IPv4/IPv6 address on that interface |
+| `client_id_prefix` | table | `{ value = 0, bits = 0 }` | High-bit Client ID prefix for isolating Client ID spaces across ECUs |
+| `tp_reassembly_timeout_ms` | integer | `1000` | Timeout (ms) while waiting for subsequent UDP TP segments |
+| `discovery` | table | Optional | SOME/IP-SD settings; omit for purely static communication |
+| `socket_buffers` | table | Optional | Requested OS send/receive socket buffer sizes for business sockets |
+
+#### `[domains.socket_buffers]` Business Socket Buffers
+
+If UDP bursts cause kernel receive-queue drops, raise the domain's UDP receive buffer request (for example, to 2 MiB):
+
+```toml
+[domains.socket_buffers]
+udp_receive_bytes = 2097152
+```
+
+| Field | Default when omitted | Scope |
+| --- | --- | --- |
+| `udp_receive_bytes` | Requests 1 MiB | UDP/DTLS receive (including business multicast) |
+| `udp_send_bytes` | Requests 1 MiB | UDP/DTLS send |
+| `tcp_receive_bytes` | OS-managed | TCP/TLS receive |
+| `tcp_send_bytes` | OS-managed | TCP/TLS send |
+
+Each field accepts `1..=2147483647` bytes and applies per socket. Actual sizes are determined by the OS; if the OS rejects `setsockopt`, the endpoint/connection fails to establish. Restart `someipxd` after changing buffer settings. This table does not affect SD sockets, local IPC, or SOME/IP segmentation boundaries.
+
+Check effective requested values with [`someipxctl config check`](cli.md#offline-configuration-validation-before-deployment) (`null` means OS-managed). If multiple files declare the same domain name, their buffer settings must match.
+
+#### `[domains.discovery]` Service Discovery & Subscriber Addresses
+
+`target` is the multicast group address and destination port (same IP family as `address`). By default the daemon sends and receives SD on that same port. Set `local_port` only for asymmetric test setups (both ports `1..=65535`; differing ports emit a non-standard port warning but are allowed). Omitting `find` causes clients to wait passively for Offers without sending Finds.
+
+By default, providers only deliver events to the source IP of the incoming Subscribe datagram (with the port specified in the Endpoint Option). If a tester subscribes from one IP but receives notifications on another, list the second IP in `allowed_subscriber_addresses` (exact IPs only—no ports, CIDRs, or wildcards; same IP family; cannot be the provider's own IP, unspecified, or IPv4 broadcast). Client-requested multicast destinations must also be listed individually; fixed server-configured multicast endpoints do not need to be repeated here.
+
+```toml
+[domains.discovery]
+target = "239.255.43.78:30490"
+allowed_subscriber_addresses = ["192.0.2.42"] # Only when that address is legitimately used to receive events
+
+[domains.discovery.offer]
+initial_delay_min_ms = 0
+initial_delay_max_ms = 100     # Upper bound of random initial wait
+cyclic_offer_ms = 1000         # Main-phase cyclic Offer period (ms)
+
+[domains.discovery.find]
+initial_delay_min_ms = 0
+initial_delay_max_ms = 100
+
+[domains.discovery.subscription]
+retry_delay_ms = 500           # Retry interval when Subscribe ACK is missing
+retry_max = 3                  # Maximum retries
+```
+
+#### `[domains.protocol]` Domain Protocol Interoperability Options
+<a id="domain-protocol-interoperability-options"></a>
+
+To support TC8 interoperability checks out of the box, two receive options default to compatibility mode and can be tightened to strict AUTOSAR R24-11 mode explicitly:
+- `find_without_unicast_flag`: How to handle a Find with Unicast Flag `0`. Default `"multicast_reply"` (reply via multicast Offer); set `"ignore"` to follow strict R24-11 (`PRS_SOMEIPSD_00843`).
+- `someip_receive_return_code`: How to decode non-SD return codes. Default `"low_6_bits"` (ignore top 2 bits); set `"full_byte"` to enforce strict R24-11 full-byte checking (`PRS_SOMEIP_00187`).
+
+```toml
+[domains.protocol]
+find_without_unicast_flag = "ignore"
+someip_receive_return_code = "full_byte"
+```
+
+---
+
+### 2. Locally Provided Services: `[[services]]`
+
+| Field | Type | Required / Default | Description |
+| --- | --- | --- | --- |
+| `domain` | string | Required | Owning domain name |
+| `service_id` | integer | Required | Service ID (`1..=65533`) |
+| `instance_id` | integer | Required | Instance ID (`1..=65534`) |
+| `major` | integer | Required | Major version (`0..=254`) |
+| `minor` | integer | `0` | Minor version |
+| `udp_port` | integer | Optional | Local UDP listening port (required when using UDP/DTLS) |
+| `tcp_port` | integer | Optional | Local TCP listening port (required when using TCP/TLS) |
+| `ttl_seconds` | integer | `3` | Offer TTL in seconds |
+| `security` | string | Optional | Referenced security profile name (required for TLS/DTLS) |
+| `groups` | int array | Derived from events | Declared on each event's `groups`; Field notifiers inherit their event's groups |
+| `methods` | table array | Empty | Method declarations |
+| `events` | table array | Empty | Event declarations |
+| `fields` | table array | Empty | Field declarations |
+| `offer_timing` | table | Domain `discovery.offer` | Per-field overrides of the domain Offer schedule |
+| `multicast_groups` | table array | Empty | Per-eventgroup multicast endpoint and subscriber threshold |
+| `static_subscribers` | table array | Empty | Per-eventgroup static notification targets |
+
+Usually you only set `groups` on individual events. If you also specify top-level `groups` on the service, it must match the set of event-referenced groups exactly with no duplicates. A Field's notifier counts under its referenced event's groups; static multicast endpoints cannot declare empty groups.
+
+To override only one service's cyclic announcement interval:
+
+```toml
+[services.offer_timing]
+cyclic_offer_ms = 1500
+```
+
+Unspecified fields inherit from `[domains.discovery.offer]` and then built-in defaults. When SD is enabled, `ttl_seconds * 1000` must be at least the effective `cyclic_offer_ms`.
+
+#### Automatic SOME/IP-TP Segmentation
+All UDP/DTLS methods, events, and fields enable SOME/IP-TP automatically:
+- **Sender**: Payloads `<= 1400` bytes go as a single UDP datagram; larger payloads automatically segment into 1,392-byte TP segments.
+- **Receiver**: Automatically handles bounded out-of-order segments and delivers complete reassembled payloads to applications.
+- **Zero configuration**: No manual MTU, TP flag, or segment size tuning required.
+
+#### `[[services.fields]]` Field Definitions
+```toml
+[[services.fields]]
+getter = 2                    # Referenced RR Method ID (optional)
+setter = 3                    # Referenced RR Method ID (optional)
+notifier = 0x8002             # Referenced Event ID (optional)
+```
+- Every Field must define at least one of `getter`, `setter`, or `notifier`.
+- SDK APIs identify fields by method/event IDs; an optional non-empty `name` (unique within the service) may be added for readability.
+
+---
+
+#### Enabling End-to-End Protection for Members
+<a id="enabling-end-to-end-protection-for-members"></a>
+
+Example: a client protecting a large-payload UDP method while distinguishing multiple callers:
+
+```toml
+[[remote_services.methods]]
+id = 1
+transport = "udp"
+
+[remote_services.methods.e2e]
+profile = "p07m"
+data_id = 0x00010001
+source_id = 17
+min_data_length = 192
+max_data_length = 524288
+max_delta_counter = 1
+```
+
+E2E protection and verification execute inside the application SDK across remote, centralized local, and local direct paths—no separate IPC profile is needed. Providers declare the same wire format under `services.methods.e2e`. Each calling client uses its own 28-bit `source_id`, which the server reads from incoming requests. The example length range is **24 bytes to 64 KiB including the E2E header**. Lengths and `offset` are in **bits** and must be byte-aligned. Method-specific profiles measure `offset` from the start of the payload (default `0`). General profiles measure `offset` and length starting at Client ID (`message[8..]`), with default offset `64` bits (explicit values must be `>= 64` and a multiple of 8). For example, P04 has a 12-byte header, so protecting a 1-byte payload uses `data_length = 168` (`8` SOME/IP header bytes + `12` E2E header bytes + `1` payload byte). At default offsets both profile families place the E2E header immediately after Return Code, but their CRC coverage differs—see [Standards Conformance](../standards.md#4-e2e-protection-scope).
+
+- **Profiles**: General members support `p04`, `p05`, `p06`, `p07`, `p08`, `p11`, `p22`, `p44`. Methods additionally support `p04m`, `p07m`, `p08m`, `p44m`. Events cannot use method profiles.
+- **Data IDs**: `p22` uses `data_id_list` (16 bytes indexed by counter) instead of `data_id`. `p11` requires both `data_id` and `data_id_mode = "both"` (16-bit) or `"nibble"` (12-bit, with 4 bits on the wire). Both compact profiles reserve two full bytes for the header.
+- **Length & counters**: Use `data_length` for fixed length or `min_data_length` + `max_data_length` for variable length (do not mix). `p05`, `p11`, and `p22` are fixed-length. Method ranges must accommodate requests, normal responses, and error details. `max_delta_counter` sets the maximum counter jump between consecutive valid frames.
+- **Receive policy**: Methods default to `on_error = "reply"` (handler is not invoked on check failure; FF calls send no error reply). `"deliver"` passes payload bytes and check status to the handler. If request integrity fails and no trusted counter exists, the server replies with an empty-payload `E_E2E`; when fixed length/offset prevents protecting empty error details, the automatic reply preserves the E2E return code without an E2E header.
+- **Reception state machine**: Add `e2e.state_machine` with `window_size_*`, `min_ok_state_*`, and `max_error_state_*` (`init`, `valid`, `invalid`), where `min_ok + max_error <= window_size`. Optional booleans `clear_to_invalid`, `transit_to_invalid_extended`, and `combined_no_data_init_count` control history clearing on Invalid, early invalidation during Init, and shared NoData/Init counting. Omit `state_machine` for single-frame checks only.
+
+Declare event and field E2E under `events.e2e` and `fields.e2e` identically on provider and consumer sides (for Fields, either share one `fields.e2e` block or attach per Getter/Setter/Notifier member—never both). Inspect effective `protected_region`, offsets, lengths, and source IDs with `someipxctl config check FILE...`.
+
+### 3. Remote Service Dependencies: `[[remote_services]]`
+
+In an SD-enabled `local` domain, this consumer declares only UDP method `1` with no static route—traffic is sent only after a version-compatible Offer advertising a UDP endpoint arrives:
+
+```toml
+[[remote_services]]
+domain = "local"
+service_id = 0x1234
+instance_id = 1
+major = 1
+minor = 0
+methods = [{ id = 1, transport = "udp" }]
+```
+
+`minor` is the minimum acceptable minor version (default `0`). Declare `methods`, `events`, `fields`, and `groups` just like local services; `ttl_seconds` sets dynamic subscription TTL.
+
+Without SD, you must provide the peer's unicast `address` and transport port (`udp_port` or `tcp_port`), as in Template 2 above. With SD enabled, dynamic consumers omit endpoint hints (and even if template ports are present, calls wait for and use the Offer's advertised endpoints). Static notification receivers (`static_subscription`) still require peer address and port. Provider-side settings (`offer_timing`, `multicast_groups`, `static_subscribers`) belong exclusively in `[[services]]`.
+
+---
+
+### 4. Security Profiles: `[[security_profiles]]`
+<a id="4-security-profiles-security_profiles"></a>
+
+Defines credentials for TLS (over TCP) and DTLS (over UDP):
+
+```toml
+[[security_profiles]]
+name = "profile_ecu_sec"
+trust_file = "/etc/someipx/certs/ca.pem"          # Trusted CA bundle
+server_name = "gateway.ecu.internal"             # Expected peer identity hostname/IP
+crl_file = "/etc/someipx/certs/issuer.crl"       # Optional: PEM CRL from issuing CA
+certificate_file = "/etc/someipx/certs/node.crt" # Server certificate chain
+private_key_file = "/etc/someipx/certs/node.key" # Unencrypted local private key
+handshake_timeout_ms = 5000                      # Handshake timeout (ms)
+```
+
+Consumers always verify certificate chain, validity dates, and hostname/IP identity. When `crl_file` is set, the server leaf certificate is also checked against the single PEM CRL; unreadable/malformed CRLs fail config load, and expired/mismatched/revoked CRL checks fail the handshake. Without `crl_file`, no revocation check or online lookup is performed. Overwriting files in place does not reload already-loaded trust material—rotate by pointing to new file paths or restarting `someipxd`.
+
+> [!CAUTION] Security Constraints
+> - Certificate and key files must be regular files (FIFOs and device files are rejected); recommended mode is `0600`.
+> - Private keys must not be passphrase-encrypted (the daemon does not prompt interactively).
+> - On TLS/DTLS handshake failure, **the connection is terminated immediately and never downgrades to plaintext**.

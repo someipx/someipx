@@ -1,5 +1,7 @@
 # 业务概念：SOME/IP 核心通信模型
 
+[English](../en/user/concepts.md) | 简体中文
+
 [返回用户手册](README.md) · [快速开始](quickstart.md) · [应用 API](api.md)
 
 在使用 someipx SDK 编写业务程序之前，先了解这里的通信模型与生命周期，有助于避免常见的竞态和资源管理问题。

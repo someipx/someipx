@@ -1,5 +1,7 @@
 # someipx 系统架构与设计文档
 
+[English](en/design.md) | 简体中文
+
 本文档说明 someipx 的系统架构、关键机制与核心设计取舍。
 <!-- repository-only:start -->
 产品需求定义请参阅 [requirements.md](requirements.md)，各特性的实现进度请参阅 [progress.md](progress.md)。

@@ -129,10 +129,12 @@ class PackageContents(unittest.TestCase):
         source_copy = script.split("<<'SOURCES'\n", 1)[1].split('\nSOURCES', 1)[0]
         files = [
             'README.md',
+            'README.zh-CN.md',
             'crates/sdk-rs/src/lib.rs', 'crates/sdk-rs/src/nested/handler.rs',
             'crates/codegen/tests/typed_codec.rs', 'crates/codegen/tests/codec_vectors.json',
             'examples/idl/ets.sidl', 'examples/idl/generated/ets.c',
             'doc/design.md', 'doc/standards.md', 'doc/user/README.md',
+            'doc/en/design.md', 'doc/en/standards.md', 'doc/en/user/README.md',
             'doc/diagrams/runtime-architecture.drawio.svg',
             'doc/diagrams/workspace-layers.drawio.svg',
             'doc/diagrams/thread-model.drawio.svg',
@@ -152,6 +154,7 @@ class PackageContents(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('fixture')
             (root / 'README.md').write_text('# someipx\n<!-- repository-only:start -->\ncargo build\n<!-- repository-only:end -->\nSDK instructions\n')
+            (root / 'README.zh-CN.md').write_text('# someipx\n<!-- repository-only:start -->\ncargo build\n<!-- repository-only:end -->\nSDK 说明\n')
             output = root / 'package'
             output.mkdir()
             subprocess.run([sys.executable, '-', str(output)], input=source_copy,
@@ -160,7 +163,8 @@ class PackageContents(unittest.TestCase):
             expected = [f'rust/{name}' if name.startswith('crates/') else name for name in files]
             self.assertEqual(copied, sorted(expected))
             self.assertEqual(package.contents(output), [])
-            self.assertEqual((output / 'README.md').read_text(), '# someipx SDK 交付包\nSDK instructions\n')
+            self.assertEqual((output / 'README.md').read_text(), '# someipx SDK Package\nSDK instructions\n')
+            self.assertEqual((output / 'README.zh-CN.md').read_text(), '# someipx SDK 交付包\nSDK 说明\n')
 
     def test_usage_checks_reject_repository_commands_and_missing_package_paths(self):
         with tempfile.TemporaryDirectory() as directory:

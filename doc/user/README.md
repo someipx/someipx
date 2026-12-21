@@ -1,5 +1,7 @@
 # someipx SDK 用户手册
 
+[English](../en/user/README.md) | 简体中文
+
 欢迎阅读 someipx 用户手册。someipx 是用 Rust 实现的车载以太网 SOME/IP 通信 SDK，面向应用开发者提供符合 AUTOSAR 规范的面向服务通信能力。
 
 整个 SDK 由三部分组成：

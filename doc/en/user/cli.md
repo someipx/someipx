@@ -1,0 +1,153 @@
+# someipxctl Diagnostic CLI Reference
+
+English | [简体中文](../../user/cli.md)
+
+[User Manual](README.md) · [Operations & Troubleshooting](operations.md) · [Application API](api.md)
+
+Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state and `trace` to profile per-stage request latency.
+
+> [!NOTE] Scope
+> `someipxctl` is a **read-only diagnostic tool**. It does not carry business traffic and does not act as a process manager. Start, stop, and restart `someipxd` via your system service manager (such as `systemd`) or standard signals (`SIGINT` / `SIGTERM`).
+
+Run the commands below from the SDK package root; the binary is under `bin/` and does not need to be on `PATH`.
+
+---
+
+## Command Summary
+
+```text
+someipxctl config check FILE...
+someipxctl [--socket PATH] [status]
+someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
+someipxctl --help
+```
+
+| Command / Flag | Description | Default / Notes |
+| --- | --- | --- |
+| `config check FILE...` | Merge and validate 1–64 deployment config files and print formatted JSON | Offline (no daemon connection); exits non-zero on error |
+| `status` (optional) | Fetch the daemon's current runtime snapshot as JSON | Writes to stdout; read-only |
+| `trace <SERVICE> <METHOD> <SECONDS>` | Run timed latency sampling for a specific service and method | Window 1–60 seconds; prints summary JSON on completion |
+| `--socket PATH` | Daemon local Unix socket path | Default `/tmp/someipxd.sock` |
+| `--help` | Print CLI usage help | Exits after printing |
+
+---
+
+## Offline Configuration Validation Before Deployment
+<a id="offline-configuration-validation-before-deployment"></a>
+
+Start by checking the bundled example; for multi-file deployments, pass all files in any order:
+
+```sh
+bin/someipxctl config check examples/sdk-example.toml
+```
+
+In the JSON output:
+- `services` shows local service eventgroups, business ports, and effective merged `offer_timing`;
+- `remote_services` shows remote dependencies: `static_direct` lists peer addresses and ports, while dynamic discovery (`wait_for_offer`) shows `ports: null` until an Offer arrives (`configured_ports` is only a template hint, not an active destination);
+- Each domain's `discovery` shows local SD port, multicast target, and Find/subscription timing, emitting `warnings` if asymmetric test ports are used;
+- Each domain's `socket_buffers` shows requested business socket buffer sizes (`null` means OS-managed; actual kernel-adopted values are not queried here).
+
+This command checks TOML syntax, cross-file references, and conflicts only. It does not open sockets, inspect host interfaces, or load TLS certificates; port reservation and certificate loading happen when the daemon loads the configuration.
+
+## Common Workflows
+
+### 1. Quick Daemon Health Check
+
+Run `status` (or omit the subcommand) to inspect the runtime snapshot:
+
+```sh
+bin/someipxctl --socket /tmp/someipxd.sock status
+```
+
+#### Automated Checks with `jq`
+Top-level output sits under `Ok.Snapshot.value`:
+
+```sh
+# Verify core components and event loops are ready
+bin/someipxctl status | jq -e '.Ok.Snapshot.value.core_ready == true'
+
+# Check active application sessions and in-flight requests
+bin/someipxctl status | jq '.Ok.Snapshot.value | {applications, pending_calls}'
+
+# Inspect physical endpoints and health per network domain
+bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
+```
+
+---
+
+### 2. Per-Stage Request Latency Profiling (`trace`)
+
+Profile high latency or bottlenecks without editing business code or enabling debug logs:
+
+```sh
+# Sample service 0x6a61, method 1 for 10 seconds
+bin/someipxctl --socket /tmp/someipxd.sock trace 0x6a61 1 10 > trace.json
+```
+
+Numeric IDs accept decimal or `0x`-prefixed hexadecimal. When the window ends, extract percentiles and the slowest samples:
+
+```sh
+jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' trace.json
+```
+
+#### Key Output Fields
+- `complete`: Requests that completed all tracked stages.
+- `incomplete`: Requests still in flight or missing stages when the window closed.
+- `dropped`: Requests omitted after hitting the 4,096-sample limit for that category.
+
+Top-level statistics cover inbound network requests; `local` separately reports same-host calls **forwarded through the daemon's centralized data lane** to a local SDK provider. Both categories have independent sample limits. Local timing starts when the daemon begins handling the request and ends when the reply enters the caller's IPC queue (excluding caller callback execution), so it is not full application-to-application RTT.
+
+> [!NOTE] Local Direct Calls Are Outside `trace` Scope
+> Same-host calls running over local direct transport (`socketpair`) bypass `someipxd` completely and therefore do not appear in `someipxctl trace` or its `local` stats. If a local method shows `0` samples in `trace`, check whether direct transport is active:
+> - Inspect `direct.active_grants` and `direct.centralized_calls_forwarded` in `someipxctl status`, or query `method_path` (C: `sx_app_method_path`) in your application;
+> - For direct-path troubleshooting, inspect `sdk.direct` and `sdk.call` entries in both `app-<name>.log` files and correlate them by `boot`, `session`, `peer`, `grant_id`, `generation`, and `operation` (provider `trace_id`);
+> - Measure direct-path latency directly around your application call or inside the provider callback.
+
+- `stages_us`: P50, P95, and P99 latencies per stage in microseconds across complete requests.
+- `slowest`: Detailed per-stage breakdown for the 8 slowest requests.
+
+#### Stage Timing Boundaries
+
+```mermaid
+flowchart LR
+    NetRecv["Network Recv"] -->|receive_to_ipc| DaemonIPC["Daemon IPC Write"]
+    DaemonIPC -->|ipc_to_sdk| SDKDec["SDK Decode"]
+    SDKDec -->|sdk_to_callback| AppCB["App Callback"]
+    AppCB -->|callback_to_submit| RespSub["Submit Reply"]
+    RespSub -->|submit_to_write| SDKWrite["SDK IPC Write"]
+    SDKWrite -->|write_to_daemon| DaemonRecv["Daemon Match Reply"]
+    DaemonRecv -->|daemon_to_writer| NetQueue["Network Queue"]
+    NetQueue -->|network_write| NetSent["Network Sent"]
+```
+
+| Stage Field | Start → End | Common Bottlenecks |
+| --- | --- | --- |
+| `receive_to_ipc` | Complete network frame received (including TP reassembly) → daemon ready to write IPC | Deserialization, large TP reassembly, or IPC queue pressure |
+| `ipc_to_sdk` | Daemon IPC write → SDK IPC frame decoded | Inter-process scheduling latency or CPU contention |
+| `sdk_to_callback` | SDK decoded request → business callback starts | Busy SDK business callback lane |
+| `callback_to_submit` | Business callback starts → response submitted (including deferred replies) | **Most common bottleneck**: slow business logic or blocking disk/DB I/O |
+| `submit_to_write` | Reply submitted → SDK starts IPC write | Result encoding and local send queueing |
+| `write_to_daemon` | SDK IPC write → daemon matches pending call | Local IPC write scheduling |
+| `daemon_to_writer` | Daemon matches reply → handed to network writer task | Daemon routing dispatch |
+| `network_write` | Network writer starts → socket write succeeds | Physical link congestion or full peer TCP window |
+
+---
+
+## Status Snapshot Field Reference
+
+The `status` snapshot reflects the daemon's current host-wide state:
+
+| Field Path (under `.value`) | Meaning and Diagnostic Focus |
+| --- | --- |
+| `alive` / `core_ready` | Whether the daemon and core loops are ready |
+| `health.tasks` | Heartbeats of network workers, SD workers, and event loops |
+| `applications` | Number of connected local application sessions |
+| `resources` | Total registered services, subscriptions, and fields |
+| `pending_calls` | Number of in-flight RPC calls across the daemon |
+| `connections.active[].datagram_retained_bytes` | Bytes currently held by a datagram receiver, including partial TP buffers, overhead, and unreleased payloads (`0` when released, `null` if unmeasured) |
+| `connections.metrics` | Lifetime transport counters, notably `tp_timeouts` (reassembly timeouts), `tp_session_superseded` (same client/method overwritten by a newer Session ID), `tp_resource_rejections` (reassembly budget rejections), and `tp_invalid_segments` |
+| `connections.recent_tp_failures` | Up to 64 recent TP reassembly failures (timestamp, connection ID, peer, service, method, Session ID, reason) |
+| `capacity` | Capacity limits and current utilization across internal queues |
+| `diagnostics.domains` | Physical interface, IP, ports, and online/offline state per domain |
+| `diagnostics.services` | Readiness, version, and owning applications of locally provided services |
+| `diagnostics.remote_services` | Discovery and route binding state of remote dependencies |

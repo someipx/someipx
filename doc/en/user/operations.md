@@ -1,0 +1,171 @@
+# Operations & Troubleshooting Guide
+
+English | [简体中文](../../user/operations.md)
+
+[User Manual](README.md) · [CLI Reference](cli.md) · [Configuration Reference](configuration.md) · [Application API](api.md)
+
+This guide is for deployment engineers and operators managing the `someipxd` communication daemon, monitoring runtime health, reading logs, and diagnosing communication failures.
+
+Run the commands below from the SDK package root; tools live in `bin/` and do not need to be on `PATH`.
+
+---
+
+## Starting and Managing the Daemon
+
+`someipxd` is the resident process owning host network I/O and protocol state. Configure a single host-wide [logging configuration](configuration.md#host-wide-logging-configuration) and `someipxd` will automatically create and rotate log files.
+
+```sh
+# Basic startup command
+bin/someipxd --socket /tmp/someipxd.sock --workers 4 \
+  --config examples/sdk-example.toml
+```
+
+On Linux, change `interface = "lo0"` to `"lo"` in the example config or use the temporary config generated in the [Quick Start](quickstart.md). In production deployments, pass absolute paths to `--config`.
+
+### Startup CLI Options
+
+| Flag | Description | Default / Limits |
+| --- | --- | --- |
+| `--socket PATH` | Unix socket path for SDK and CLI connections | `/tmp/someipxd.sock`, mode `0600` |
+| `--config FILE` | TOML config file to load (repeatable; merged atomically) | Repeatable; any validation failure rejects the whole load |
+| `--workers N` | Network I/O and protocol worker thread count | `min(CPU cores, 4)`, range 1–16 |
+| `--allow-unconfigured` | Allow applications without pre-declared config (local dev/debug only) | Off by default; unconfigured apps may only run diagnostics |
+| `--log-level LEVEL` | Global default log level | `info` (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--log-filter PREFIX=LEVEL` | Override log level by module target prefix (e.g., `network=debug`) | Repeatable; longest prefix wins |
+| `--log-console` | Write logs to `stderr` for foreground debugging | Mutually exclusive with `--log-file` and `--log-udp` |
+| `--log-file FILE` | Explicitly specify a log output file path | Uses host logging config by default |
+| `--log-udp IP:PORT` | Forward logs over UDP to a remote collector | Useful for centralized collection; unencrypted |
+
+### Local Direct Transport for Methods and Events
+<a id="local-direct-transport-for-methods-and-events"></a>
+
+macOS and Linux automatically enable local direct transport with no extra configuration or CLI flags. For single-provider local services, ordinary Request-Response (RR) methods, Fire-and-Forget (FF) methods, and subscribed events (including E2E-protected members) flow directly between local SDKs over daemon-brokered Unix `socketpair` channels. Fields, multi-application collaborative services, and remote traffic continue through the daemon. Windows and QNX do not yet support this path and fall back to centralized forwarding automatically.
+
+Success on a direct FF call or event publish means the SDK accepted the send task; it does not guarantee the peer callback has already executed. If a local direct subscriber's send queue or byte budget is exhausted, the publisher receives `ResourceExhausted`, and **the SDK does not fall back to the daemon to redeliver that event to the congested direct subscriber** (other direct subscribers and centralized/remote subscribers still receive it normally). Because some subscribers may already have received the notification, avoid blind retries.
+
+Check `direct.active_grants` (active daemon-issued direct grants) and `direct.centralized_calls_forwarded` via `someipxctl --socket /tmp/someipxd.sock status`, or query `sx_app_method_path` / `method_path` for a specific method's active path.
+
+When the control connection drops, the SDK closes direct channels and fails in-flight calls. After reconnecting, rediscover the service and acquire a new token; verify business state before retrying calls that may already have executed.
+
+### Graceful Shutdown and Crash Recovery
+- **Graceful stop**: Press `Ctrl-C` in the foreground or send `SIGINT` / `SIGTERM`. The daemon runs an orderly teardown:
+  1. Stops accepting new network and IPC connections;
+  2. Broadcasts StopOffer announcements on the network;
+  3. Releases sockets and worker pools;
+  4. Flushes rotating log buffers;
+  5. Removes the Unix socket file and exits with code `0`.
+- **Crash recovery**: If a power loss or `SIGKILL` leaves a stale socket file behind, verify no old instance is running (`ps aux | grep someipxd`) before removing the stale socket and restarting.
+
+---
+
+## Troubleshooting by Symptom
+<a id="troubleshooting-by-symptom"></a>
+
+### 1. Application Cannot Connect to Daemon (`Connection Refused` / `Not Found`)
+- **Step 1**: Verify the daemon is running: `pgrep -l someipxd`.
+- **Step 2**: Confirm both sides use the exact same socket path (default `/tmp/someipxd.sock`).
+- **Step 3**: Check socket file permissions (by default accessible only to the daemon's user or `root`).
+- **Step 4**: Ensure the parent directory exists and is writable.
+
+### 2. Service Registered, but Invisible or Uncallable Externally
+- **Check All-or-Nothing completeness**: Confirm that:
+  - Every declared Method has a registered handler;
+  - Every declared Field has Getter/Setter/Notifier registered and an initial value set;
+  - Missing even one method prevents the daemon from broadcasting Offer.
+- **Check domain endpoints and NIC status**: Inspect `diagnostics.domains` in `someipxctl status` to confirm the interface (e.g., `eth0`) is online and bound to the expected IP/port.
+- **Check version contracts**: Verify the consumer's required `major` and minimum `minor` match the provider.
+
+### 3. Subscribed to Events, but No Notifications Arrive
+- **Check Eventgroup mapping**: Confirm the Event ID belongs to an Eventgroup in the config.
+- **Check `SubscriptionStatus` callbacks**:
+  - `PendingAck`: Subscribe was sent and awaits peer ACK; check firewalls on unicast UDP/TCP ports.
+  - `Active`: Peer acknowledged the subscription; check whether the provider is actually calling `publish_event`.
+- **Check multicast**: For multicast events, verify the NIC has the `MULTICAST` flag and switches handle IGMP snooping properly.
+
+### 4. Data Loss / Gap Alerts Triggered
+- **Symptom**: The application's data-loss callback fires.
+- **Cause**: Consumer callbacks are running too slowly, causing SDK callback queues to hit capacity and drop incoming items protectively.
+- **Fix**: Audit consumer callbacks for blocking I/O or heavy compute; offload expensive work to your own thread pool.
+
+### 5. TLS / DTLS Handshake Failures
+- **Check certificates**: Inspect validity dates and subjects with `openssl x509 -in cert.pem -text -noout`.
+- **Check `server_name`**: Must match the peer certificate's CN or SAN exactly.
+- **Check file permissions**: Certificate and key files must be readable by the daemon user. Note: **handshake failures abort the connection and never fall back to plaintext**.
+
+### 6. Small UDP Works, but Large Payloads or Concurrent Calls Time Out
+
+A 64 KiB payload splits into ~48 SOME/IP-TP segments; losing any single segment prevents delivery of the entire message. Check daemon TP stats and kernel UDP drop counters first instead of only raising timeouts:
+
+```sh
+# 1. Inspect cumulative TP reassembly failure counters and recent failures
+bin/someipxctl status | jq '.Ok.Snapshot.value.connections | {tp: {tp_timeouts: .metrics.tp_timeouts, tp_session_superseded: .metrics.tp_session_superseded, tp_resource_rejections: .metrics.tp_resource_rejections, tp_invalid_segments: .metrics.tp_invalid_segments}, recent_tp_failures}'
+
+# 2. On Linux, check kernel UDP receive/send buffer drops and per-socket queues
+nstat -az UdpRcvbufErrors UdpSndbufErrors
+ss -u -a -m -p
+```
+
+Combine these with `network.tp` warnings in `someipxd.log` across four categories:
+
+1. **Kernel receive buffer drops**: Growing `UdpRcvbufErrors` means short bursts exceed socket queue capacity. The daemon requests 1 MiB send/receive buffers for UDP endpoints by default (clamped by OS limits). On Linux, check `net.core.rmem_max` and raise `udp_receive_bytes` under `[domains.socket_buffers]` (e.g., `4194304` for 4 MiB under heavy concurrent bursts; see the [Configuration Reference](configuration.md)).
+2. **Cross-session segment overlap (`tp_session_superseded`)**: No kernel drops, but `network.tp` logs adjacent `session_id` values superseding one another on the same peer and method. Per `PRS_SOMEIP_00742` and `PRS_SOMEIP_00750`, only the latest active reassembly session is retained per source/client/method. This typically occurs when one client sends overlapping concurrent large UDP calls to the same method or when multi-path switching reorders high-rate large events. Reduce per-method large-UDP concurrency, inspect network devices, or switch to TCP.
+3. **Reassembly timeouts (`tp_timeouts`)**: Partial segments arrived without completing before expiry (sender stopped mid-message or silent link drop). Check packet loss and `[domains].tp_reassembly_timeout_ms`.
+4. **Reassembly budget rejections (`tp_resource_rejections`)**: Concurrent in-flight large messages or retained bytes hit the reassembly limit.
+
+Larger buffers absorb short bursts only; when sustained load exceeds link or CPU capacity, lower publish rate, concurrency, or fan-out, or use TCP for reliable large-payload delivery.
+
+---
+
+## Capacity and Resource Limits
+<a id="capacity-and-resource-limits"></a>
+
+Every internal buffer and queue has a fixed ceiling to guarantee bounded memory usage:
+
+| Resource | Default Limit | Notes & Tuning |
+| --- | --- | --- |
+| Local application sessions | 128 max | Total independent local processes and internal remote-proxy sessions per host |
+| Inbound network sessions | 512 max | Separate budget for remote TCP/TLS/DTLS connections and UDP endpoints (`network_sessions` in `status`); does not consume local app slots |
+| Discovered service instances | 4,096 max | Global discovery cache capacity |
+| SDK callback queues | 128 items each for business, discovery, and subscription lanes | Running and queued callbacks both count; inspect handlers for blocking if a lane backs up |
+| Per-app Field cache | 8 MiB total | Memory ceiling for cached Field values |
+| C SDK input staging buffer | 8 MiB per `sx_app` instance | Tracked independently per `sx_app` handle; returns `SX_RESOURCE_EXHAUSTED` when exceeded |
+| UDP TP reassembly | Unicast 4 MiB / 128 slots; Multicast 2 MiB / 32 slots | In-flight large message reassembly budget |
+| TP reassembly timeout | 1000 ms (configurable) | Configured via `[domains].tp_reassembly_timeout_ms` |
+
+When any pool reaches capacity, the SDK immediately returns `ResourceExhausted` (C: `SX_RESOURCE_EXHAUSTED` / `-14`). Use `someipxctl status` to inspect current utilization.
+
+---
+
+## Logs and Diagnostics
+<a id="logs-and-diagnostics"></a>
+
+### Log Files and Naming
+Logs are written under `/var/log/someipx/` (or `~/.local/state/someipx/log/` for non-root users):
+- **`someipxd.log`**: Core daemon log (network I/O, SD discovery, route changes);
+- **`app-<process-name>.log`**: Per-application SDK log (e.g., `app-consumer.log`, `app-provider.log`). Multiple instances of the same executable receive numeric suffixes (`~2`, `~3`).
+
+### Reading a Log Line
+
+Both daemon and Rust/C applications emit single-line structured text logs:
+
+```text
+2026-11-15 16:19:50.240+08:00 WARN pid=20892 tid=12332606 sdk.c elapsed_ms=18 - operation=sx_app_connect status=-5
+```
+
+- **Timestamp**: Wall-clock timestamp with timezone (millisecond precision) plus `elapsed_ms`, a monotonic millisecond counter since log initialization useful even across clock jumps.
+- **Origin**: `pid` and OS `tid` (`tid=-` if unavailable; optional `thread=<name>` when named).
+- **Content**: Level, module target, and message after ` - `. Overlong fields carry `truncated=true`; dropped records due to full queues or I/O errors are summarized under `logging.loss`.
+
+### Tracing a Failed Method Call Across Processes
+
+Because a call crosses client, daemon, and provider threads, **correlate by IDs first and thread IDs second** rather than guessing by timestamp:
+
+1. **Locate the failed operation in the client log**: Search `app-<client>.log` for `sdk.call` and note `boot` (daemon boot ID), `session` (client session ID), and `operation`. If `stage=local_admission` is present, the call was rejected locally by the SDK—read the error on that same line.
+2. **Determine centralized vs. direct path**: Steps 3–5 apply to centralized calls routed through `someipxd` (remote calls, Fields, collaborative services, or local calls before direct attach). If the method uses **local direct transport** (check `direct` in `someipxctl status` or `method_path` / `sx_app_method_path`), `someipxd.log` will have no `runtime.failure` entry, `someipxctl trace` will not sample it, and no daemon-triggered `sdk.callback` probe will appear on the provider; correlate `sdk.direct` and `sdk.call` directly across client and provider logs using `boot`, `session`, `peer`, `grant_id`, `generation`, and `operation` (provider `trace_id`).
+3. **Check last confirmed step in `someipxd.log` (centralized path)**: Match `runtime.failure` by `boot`, `details.app`, and `details.operation`. Read `details.call.trace_id` and `last_confirmed` (e.g., `transport_write_complete` means local network write succeeded, not that the peer received it).
+4. **Distinguish unregistered method vs. unready service (centralized path)**: For `no_handler`, check `registered_handler`: present with `providing=false` means the method is registered but the service is not yet all-or-nothing ready; `null` means no handler was registered—check `runtime.registration` for `registered`, `released`, or `session_ended`.
+5. **Check provider log when delivered locally but timed out (centralized path)**: Search the provider log for `sdk.callback` matching `boot`, provider session, and `trace_id`:
+   - `Queued`: Still waiting in the SDK callback queue;
+   - `Running`: Actively executing—inspect the business thread identified by `callback_tid` (the leading `tid` is the SDK probe thread);
+   - `Deferred`: Application took ownership of a deferred response handle—check application async code;
+   - `NotTracked`: Callback was no longer tracked in the SDK when probed.

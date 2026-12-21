@@ -1,5 +1,7 @@
 # 配置参考指南（schema_version = 1）
 
+[English](../en/user/configuration.md) | 简体中文
+
 [返回用户手册](README.md) · [应用 API](api.md) · [运行与运维](operations.md)
 
 someipx 使用 TOML 格式定义网络域、服务接口、对端拓扑及安全证书。配置既可以在守护进程（`someipxd`）启动时整体加载，也可以在应用初始化接入时提交自身需要的声明。部署前可用 [`someipxctl config check FILE...`](cli.md#部署前离线检查配置) 合并检查这些文件。

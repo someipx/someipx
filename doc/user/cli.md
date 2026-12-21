@@ -1,5 +1,7 @@
 # someipxctl 命令行诊断工具
 
+[English](../en/user/cli.md) | 简体中文
+
 [返回用户手册](README.md) · [运行与运维](operations.md) · [应用 API](api.md)
 
 部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `trace` 采样请求耗时。

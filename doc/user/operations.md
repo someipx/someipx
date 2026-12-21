@@ -1,5 +1,7 @@
 # 运行与运维排错手册
 
+[English](../en/user/operations.md) | 简体中文
+
 [返回用户手册](README.md) · [命令行工具](cli.md) · [配置参考](configuration.md) · [应用 API](api.md)
 
 本文档面向系统部署工程师与日常运维人员，说明通信守护进程（`someipxd`）的启动管理、状态监控、日志分析以及常见通信故障的定位排查流程。

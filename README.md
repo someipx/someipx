@@ -1,130 +1,132 @@
 # someipx
 
-someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议栈与 SDK，由常驻的后台通信守护进程（`someipxd`）和易于集成的应用库（Rust SDK 与 C SDK）组成。
+English | [简体中文](README.zh-CN.md)
 
-应用进程通过轻量级本地 IPC 接入守护进程，由守护进程统一管理整机的网络套接字、服务发现（SOME/IP-SD）状态机、连接多路复用、TP 传输分片重组与 TLS/DTLS 安全通道。应用层无需关注底层 socket 操作与原始报文编解码，专注于业务功能本身的实现。
+someipx is a high-performance automotive Ethernet SOME/IP communication protocol stack and SDK implemented in Rust. It consists of a resident communication daemon (`someipxd`) and application libraries for both Rust and C99.
 
-当前版本为 `v0.1.0` 稳定维护基线，后续主要按需提供缺陷维护，不再投入新功能开发。本版本已完成 Linux（x86_64/aarch64）与 macOS 的核心功能、互操作、TC8 及物理双机验证；Windows 守护进程本地 IPC、QNX 与目标车规 ECU 验收未纳入本版范围。
+Applications connect to the daemon over lightweight local IPC. The daemon centrally manages host network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on business logic rather than raw socket handling or wire encoding.
 
----
-
-## 快速导航
-
-- **第一次体验通信？** 阅读 [快速开始指南](doc/user/quickstart.md)，在本地三步运行 daemon、消费者与提供者，观察异步发现与方法调用。
-- **将 SDK 接入已有工程？** 查阅 [构建与安装](doc/user/README.md#构建与安装)。
-- **编写业务代码？** 查阅 [应用 API 参考（Rust 与 C）](doc/user/api.md)，或[生成两种语言的编解码器](doc/user/api.md#用同一份-sidl-定义生成-rust-与-c99-编解码器)。
-- **配置网络域、端点与安全？** 查阅 [配置参考指南](doc/user/configuration.md)，部署前用 [`someipxctl config check`](doc/user/cli.md#部署前离线检查配置) 查看生效值。
-- **配置本机方法和事件的 SDK 直连？** 参阅 [本机方法和事件直连](doc/user/operations.md#本机方法和事件直连)。
-- **排查通信故障或调用超时？** 查阅 [常见症状排查](doc/user/operations.md#按症状排查) 与 [命令行诊断工具](doc/user/cli.md)。
+The current release is the `v0.1.0` maintenance baseline (bug fixes only; no new feature development planned). Core functionality, interoperability, TC8 conformance, and dual-host physical Ethernet tests have been validated on Linux (`x86_64` / `aarch64`) and macOS. Windows daemon local IPC, QNX, and target automotive ECU qualification are out of scope for this release.
 
 ---
 
-## 核心特性
+## Quick Navigation
 
-- **服务发现（SOME/IP-SD）**：严格遵循 AUTOSAR Foundation R24-11 SOME/IP-SD 规范，支持 Offer/Find/StopOffer、服务有效期（TTL）、版本匹配、对端重启自动恢复与半周期广播优化。
-- **事件与发布订阅**：支持事件组（Eventgroup）映射、单播与组播订阅、ACK/NACK 握手确认、心跳续订与自动重试。
-- **丰富的通信模式**：
-  - **方法调用（Method）**：支持请求-响应（Request-Response / RR）与单向调用（Fire-and-Forget / FF），具备超时控制、请求取消与迟到响应隔离。
-  - **字段（Field）**：支持 Getter、Setter 与 Notifier 的自由组合，支持服务端当前值缓存及新订阅者初始值同步。
-- **类型化序列化与代码生成**：提供 `someipx-gen` 代码生成工具（[代码生成器源码](crates/codegen/)），支持读取语言中立的 `.sidl` 数据定义与项目共享的 `profiles.toml` 序列化规则，分别为 Rust 与 C99 生成独立的编解码代码，配合 `someipx` 完成端到端与跨语言数据收发。
-- **端到端保护（E2E）**：可为方法、事件和 Field [配置保护](doc/user/configuration.md#给成员启用端到端保护)。Rust 与 C99 应用分别收到业务数据、单帧检查结果和可选的连续接收状态。
-- **高性能传输栈**：
-  - 支持 UDP、TCP，支持单播与多播；
-  - **透明 TP 分片（SOME/IP-TP）**：UDP 大数据自动分片传输与乱序重组，应用始终提交与接收完整数据，无需关心网络 MTU。
-- **汽车网络安全**：支持基于 TCP 的 TLS 与基于 UDP 的 DTLS 安全传输，强制证书与主体身份校验，握手失败即停止连接；可配置[证书吊销列表](doc/user/configuration.md)。
-- **多应用协作服务**：多个本地独立进程可协同提供同一服务实例的不同方法与字段，对外统一呈现为单一服务提供者。
-- **系统级可观测性**：内置只读状态快照、连接与订阅拓扑监控、自动轮转日志，以及基于 `someipxctl` 的微秒级请求分段耗时采样剖析。
+- **First time trying someipx?** Follow the [Quick Start Guide](doc/en/user/quickstart.md) to run the daemon, consumer, and provider locally in minutes and observe service discovery and method calls.
+- **Integrating the SDK into an existing project?** See [Build & Installation](doc/en/user/README.md#build-and-installation).
+- **Writing application code?** Read the [Application API Reference (Rust & C)](doc/en/user/api.md) or [generate Rust and C99 codecs from a single `.sidl` schema](doc/en/user/api.md#generating-rust-and-c99-codecs-from-one-sidl-schema).
+- **Configuring domains, endpoints, and security?** See the [Configuration Reference](doc/en/user/configuration.md) and validate effective settings offline with [`someipxctl config check`](doc/en/user/cli.md#offline-configuration-validation-before-deployment).
+- **Local direct transport for methods and events?** See [Local Direct Transport for Methods and Events](doc/en/user/operations.md#local-direct-transport-for-methods-and-events).
+- **Troubleshooting failures or timeouts?** See [Symptom-Based Troubleshooting](doc/en/user/operations.md#troubleshooting-by-symptom) and the [CLI Diagnostics Reference](doc/en/user/cli.md).
 
 ---
 
-## 使用 SDK 交付包
+## Key Features
 
-在 Linux 或 macOS 上，解压后进入包根目录，先检查随包配置，再按[快速开始](doc/user/quickstart.md)运行提供者和消费者。Windows GNU 包可用于编译和链接 SDK，其守护进程尚不支持本地通信。
+- **Service Discovery (SOME/IP-SD)**: Follows AUTOSAR Foundation R24-11 SOME/IP-SD, supporting Offer/Find/StopOffer, TTL management, version matching, peer reboot recovery, and half-cycle multicast optimization.
+- **Events & Pub/Sub**: Eventgroup mapping, unicast and multicast subscriptions, ACK/NACK handshakes, renewal, and automatic retries.
+- **Rich Communication Patterns**:
+  - **Methods**: Request-Response (RR) and Fire-and-Forget (FF) calls with timeouts, cancellation, and late-reply isolation.
+  - **Fields**: Any combination of Getter, Setter, and Notifier with server-side current-value caching and initial-value synchronization for new subscribers.
+- **Typed Serialization & Code Generation**: `someipx-gen` ([codegen source](crates/codegen/)) reads language-neutral `.sidl` schemas and shared `profiles.toml` wire rules to generate standalone Rust and C99 codecs for cross-language messaging.
+- **End-to-End Protection (E2E)**: Configurable per method, event, or field ([E2E configuration](doc/en/user/configuration.md#enabling-end-to-end-protection-for-members)). Both Rust and C99 applications receive the business payload, per-frame check status, and optional continuous reception state-machine status.
+- **High-Performance Transport Stack**:
+  - UDP and TCP over unicast and multicast;
+  - **Transparent SOME/IP-TP Segmentation**: Automatic UDP fragmentation and out-of-order reassembly for large payloads, hiding network MTU details from applications.
+- **Automotive Network Security**: TLS over TCP and DTLS over UDP with mandatory certificate and identity verification (fail-closed on handshake failure) and optional [Certificate Revocation Lists (CRLs)](doc/en/user/configuration.md#4-security-profiles-security_profiles).
+- **Multi-Application Collaborative Services**: Multiple independent local processes can cooperatively implement different methods and fields of the same service instance, presented externally as a single service provider.
+- **Built-In Observability**: Read-only runtime state snapshots, connection and subscription topology visibility, rotating structured logs, and microsecond-level stage latency profiling via `someipxctl`.
+
+---
+
+## Using the SDK Package
+
+On Linux or macOS, extract the archive, enter the package root, validate the bundled configuration, and follow the [Quick Start](doc/en/user/quickstart.md) to run the provider and consumer. The Windows GNU package can compile and link the SDK, though its daemon does not yet support local IPC.
 
 ```sh
 bin/someipxctl config check examples/sdk-example.toml
 (cd rust && cargo build --locked --offline -p someipx-sdk --example application_provider --example application_consumer)
 ```
 
-守护进程、诊断工具和代码生成器已经位于 `bin/`，无需重新编译。Rust SDK 工作区位于 `rust/`；Cargo 命令应先进入该目录，以读取随包的离线依赖配置。C 头文件和库分别位于 `include/`、`lib/`。目录说明和接入步骤见[构建与安装](doc/user/README.md#构建与安装)。
+The daemon, CLI diagnostic tool, and code generator are prebuilt under `bin/`. The Rust SDK workspace lives under `rust/`; run Cargo commands from inside `rust/` so Cargo picks up the bundled offline vendor configuration. C headers and libraries live under `include/` and `lib/`. See [Build & Installation](doc/en/user/README.md#build-and-installation) for full directory layout and integration instructions.
 
 ---
 
 <!-- repository-only:start -->
-## 从源码构建与测试
+## Building & Testing from Source
 
-完整源码构建需要 Rust 工具链、C 编译器、OpenSSL 3 开发库和 `pkg-config`。
+A full source build requires the Rust toolchain, a C compiler, OpenSSL 3 development headers/libraries, and `pkg-config`.
 
 ```sh
-# 编译守护进程 someipxd、诊断工具 someipxctl 及核心 SDK 库
+# Build the daemon (someipxd), diagnostic CLI (someipxctl), code generator, and SDK libraries
 cargo build --release --locked
 
-# 编译内置示例
+# Build bundled Rust examples
 cargo build --locked -p someipx-sdk --examples
 ```
 
-需要交付 SDK 时，在源码仓库根目录运行 `sh scripts/package.sh`。脚本完成解压自测后会打印 `target/package/` 下的输出位置；仅修改文档或打包清单时，可用 `sh scripts/package.sh --fast` 复用已有 Release 产物快速校验目录结构、文档剥离与归档链接。为另一台设备生成交付包，见[从源码为另一台设备打包](doc/user/README.md#从源码为另一台设备打包)。
+To build a distributable SDK archive, run `sh scripts/package.sh` from the repository root; after extracting and self-testing the archive, it prints the output paths under `target/package/`. When only documentation or packaging manifests changed, `sh scripts/package.sh --fast` reuses existing Release artifacts to verify package layout, doc stripping, and archive links quickly. For cross-target packaging, see [Packaging from Source for Another Device](doc/en/user/README.md#packaging-from-source-for-another-device).
 
-- **开发迭代与回归**：日常改动先运行 `sh scripts/test.sh --fast`（格式、接口/词表、Clippy 与文档检查）和受影响的单测或集成脚本；需要跳过 Release 构建跑完整调试回归时使用 `sh scripts/test.sh --no-release`；提交前或 CI 在根目录运行 `sh scripts/test.sh` 执行含 Release 构建的完整本机回归套件（集成脚本默认并行执行，可通过 `SOMEIPX_TEST_JOBS=1` 切回串行排查）。Linux 的 IPv6 组播测试需要 `ip`、`unshare` 和可用的非特权用户命名空间；测试会创建独立的虚拟网卡，不修改宿主机网络。
-- **文档基础校验**：运行 `python3 scripts/check-docs.py` 验证文档链接与需求引用完整性。
+- **Local Development & Regression**: Run `sh scripts/test.sh --fast` during iteration (formatting, API/vocabulary checks, Clippy, and doc checks) alongside affected unit tests or integration scripts; use `sh scripts/test.sh --no-release` for a full debug regression without Release LTO; run `sh scripts/test.sh` before committing or in CI for the full suite including Release builds (integration scripts run in parallel by default; set `SOMEIPX_TEST_JOBS=1` to serialize). Linux IPv6 multicast tests require `ip`, `unshare`, and unprivileged user namespaces and run inside an isolated virtual interface without touching host networking.
+- **Documentation Checks**: Run `python3 scripts/check-docs.py` to validate documentation links, requirement IDs, and referenced repository paths.
 
 ---
 
 <!-- repository-only:end -->
 
-## 架构与规范参考
+## Architecture & Standards Reference
 
-以下资料说明系统架构与协议遵循情况；SDK 包的接入和运行方法以[用户手册](doc/user/README.md)为准。
+These documents cover system architecture and protocol conformance; for SDK installation and usage, see the [User Manual](doc/en/user/README.md).
 
-- [系统设计](doc/design.md)：系统架构分层、状态机模型、多应用协作机制与设计取舍。
-- [标准遵循](doc/standards.md)：AUTOSAR 协议基线、已复核条款与已知偏差。
+- [System Design](doc/en/design.md): Architecture layers, state machines, local direct transport, multi-application collaboration, and design trade-offs.
+- [Standards Conformance](doc/en/standards.md): AUTOSAR protocol baseline, reviewed clauses, TC8 interoperability notes, and intentional deviations.
 
 <!-- repository-only:start -->
-## 开发与验证资料
+## Maintainer & Validation Documentation
 
-以下资料面向源码仓库的维护者与测试人员，不包含在对外交付的 SDK 包中：
+The following maintainer documents are maintained in Chinese as the single source of truth in the source repository and are excluded from the SDK delivery package:
 
-- [产品需求](doc/requirements.md)：64 项产品需求的具体验收条件与行为定义。
-- [实现进度](doc/progress.md)：逐条需求的状态跟踪、已知限制与剩余工作。
-- **测试与验证报告**：
-  - [本机回归与 SDK 接口验证](doc/validation/local.md)
-  - [性能、容量与持续通信验证](doc/validation/performance.md)
-  - [vSomeIP 双向互操作验证](doc/validation/interop.md)
-  - [TC8 §5.1.5 Server 测试](doc/validation/tc8.md)和[§5.1.6 ETS 逐项测试](doc/validation/tc8.md#在本机运行-516-ets)
+- [Product Requirements (Chinese)](doc/requirements.md): Acceptance criteria and behavioral definitions for all 64 product requirements.
+- [Implementation Progress (Chinese)](doc/progress.md): Per-requirement status tracking, known limitations, and remaining work.
+- **Validation Reports (Chinese)**:
+  - [Local Regression & SDK API Validation](doc/validation/local.md)
+  - [Performance, Capacity & Endurance Validation](doc/validation/performance.md)
+  - [vSomeIP Bidirectional Interoperability](doc/validation/interop.md)
+  - [TC8 §5.1.5 Server Suite](doc/validation/tc8.md) and [§5.1.6 ETS Suite](doc/validation/tc8.md#在本机运行-516-ets)
 <!-- repository-only:end -->
 
 ---
 
 <!-- repository-only:start -->
-## 仓库结构
+## Repository Layout
 
 ```
 crates/
-  wire/           SOME/IP 协议与 SD 报文编解码、基础类型编解码与 TP 分片重组（不依赖操作系统）
-  codegen/        `.sidl` 数据定义与 `profiles.toml` 规则解析、Rust/C99 序列化代码生成器（someipx-gen）
-  ipc/            daemon 与本地应用之间的高性能二进制 IPC
-  config/         TOML 配置文件解析、合并与完整性校验
-  platform/       操作系统抽象层、网络套接字与 TLS/DTLS 安全后端
-  transport/      网络传输适配层，负责底层 I/O 收发
-  runtime/        daemon 核心运行时（生成 someipxd 与 someipxctl）
-  sdk-rs/         面向 Rust 开发者的 SDK crate
-  sdk-c/          面向 C/C++ 开发者的 C99 头文件与库
-  observability/  高性能轮转日志与运行时指标采集
-examples/         C 语言探针示例与参考 TOML 配置文件
-tests/            端到端集成测试、互操作测试与 TC8 一致性测试
-scripts/          构建、打包、代码检查与测试脚本
-doc/              系统设计、规范遵循、用户手册与验证文档
+  wire/           OS-independent SOME/IP & SOME/IP-SD wire codec, primitive codecs, and TP reassembly
+  codegen/        .sidl schema & profiles.toml parser and Rust/C99 serializer code generator (someipx-gen)
+  ipc/            High-performance binary IPC between the daemon and local applications
+  config/         Strict TOML configuration parser, multi-file merger, and integrity validator
+  platform/       OS abstraction layer, domain-bound sockets, and async TLS/DTLS backend
+  transport/      Network transport layer, SOME/IP-SD engine, and batch UDP I/O
+  runtime/        Daemon core runtime (produces someipxd and someipxctl)
+  sdk-rs/         Rust SDK crate for business applications
+  sdk-c/          C99 header and library bindings for C/C++ applications
+  observability/  Async rotating file logging and runtime metrics
+examples/         C probe examples, reference TOML configs, and sample .sidl schemas
+tests/            End-to-end integration, interoperability, packaging, and TC8 conformance tests
+scripts/          Build, packaging, lint, and regression scripts
+doc/              Bilingual user manual, architecture & standards docs, diagrams, and validation reports
 ```
 
 ---
 
-## 参与开发
+## Contributing
 
-在修改代码或提交补丁前，请先阅读 [AGENTS.md](AGENTS.md)。其中关于不保留历史兼容包袱、统一文档归属和代码可读性的约定适用于所有贡献者。
+Before modifying code or submitting pull requests, please read [AGENTS.md](AGENTS.md) (Chinese), which documents the repository's conventions on clean convergence (no legacy compatibility shims), documentation ownership, and code readability.
 <!-- repository-only:end -->
 
 ---
 
-## 许可证
+## License
 
-本项目基于 `MIT OR Apache-2.0` 双许可证开源，开发者和使用者可任选其一遵循，详见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
+Dual-licensed under `MIT OR Apache-2.0`. You may choose either license; see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

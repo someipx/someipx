@@ -15,11 +15,15 @@ ROOT = Path(__file__).resolve().parents[1]
 SHIPPED_CRATES = {'config', 'ipc', 'wire', 'observability', 'sdk-rs', 'codegen'}
 REQUIRED_FILES = [
     'README.md',
+    'README.zh-CN.md',
     'LICENSE-MIT',
     'LICENSE-APACHE',
     'doc/design.md',
     'doc/standards.md',
     'doc/user/README.md',
+    'doc/en/design.md',
+    'doc/en/standards.md',
+    'doc/en/user/README.md',
     'doc/diagrams/runtime-architecture.drawio.svg',
     'doc/diagrams/workspace-layers.drawio.svg',
     'doc/diagrams/thread-model.drawio.svg',
@@ -142,7 +146,7 @@ def lock_entries(path):
 
 def documentation(package, fix_links):
     errors = []
-    paths = [package / 'README.md']
+    paths = [path for path in (package / 'README.md', package / 'README.zh-CN.md') if path.is_file()]
     paths.extend(sorted((package / 'doc').rglob('*.md')))
     for path in paths:
         def link(match):
@@ -172,7 +176,11 @@ def documentation(package, fix_links):
 
 def usage_documentation(package):
     errors = []
-    paths = [package / 'README.md', *sorted((package / 'doc/user').glob('*.md'))]
+    paths = [
+        *(path for path in (package / 'README.md', package / 'README.zh-CN.md') if path.is_file()),
+        *sorted((package / 'doc/user').glob('*.md')),
+        *sorted((package / 'doc/en/user').glob('*.md')),
+    ]
     repository_path = re.compile(r'(?<![\w/])(?:crates/[^\s`]+|target/(?:debug|release)[^\s`]*|scripts/[^\s`]+)')
     for path in paths:
         body = path.read_text()

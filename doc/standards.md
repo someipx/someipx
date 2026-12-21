@@ -1,5 +1,7 @@
 # SOME/IP 标准遵循与追溯
 
+[English](en/standards.md) | 简体中文
+
 本文档说明 someipx 依据哪些 SOME/IP 规范基线、代码中如何引用规范条款、各项协议主题的复核结论，以及产品既定的偏差与 TC8 互操作差异。
 <!-- repository-only:start -->
 产品具体的功能需求定义请参阅 [requirements.md](requirements.md)，各特性的实现进度请参阅 [progress.md](progress.md)。
