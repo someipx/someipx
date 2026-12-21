@@ -702,7 +702,19 @@ struct Notification {
     service: EffectiveProvidedService,
     budget: usize,
 }
-thread_local! {static REGISTRY:RefCell<HashMap<(ServiceKey,SocketAddr,Transport),Notification>>=RefCell::new(HashMap::new());static NEXT:Cell<u64>=const{Cell::new(1)};}
+thread_local! {
+    static REGISTRY: RefCell<HashMap<(ServiceKey, SocketAddr, Transport), Notification>> =
+        RefCell::new(HashMap::new());
+}
+
+// Network ingress session names (`network-async-{generation}`) share the
+// process-wide `Runtime` session table across I/O workers, so generation IDs
+// must be globally unique rather than thread-local.
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Capture the actual accepted association, never a future connection at the
 /// same address. Queue pressure does not revoke this lifetime.
@@ -1372,18 +1384,20 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         receive_return_code,
         diagnostic,
     } = context;
-    let generation = NEXT.with(|n| {
-        let id = n.get();
-        n.set(id + 1);
-        id
-    });
+    let generation = next_generation();
     let (tx, mut rx) = runtime_channel(SESSION_QUEUE_ITEMS);
     let session = match state
         .borrow_mut()
         .attach_network(format!("network-async-{generation}"), tx)
     {
         Ok(s) => s,
-        Err(_) => return,
+        Err(error) => {
+            log::warn!(
+                target: "network.connection",
+                "inbound session attach failed peer={peer} transport={transport:?} error={error:?}"
+            );
+            return;
+        }
     };
     let _guard = SessionGuard {
         state: state.clone(),

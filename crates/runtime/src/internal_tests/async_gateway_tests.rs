@@ -2582,3 +2582,17 @@ fn tcp_accept_error_classification_keeps_listener_alive_on_transient_errors() {
         AcceptErrorAction::Fatal
     );
 }
+
+#[test]
+fn network_ingress_generations_are_unique_across_worker_threads() {
+    let handles: Vec<_> = (0..4)
+        .map(|_| std::thread::spawn(|| (0..64).map(|_| next_generation()).collect::<Vec<_>>()))
+        .collect();
+    let mut ids = std::collections::BTreeSet::new();
+    for handle in handles {
+        for id in handle.join().unwrap() {
+            assert!(ids.insert(id), "duplicate network generation {id}");
+        }
+    }
+    assert_eq!(ids.len(), 256);
+}
