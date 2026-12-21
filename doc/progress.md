@@ -14,6 +14,8 @@
 - 已提供 `.sidl` 与 `profiles.toml` 代码生成器（`someipx-gen`），支持 Rust 与 C99 跨语言标准类型序列化；
 - 已在本机回环与跨虚拟机环境完成回归、vSomeIP 3.8.0 双向互操作、TC8 §5.1.5 Server 及 §5.1.6 ETS 核心验证；另完成树莓派与 Fedora 物理双机六小时双向混合通信、异常输入与重启恢复。
 
+GitHub Actions 提供[按提交发布 SDK](validation/local.md#在-github-actions-发布-sdk)的手动入口。
+
 ### 1.1 当前已知限制与未完成事项
 
 **本机直连与守护进程重启。** 已在 macOS 验证普通本机请求响应的在线授权、集中回退、控制连接断开时的撤销和重新授权，并在 Linux x86_64 与 ARM64 完成[本机跨进程调用基线](validation/performance.md#1-本机跨进程调用基线)。Linux 重启恢复验证以及恢复时的并发注册、权限收紧和部分服务恢复仍需补测。

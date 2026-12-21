@@ -88,6 +88,12 @@ sh scripts/package.sh
 
 打包脚本仅收录源码、头文件、二进制、随包离线依赖（`rust/vendor/`）和固定测试输入，排除抓包、日志与 macOS 扩展属性，并在空 Cargo 缓存下解压验证 Rust/C 手册示例、代码生成和 ETS 子集。
 
+#### 在 GitHub Actions 发布 SDK
+
+在 **Actions → SOME/IP SDK checks and release → Run workflow** 选择 `main`。填写与所有 crate 一致的 `release_tag`（如 `v0.1.0`），即可发布本次运行锁定的提交。留空只跑检查。勾选 `run_cross_package` 可额外验证 Windows GNU 包，标签留空时也会构建全套包供下载。
+
+发布要求 Linux 两种架构、macOS 和 Windows 核心检查成功。工作流在 Intel Mac 上生成并验证 Linux GNU（glibc 2.31）和 macOS 各两种架构的包。Intel Mac 包执行解包自测，其他目标检查解包和离线编译。只有发布任务可写入 Release。它从同一次运行读取四个包，检查 SHA-256，上传至草稿，再核对 GitHub 摘要后发布。已有标签不会被覆盖。若上传失败，核对并清理本次未发布的草稿后，仅重跑失败的任务。
+
 #### 从 macOS 检查跨目标交付包
 <a id="从-macos-检查跨目标交付包"></a>
 

@@ -88,6 +88,12 @@ sh scripts/package.sh
 
 The packager includes only shipped sources, headers, binaries, vendored dependencies (`rust/vendor/`), and fixed test inputs—excluding captures, logs, and macOS extended attributes—and verifies extracted Rust/C manual examples, codegen, and an ETS subset under an empty Cargo cache.
 
+#### Publishing the SDK with GitHub Actions
+
+Select `main` under **Actions → SOME/IP SDK checks and release → Run workflow**. Set `release_tag` to the version shared by every crate (for example, `v0.1.0`) to publish the commit captured at dispatch. Leave it empty for checks only. Enable `run_cross_package` to include Windows GNU build verification or to build all packages without publishing.
+
+Publication requires both Linux architectures, macOS and Windows core checks to pass. Intel Mac runners build Linux GNU (glibc 2.31) and macOS packages for both architectures. The Intel Mac package runs extracted self-tests. Other targets get extraction and offline compilation checks. Only the publishing job can write releases. It verifies SHA-256 for four archives from that run, uploads them to a draft and checks GitHub’s digests before publishing. Existing tags are never replaced. If upload fails, inspect and remove the unpublished draft from that run before rerunning failed jobs.
+
 #### Cross-Target Packaging from macOS
 <a id="cross-target-packaging-from-macos"></a>
 

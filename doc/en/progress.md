@@ -14,6 +14,8 @@ The core daemon-centric and local-direct communication stack is implemented and 
 - Ships `someipx-gen` (`.sidl` + `profiles.toml`) for cross-language Rust and C99 standard-type serialization;
 - Validated across local loopback, cross-VM regressions, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server and §5.1.6 ETS suites, plus a 6-hour physical dual-host Gigabit soak (Raspberry Pi 4B ↔ Fedora) with fault injection and restarts.
 
+GitHub Actions provides a manual workflow for [publishing the SDK from a commit](validation/local.md#publishing-the-sdk-with-github-actions).
+
 ### 1.1 Known Limits and Open Items
 
 **Local direct transport & daemon restart.** Verified on macOS (online grant, centralized fallback, revoke on control loss, re-grant) and benchmarked on Linux `x86_64` and `ARM64` ([local IPC baseline](validation/performance.md#1-local-ipc-baseline)). Linux restart recovery, concurrent registration races on recovery, tightened permissions, and partial service recovery still need additional tests.

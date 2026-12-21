@@ -84,6 +84,32 @@ trap 'rm -rf "$stage"' EXIT
 out="$stage/$name"
 mkdir "$out"
 cp README.md README.zh-CN.md LICENSE-MIT LICENSE-APACHE "$out/"
+if "$vendored"; then
+ # The offline SDK workspace excludes daemon dependencies linked into someipxd.
+ "$task_cargo" metadata --format-version 1 --locked --all-features > "$stage/dependencies.json"
+ python3 - "$stage/dependencies.json" "$out/licenses" <<'NOTICES'
+import json
+from pathlib import Path
+import shutil
+import sys
+
+destination = Path(sys.argv[2])
+destination.mkdir()
+for package in json.loads(Path(sys.argv[1]).read_text())['packages']:
+    if not package['source']:
+        continue
+    source = Path(package['manifest_path']).parent
+    for path in source.iterdir():
+        if path.is_file() and path.name.lower().startswith(('license', 'notice', 'copyright', 'unlicense')):
+            target = destination / source.name
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target / path.name)
+    if package['name'] == 'openssl-src':
+        shutil.copyfile(source / 'openssl/LICENSE.txt', destination / 'OpenSSL.txt')
+if not (destination / 'OpenSSL.txt').is_file():
+    raise SystemExit('Missing vendored OpenSSL license')
+NOTICES
+fi
 mkdir -p "$out/bin" "$out/lib" "$out/include" "$out/rust/crates" "$out/doc"
 cp "$release_dir/someipxd$exe" "$release_dir/someipxctl$exe" "$release_dir/someipx-gen$exe" "$out/bin/"
 cp "$release_dir/examples/tc8_ets$exe" "$out/bin/"
