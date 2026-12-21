@@ -1,0 +1,77 @@
+diff --git a/implementation/endpoints/include/boardnet_endpoint_host.hpp b/implementation/endpoints/include/boardnet_endpoint_host.hpp
+index 26fc618..fede405 100644
+--- a/implementation/endpoints/include/boardnet_endpoint_host.hpp
++++ b/implementation/endpoints/include/boardnet_endpoint_host.hpp
+@@ -32,6 +32,7 @@ public:
+      * @return instance_t the instance id, or ANY_INSTANCE if not found
+      */
+     virtual instance_t find_instance(service_t _service, boardnet_endpoint* const _endpoint) const = 0;
++    virtual instance_t find_instance_multicast(service_t _service, const boost::asio::ip::address& _sender) const = 0;
+ };
+ 
+ } // namespace vsomeip_v3
+diff --git a/implementation/endpoints/src/udp_server_endpoint_impl.cpp b/implementation/endpoints/src/udp_server_endpoint_impl.cpp
+index b45402f..4b6161e 100644
+--- a/implementation/endpoints/src/udp_server_endpoint_impl.cpp
++++ b/implementation/endpoints/src/udp_server_endpoint_impl.cpp
+@@ -20,6 +20,7 @@
+ #include "internal.hpp"
+ #include "logger_ext.hpp"
+ #include "../include/endpoint_definition.hpp"
++#include "../include/boardnet_endpoint_host.hpp"
+ #include "../include/tp.hpp"
+ #include "../include/udp_server_endpoint_impl.hpp"
+ #include "../include/abstract_socket_factory.hpp"
+@@ -702,7 +703,16 @@ void udp_server_endpoint_impl::on_message_received_unlocked(const boost::system:
+                     }
+                     if (tp::tp::tp_flag_is_set(_buffer[i + VSOMEIP_MESSAGE_TYPE_POS])) {
+                         const method_t its_method = bithelper::read_uint16_be(&_buffer[i + VSOMEIP_METHOD_POS_MIN]);
+-                        instance_t its_instance = this->get_instance(its_service);
++                        // Multicast endpoints are shared by senders and are not in the
++                        // unicast service/endpoint table. Use the same sender lookup as routing.
++                        instance_t its_instance = ANY_INSTANCE;
++                        if (_is_multicast) {
++                            if (auto endpoint_host = endpoint_host_.lock()) {
++                                its_instance = endpoint_host->find_instance_multicast(its_service, its_remote_address);
++                            }
++                        } else {
++                            its_instance = this->get_instance(its_service);
++                        }
+ 
+                         // NOTE: ANY_INSTANCE => we do not know/want this service
+                         // `on_message` would also drop it, we do it already to avoid (somewhat expensive) TP logic
+diff --git a/test/unit_tests/usei_tests/mocked_vsomeip_dependencies.hpp b/test/unit_tests/usei_tests/mocked_vsomeip_dependencies.hpp
+index 42fa179..3929c84 100644
+--- a/test/unit_tests/usei_tests/mocked_vsomeip_dependencies.hpp
++++ b/test/unit_tests/usei_tests/mocked_vsomeip_dependencies.hpp
+@@ -227,6 +227,8 @@ template class vsomeip_v3::endpoint_impl<boost::asio::ip::udp>;
+ template class vsomeip_v3::server_endpoint_impl<boost::asio::ip::udp>;
+ 
+ struct mock_endpoint_host : public vsomeip_v3::boardnet_endpoint_host {
++    MOCK_CONST_METHOD2(find_instance_multicast,
++                       vsomeip_v3::instance_t(vsomeip_v3::service_t, const boost::asio::ip::address&));
+     MOCK_METHOD1(on_connect, void(std::shared_ptr<vsomeip_v3::boardnet_endpoint> _endpoint));
+     MOCK_METHOD1(on_disconnect, void(std::shared_ptr<vsomeip_v3::boardnet_endpoint> _endpoint));
+     MOCK_METHOD4(on_bind_error,
+diff --git a/test/unit_tests/usei_tests/ut_basic_tests.cpp b/test/unit_tests/usei_tests/ut_basic_tests.cpp
+index 0c961cb..6684d31 100644
+--- a/test/unit_tests/usei_tests/ut_basic_tests.cpp
++++ b/test/unit_tests/usei_tests/ut_basic_tests.cpp
+@@ -564,3 +564,17 @@ TEST_F(usei_multi_fixture, multicast_ordering_rejoin) {
+     server_->set_multicast_option(multicast_parameters_.address(), false, error);
+     server_->stop(false);
+ }
++
++TEST_F(usei_fixture, multicast_tp_uses_sender_instance_lookup) {
++    // An unknown sender must stay rejected, but the lookup must use the multicast
++    // sender table rather than the unicast service/endpoint table.
++    EXPECT_CALL(*endpoint_, find_instance_multicast(0x1234, tester_parameters_.address()))
++            .WillOnce(Return(vsomeip_v3::ANY_INSTANCE));
++    EXPECT_CALL(*routing_, on_message).Times(0);
++    vsomeip_v3::message_buffer_t fragment{
++        0x12, 0x34, 0x80, 0x01, 0, 0, 0, 0x0d,
++        0, 0, 0, 1, 1, 1, 0x22, 0,
++        0, 0, 0, 0, 0x42
++    };
++    server_->on_message_received_unlocked({}, fragment.size(), true, tester_parameters_, fragment);
++}

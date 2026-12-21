@@ -1,0 +1,12 @@
+[package]
+name = "someipx-sdk-c"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+[dependencies]
+someipx-observability = { path = "../observability" }
+someipx-sdk = {path="../sdk-rs"}
+
+someipx-ipc = {path="../ipc", features=["bytes-interop"]}

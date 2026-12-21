@@ -1,0 +1,2503 @@
+//! Shared client physical associations: one decoder for concurrent RPC and notification users.
+//! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Protocol.
+use crate::stream_send::RcTcpWrite;
+use someipx_config::{ClientIdPrefix, SecurityProfile, ServiceContract, Transport};
+use someipx_runtime::limits::*;
+use someipx_wire::protocol::{message_type, return_code};
+use someipx_wire::{
+    Message, Reassembler, TcpDecoder, TpConfig, decode_datagram, decode_datagram_owned,
+    segment_parts,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    rc::{Rc, Weak},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::{Instant, sleep_until},
+};
+fn failure(kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
+    io::Error::new(kind, message.into())
+}
+fn protocol(e: someipx_wire::Error) -> io::Error {
+    failure(
+        if e == someipx_wire::Error::ResourceExhausted {
+            io::ErrorKind::OutOfMemory
+        } else {
+            io::ErrorKind::InvalidData
+        },
+        e.to_string(),
+    )
+}
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| failure(io::ErrorKind::TimedOut, "request deadline"))
+}
+
+struct Reservation {
+    used: Rc<Cell<usize>>,
+    bytes: usize,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.used.set(self.used.get().saturating_sub(self.bytes));
+    }
+}
+type Permit = Rc<Reservation>;
+struct Cancellation(Rc<Cell<bool>>);
+impl Drop for Cancellation {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+struct Call {
+    runtime_call: Option<(crate::State, u64)>,
+    cancelled: Rc<Cell<bool>>,
+    service_id: u16,
+    major: u8,
+    method: u16,
+    wire_prefix: Option<[u8; 8]>,
+    payload: someipx_ipc::Payload,
+    ff: bool,
+    deadline: Instant,
+    result: oneshot::Sender<io::Result<Option<Message>>>,
+    permit: Permit,
+}
+struct Inner {
+    route: crate::remote::Route,
+    service: Rc<ServiceContract>,
+    network_interface: String,
+    network_generation: Option<u64>,
+    client_id_prefix: ClientIdPrefix,
+    local: SocketAddr,
+    socket_buffers: someipx_config::SocketBuffers,
+    tp_timeout_ms: u64,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    budget: usize,
+    security: Option<crate::endpoint_pool::SecurityContexts>,
+    actors: RefCell<HashMap<Transport, Rc<Association>>>,
+    used: Rc<Cell<usize>>,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        for (transport, association) in self.actors.borrow().iter() {
+            let other_method = association
+                .shared
+                .method_members
+                .borrow()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|member| {
+                    member.key() == self.service.key() && !Rc::ptr_eq(&member, &self.service)
+                });
+            let notifications = association
+                .shared
+                .notifications
+                .borrow()
+                .contains_key(&(self.service.service_id, self.service.major));
+            if !other_method && !notifications {
+                let key = &self.service.key();
+                crate::execution::connection_monitor().forget_outbound(
+                    &someipx_ipc::ServiceKey {
+                        domain: key.domain.clone(),
+                        service_id: key.service_id,
+                        instance_id: key.instance_id,
+                        major: key.major,
+                    },
+                    crate::execution::transport(transport),
+                    Some(association.definition.target),
+                );
+            }
+            association.shared.bump_members();
+            association.shared.wake.notify_one();
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Outbound {
+    inner: Rc<Inner>,
+}
+impl Outbound {
+    pub fn new(
+        route: crate::remote::Route,
+        domain: &someipx_config::Domain,
+        security: Option<crate::endpoint_pool::SecurityContexts>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(Inner {
+                service: Rc::new(route.interface.clone()),
+                local: SocketAddr::new(domain.address, 0),
+                route,
+                network_interface: domain.interface.clone(),
+                network_generation: crate::host::generation(domain),
+                client_id_prefix: domain.client_id_prefix,
+                socket_buffers: domain.socket_buffers,
+                tp_timeout_ms: domain.tp_reassembly_timeout_ms,
+                receive_return_code: crate::host::receive_return_code(domain),
+                budget: someipx_config::UDP_DATAGRAM_BUDGET,
+                security,
+                actors: RefCell::new(HashMap::new()),
+                used: Rc::new(Cell::new(0)),
+            }),
+        }
+    }
+    pub async fn call(
+        &self,
+        runtime_call: Option<(crate::State, u64)>,
+        method: u16,
+        payload: impl Into<someipx_ipc::Payload>,
+        wire_prefix: Option<[u8; 8]>,
+        ff: bool,
+        timeout: Duration,
+    ) -> io::Result<Option<Message>> {
+        let payload = payload.into();
+        let member = self
+            .inner
+            .route
+            .interface
+            .methods
+            .iter()
+            .find(|m| m.id == method)
+            .ok_or_else(|| failure(io::ErrorKind::InvalidInput, "unknown remote method"))?;
+        if member.fire_and_forget != ff {
+            return Err(failure(
+                io::ErrorKind::InvalidInput,
+                "method semantics/payload budget",
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(failure(io::ErrorKind::TimedOut, "request deadline"));
+        }
+        if matches!(member.transport, Transport::Tls | Transport::Dtls)
+            && self
+                .inner
+                .security
+                .as_ref()
+                .is_none_or(|security| !security.current())
+        {
+            return Err(failure(
+                io::ErrorKind::NotConnected,
+                "client security context is no longer current",
+            ));
+        }
+        let network_generation = self
+            .inner
+            .network_generation
+            .filter(|generation| {
+                crate::host::network_generation(
+                    &self.inner.network_interface,
+                    self.inner.local.ip(),
+                ) == Some(*generation)
+            })
+            .ok_or_else(|| {
+                failure(
+                    io::ErrorKind::NotConnected,
+                    "outbound network generation is no longer online",
+                )
+            })?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| failure(io::ErrorKind::InvalidInput, "deadline overflow"))?;
+        let used = self.inner.used.get();
+        if payload.len() > NETWORK_QUEUE_BYTES - used {
+            return Err(failure(io::ErrorKind::WouldBlock, "outbound payload quota"));
+        }
+        self.inner.used.set(used + payload.len());
+        let permit = Rc::new(Reservation {
+            used: self.inner.used.clone(),
+            bytes: payload.len(),
+        });
+        let transport = member.transport.clone();
+        let id = transport.clone();
+        let existing = self.inner.actors.borrow().get(&id).cloned();
+        let association = if let Some(association) = existing {
+            association
+        } else {
+            let definition = Definition {
+                socket_buffers: self.inner.socket_buffers,
+                network_interface: self.inner.network_interface.clone(),
+                network_generation,
+                network_address: self.inner.local.ip(),
+                client_id_prefix: self.inner.client_id_prefix,
+                interface: self.inner.route.interface.clone(),
+                target: someipx_platform::scope_socket_addr(
+                    self.inner.route.endpoint(&transport).ok_or_else(|| {
+                        failure(
+                            io::ErrorKind::NotConnected,
+                            "remote transport endpoint missing",
+                        )
+                    })?,
+                    &self.inner.network_interface,
+                )?,
+                local: someipx_platform::scope_socket_addr(
+                    if transport == Transport::Udp {
+                        self.inner
+                            .route
+                            .static_subscription
+                            .as_ref()
+                            .filter(|s| !s.local_endpoint.ip().is_multicast())
+                            .map_or(self.inner.local, |s| s.local_endpoint)
+                    } else {
+                        self.inner.local
+                    },
+                    &self.inner.network_interface,
+                )?,
+                tp_timeout_ms: self.inner.tp_timeout_ms,
+                receive_return_code: self.inner.receive_return_code,
+                budget: self.inner.budget,
+                security: if matches!(transport, Transport::Tls | Transport::Dtls) {
+                    self.inner.security.clone()
+                } else {
+                    None
+                },
+                transport,
+            };
+            let association = acquire(definition, self.inner.service.clone())?;
+            let mut methods = association.shared.method_members.borrow_mut();
+            methods.retain(|member| member.strong_count() != 0);
+            methods.push(Rc::downgrade(&self.inner.service));
+            drop(methods);
+            self.inner
+                .actors
+                .borrow_mut()
+                .insert(id, association.clone());
+            association
+        };
+        let cancelled = Rc::new(Cell::new(false));
+        let _cancellation = Cancellation(cancelled.clone());
+        let (tx, rx) = oneshot::channel();
+        association
+            .requests
+            .try_send(Call {
+                runtime_call,
+                cancelled,
+                service_id: self.inner.service.service_id,
+                major: self.inner.service.major,
+                method,
+                wire_prefix,
+                payload,
+                ff,
+                deadline,
+                result: tx,
+                permit,
+            })
+            .map_err(|_| failure(io::ErrorKind::WouldBlock, "outbound request queue full"))?;
+        tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| failure(io::ErrorKind::TimedOut, "request deadline"))?
+            .map_err(|_| failure(io::ErrorKind::ConnectionAborted, "connection actor closed"))?
+    }
+}
+fn local_binding(
+    route: &crate::remote::Route,
+    domain: &someipx_config::Domain,
+    transport: &Transport,
+) -> SocketAddr {
+    route
+        .static_subscription
+        .as_ref()
+        .filter(|subscription| {
+            *transport == Transport::Udp && !subscription.local_endpoint.ip().is_multicast()
+        })
+        .map(|subscription| subscription.local_endpoint)
+        .unwrap_or_else(|| SocketAddr::new(domain.address, 0))
+}
+#[derive(Clone)]
+pub struct Readiness {
+    pub(crate) local: Rc<Cell<Option<SocketAddr>>>,
+    pub(crate) active: Rc<Cell<bool>>,
+    failure: Rc<RefCell<Option<(io::ErrorKind, String)>>>,
+}
+impl Readiness {
+    pub(crate) fn new() -> Self {
+        Self {
+            local: Rc::new(Cell::new(None)),
+            active: Rc::new(Cell::new(false)),
+            failure: Rc::new(RefCell::new(None)),
+        }
+    }
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.active.get().then(|| self.local.get()).flatten()
+    }
+    fn fail(&self, kind: io::ErrorKind, message: &str) {
+        self.active.set(false);
+        *self.failure.borrow_mut() = Some((kind, message.into()));
+    }
+}
+struct NotificationSink {
+    token: Rc<()>,
+    sender: mpsc::Sender<Message>,
+    wake: Rc<tokio::sync::Notify>,
+}
+struct Shared {
+    readiness: RefCell<Readiness>,
+    reserved_client: Cell<Option<Rc<ClientId>>>,
+    client_id: Cell<u16>,
+    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+    members_version: Cell<u64>,
+    method_members: RefCell<Vec<Weak<ServiceContract>>>,
+    notifications: RefCell<HashMap<(u16, u8), NotificationSink>>,
+    wake: tokio::sync::Notify,
+    diagnostic: RefCell<Option<someipx_runtime::connections::Connection>>,
+}
+impl Shared {
+    fn new() -> Self {
+        Self {
+            readiness: RefCell::new(Readiness::new()),
+            reserved_client: Cell::new(None),
+            client_id: Cell::new(0),
+            members: Rc::new(RefCell::new(Vec::new())),
+            members_version: Cell::new(1),
+            method_members: RefCell::new(Vec::new()),
+            notifications: RefCell::new(HashMap::new()),
+            wake: tokio::sync::Notify::new(),
+            diagnostic: RefCell::new(None),
+        }
+    }
+    fn bump_members(&self) {
+        self.members_version
+            .set(self.members_version.get().wrapping_add(1));
+    }
+    fn service_keys(&self) -> Vec<someipx_ipc::ServiceKey> {
+        let mut services: Vec<_> = self
+            .members
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|s| someipx_ipc::ServiceKey {
+                domain: s.domain.clone(),
+                service_id: s.service_id,
+                instance_id: s.instance_id,
+                major: s.major,
+            })
+            .collect();
+        services.sort();
+        services.dedup();
+        services
+    }
+    fn wake_consumers(&self) {
+        for sink in self.notifications.borrow().values() {
+            sink.wake.notify_one();
+        }
+    }
+    fn publish(&self, connection: &Connection) {
+        *self.readiness.borrow_mut() = connection.readiness.clone();
+        *self.diagnostic.borrow_mut() = Some(connection.diagnostic.clone());
+        self.wake_consumers();
+    }
+}
+struct Association {
+    definition: Definition,
+    requests: mpsc::Sender<Call>,
+    shared: Rc<Shared>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Association {
+    fn drop(&mut self) {
+        self.shared.readiness.borrow().fail(
+            io::ErrorKind::ConnectionAborted,
+            "physical association owner released",
+        );
+        // Losing a failed receiver during an internal retry is not withdrawal
+        // of the application's subscription intent. Its fault stays indexed
+        // until recovery or explicit release_notifications.
+        self.task.abort();
+    }
+}
+thread_local! { static ASSOCIATIONS: RefCell<Vec<Weak<Association>>> = const { RefCell::new(Vec::new()) }; }
+fn same_physical(a: &Definition, b: &Definition) -> bool {
+    a.interface.domain == b.interface.domain
+        && a.network_interface == b.network_interface
+        && a.network_generation == b.network_generation
+        && a.client_id_prefix == b.client_id_prefix
+        && a.local == b.local
+        && a.target == b.target
+        && a.transport == b.transport
+        && a.socket_buffers == b.socket_buffers
+        && a.security
+            .as_ref()
+            .map(|context| context.context_generation)
+            == b.security
+                .as_ref()
+                .map(|context| context.context_generation)
+        && a.tp_timeout_ms == b.tp_timeout_ms
+        && a.receive_return_code == b.receive_return_code
+        && a.budget == b.budget
+}
+// Reuse the process-wide Client ID pool shared with Ordinary Profile E2E apps.
+type ClientId = someipx_runtime::ClientIdLease;
+fn allocate_client_id(
+    prefix: ClientIdPrefix,
+    transport: &Transport,
+    tp_timeout_ms: u64,
+) -> io::Result<Rc<ClientId>> {
+    someipx_runtime::allocate_client_id(
+        prefix,
+        someipx_runtime::client_id_quarantine(transport, tp_timeout_ms),
+    )
+    .map(Rc::new)
+}
+// The stream owns its CID lease. The actual socket/TLS object is dropped first,
+// and the CID returns to the pool only after both split I/O halves are gone.
+struct ClientIo<S> {
+    inner: S,
+    _client: Rc<ClientId>,
+}
+impl<S: AsyncRead + Unpin> AsyncRead for ClientIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for ClientIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, buf)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+fn new_association(definition: Definition, next: u32) -> io::Result<Rc<Association>> {
+    let client_id = allocate_client_id(
+        definition.client_id_prefix,
+        &definition.transport,
+        definition.tp_timeout_ms,
+    )?;
+    let (requests, receiver) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
+    let shared = Rc::new(Shared::new());
+    shared.reserved_client.set(Some(client_id));
+    let task =
+        tokio::task::spawn_local(actor_at(definition.clone(), receiver, next, shared.clone()));
+    Ok(Rc::new(Association {
+        definition,
+        requests,
+        shared,
+        task,
+    }))
+}
+fn acquire(definition: Definition, service: Rc<ServiceContract>) -> io::Result<Rc<Association>> {
+    ASSOCIATIONS.with(|registry| {
+        let mut entries = registry.borrow_mut();
+        entries.retain(|entry| entry.strong_count() != 0);
+        let association = if let Some(existing) = entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|a| same_physical(&a.definition, &definition))
+        {
+            existing
+        } else {
+            let association = new_association(definition, 1)?;
+            entries.push(Rc::downgrade(&association));
+            association
+        };
+        let mut members = association.shared.members.borrow_mut();
+        members.retain(|member| member.strong_count() != 0);
+        members.push(Rc::downgrade(&service));
+        drop(members);
+        association.shared.bump_members();
+        association.shared.wake.notify_one();
+        Ok(association)
+    })
+}
+/// Subscription intent was explicitly withdrawn. Preserve a shared physical
+/// fault when the same service still has a method user for that peer.
+pub fn release_notifications(service: &someipx_ipc::ServiceKey, transport: &Transport) {
+    let method_peers = ASSOCIATIONS.with(|registry| {
+        registry
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|a| {
+                a.definition.interface.domain == service.domain
+                    && &a.definition.transport == transport
+            })
+            .filter(|a| {
+                a.shared
+                    .method_members
+                    .borrow()
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|member| {
+                        member.domain == service.domain
+                            && member.service_id == service.service_id
+                            && member.instance_id == service.instance_id
+                            && member.major == service.major
+                    })
+            })
+            .map(|a| a.definition.target)
+            .collect()
+    });
+    crate::execution::connection_monitor().forget_unused_outbound(
+        service,
+        crate::execution::transport(transport),
+        &method_peers,
+    );
+}
+pub struct Notifications {
+    association: Rc<Association>,
+    _service: Rc<ServiceContract>,
+    token: Rc<()>,
+    key: (u16, u8),
+    messages: mpsc::Receiver<Message>,
+    observed: Cell<Option<usize>>,
+}
+impl Drop for Notifications {
+    fn drop(&mut self) {
+        let mut sinks = self.association.shared.notifications.borrow_mut();
+        if sinks
+            .get(&self.key)
+            .is_some_and(|sink| Rc::ptr_eq(&sink.token, &self.token))
+        {
+            sinks.remove(&self.key);
+        }
+        self.association.shared.wake.notify_one();
+    }
+}
+impl Notifications {
+    pub fn connect(
+        domain: &someipx_config::Domain,
+        route: &crate::remote::Route,
+        security: Option<SecurityProfile>,
+        transport: Transport,
+        wake: Rc<tokio::sync::Notify>,
+    ) -> io::Result<Self> {
+        let security = if matches!(transport, Transport::Tls | Transport::Dtls) {
+            Some(crate::endpoint_pool::security_profile(
+                security.as_ref().ok_or_else(|| {
+                    failure(
+                        io::ErrorKind::PermissionDenied,
+                        "notification security profile missing",
+                    )
+                })?,
+            )?)
+        } else {
+            None
+        };
+        let definition = Definition {
+            socket_buffers: domain.socket_buffers,
+            network_interface: domain.interface.clone(),
+            network_generation: crate::host::generation(domain).ok_or_else(|| {
+                failure(
+                    io::ErrorKind::NotConnected,
+                    "notification network is offline",
+                )
+            })?,
+            network_address: domain.address,
+            client_id_prefix: domain.client_id_prefix,
+            interface: route.interface.clone(),
+            target: someipx_platform::scope_socket_addr(
+                route.endpoint(&transport).ok_or_else(|| {
+                    failure(io::ErrorKind::NotConnected, "notification endpoint missing")
+                })?,
+                &domain.interface,
+            )?,
+            local: someipx_platform::scope_socket_addr(
+                local_binding(route, domain, &transport),
+                &domain.interface,
+            )?,
+            tp_timeout_ms: domain.tp_reassembly_timeout_ms,
+            receive_return_code: crate::host::receive_return_code(domain),
+            budget: someipx_config::UDP_DATAGRAM_BUDGET,
+            security,
+            transport,
+        };
+        let service = Rc::new(route.interface.clone());
+        let association = acquire(definition, service.clone())?;
+        if association
+            .shared
+            .readiness
+            .borrow()
+            .failure
+            .borrow()
+            .is_some()
+        {
+            *association.shared.readiness.borrow_mut() = Readiness::new();
+        }
+        let key = (service.service_id, service.major);
+        let token = Rc::new(());
+        let (sender, messages) = mpsc::channel(2);
+        if association.shared.notifications.borrow().contains_key(&key) {
+            return Err(failure(
+                io::ErrorKind::AlreadyExists,
+                "notification receiver already registered",
+            ));
+        }
+        association.shared.notifications.borrow_mut().insert(
+            key,
+            NotificationSink {
+                token: token.clone(),
+                sender,
+                wake,
+            },
+        );
+        association.shared.wake.notify_one();
+        Ok(Self {
+            association,
+            _service: service,
+            token,
+            key,
+            messages,
+            observed: Cell::new(None),
+        })
+    }
+    pub fn readiness(&self) -> Readiness {
+        if !self.association.definition.binding_current() {
+            self.association.shared.readiness.borrow().fail(
+                io::ErrorKind::ConnectionAborted,
+                "association binding changed",
+            );
+            self.association.shared.wake.notify_one();
+        }
+
+        self.association.shared.readiness.borrow().clone()
+    }
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        if !self.association.definition.binding_current() {
+            return Err(failure(
+                io::ErrorKind::ConnectionAborted,
+                "notification association binding changed",
+            ));
+        }
+
+        let readiness = self.readiness();
+        let identity = Rc::as_ptr(&readiness.active) as usize;
+        if self
+            .observed
+            .get()
+            .is_some_and(|previous| previous != identity)
+        {
+            return Err(failure(
+                io::ErrorKind::ConnectionAborted,
+                "notification association replaced",
+            ));
+        }
+        if let Some((kind, message)) = &*readiness.failure.borrow() {
+            return Err(failure(*kind, message.clone()));
+        }
+        let local = readiness.local_addr().ok_or_else(|| {
+            failure(
+                io::ErrorKind::WouldBlock,
+                "notification association connecting",
+            )
+        })?;
+        self.observed.set(Some(identity));
+        Ok(local)
+    }
+    pub fn has_messages(&self) -> bool {
+        !self.messages.is_empty()
+    }
+    pub fn try_recv(&mut self) -> io::Result<(Message, SocketAddr)> {
+        if let Err(error) = self.local_addr() {
+            return Err(
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+                ) {
+                    error
+                } else {
+                    failure(io::ErrorKind::ConnectionAborted, error.to_string())
+                },
+            );
+        }
+        self.messages
+            .try_recv()
+            .map(|message| (message, self.association.definition.target))
+            .map_err(|e| {
+                failure(
+                    if matches!(e, mpsc::error::TryRecvError::Empty) {
+                        io::ErrorKind::WouldBlock
+                    } else {
+                        io::ErrorKind::ConnectionAborted
+                    },
+                    "notification inbox unavailable",
+                )
+            })
+    }
+    pub fn abandon(&self) {
+        self.association.shared.wake.notify_one();
+    }
+}
+fn known_tp(members: &RefCell<Vec<Weak<ServiceContract>>>, message: &Message) -> bool {
+    members.borrow().iter().filter_map(Weak::upgrade).any(|s| {
+        s.service_id == message.service_id
+            && s.major == message.interface_version
+            && (s.methods.iter().any(|m| m.id == message.method_id)
+                || s.events.iter().any(|e| e.id == message.method_id))
+    })
+}
+#[derive(Clone)]
+struct Definition {
+    socket_buffers: someipx_config::SocketBuffers,
+    network_interface: String,
+    network_generation: u64,
+    network_address: std::net::IpAddr,
+    client_id_prefix: ClientIdPrefix,
+    interface: ServiceContract,
+    target: SocketAddr,
+    local: SocketAddr,
+    tp_timeout_ms: u64,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    budget: usize,
+    security: Option<crate::endpoint_pool::SecurityContexts>,
+    transport: Transport,
+}
+impl Definition {
+    fn binding_current(&self) -> bool {
+        crate::host::network_generation(&self.network_interface, self.network_address)
+            == Some(self.network_generation)
+            && self
+                .security
+                .as_ref()
+                .is_none_or(crate::endpoint_pool::SecurityContexts::current)
+    }
+}
+struct PendingRequest {
+    result: oneshot::Sender<io::Result<Option<Message>>>,
+    header: Message,
+    deadline: Instant,
+    ff: bool,
+    sent: Rc<Cell<Option<Instant>>>,
+    _permit: Permit,
+}
+struct SendJob {
+    runtime_call: Option<(crate::State, u64)>,
+    binding: Rc<Definition>,
+    _permit: Permit,
+    cancelled: Rc<Cell<bool>>,
+    sent: Rc<Cell<Option<Instant>>>,
+    message: Message,
+    ff: bool,
+    /// Bytes of the 16-byte stream header + payload already written directly.
+    stream_offset: usize,
+    cfg: TpConfig,
+    deadline: Instant,
+}
+impl SendJob {
+    fn mark_written(&self) {
+        self.sent.set(Some(Instant::now()));
+        if let Some((runtime, token)) = &self.runtime_call {
+            runtime.borrow_mut().outbound_written(*token);
+        }
+    }
+}
+enum Event {
+    Message(Message, Instant),
+    Rejected(Message, io::Error, Instant),
+    Sent(u16, u16),
+    Failed(io::Error),
+}
+struct Connection {
+    writer: mpsc::Sender<SendJob>,
+    writer_busy: Rc<Cell<bool>>,
+    events: mpsc::Receiver<Event>,
+    tasks: JoinSet<()>,
+    udp: Option<Rc<tokio::net::UdpSocket>>,
+    tcp: Option<Rc<tokio::net::TcpStream>>,
+    client: Option<Rc<ClientId>>,
+    budget: usize,
+    diagnostic: someipx_runtime::connections::Connection,
+    readiness: Readiness,
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.readiness.fail(
+            io::ErrorKind::ConnectionAborted,
+            "physical association closed",
+        );
+        self.tasks.abort_all();
+    }
+}
+/// Check immediately before every resumed I/O poll and independently wake a
+/// blocked operation when its actual network or prepared security binding ends.
+async fn while_bound<T>(
+    binding: &Definition,
+    future: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let invalidated = crate::endpoint_pool::wait_invalidated(|| binding.binding_current());
+    tokio::pin!(future, invalidated);
+    std::future::poll_fn(|cx| {
+        if !binding.binding_current() || invalidated.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(failure(
+                io::ErrorKind::ConnectionAborted,
+                "association binding changed during I/O",
+            )));
+        }
+        future.as_mut().poll(cx)
+    })
+    .await
+}
+async fn write_stream_from<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    header: &[u8; 16],
+    payload: &[u8],
+    offset: usize,
+) -> io::Result<()> {
+    if offset == 0 {
+        return crate::stream_send::write_frame(write, header, payload).await;
+    }
+    if offset < 16 {
+        let mut h = offset;
+        let mut p = 0usize;
+        while h < 16 || p < payload.len() {
+            let written = if h < 16 && p < payload.len() {
+                write
+                    .write_vectored(&[
+                        io::IoSlice::new(&header[h..]),
+                        io::IoSlice::new(&payload[p..]),
+                    ])
+                    .await?
+            } else if h < 16 {
+                write.write(&header[h..]).await?
+            } else {
+                write.write(&payload[p..]).await?
+            };
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "partial stream write",
+                ));
+            }
+            let take = written.min(16 - h);
+            h += take;
+            p += written - take;
+        }
+        return Ok(());
+    }
+    let tail = &payload[offset - 16..];
+    if !tail.is_empty() {
+        write.write_all(tail).await?;
+    }
+    Ok(())
+}
+async fn plain_tcp(
+    socket: tokio::net::TcpStream,
+    client: Rc<ClientId>,
+    diagnostic: someipx_runtime::connections::Connection,
+    local: Option<SocketAddr>,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+) -> Connection {
+    let readiness = Readiness::new();
+    readiness.local.set(local);
+    readiness.active.set(true);
+    let stream = Rc::new(socket);
+    let (tx, events) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
+    let (writer, mut jobs) = mpsc::channel::<SendJob>(OUTBOUND_QUEUE_ITEMS);
+    let writer_busy = Rc::new(Cell::new(false));
+    let mut tasks = JoinSet::new();
+    let reader_tx = tx.clone();
+    let reader_readiness = readiness.clone();
+    let writer_readiness = readiness.clone();
+    let read_stream = stream.clone();
+    let read_client = client.clone();
+    tasks.spawn_local(async move {
+        let _client = read_client;
+        let mut bytes = vec![0u8; TCP_READ_BYTES];
+        let mut decoder = TcpDecoder::new(someipx_ipc::IPC_QUEUE_BYTES, receive_return_code);
+        loop {
+            let read_result = loop {
+                match read_stream.try_read(&mut bytes) {
+                    Ok(n) => break Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if let Err(e) = read_stream.readable().await {
+                            break Err(e);
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            match read_result {
+                Ok(0) => {
+                    reader_readiness.fail(io::ErrorKind::UnexpectedEof, "remote stream closed");
+                    let _ = reader_tx
+                        .send(Event::Failed(failure(
+                            io::ErrorKind::UnexpectedEof,
+                            "remote stream closed",
+                        )))
+                        .await;
+                    break;
+                }
+                Ok(n) => {
+                    let received_at = Instant::now();
+                    match decoder.push(&bytes[..n]) {
+                        Ok(messages) => {
+                            for message in messages {
+                                let event = Event::Message(message, received_at);
+                                match reader_tx.try_send(event) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(event)) => {
+                                        if reader_tx.send(event).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            for message in decoder.take_valid_prefix() {
+                                if reader_tx
+                                    .send(Event::Message(message, received_at))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            reader_readiness.fail(io::ErrorKind::InvalidData, &e.to_string());
+                            let _ = reader_tx.send(Event::Failed(protocol(e))).await;
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    reader_readiness.fail(e.kind(), &e.to_string());
+                    let _ = reader_tx.send(Event::Failed(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let write_stream = stream.clone();
+    let busy = writer_busy.clone();
+    tasks.spawn_local(async move {
+        let _client = client;
+        let mut write = RcTcpWrite(write_stream);
+        while let Some(job) = jobs.recv().await {
+            if job.stream_offset == 0 && (job.cancelled.get() || Instant::now() >= job.deadline) {
+                continue;
+            }
+            busy.set(true);
+            let result = match job.message.encode_header() {
+                Ok(header) => {
+                    let total = 16 + job.message.payload.len();
+                    let mut offset = job.stream_offset;
+                    let mut immediate = Ok(());
+                    if offset < total && job.binding.binding_current() {
+                        let parts = if offset < 16 {
+                            [
+                                io::IoSlice::new(&header[offset..]),
+                                io::IoSlice::new(&job.message.payload),
+                            ]
+                        } else {
+                            [
+                                io::IoSlice::new(&[]),
+                                io::IoSlice::new(&job.message.payload[offset - 16..]),
+                            ]
+                        };
+                        let active = if offset < 16 && !job.message.payload.is_empty() {
+                            &parts[..]
+                        } else if offset < 16 {
+                            &parts[..1]
+                        } else {
+                            &parts[1..]
+                        };
+                        match write.0.try_write_vectored(active) {
+                            Ok(0) => {
+                                immediate = Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "partial stream write",
+                                ));
+                            }
+                            Ok(n) => offset += n,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(e) => immediate = Err(e),
+                        }
+                    }
+                    match immediate {
+                        Ok(()) if offset >= total => Ok(()),
+                        Ok(()) => tokio::time::timeout_at(
+                            job.deadline,
+                            while_bound(
+                                &job.binding,
+                                write_stream_from(
+                                    &mut write,
+                                    &header,
+                                    &job.message.payload,
+                                    offset,
+                                ),
+                            ),
+                        )
+                        .await
+                        .map_err(|_| failure(io::ErrorKind::TimedOut, "stream send deadline"))
+                        .and_then(|v| v),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(protocol(e)),
+            };
+            busy.set(false);
+            match result {
+                Ok(()) => {
+                    // PRS_SOMEIP_00928: commit the fact before awaiting the
+                    // event queue; the reader may enqueue a response first.
+                    job.mark_written();
+                    if job.ff
+                        && tx
+                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    writer_readiness.fail(e.kind(), &e.to_string());
+                    let _ = tx.send(Event::Failed(e)).await;
+                    break;
+                }
+            }
+        }
+        let _ = write.shutdown().await;
+    });
+    Connection {
+        writer,
+        writer_busy,
+        events,
+        tasks,
+        udp: None,
+        tcp: Some(stream),
+        client: None,
+        budget: usize::MAX,
+        diagnostic,
+        readiness,
+    }
+}
+async fn stream<S: AsyncRead + AsyncWrite + Unpin + 'static>(
+    socket: S,
+    diagnostic: someipx_runtime::connections::Connection,
+    local: Option<SocketAddr>,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+) -> Connection {
+    let readiness = Readiness::new();
+    readiness.local.set(local);
+    readiness.active.set(true);
+    let (mut read, mut write) = tokio::io::split(socket);
+    let (tx, events) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
+    let (writer, mut jobs) = mpsc::channel::<SendJob>(OUTBOUND_QUEUE_ITEMS);
+    let writer_busy = Rc::new(Cell::new(false));
+    let mut tasks = JoinSet::new();
+    let reader_tx = tx.clone();
+    let reader_readiness = readiness.clone();
+    let writer_readiness = readiness.clone();
+    tasks.spawn_local(async move {
+        let mut bytes = vec![0u8; TCP_READ_BYTES];
+        let mut decoder = TcpDecoder::new(someipx_ipc::IPC_QUEUE_BYTES, receive_return_code);
+        loop {
+            match read.read(&mut bytes).await {
+                Ok(0) => {
+                    reader_readiness.fail(io::ErrorKind::UnexpectedEof, "remote stream closed");
+                    let _ = reader_tx
+                        .send(Event::Failed(failure(
+                            io::ErrorKind::UnexpectedEof,
+                            "remote stream closed",
+                        )))
+                        .await;
+                    break;
+                }
+                Ok(n) => {
+                    let received_at = Instant::now();
+                    match decoder.push(&bytes[..n]) {
+                        Ok(messages) => {
+                            for message in messages {
+                                let event = Event::Message(message, received_at);
+                                match reader_tx.try_send(event) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(event)) => {
+                                        if reader_tx.send(event).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            for message in decoder.take_valid_prefix() {
+                                if reader_tx
+                                    .send(Event::Message(message, received_at))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            reader_readiness.fail(io::ErrorKind::InvalidData, &e.to_string());
+                            let _ = reader_tx.send(Event::Failed(protocol(e))).await;
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    reader_readiness.fail(e.kind(), &e.to_string());
+                    let _ = reader_tx.send(Event::Failed(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    let busy = writer_busy.clone();
+    tasks.spawn_local(async move {
+        while let Some(job) = jobs.recv().await {
+            if job.cancelled.get() || Instant::now() >= job.deadline {
+                continue;
+            }
+            busy.set(true);
+            let result = match job.message.encode_header() {
+                Ok(header) => tokio::time::timeout_at(
+                    job.deadline,
+                    while_bound(
+                        &job.binding,
+                        crate::stream_send::write_frame(&mut write, &header, &job.message.payload),
+                    ),
+                )
+                .await
+                .map_err(|_| failure(io::ErrorKind::TimedOut, "stream send deadline"))
+                .and_then(|v| v),
+                Err(e) => Err(protocol(e)),
+            };
+            busy.set(false);
+            match result {
+                Ok(()) => {
+                    // PRS_SOMEIP_00928: commit the fact before awaiting the
+                    // event queue; the reader may enqueue a response first.
+                    job.mark_written();
+                    if job.ff
+                        && tx
+                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    writer_readiness.fail(e.kind(), &e.to_string());
+                    let _ = tx.send(Event::Failed(e)).await;
+                    break;
+                }
+            }
+        }
+        let _ = write.shutdown().await;
+    });
+    Connection {
+        writer,
+        writer_busy,
+        events,
+        tasks,
+        udp: None,
+        tcp: None,
+        client: None,
+        budget: usize::MAX,
+        diagnostic,
+        readiness,
+    }
+}
+/// Preserve the bounded FIFO send while incomplete TP messages continue to
+/// expire. Cancelling and recreating the send on each tick could lose its slot.
+async fn deliver_datagram_event(
+    event: Event,
+    sender: &mpsc::Sender<Event>,
+    reassembly: &mut Reassembler,
+    origin: Instant,
+    expiry: &mut tokio::time::Interval,
+) -> Result<(), mpsc::error::SendError<Event>> {
+    let event = match sender.try_send(event) {
+        Ok(()) => return Ok(()),
+        Err(mpsc::error::TrySendError::Full(event)) => event,
+        Err(mpsc::error::TrySendError::Closed(event)) => return Err(mpsc::error::SendError(event)),
+    };
+    let send = sender.send(event);
+    tokio::pin!(send);
+    loop {
+        tokio::select! {
+            result = &mut send => return result,
+            // PRS_SOMEIP_00379 applies even when the application cannot yet
+            // accept a complete response or its resource-rejection event.
+            _ = expiry.tick() => reassembly.expire(origin.elapsed().as_millis() as u64),
+        }
+    }
+}
+/// Process every message from this bounded datagram before a downstream await.
+/// Otherwise a queued prefix could move a later TP segment's reception time.
+#[allow(clippy::too_many_arguments)]
+fn datagram_slice_events(
+    raw: &[u8],
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    members: &RefCell<Vec<Weak<ServiceContract>>>,
+    reassembly: &mut Reassembler,
+    origin: Instant,
+    received_at: Instant,
+    diagnostic: &someipx_runtime::connections::Connection,
+    out: &mut Vec<Event>,
+) -> bool {
+    let single_frame = raw.len() >= 16
+        && (u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize).checked_add(8)
+            == Some(raw.len());
+    if !single_frame {
+        return datagram_events(
+            decode_datagram(raw, usize::MAX, receive_return_code),
+            members,
+            reassembly,
+            origin,
+            received_at,
+            diagnostic,
+            out,
+        );
+    }
+    let received_ms = received_at.duration_since(origin).as_millis() as u64;
+    let (header, payload) = match Message::decode_borrowed(raw, usize::MAX, receive_return_code) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            diagnostic.decode_failure(&error);
+            return false;
+        }
+    };
+    let is_tp = header.message_type & message_type::TP_FLAG != 0;
+    if is_tp && !known_tp(members, &header) {
+        return true;
+    }
+    let header_fields = (
+        header.service_id,
+        header.method_id,
+        header.client_id,
+        header.session_id,
+        header.interface_version,
+        header.message_type,
+        header.return_code,
+    );
+    match reassembly.push_borrowed(1, header, payload, received_ms) {
+        Ok(Some(message)) => out.push(Event::Message(message, received_at)),
+        Err(someipx_wire::Error::ResourceExhausted) => out.push(Event::Rejected(
+            Message {
+                service_id: header_fields.0,
+                method_id: header_fields.1,
+                client_id: header_fields.2,
+                session_id: header_fields.3,
+                interface_version: header_fields.4,
+                message_type: header_fields.5,
+                return_code: header_fields.6,
+                payload: Default::default(),
+            },
+            protocol(someipx_wire::Error::ResourceExhausted),
+            received_at,
+        )),
+        Ok(None) | Err(_) => {}
+    }
+    is_tp
+}
+fn datagram_events(
+    messages: Vec<Result<Message, someipx_wire::Error>>,
+    members: &RefCell<Vec<Weak<ServiceContract>>>,
+    reassembly: &mut Reassembler,
+    origin: Instant,
+    received_at: Instant,
+    diagnostic: &someipx_runtime::connections::Connection,
+    out: &mut Vec<Event>,
+) -> bool {
+    let received_ms = received_at.duration_since(origin).as_millis() as u64;
+    let mut saw_tp = false;
+    for frame in messages {
+        let message = match frame {
+            Ok(message) => message,
+            Err(error) => {
+                diagnostic.decode_failure(&error);
+                continue;
+            }
+        };
+        let is_tp = message.message_type & message_type::TP_FLAG != 0;
+        if is_tp {
+            saw_tp = true;
+            if !known_tp(members, &message) {
+                continue;
+            }
+        }
+        let header_fields = (
+            message.service_id,
+            message.method_id,
+            message.client_id,
+            message.session_id,
+            message.interface_version,
+            message.message_type,
+            message.return_code,
+        );
+        match reassembly.push(1, message, received_ms) {
+            Ok(Some(message)) => out.push(Event::Message(message, received_at)),
+            Err(someipx_wire::Error::ResourceExhausted) => out.push(Event::Rejected(
+                Message {
+                    service_id: header_fields.0,
+                    method_id: header_fields.1,
+                    client_id: header_fields.2,
+                    session_id: header_fields.3,
+                    interface_version: header_fields.4,
+                    message_type: header_fields.5,
+                    return_code: header_fields.6,
+                    payload: Default::default(),
+                },
+                protocol(someipx_wire::Error::ResourceExhausted),
+                received_at,
+            )),
+            _ => {}
+        }
+    }
+    saw_tp
+}
+async fn write_udp_request(
+    write: &tokio::net::UdpSocket,
+    job: &SendJob,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    let parts = segment_parts(&job.message, &job.cfg).map_err(protocol)?;
+    #[cfg(target_os = "linux")]
+    if parts.len() > 1 {
+        let segments: Vec<_> = parts.collect();
+        let total = segments.len();
+        let mut index = 0;
+        while index < total {
+            if !job.binding.binding_current() {
+                return Err(failure(
+                    io::ErrorKind::ConnectionAborted,
+                    "association binding changed during I/O",
+                ));
+            }
+            remaining(job.deadline)?;
+            let burst_end =
+                (((index / NETWORK_DATAGRAM_BURST) + 1) * NETWORK_DATAGRAM_BURST).min(total);
+            if let Some(batch) = someipx_transport::datagram::try_send_segments(
+                write,
+                None,
+                &segments[index..burst_end],
+                None,
+            ) {
+                match batch {
+                    Ok(sent) if sent > 0 => {
+                        index += sent;
+                        if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+                            tokio::task::yield_now().await;
+                        }
+                        continue;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                    Ok(_) => {
+                        return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
+                    }
+                }
+            }
+            segments[index].encode_into(bytes);
+            let sent = match write.try_send(bytes) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::timeout_at(
+                    job.deadline,
+                    while_bound(&job.binding, write.send(bytes)),
+                )
+                .await
+                .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??,
+                other => other?,
+            };
+            if sent != bytes.len() {
+                return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
+            }
+            index += 1;
+            if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+                tokio::task::yield_now().await;
+            }
+        }
+        return Ok(());
+    }
+    for (index, part) in parts.enumerate() {
+        // Yield between bursts, never between the final send and
+        // its timestamp: a fast response is gated by that timestamp.
+        if index != 0 && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+            tokio::task::yield_now().await;
+        }
+        if !job.binding.binding_current() {
+            return Err(failure(
+                io::ErrorKind::ConnectionAborted,
+                "association binding changed during I/O",
+            ));
+        }
+        remaining(job.deadline)?;
+        part.encode_into(bytes);
+        let sent = match write.try_send(bytes) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::timeout_at(job.deadline, while_bound(&job.binding, write.send(bytes)))
+                    .await
+                    .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??
+            }
+            other => other?,
+        };
+        if sent != bytes.len() {
+            return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
+        }
+    }
+    Ok(())
+}
+async fn datagram(
+    socket: Rc<tokio::net::UdpSocket>,
+    budget: usize,
+    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+    tp_timeout_ms: u64,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    diagnostic: someipx_runtime::connections::Connection,
+) -> Connection {
+    let (tx, events) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
+    let (writer, mut jobs) = mpsc::channel::<SendJob>(OUTBOUND_QUEUE_ITEMS);
+    let writer_busy = Rc::new(Cell::new(false));
+    let mut tasks = JoinSet::new();
+    let readiness = Readiness::new();
+    readiness.local.set(socket.local_addr().ok());
+    readiness.active.set(true);
+    let reader_readiness = readiness.clone();
+    let writer_readiness = readiness.clone();
+    let read = socket.clone();
+    let reader_tx = tx.clone();
+    let write = socket.clone();
+    let receiver = diagnostic.clone();
+    tasks.spawn_local(async move {
+        let mut batch = someipx_transport::datagram::UdpRecvBatch::new();
+        let mut ready_events = Vec::with_capacity(8);
+        let decoder_diagnostic=receiver.clone();
+        let receive_budget = someipx_wire::ByteBudget::new(TP_RECEIVER_BYTES);
+        receiver.observe_datagram_budget(&receive_budget);
+        let mut reassembly = Reassembler::with_budget(receive_budget, TP_RECEIVER_SESSIONS, tp_timeout_ms).observe_failures(move |_,id,failure|receiver.reassembly_failure(None,id,failure));
+        let start = Instant::now();
+        let mut expiry = tokio::time::interval(NETWORK_RECONCILE);
+        loop {
+            let received = tokio::select! {
+                _ = expiry.tick(), if !reassembly.is_empty() => { reassembly.expire(start.elapsed().as_millis() as u64); continue; },
+                received = batch.recv_batch(&read, 16) => received,
+            };
+            match received {
+                Ok(mut batch_len) => {
+                    let mut burst = 0usize;
+                    let mut saw_tp = false;
+                    loop {
+                        let received_at = Instant::now();
+                        ready_events.clear();
+                        for slot_idx in 0..batch_len {
+                            let (slice, _) = batch.slot(slot_idx);
+                            saw_tp |= datagram_slice_events(
+                                slice,
+                                receive_return_code,
+                                &members,
+                                &mut reassembly,
+                                start,
+                                received_at,
+                                &decoder_diagnostic,
+                                &mut ready_events,
+                            );
+                            burst += 1;
+                        }
+                        for event in ready_events.drain(..) {
+                            if deliver_datagram_event(event, &reader_tx, &mut reassembly, start, &mut expiry).await.is_err() { return; }
+                        }
+                        let limit = if saw_tp { NETWORK_DATAGRAM_BURST } else { 16 };
+                        if batch.last_was_short() || burst >= limit {
+                            break;
+                        }
+                        match batch.try_recv_batch(&read, (limit - burst).min(16)) {
+                            Ok(next_len) => batch_len = next_len,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                reader_readiness.fail(e.kind(), &e.to_string());
+                                let _ = deliver_datagram_event(Event::Failed(e), &reader_tx, &mut reassembly, start, &mut expiry).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    reader_readiness.fail(e.kind(), &e.to_string());
+                    let _ = deliver_datagram_event(Event::Failed(e), &reader_tx, &mut reassembly, start, &mut expiry).await;
+                    break;
+                }
+            }
+        }
+    });
+    let busy = writer_busy.clone();
+    tasks.spawn_local(async move {
+        let mut bytes = Vec::new();
+        while let Some(job) = jobs.recv().await {
+            if job.cancelled.get() || Instant::now() >= job.deadline {
+                continue;
+            }
+            busy.set(true);
+            let result = write_udp_request(&write, &job, &mut bytes).await;
+            busy.set(false);
+            match result {
+                Ok(()) => {
+                    // A TP request is complete only after its final datagram.
+                    job.mark_written();
+                    if job.ff
+                        && tx
+                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    writer_readiness.fail(e.kind(), &e.to_string());
+                    let _ = tx.send(Event::Failed(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    Connection {
+        writer,
+        writer_busy,
+        events,
+        tasks,
+        udp: Some(socket),
+        tcp: None,
+        client: None,
+        budget,
+        diagnostic,
+        readiness,
+    }
+}
+#[cfg(unix)]
+async fn dtls(
+    socket: someipx_platform::async_dtls::Session,
+    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+    tp_timeout_ms: u64,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    diagnostic: someipx_runtime::connections::Connection,
+) -> Connection {
+    let (tx, events) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
+    let (writer, mut jobs) = mpsc::channel::<SendJob>(OUTBOUND_QUEUE_ITEMS);
+    let writer_busy = Rc::new(Cell::new(false));
+    let mut tasks = JoinSet::new();
+    let readiness = Readiness::new();
+    readiness.local.set(socket.local_addr().ok());
+    readiness.active.set(true);
+    let reader_readiness = readiness.clone();
+    let writer_readiness = readiness.clone();
+    let read = socket.clone();
+    let reader_tx = tx.clone();
+    let budget = socket.plaintext_budget();
+    let receiver = diagnostic.clone();
+    tasks.spawn_local(async move {
+        let mut ready_events = Vec::with_capacity(8);
+        let decoder_diagnostic=receiver.clone();
+        let receive_budget = someipx_wire::ByteBudget::new(TP_RECEIVER_BYTES);
+        receiver.observe_datagram_budget(&receive_budget);
+        let mut reassembly = Reassembler::with_budget(receive_budget, TP_RECEIVER_SESSIONS, tp_timeout_ms).observe_failures(move |_,id,failure|receiver.reassembly_failure(None,id,failure));
+        let start = Instant::now();
+        let mut expiry = tokio::time::interval(NETWORK_RECONCILE);
+        loop {
+            let received = tokio::select! {
+                _ = expiry.tick(), if !reassembly.is_empty() => { reassembly.expire(start.elapsed().as_millis() as u64); continue; },
+                received = read.receive(IDLE_CONNECTION_TIMEOUT) => received,
+            };
+            match received {
+                Ok(bytes) => {
+                    let received_at = Instant::now();
+                    ready_events.clear();
+                    datagram_events(
+                        decode_datagram_owned(bytes.into(), usize::MAX, receive_return_code),
+                        &members, &mut reassembly, start, received_at, &decoder_diagnostic, &mut ready_events,
+                    );
+                    for event in ready_events.drain(..) {
+                        if deliver_datagram_event(event, &reader_tx, &mut reassembly, start, &mut expiry).await.is_err() { return; }
+                    }
+                }
+                Err(e) => {
+                    reader_readiness.fail(e.kind(), &e.to_string());
+                    let _ = deliver_datagram_event(Event::Failed(e), &reader_tx, &mut reassembly, start, &mut expiry).await;
+                    break;
+                }
+            }
+        }
+    });
+    let busy = writer_busy.clone();
+    tasks.spawn_local(async move {
+        while let Some(job) = jobs.recv().await {
+            if job.cancelled.get() || Instant::now() >= job.deadline {
+                continue;
+            }
+            busy.set(true);
+            let result = async {
+                for part in segment_parts(&job.message, &job.cfg).map_err(protocol)? {
+                    while_bound(
+                        &job.binding,
+                        socket.send(&part.encode(), remaining(job.deadline)?),
+                    )
+                    .await?;
+                }
+                Ok::<_, io::Error>(())
+            }
+            .await;
+            busy.set(false);
+            match result {
+                Ok(()) => {
+                    job.mark_written();
+                    if job.ff
+                        && tx
+                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    writer_readiness.fail(e.kind(), &e.to_string());
+                    let _ = tx.send(Event::Failed(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    Connection {
+        writer,
+        writer_busy,
+        events,
+        tasks,
+        udp: None,
+        tcp: None,
+        client: None,
+        budget,
+        diagnostic,
+        readiness,
+    }
+}
+async fn connect(d: &Definition, deadline: Instant, shared: &Shared) -> io::Result<Connection> {
+    if !d.binding_current() {
+        return Err(failure(
+            io::ErrorKind::NotConnected,
+            "association binding changed",
+        ));
+    }
+
+    let client_id = match shared.reserved_client.take() {
+        Some(reserved) => reserved,
+        None => allocate_client_id(d.client_id_prefix, &d.transport, d.tp_timeout_ms)?,
+    };
+    let lease = client_id.clone();
+    shared.client_id.set(client_id.value);
+    if let Some(previous) = shared.diagnostic.borrow().as_ref() {
+        previous.services(shared.service_keys());
+    }
+    let diagnostic = crate::execution::connection(someipx_runtime::connections::Identity {
+        domain: d.interface.domain.clone(),
+        services: shared.service_keys(),
+        role: "outbound",
+        transport: crate::execution::transport(&d.transport),
+        local: Some(d.local),
+        peer: Some(d.target),
+        recoverable: true,
+    });
+    if matches!(d.transport, Transport::Tls | Transport::Dtls) {
+        diagnostic.handshaking();
+    }
+    *shared.diagnostic.borrow_mut() = Some(diagnostic.clone());
+    let result = connect_work(
+        d,
+        deadline,
+        diagnostic.clone(),
+        shared.members.clone(),
+        client_id,
+    )
+    .await
+    .and_then(|mut connection| {
+        if !d.binding_current() {
+            return Err(failure(
+                io::ErrorKind::NotConnected,
+                "association binding changed during connection setup",
+            ));
+        }
+        connection.client = Some(lease);
+        diagnostic.ready(connection.readiness.local.get(), Some(d.target));
+        Ok(connection)
+    });
+    if let Err(error) = &result {
+        diagnostic.failed(error.kind());
+    }
+    result
+}
+async fn connect_work(
+    d: &Definition,
+    deadline: Instant,
+    diagnostic: someipx_runtime::connections::Connection,
+    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+    client_id: Rc<ClientId>,
+) -> io::Result<Connection> {
+    let target = d.target;
+    match d.transport {
+        Transport::Udp => {
+            let socket = if d.local.port() != 0 {
+                let socket = crate::endpoint_pool::static_receiver(d.local)?;
+                socket.set_nonblocking(true)?;
+                tokio::net::UdpSocket::from_std(socket)?
+            } else {
+                let raw = someipx_platform::bind_domain_udp(
+                    d.local,
+                    &d.network_interface,
+                    d.socket_buffers.udp(),
+                )?;
+                raw.set_nonblocking(true)?;
+                tokio::net::UdpSocket::from_std(raw)?
+            };
+            socket.connect(target).await?;
+            Ok(datagram(
+                Rc::new(socket),
+                d.budget,
+                members,
+                d.tp_timeout_ms,
+                d.receive_return_code,
+                diagnostic,
+            )
+            .await)
+        }
+        Transport::Tcp => {
+            let socket = someipx_platform::bind_async_tcp_client(
+                d.local,
+                &d.network_interface,
+                d.socket_buffers.tcp(),
+            )?;
+            let socket = tokio::time::timeout_at(deadline, socket.connect(target))
+                .await
+                .map_err(|_| failure(io::ErrorKind::TimedOut, "TCP connect deadline"))??;
+            someipx_platform::configure_async_tcp_stream(&socket, d.socket_buffers.tcp())?;
+            let local = socket.local_addr()?;
+            Ok(plain_tcp(
+                socket,
+                client_id,
+                diagnostic,
+                Some(local),
+                d.receive_return_code,
+            )
+            .await)
+        }
+        Transport::Tls => {
+            let context = d
+                .security
+                .as_ref()
+                .ok_or_else(|| failure(io::ErrorKind::PermissionDenied, "TLS profile"))?;
+            let profile = &context.definition;
+            let name = profile
+                .server_name
+                .clone()
+                .unwrap_or_else(|| d.target.ip().to_string());
+            let socket = someipx_platform::async_security::tls_connect_bound_with_context(
+                d.local,
+                &d.network_interface,
+                d.socket_buffers.tcp(),
+                target,
+                &name,
+                &context.tls_client,
+                remaining(deadline)?.min(Duration::from_millis(profile.handshake_timeout_ms)),
+            )
+            .await?;
+            let local = socket.get_ref().local_addr()?;
+            Ok(stream(
+                ClientIo {
+                    inner: socket,
+                    _client: client_id,
+                },
+                diagnostic,
+                Some(local),
+                d.receive_return_code,
+            )
+            .await)
+        }
+        Transport::Dtls => {
+            #[cfg(unix)]
+            {
+                let context = d
+                    .security
+                    .as_ref()
+                    .ok_or_else(|| failure(io::ErrorKind::PermissionDenied, "DTLS profile"))?;
+                let profile = &context.definition;
+                let name = profile
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| d.target.ip().to_string());
+                let raw = someipx_platform::bind_domain_udp(
+                    d.local,
+                    &d.network_interface,
+                    d.socket_buffers.udp(),
+                )?;
+                let session = someipx_platform::async_dtls::Session::connect_with_context(
+                    raw,
+                    target,
+                    &name,
+                    &context.dtls_client,
+                    remaining(deadline)?.min(Duration::from_millis(profile.handshake_timeout_ms)),
+                    d.budget as u32,
+                )
+                .await?;
+                Ok(dtls(
+                    session,
+                    members,
+                    d.tp_timeout_ms,
+                    d.receive_return_code,
+                    diagnostic,
+                )
+                .await)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(failure(
+                    io::ErrorKind::Unsupported,
+                    "DTLS backend unavailable",
+                ))
+            }
+        }
+    }
+}
+struct RequestIds {
+    next: u32,
+    retired: VecDeque<(
+        Instant,
+        Rc<tokio::net::UdpSocket>,
+        someipx_runtime::connections::Connection,
+    )>,
+}
+async fn actor_at(
+    definition: Definition,
+    mut requests: mpsc::Receiver<Call>,
+    next: u32,
+    shared: Rc<Shared>,
+) {
+    let definition = Rc::new(definition);
+    let mut pending: HashMap<(u16, u16), PendingRequest> = HashMap::new();
+    let mut connection: Option<Connection> = None;
+    let mut notifications: VecDeque<(mpsc::Sender<Message>, Rc<tokio::sync::Notify>, Message)> =
+        VecDeque::new();
+
+    let mut ids = RequestIds {
+        next,
+        retired: VecDeque::new(),
+    };
+    let binding_invalidated =
+        crate::endpoint_pool::wait_invalidated(|| definition.binding_current());
+    let expiry_sleep = sleep_until(Instant::now() + IDLE_CONNECTION_TIMEOUT);
+    tokio::pin!(binding_invalidated, expiry_sleep);
+    let mut sleep_target: Option<Instant> = None;
+    let mut earliest_deadline: Option<Instant> = None;
+    let mut last_services_version = 0u64;
+    let mut last_queue_depth: Option<usize> = None;
+    let mut had_connection = false;
+    loop {
+        if !definition.binding_current() {
+            break;
+        }
+        if let Some(c) = &connection {
+            if !had_connection {
+                had_connection = true;
+                last_services_version = 0;
+                last_queue_depth = None;
+            }
+            if c.readiness.active.get()
+                && !Rc::ptr_eq(&shared.readiness.borrow().active, &c.readiness.active)
+            {
+                shared.publish(c);
+            }
+            let version = shared.members_version.get();
+            if version != last_services_version {
+                c.diagnostic.services(shared.service_keys());
+                last_services_version = version;
+            }
+            let depth = c.writer.max_capacity() - c.writer.capacity();
+            if last_queue_depth != Some(depth) {
+                c.diagnostic.queue(depth, None);
+                last_queue_depth = Some(depth);
+            }
+        } else {
+            had_connection = false;
+        }
+        let mut now: Option<Instant> = None;
+        if !ids.retired.is_empty() {
+            let current = *now.get_or_insert_with(Instant::now);
+            while ids
+                .retired
+                .front()
+                .is_some_and(|(until, _, _)| *until <= current)
+            {
+                ids.retired.pop_front();
+            }
+        }
+        if !pending.is_empty()
+            && (pending.len() >= OUTBOUND_PENDING_CALLS
+                || earliest_deadline.is_none_or(|d| d <= *now.get_or_insert_with(Instant::now)))
+        {
+            let current = *now.get_or_insert_with(Instant::now);
+            let mut next_earliest: Option<Instant> = None;
+            let mut expired = Vec::new();
+            for (&id, p) in &pending {
+                if p.result.is_closed() || p.deadline <= current {
+                    expired.push(id);
+                } else {
+                    next_earliest = Some(next_earliest.map_or(p.deadline, |d| d.min(p.deadline)));
+                }
+            }
+            for id in expired {
+                if let Some(p) = pending.remove(&id) {
+                    let _ = p
+                        .result
+                        .send(Err(failure(io::ErrorKind::TimedOut, "request deadline")));
+                }
+            }
+            earliest_deadline = next_earliest;
+        } else if pending.is_empty() {
+            earliest_deadline = None;
+        }
+        let desired_target = earliest_deadline
+            .unwrap_or_else(|| *now.get_or_insert_with(Instant::now) + IDLE_CONNECTION_TIMEOUT);
+        let needs_reset = match sleep_target {
+            None => true,
+            Some(current_target) => match earliest_deadline {
+                Some(d) => d != current_target,
+                // Idle fallback only needs updating when a real pending deadline cleared
+                // or the idle timer actually elapsed.
+                None => current_target <= *now.get_or_insert_with(Instant::now),
+            },
+        };
+        if needs_reset {
+            expiry_sleep.as_mut().reset(desired_target);
+            sleep_target = Some(desired_target);
+        }
+        let notification_sender = notifications.front().map(|(sender, _, _)| sender.clone());
+        tokio::select! {
+            _ = &mut binding_invalidated => break,
+            _ = &mut expiry_sleep => {
+                sleep_target = None;
+                earliest_deadline = None;
+            }
+            _ = shared.wake.notified() => {
+                if connection.is_none() && !shared.notifications.borrow().is_empty() {
+                    match while_bound(&definition, connect(&definition, Instant::now() + definition.security.as_ref().map_or(EVENT_CONNECT_TIMEOUT, |profile| Duration::from_millis(profile.definition.handshake_timeout_ms)), &shared)).await {
+                        Ok(c) => { shared.publish(&c); connection = Some(c); },
+                        Err(e) => { shared.readiness.borrow().fail(e.kind(), &e.to_string()); shared.wake_consumers(); }
+                    }
+                }
+            }
+            permit = async { match notification_sender { Some(sender) => Some(sender.reserve_owned().await), None => std::future::pending().await } } => {
+                let (_, wake, message) = notifications.pop_front().unwrap();
+                if let Some(Ok(permit)) = permit { permit.send(message); wake.notify_one(); }
+            }
+            event = async {
+                match &mut connection {
+                    Some(connection) => connection.events.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if notifications.len() < OUTBOUND_QUEUE_ITEMS => {
+                if !definition.binding_current(){break;}
+
+                if let Some(Event::Message(message, _)) = &event
+                    && message.message_type == message_type::NOTIFICATION
+                {
+                    if let Some(sink) = shared.notifications.borrow().get(&(message.service_id, message.interface_version)) {
+                        notifications.push_back((sink.sender.clone(), sink.wake.clone(), message.clone()));
+                    }
+                } else {
+                    let failed = matches!(&event, None | Some(Event::Failed(_)));
+                    handle_event(event, &definition, &mut pending, &mut connection);
+                    if failed {
+                        earliest_deadline = None;
+                        notifications.clear();
+                        shared.wake_consumers();
+                        if !shared.notifications.borrow().is_empty() { shared.wake.notify_one(); }
+                    }
+                }
+            },
+            call = requests.recv(), if (ids.next <= 65535 || pending.is_empty()) && pending.len() < OUTBOUND_PENDING_CALLS => {
+                let Some(call) = call else { break; };
+                let call_deadline = call.deadline;
+                submit(call, &definition, &mut pending, &mut connection, &mut ids, &shared).await;
+                if !pending.is_empty() {
+                    earliest_deadline = Some(earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)));
+                }
+            }
+        }
+    }
+    drop(connection);
+    let k = &definition.interface.key();
+    let peer = Some(definition.target);
+    crate::execution::connection_monitor().forget_outbound(
+        &someipx_ipc::ServiceKey {
+            domain: k.domain.clone(),
+            service_id: k.service_id,
+            instance_id: k.instance_id,
+            major: k.major,
+        },
+        crate::execution::transport(&definition.transport),
+        peer,
+    );
+    for (_, p) in pending {
+        let _ = p.result.send(Err(failure(
+            io::ErrorKind::ConnectionAborted,
+            "outbound owner closed",
+        )));
+    }
+}
+
+fn response_mismatch(
+    message: &Message,
+    received_at: Instant,
+    pending: &PendingRequest,
+) -> Option<&'static str> {
+    let h = &pending.header;
+    if pending.sent.get().is_none_or(|sent| sent > received_at) {
+        Some("before_send_completed")
+    } else if pending.ff {
+        Some("no_response_expected")
+    } else if !matches!(
+        message.message_type & !message_type::TP_FLAG,
+        message_type::RESPONSE | message_type::ERROR
+    ) {
+        Some("message_type")
+    } else if message.service_id != h.service_id {
+        Some("service_id")
+    } else if message.method_id != h.method_id {
+        Some("method_id")
+    } else if message.interface_version != h.interface_version {
+        Some("interface_version")
+    } else if message.client_id != h.client_id {
+        Some("client_id")
+    } else {
+        None
+    }
+}
+fn handle_event(
+    event: Option<Event>,
+    definition: &Definition,
+    pending: &mut HashMap<(u16, u16), PendingRequest>,
+    connection: &mut Option<Connection>,
+) {
+    match event {
+        Some(Event::Sent(client_id, session_id)) => {
+            let id = (client_id, session_id);
+            if pending.get(&id).is_some_and(|p| p.ff)
+                && let Some(p) = pending.remove(&id)
+            {
+                let _ = p.result.send(Ok(None));
+            }
+        }
+        Some(Event::Message(message, received_at)) => {
+            crate::execution::record_network(&definition.interface.domain, message.payload.len());
+            let id = (message.client_id, message.session_id);
+            let mismatch = match pending.get(&id) {
+                Some(p) => response_mismatch(&message, received_at, p),
+                None if pending.values().any(|p| {
+                    p.header.session_id == message.session_id
+                        && p.header.service_id == message.service_id
+                        && p.header.method_id == message.method_id
+                }) =>
+                {
+                    Some("client_id")
+                }
+                None => Some("no_pending_session"),
+            };
+            if let Some(reason) = mismatch {
+                log::warn!(target:"network.response","ignored reason={reason} domain={:?} peer={} transport={:?} service={} method={} client_id={} session_id={} interface_version={}",definition.interface.domain, definition.target, definition.transport, message.service_id,message.method_id,message.client_id,message.session_id,message.interface_version);
+                return;
+            }
+            let p = pending.remove(&id).unwrap();
+            let result = Ok(Some(message));
+            let _ = p.result.send(result);
+        }
+        Some(Event::Rejected(message, error, received_at)) => {
+            let id = (message.client_id, message.session_id);
+            if pending
+                .get(&id)
+                .is_some_and(|p| response_mismatch(&message, received_at, p).is_none())
+            {
+                let p = pending.remove(&id).unwrap();
+                let _ = p.result.send(Err(error));
+            }
+        }
+        error => {
+            let error = match error {
+                Some(Event::Failed(e)) => e,
+                _ => failure(io::ErrorKind::ConnectionAborted, "transport actor ended"),
+            };
+            for (_, p) in pending.drain() {
+                let _ = p.result.send(Err(failure(error.kind(), error.to_string())));
+            }
+            if let Some(c) = connection.as_ref() {
+                c.diagnostic.failed(error.kind());
+            }
+            *connection = None;
+        }
+    }
+}
+async fn submit(
+    mut call: Call,
+    definition: &Rc<Definition>,
+    pending: &mut HashMap<(u16, u16), PendingRequest>,
+    connection: &mut Option<Connection>,
+    ids: &mut RequestIds,
+    shared: &Shared,
+) {
+    let RequestIds { next, retired } = ids;
+    if !definition.binding_current() {
+        let _ = call.result.send(Err(failure(
+            io::ErrorKind::NotConnected,
+            "association binding changed",
+        )));
+        return;
+    }
+
+    if call.result.is_closed() {
+        return;
+    }
+    if remaining(call.deadline).is_err() {
+        let _ = call.result.send(Err(failure(
+            io::ErrorKind::TimedOut,
+            "queued request expired",
+        )));
+        return;
+    }
+    // PRS_SOMEIP_00521: Session ID wraps to 1; change transport epoch before reuse.
+    if *next > 65535 {
+        if retired.len() >= UDP_RETIRED_SOCKETS {
+            let _ = call.result.send(Err(failure(
+                io::ErrorKind::WouldBlock,
+                "retired transport quota",
+            )));
+            return;
+        }
+        if let Some(mut old) = connection.take() {
+            if let Some(udp) = old.udp.take()
+                && definition.local.port() == 0
+            {
+                old.diagnostic.retired();
+                retired.push_back((
+                    Instant::now() + UDP_RETIRED_LIFETIME,
+                    udp,
+                    old.diagnostic.clone(),
+                ));
+            }
+            drop(old);
+        }
+        *next = 1;
+    }
+    if connection.is_none() {
+        let result = tokio::select! {
+            result=while_bound(definition,connect(definition,call.deadline,shared))=>result,
+            _=call.result.closed()=>return,
+        };
+        match result {
+            Ok(c) => *connection = Some(c),
+            Err(e) => {
+                shared.readiness.borrow().fail(e.kind(), &e.to_string());
+                shared.wake_consumers();
+                let _ = call.result.send(Err(e));
+                return;
+            }
+        }
+    }
+    if call.result.is_closed() {
+        return;
+    }
+    let c = connection.as_ref().unwrap();
+    if let Some(lease) = &c.client {
+        lease.observe_deadline(call.deadline.into_std());
+    }
+    // Ordinary Profile E2E requests carry their SDK-chosen (client_id, session_id) verbatim
+    // so the wire header matches the bytes covered by the SDK's E2E CRC. Never fall back
+    // to daemon-allocated IDs when an Ordinary Profile call is missing wire_prefix.
+    let is_ordinary = definition
+        .interface
+        .member_e2e(call.method)
+        .is_some_and(|c| !c.protection.profile.method());
+    let (client_id, session_id, advance_next) = if let Some(prefix) = call.wire_prefix {
+        (
+            u16::from_be_bytes([prefix[0], prefix[1]]),
+            u16::from_be_bytes([prefix[2], prefix[3]]),
+            false,
+        )
+    } else if is_ordinary {
+        let _ = call.result.send(Err(failure(
+            io::ErrorKind::InvalidInput,
+            "Ordinary Profile E2E call requires wire_prefix",
+        )));
+        return;
+    } else {
+        (shared.client_id.get(), *next as u16, true)
+    };
+    let id = (client_id, session_id);
+    if pending.contains_key(&id) {
+        let _ = call.result.send(Err(failure(
+            io::ErrorKind::WouldBlock,
+            "request (client_id, session_id) already pending",
+        )));
+        return;
+    }
+    let message = Message {
+        service_id: call.service_id,
+        method_id: call.method,
+        client_id,
+        session_id,
+        interface_version: call.major,
+        message_type: if call.ff {
+            message_type::REQUEST_NO_RETURN
+        } else {
+            message_type::REQUEST
+        },
+        return_code: return_code::OK,
+        payload: call.payload.into_bytes(),
+    };
+    let outbound_origin = call.runtime_call.as_ref().map(|_| {
+        use someipx_ipc::{RequestOrigin, RequestTransport};
+        RequestOrigin::Network {
+            peer: definition.target,
+            transport: match definition.transport {
+                Transport::Udp => RequestTransport::Udp,
+                Transport::Tcp => RequestTransport::Tcp,
+                Transport::Tls => RequestTransport::Tls,
+                Transport::Dtls => RequestTransport::Dtls,
+            },
+            client_id: message.client_id,
+            session_id: message.session_id,
+        }
+    });
+    if advance_next {
+        *next += 1;
+    }
+    let header = Message {
+        payload: Default::default(),
+        ..message
+    };
+    let cfg = TpConfig {
+        datagram_budget: c.budget,
+    };
+    let sent = Rc::new(Cell::new(None));
+    let writer_idle = !c.writer_busy.get() && c.writer.capacity() == c.writer.max_capacity();
+    // Idle plain-UDP direct write: bypass the writer channel/task for single-datagram requests.
+    if writer_idle
+        && let Some(udp) = &c.udp
+        && message.payload.len() <= 1400
+        && message.payload.len() + 16 <= c.budget
+        && let Ok(encoded_header) = message.encode_header()
+    {
+        let mut packet = [0u8; 1416];
+        let total = 16 + message.payload.len();
+        packet[..16].copy_from_slice(&encoded_header);
+        packet[16..total].copy_from_slice(&message.payload);
+        match udp.try_send(&packet[..total]) {
+            Ok(n) if n == total => {
+                sent.set(Some(Instant::now()));
+                if let (Some((runtime, token)), Some(origin)) =
+                    (&call.runtime_call, outbound_origin)
+                {
+                    runtime
+                        .borrow_mut()
+                        .outbound_dispatched(*token, origin, true);
+                }
+                if call.ff {
+                    let _ = call.result.send(Ok(None));
+                } else {
+                    pending.insert(
+                        id,
+                        PendingRequest {
+                            result: call.result,
+                            header,
+                            deadline: call.deadline,
+                            ff: false,
+                            sent,
+                            _permit: call.permit,
+                        },
+                    );
+                }
+                return;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Ok(_) => {
+                if let (Some((runtime, token)), Some(origin)) =
+                    (&call.runtime_call, outbound_origin)
+                {
+                    runtime
+                        .borrow_mut()
+                        .outbound_dispatched(*token, origin, false);
+                }
+                let err = failure(io::ErrorKind::WriteZero, "partial UDP datagram");
+                c.readiness.fail(err.kind(), &err.to_string());
+                c.diagnostic.failed(err.kind());
+                for (_, p) in pending.drain() {
+                    let _ = p.result.send(Err(failure(err.kind(), err.to_string())));
+                }
+                let _ = call.result.send(Err(err));
+                *connection = None;
+                return;
+            }
+            Err(e) => {
+                if let (Some((runtime, token)), Some(origin)) =
+                    (&call.runtime_call, outbound_origin)
+                {
+                    runtime
+                        .borrow_mut()
+                        .outbound_dispatched(*token, origin, false);
+                }
+                c.readiness.fail(e.kind(), &e.to_string());
+                c.diagnostic.failed(e.kind());
+                for (_, p) in pending.drain() {
+                    let _ = p.result.send(Err(failure(e.kind(), e.to_string())));
+                }
+                let _ = call.result.send(Err(e));
+                *connection = None;
+                return;
+            }
+        }
+    }
+    // Idle plain-TCP direct write: write vectored directly and enqueue only any partial tail.
+    let mut stream_offset = 0usize;
+    if writer_idle
+        && let Some(tcp) = &c.tcp
+        && let Ok(encoded_header) = message.encode_header()
+    {
+        let total = 16 + message.payload.len();
+        let parts = [
+            io::IoSlice::new(&encoded_header),
+            io::IoSlice::new(&message.payload),
+        ];
+        let active = if message.payload.is_empty() {
+            &parts[..1]
+        } else {
+            &parts[..]
+        };
+        match tcp.try_write_vectored(active) {
+            Ok(n) if n == total => {
+                sent.set(Some(Instant::now()));
+                if let (Some((runtime, token)), Some(origin)) =
+                    (&call.runtime_call, outbound_origin)
+                {
+                    runtime
+                        .borrow_mut()
+                        .outbound_dispatched(*token, origin, true);
+                }
+                if call.ff {
+                    let _ = call.result.send(Ok(None));
+                } else {
+                    pending.insert(
+                        id,
+                        PendingRequest {
+                            result: call.result,
+                            header,
+                            deadline: call.deadline,
+                            ff: false,
+                            sent,
+                            _permit: call.permit,
+                        },
+                    );
+                }
+                return;
+            }
+            Ok(0) => {
+                if let (Some((runtime, token)), Some(origin)) =
+                    (&call.runtime_call, outbound_origin)
+                {
+                    runtime
+                        .borrow_mut()
+                        .outbound_dispatched(*token, origin, false);
+                }
+                let err = failure(io::ErrorKind::WriteZero, "partial stream write");
+                c.readiness.fail(err.kind(), &err.to_string());
+                c.diagnostic.failed(err.kind());
+                for (_, p) in pending.drain() {
+                    let _ = p.result.send(Err(failure(err.kind(), err.to_string())));
+                }
+                let _ = call.result.send(Err(err));
+                *connection = None;
+                return;
+            }
+            Ok(n) => {
+                stream_offset = n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                if let (Some((runtime, token)), Some(origin)) =
+                    (&call.runtime_call, outbound_origin)
+                {
+                    runtime
+                        .borrow_mut()
+                        .outbound_dispatched(*token, origin, false);
+                }
+                c.readiness.fail(e.kind(), &e.to_string());
+                c.diagnostic.failed(e.kind());
+                for (_, p) in pending.drain() {
+                    let _ = p.result.send(Err(failure(e.kind(), e.to_string())));
+                }
+                let _ = call.result.send(Err(e));
+                *connection = None;
+                return;
+            }
+        }
+    }
+    if let (Some((runtime, token)), Some(origin)) = (&call.runtime_call, outbound_origin) {
+        runtime
+            .borrow_mut()
+            .outbound_dispatched(*token, origin, false);
+    }
+    match c.writer.try_send(SendJob {
+        runtime_call: call.runtime_call,
+        binding: definition.clone(),
+        _permit: call.permit.clone(),
+        cancelled: call.cancelled,
+        sent: sent.clone(),
+        message,
+        ff: call.ff,
+        stream_offset,
+        cfg,
+        deadline: call.deadline,
+    }) {
+        Ok(()) => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    result: call.result,
+                    header,
+                    deadline: call.deadline,
+                    ff: call.ff,
+                    sent,
+                    _permit: call.permit,
+                },
+            );
+        }
+        Err(_) => {
+            let _ = call.result.send(Err(failure(
+                io::ErrorKind::WouldBlock,
+                "connection write queue full",
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "internal_tests/outbound_tests.rs"]
+mod tests;

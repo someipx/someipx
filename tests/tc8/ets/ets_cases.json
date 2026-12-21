@@ -1,0 +1,2027 @@
+[
+  {
+    "id": "SOMEIP_ETS_001",
+    "name": "Array_Length_longer_as_message_length_allows_it",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 9,
+          "request": "00000020",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "use echoUINT8Array, not the scalar echoUINT8"
+  },
+  {
+    "id": "SOMEIP_ETS_002",
+    "name": "Array_Length_too_long",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 9,
+          "request": "00000004616263",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "use echoUINT8Array, not the scalar echoUINT8"
+  },
+  {
+    "id": "SOMEIP_ETS_003",
+    "name": "Array_Length_too_short_strips_Payload",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 9,
+          "request": "00000002616263",
+          "reply": "000000026162"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "步骤指定了标量方法；改用默认接口的数组方法，仍要求只回显声明的两个元素。",
+    "tc8_expected": "步骤指定 echoUINT8；通过条件要求只回显声明长度内的数组元素。"
+  },
+  {
+    "id": "SOMEIP_ETS_004",
+    "name": "Burst_Test",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 8,
+          "request": "00",
+          "reply": "00"
+        },
+        {
+          "method": 8,
+          "request": "01",
+          "reply": "01"
+        },
+        {
+          "method": 8,
+          "request": "02",
+          "reply": "02"
+        },
+        {
+          "method": 8,
+          "request": "03",
+          "reply": "03"
+        },
+        {
+          "method": 8,
+          "request": "04",
+          "reply": "04"
+        },
+        {
+          "method": 8,
+          "request": "05",
+          "reply": "05"
+        },
+        {
+          "method": 8,
+          "request": "06",
+          "reply": "06"
+        },
+        {
+          "method": 8,
+          "request": "07",
+          "reply": "07"
+        },
+        {
+          "method": 8,
+          "request": "08",
+          "reply": "08"
+        },
+        {
+          "method": 8,
+          "request": "09",
+          "reply": "09"
+        },
+        {
+          "method": 8,
+          "request": "0a",
+          "reply": "0a"
+        },
+        {
+          "method": 8,
+          "request": "0b",
+          "reply": "0b"
+        },
+        {
+          "method": 8,
+          "request": "0c",
+          "reply": "0c"
+        },
+        {
+          "method": 8,
+          "request": "0d",
+          "reply": "0d"
+        },
+        {
+          "method": 8,
+          "request": "0e",
+          "reply": "0e"
+        },
+        {
+          "method": 8,
+          "request": "0f",
+          "reply": "0f"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_005",
+    "name": "checkByteOrder",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 31,
+          "request": "ffffff",
+          "reply": "000100fe"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_007",
+    "name": "echoBitfields",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 65,
+          "request": "218023901bc432",
+          "reply": "84c4014c23d809"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_008",
+    "name": "echoCommonDatatypes",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 35,
+          "request": "01ffabcd1234567880830080000000bfc000004045200000000000",
+          "reply": "4045200000000000bfc000008000000083008012345678abcdff01"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "interface output order",
+    "tc8_expected": "输出值和参数顺序均与请求相同。"
+  },
+  {
+    "id": "SOMEIP_ETS_009",
+    "name": "echoENUM",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 23,
+          "request": "00",
+          "reply": "00"
+        },
+        {
+          "method": 23,
+          "request": "01",
+          "reply": "01"
+        },
+        {
+          "method": 23,
+          "request": "ff",
+          "reply": "ff"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_019",
+    "name": "echoFLOAT64",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 18,
+          "request": "bff8000000000000",
+          "reply": "bff8000000000000"
+        },
+        {
+          "method": 18,
+          "request": "400a000000000000",
+          "reply": "400a000000000000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_021",
+    "name": "echoINT8",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 14,
+          "request": "80",
+          "reply": "80"
+        },
+        {
+          "method": 14,
+          "request": "7f",
+          "reply": "7f"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_022",
+    "name": "echoStaticUINT8Array_One_Dimensional",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 54,
+          "request": "0001020304",
+          "reply": "0001020304"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_027",
+    "name": "echoUINT8",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 8,
+          "request": "00",
+          "reply": "00"
+        },
+        {
+          "method": 8,
+          "request": "ff",
+          "reply": "ff"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_028",
+    "name": "echoUINT8Array",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 9,
+          "request": "00000000",
+          "reply": "00000000"
+        },
+        {
+          "method": 9,
+          "request": "000000050001020304",
+          "reply": "000000050001020304"
+        },
+        {
+          "method": 9,
+          "request": "000000ff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe",
+          "reply": "000000ff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_029",
+    "name": "echoUINT8Array16Bitlength",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 63,
+          "request": "0000",
+          "reply": "0000"
+        },
+        {
+          "method": 63,
+          "request": "00050001020304",
+          "reply": "00050001020304"
+        },
+        {
+          "method": 63,
+          "request": "00ff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe",
+          "reply": "00ff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_030",
+    "name": "echoUINT8Array2Dim",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 53,
+          "request": "0000000f000000000000000110000000020102",
+          "reply": "0000000f000000000000000110000000020102"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_031",
+    "name": "echoUINT8Array8Bitlength",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 62,
+          "request": "00",
+          "reply": "00"
+        },
+        {
+          "method": 62,
+          "request": "050001020304",
+          "reply": "050001020304"
+        },
+        {
+          "method": 62,
+          "request": "ff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe",
+          "reply": "ff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_032",
+    "name": "echoUINT8ArrayMinSize",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 55,
+          "request": "00000003000102",
+          "reply": "00000003000102"
+        },
+        {
+          "method": 55,
+          "request": "000000050001020304",
+          "reply": "000000050001020304"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_033",
+    "name": "echoUINT8ArrayMinSize_too_short",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 55,
+          "request": "000000020001",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_034",
+    "name": "echoUINT8E2E",
+    "action": "e2e_echo",
+    "input": {
+      "method": 11,
+      "value": 42,
+      "data_id": 65547
+    },
+    "expected": "回复相同的 UINT8；CRC、Data ID 和计数器符合双方配置，错误请求返回对应错误码。"
+  },
+  {
+    "id": "SOMEIP_ETS_035",
+    "name": "echoUINT8RELIABLE",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 10,
+          "request": "2a",
+          "reply": "2a"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "transport": "tcp"
+  },
+  {
+    "id": "SOMEIP_ETS_037",
+    "name": "echoUINT8RELIABLE_client_closes_TCP_connection_automatically",
+    "action": "lifecycle",
+    "input": {
+      "steps": "TCP 回显 5a；请求 resetInterface；收到 StopOffer 后由测试端关闭旧 TCP 连接。"
+    },
+    "expected": "StopOffer 后旧 TCP 连接保持到客户端关闭。"
+  },
+  {
+    "id": "SOMEIP_ETS_038",
+    "name": "echoUNION",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 25,
+          "request": "000000010000000101",
+          "reply": "000000010000000101"
+        },
+        {
+          "method": 25,
+          "request": "0000000100000002ff",
+          "reply": "0000000100000002ff"
+        },
+        {
+          "method": 25,
+          "request": "0000000200000003ffff",
+          "reply": "0000000200000003ffff"
+        },
+        {
+          "method": 25,
+          "request": "000000040000000480000000",
+          "reply": "000000040000000480000000"
+        },
+        {
+          "method": 25,
+          "request": "0000000100000005ff",
+          "reply": "0000000100000005ff"
+        },
+        {
+          "method": 25,
+          "request": "00000002000000068000",
+          "reply": "00000002000000068000"
+        },
+        {
+          "method": 25,
+          "request": "000000040000000780000000",
+          "reply": "000000040000000780000000"
+        },
+        {
+          "method": 25,
+          "request": "0000000400000008bf000000",
+          "reply": "0000000400000008bf000000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_039",
+    "name": "echoUTF16DYNAMIC",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 22,
+          "request": "00000004feff0000",
+          "reply": "00000004feff0000"
+        },
+        {
+          "method": 22,
+          "request": "0000000afeff6c34d83dde980000",
+          "reply": "0000000afeff6c34d83dde980000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_040",
+    "name": "echoUTF16DYNAMIC_length_too_long_for_String",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 22,
+          "request": "0000000bfeff6c34d83dde980000",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_041",
+    "name": "echoUTF16DYNAMIC_length_too_short_for_malformed_String",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 22,
+          "request": "00000080feff004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480000",
+          "reply": "00000080feff004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480000"
+        },
+        {
+          "method": 22,
+          "request": "00000002feff004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480048004800480000",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_042",
+    "name": "echoUTF16DYNAMIC_length_too_short_for_String",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 22,
+          "request": "00000009feff6c34d83dde980000",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_043",
+    "name": "echoUTF16DYNAMIC_odd_number_before_termination",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 22,
+          "request": "00000007feff0041210000",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_044",
+    "name": "echoUTF16DYNAMIC_with_odd_number_after_termination",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 22,
+          "request": "00000007feff0041000021",
+          "reply": "00000006feff00410000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "tc8_expected": "去掉 UTF-16 终止符后多出的单字节，返回更正后的串。"
+  },
+  {
+    "id": "SOMEIP_ETS_045",
+    "name": "echoUTF16DYNAMIC_wrong_BOM",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 22,
+          "request": "0000000400000000",
+          "reply": null
+        },
+        {
+          "method": 22,
+          "request": "0000000a00006c34d83dde980000",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_046",
+    "name": "echoUTF16FIXED",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 20,
+          "request": "feff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "reply": "feff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "method": 20,
+          "request": "feff6c34d83dde980000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "reply": "feff6c34d83dde980000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_047",
+    "name": "echoUTF16FIXED_with_odd_number",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 20,
+          "request": "feff004100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000021",
+          "reply": null
+        },
+        {
+          "method": 20,
+          "request": "feff0041000021",
+          "reply": "feff0041000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "64 字节以内忽略 UTF-16 末尾孤立字节；65 字节的输入超过定长，按 PRS_SOMEIP_00911 拒绝。",
+    "tc8_expected": "定长 UTF-16 去掉终止符后的单字节并回复，原步骤未区分是否超过 64 字节。"
+  },
+  {
+    "id": "SOMEIP_ETS_048",
+    "name": "echoUTF8DYNAMIC",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 21,
+          "request": "00000004efbbbf00",
+          "reply": "00000004efbbbf00"
+        },
+        {
+          "method": 21,
+          "request": "0000000befbbbfe6b0b4f09f9a9800",
+          "reply": "0000000befbbbfe6b0b4f09f9a9800"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_049",
+    "name": "echoUTF8DYNAMIC_length_too_long_for_String",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 21,
+          "request": "0000000cefbbbfe6b0b4f09f9a9800",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_050",
+    "name": "echoUTF8DYNAMIC_length_too_short_for_malformed_String",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 21,
+          "request": "00000080efbbbf4848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484800",
+          "reply": "00000080efbbbf4848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484800"
+        },
+        {
+          "method": 21,
+          "request": "00000002efbbbf4848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484848484800",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_051",
+    "name": "echoUTF8DYNAMIC_length_too_short_for_String",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 21,
+          "request": "0000000aefbbbfe6b0b4f09f9a9800",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_052",
+    "name": "echoUTF8DYNAMIC_wrong_BOM",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 21,
+          "request": "0000000400000000",
+          "reply": null
+        },
+        {
+          "method": 21,
+          "request": "0000000b000000e6b0b4f09f9a9800",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_053",
+    "name": "echoUTF8FIXED",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 19,
+          "request": "efbbbf00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "reply": "efbbbf00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "method": 19,
+          "request": "efbbbfe6b0b4f09f9a98000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "reply": "efbbbfe6b0b4f09f9a98000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_054",
+    "name": "Length_equals_0_Test",
+    "action": "header",
+    "input": {
+      "request": "0101000800000000042100010101000041",
+      "reply": "01010008000000080421000101018109",
+      "silence_allowed": false
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_055",
+    "name": "Length_smaller_than_8_Test",
+    "action": "header",
+    "input": {
+      "request": "0101000800000007042100030101000041",
+      "reply": "01010008000000080421000301018109",
+      "silence_allowed": false
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_058",
+    "name": "Length_way_too_long",
+    "action": "header",
+    "input": {
+      "request": "0101000800000080042100050101000041",
+      "reply": "01010008000000080421000501018109",
+      "silence_allowed": true
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_059",
+    "name": "ResetInterface_wrong_Fire_and_forget_package_get_No_Error_back",
+    "action": "lifecycle",
+    "input": {
+      "steps": "先将 Field 写为 2a；发错误版本的重置，再写 2b 并发有效重置。"
+    },
+    "expected": "错误版本的重置不改变 Field；有效重置恢复初值。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "reset restores the initial Field value",
+    "tc8_expected": "不回复错误版本的单向重置；步骤 7 要求有效重置后仍读到刚写入的值。"
+  },
+  {
+    "id": "SOMEIP_ETS_060",
+    "name": "SD_Discover_Port_and_IP",
+    "action": "find",
+    "input": {
+      "multicast": true,
+      "queries": [
+        [
+          1,
+          0
+        ]
+      ],
+      "count": 1,
+      "endpoint": false
+    },
+    "expected": "收到包含当前 UDP 和 TCP 端点的单播 Offer。"
+  },
+  {
+    "id": "SOMEIP_ETS_061",
+    "name": "Sending_two_SOMEIP_Messages_in_a_row",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 8,
+          "request": "41",
+          "reply": "41"
+        },
+        {
+          "method": 23,
+          "request": "01",
+          "reply": "01"
+        }
+      ],
+      "batch": true
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_063",
+    "name": "String_UTF16FIXED_too_long",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 20,
+          "request": "feff00410041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410000",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_064",
+    "name": "String_UTF16FIXED_too_short",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 20,
+          "request": "feff004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410000",
+          "reply": "feff0041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100410041004100000000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "R24-11 PRS_SOMEIP_00912",
+    "tc8_expected": "短于 64 字节的定长 UTF-16 返回 E_MALFORMED_MESSAGE。"
+  },
+  {
+    "id": "SOMEIP_ETS_065",
+    "name": "String_UTF8FIXED_too_long",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 19,
+          "request": "efbbbf4141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414100",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_066",
+    "name": "String_UTF8FIXED_too_short",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 19,
+          "request": "efbbbf414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414100",
+          "reply": "efbbbf41414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141410000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "R24-11 PRS_SOMEIP_00912",
+    "tc8_expected": "短于 64 字节的定长 UTF-8 返回 E_MALFORMED_MESSAGE。"
+  },
+  {
+    "id": "SOMEIP_ETS_067",
+    "name": "UINT8Array_with_Length_0_strips_Payload",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 9,
+          "request": "00000000",
+          "reply": "00000000"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "empty dynamic array retains its length prefix",
+    "tc8_expected": "回复无载荷，长度字段也不应出现。"
+  },
+  {
+    "id": "SOMEIP_ETS_068",
+    "name": "Unaligned_SOMEIP_Messages_overTCP",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 9,
+          "request": "0000000461626364",
+          "reply": "0000000461626364"
+        },
+        {
+          "method": 9,
+          "request": "0000000178",
+          "reply": "0000000178"
+        },
+        {
+          "method": 9,
+          "request": "0000000465666768",
+          "reply": "0000000465666768"
+        }
+      ],
+      "batch": true
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。",
+    "transport": "tcp",
+    "deployment": "tcp"
+  },
+  {
+    "id": "SOMEIP_ETS_069",
+    "name": "Unaligned_SOMEIP_Messages_overUDP",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 9,
+          "request": "0000000461626364",
+          "reply": "0000000461626364"
+        },
+        {
+          "method": 9,
+          "request": "0000000178",
+          "reply": "0000000178"
+        },
+        {
+          "method": 9,
+          "request": "0000000465666768",
+          "reply": "0000000465666768"
+        }
+      ],
+      "batch": true
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_070",
+    "name": "Union_Length_longer_as_mesage_length_allows_it",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 25,
+          "request": "000000180000000412345678",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_071",
+    "name": "Union_Length_too_long",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 25,
+          "request": "000000050000000412345678",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_072",
+    "name": "Union_Length_too_short",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 25,
+          "request": "000000020000000412345678",
+          "reply": null
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_073",
+    "name": "Union_with_wrong_type_field_for_union_member_Padding",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 25,
+          "request": "00000004000000022a616263",
+          "reply": "00000001000000022a"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_074",
+    "name": "Wrong_Interface_Version",
+    "action": "header",
+    "input": {
+      "request": "0101000800000009042100070102000041",
+      "reply": "01010008000000080421000701028108",
+      "silence_allowed": true
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_075",
+    "name": "Wrong_Message_Type",
+    "action": "header",
+    "input": {
+      "request": "0101000800000009042100090101020041",
+      "reply": "0101000800000008042100090101810a",
+      "silence_allowed": true
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_076",
+    "name": "Wrong_Method_ID",
+    "action": "header",
+    "input": {
+      "request": "01010074000000090421000b0101000041",
+      "reply": "01010074000000080421000b01018103",
+      "silence_allowed": true
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_077",
+    "name": "Wrong_Service_ID",
+    "action": "header",
+    "input": {
+      "request": "01020008000000090421000d0101000041",
+      "reply": "01020008000000080421000d01018102",
+      "silence_allowed": true
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_078",
+    "name": "Wrong_SOMEIP_Protocol_Version",
+    "action": "header",
+    "input": {
+      "request": "01010008000000090421000f0201000041",
+      "reply": "01010008000000080421000f01018107",
+      "silence_allowed": true
+    },
+    "expected": "核对整个错误回复；只有该项明确允许时才接受无回复，随后正常调用必须成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_081",
+    "name": "ClientServiceActivate_Server_reboot",
+    "action": "client",
+    "input": {
+      "steps": "建立 TCP 订阅；以 Session ID 1 重新提供同一端点。"
+    },
+    "expected": "旧 TCP 连接关闭，重新建连并订阅。",
+    "deployment": "tcp",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "explicit subscribe control as specified by §5.1.4 and ETS_098"
+  },
+  {
+    "id": "SOMEIP_ETS_082",
+    "name": "ClientServiceActivate_Server_reboot_2",
+    "action": "client",
+    "input": {
+      "steps": "发送 UDP 事件 09；重启后换 UDP 端口，发送事件 0a。"
+    },
+    "expected": "重启换端口后 Getter 返回新事件。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "explicit subscribe control as specified by §5.1.4 and ETS_098"
+  },
+  {
+    "id": "SOMEIP_ETS_084",
+    "name": "ClientServiceDeactivate",
+    "action": "client",
+    "input": {
+      "steps": "将激活延迟设为一秒，收到 Find 后请求订阅，再停用客户端。"
+    },
+    "expected": "按指定延迟激活并发起订阅。"
+  },
+  {
+    "id": "SOMEIP_ETS_086",
+    "name": "Eventgroup_EventsAndFieldsAll_2_TCP",
+    "action": "subscribe",
+    "input": {
+      "steps": "用一个 UDP 端点和已连接的 TCP 端点订阅组 2。"
+    },
+    "expected": "核对每次订阅确认及事件组各 Field 的初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_087",
+    "name": "Eventgroup_EventsAndFieldsUnreliable_5",
+    "action": "subscribe",
+    "input": {
+      "steps": "用一个 UDP 端点订阅组 5。"
+    },
+    "expected": "核对每次订阅确认及事件组各 Field 的初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_088",
+    "name": "SD_Answer_multiple_subscribes_together",
+    "action": "multiple_groups",
+    "input": {
+      "steps": "在一条消息中订阅组 2、5 和 6。"
+    },
+    "expected": "三个事件组分别确认，TCP Field 初值正确。"
+  },
+  {
+    "id": "SOMEIP_ETS_089",
+    "name": "SD_Calling_same_ports_before_and_after_suspendInterface",
+    "action": "lifecycle",
+    "input": {
+      "steps": "四个独立 UDP 客户端先调用 Getter、Setter；挂起服务一秒后从相同端口再次调用。"
+    },
+    "expected": "四个客户端在挂起前后分别读取、修改 Field。"
+  },
+  {
+    "id": "SOMEIP_ETS_091",
+    "name": "SD_Check_OfferService_Request_ID_incrementation",
+    "action": "offer_sequence",
+    "input": {
+      "steps": "在组播套接字上读取两条连续的周期 Offer。"
+    },
+    "expected": "连续两条 Offer 的 Session ID 递增。"
+  },
+  {
+    "id": "SOMEIP_ETS_092",
+    "name": "SD_Check_Reaction_to_a_Subscribe_with_ttl_0",
+    "action": "subscribe",
+    "input": {
+      "steps": "在没有订阅时发 TTL 为零的退订；随后订阅组 5。"
+    },
+    "expected": "未知退订无回复，之后有效订阅仍成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_093",
+    "name": "SD_Check_Reboot_Detection_separate_multicast_and_unicast",
+    "action": "reboot_history",
+    "input": {
+      "steps": "分别通过组播 Find 和单播订阅使用 Session 序列 4、5、1。"
+    },
+    "expected": "续订不重复初值，单播和组播分别识别重启。"
+  },
+  {
+    "id": "SOMEIP_ETS_094",
+    "name": "SD_Check_Reboot_Detection_Server_Side",
+    "action": "reboot_events",
+    "input": {
+      "steps": "订阅组 2；触发周期事件，再发送两个 Session 均为 5 的 Find。"
+    },
+    "expected": "重复 Session ID 表示重启，旧订阅不再收到周期事件。"
+  },
+  {
+    "id": "SOMEIP_ETS_095",
+    "name": "SD_Check_subscribe_eventgroup_ttl_expired",
+    "action": "event",
+    "input": {
+      "method": 3,
+      "event": 32769,
+      "group": 2
+    },
+    "expected": "有效订阅在指定传输上收到正确事件；已到期或已退订时不收到。"
+  },
+  {
+    "id": "SOMEIP_ETS_096",
+    "name": "SD_Check_TCP_Connection_before_SubscribeEventgroup",
+    "action": "reject_subscription",
+    "input": {
+      "group": 2,
+      "endpoint": "unconnected_tcp"
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_097",
+    "name": "SD_Client_restarts_tcp_connection",
+    "action": "client",
+    "input": {
+      "steps": "提供尚未监听的 TCP 端口；观察到拒绝连接后在该端口监听，再次发送 Offer。"
+    },
+    "expected": "连接被拒后，新 Offer 导致重连并订阅。",
+    "deployment": "tcp"
+  },
+  {
+    "id": "SOMEIP_ETS_098",
+    "name": "SD_ClientService_subscribe_without_method_call",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端并提供远端服务，不调用订阅方法。"
+    },
+    "expected": "仅激活不自动订阅。"
+  },
+  {
+    "id": "SOMEIP_ETS_099",
+    "name": "SD_ClientServiceActivate",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端，在发现远端服务期间调用本地回显。"
+    },
+    "expected": "发现远端期间本地服务仍可调用。"
+  },
+  {
+    "id": "SOMEIP_ETS_100",
+    "name": "SD_ClientServiceActivate_no_FindServices_in_Main_Phase",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端，保持远端不可用并持续监听 Find。"
+    },
+    "expected": "首次 Find 后重发三次，随后停止。"
+  },
+  {
+    "id": "SOMEIP_ETS_101",
+    "name": "SD_ClientServiceActivate_send_StopOfferService",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端，收到首条 Find 后发送 StopOffer。"
+    },
+    "expected": "收到 StopOffer 后停止 Find。"
+  },
+  {
+    "id": "SOMEIP_ETS_103",
+    "name": "SD_ClientServiceGetLastValueOfEventTCP",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端，提供 TCP 事件；确认订阅，发送值 08 后调用 Getter。"
+    },
+    "expected": "Getter 返回实际收到的 TCP 事件字节。",
+    "deployment": "tcp",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "explicit subscribe control as specified by §5.1.4 and ETS_098"
+  },
+  {
+    "id": "SOMEIP_ETS_104",
+    "name": "SD_ClientServiceGetLastValueOfEventUDPMulticast",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端，以组播端点确认订阅，发送值 08 后调用 Getter。"
+    },
+    "expected": "Getter 返回实际收到的组播事件字节。",
+    "deployment": "multicast",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "explicit subscribe control as specified by §5.1.4 and ETS_098"
+  },
+  {
+    "id": "SOMEIP_ETS_105",
+    "name": "SD_ClientServiceGetLastValueOfEventUDPUnicast",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端，以单播 UDP 确认订阅，发送值 08 后调用 Getter。"
+    },
+    "expected": "Getter 返回实际收到的 UDP 事件字节。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "explicit subscribe control as specified by §5.1.4 and ETS_098"
+  },
+  {
+    "id": "SOMEIP_ETS_106",
+    "name": "SD_ClientServiceSubscribeEventgroup",
+    "action": "client",
+    "input": {
+      "steps": "激活客户端，请求订阅组 50；收到订阅后停用客户端。"
+    },
+    "expected": "停用时发送 StopSubscribe。"
+  },
+  {
+    "id": "SOMEIP_ETS_107",
+    "name": "SD_Consider_Entries_Order",
+    "action": "subscribe",
+    "input": {
+      "steps": "订阅组 5，再在一条消息中依次发送 StopSubscribe 和 Subscribe。"
+    },
+    "expected": "核对每次订阅确认及事件组各 Field 的初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_108",
+    "name": "SD_Deregister_from_Eventgroup",
+    "action": "event",
+    "input": {
+      "method": 3,
+      "event": 32769,
+      "group": 5
+    },
+    "expected": "有效订阅在指定传输上收到正确事件；已到期或已退订时不收到。"
+  },
+  {
+    "id": "SOMEIP_ETS_109",
+    "name": "SD_Do_not_specify_a_port",
+    "action": "reject_subscription",
+    "input": {
+      "endpoint": "port_zero"
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_110",
+    "name": "SD_Do_not_specify_IPv4_Adress",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000100101000101000003000000050000000c00090400000000000011{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_111",
+    "name": "SD_Empty_Entries_Array",
+    "action": "subscribe",
+    "input": {
+      "steps": "发送含一个端点但不含条目的消息，随后发有效订阅。"
+    },
+    "expected": "无条目的消息无回复，之后有效订阅仍成功。"
+  },
+  {
+    "id": "SOMEIP_ETS_112",
+    "name": "SD_Empty_Option",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000270000000101010200c0000000000000100600001001010001010000030000000500000003000004",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_113",
+    "name": "SD_Empty_Options_Array",
+    "action": "reject_subscription",
+    "input": {
+      "endpoint": "none"
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_114",
+    "name": "SD_Entries_Length_wrong_combined",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000400000000101010200c00000000000001006000010010100010100000300000005060000100101000101000003000000050000000c000904007f0000010011{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "NACK；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "tc8_expected": "NACK。"
+  },
+  {
+    "id": "SOMEIP_ETS_115",
+    "name": "SD_Entry_references_more_options_than_exist",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000200101000101000003000000050000000c000904007f0000010011{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_116",
+    "name": "SD_Entry_references_non_existing_option_type",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000100101000101000003000000050000000c000977007f0000010011{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_117",
+    "name": "SD_Entry_references_options_of_same_kind",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff81000000003c0000000101010200c0000000000000100600002001010001010000030000000500000018000904007f0000010011{port}000904007f0000010011{second_port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_118",
+    "name": "SD_Ignore_Options_in_FindService",
+    "action": "find",
+    "input": {
+      "multicast": true,
+      "queries": [
+        [
+          1,
+          0
+        ]
+      ],
+      "count": 10,
+      "endpoint": true
+    },
+    "expected": "收到包含当前 UDP 和 TCP 端点的单播 Offer。"
+  },
+  {
+    "id": "SOMEIP_ETS_119",
+    "name": "SD_Indicate_wrong_l4proto_param",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000100101000101000003000000050000000c000904007f0000010001{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_120",
+    "name": "SD_Initial_Events_after_Subscribe_with_alternate_IPs",
+    "action": "address",
+    "input": {
+      "alternate_required": true
+    },
+    "expected": "确认返回发送订阅的端口，三个 Field 初值送到指定的备用 IP。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "return ACK to tester SD endpoint, not to DUT itself"
+  },
+  {
+    "id": "SOMEIP_ETS_121",
+    "name": "SD_Initial_Events_after_SubscribeEventgroup",
+    "action": "subscribe",
+    "input": {
+      "steps": "向组 5 订阅一个 UDP 端点，接收 Field 初值。"
+    },
+    "expected": "核对每次订阅确认及事件组各 Field 的初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_122",
+    "name": "SD_Interface_Version",
+    "action": "method",
+    "input": {
+      "probes": [
+        {
+          "method": 37,
+          "request": "",
+          "reply": "01"
+        }
+      ]
+    },
+    "expected": "逐字节匹配每次调用的成功载荷或空载荷 E_MALFORMED_MESSAGE，并核对消息头和 Session ID。"
+  },
+  {
+    "id": "SOMEIP_ETS_123",
+    "name": "SD_Length_of_Entry_Array_longer_than_message_allows",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000040060000100101000101000003000000050000000c000904007f0000010011{port}",
+          "response": "silence"
+        }
+      ]
+    },
+    "expected": "silence；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "首个输入未得到 TC8 要求的 NACK。",
+    "tc8_expected": "NACK。"
+  },
+  {
+    "id": "SOMEIP_ETS_124",
+    "name": "SD_Length_of_Entry_Array_too_long",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000050060000100101000101000003000000050000000c000904007f0000010011{port}",
+          "response": "silence"
+        }
+      ]
+    },
+    "expected": "silence；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "首个输入未得到 TC8 要求的 NACK。",
+    "tc8_expected": "步骤 1 要求条目数组超过整条报文至少 20 字节，然后收到 NACK。"
+  },
+  {
+    "id": "SOMEIP_ETS_125",
+    "name": "SD_Length_of_Entry_Array_too_short",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000000060000100101000101000003000000050000000c000904007f0000010011{port}",
+          "response": "silence"
+        }
+      ]
+    },
+    "expected": "silence；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "首个输入未得到 TC8 要求的 NACK。",
+    "tc8_expected": "NACK。"
+  },
+  {
+    "id": "SOMEIP_ETS_127",
+    "name": "SD_Multicast_FindService",
+    "action": "find",
+    "input": {
+      "multicast": true,
+      "queries": [
+        [
+          1,
+          0
+        ]
+      ],
+      "count": 10,
+      "endpoint": false
+    },
+    "expected": "收到包含当前 UDP 和 TCP 端点的单播 Offer。"
+  },
+  {
+    "id": "SOMEIP_ETS_128",
+    "name": "SD_Multicast_FindService_Major_Minor_Version_set_to_all",
+    "action": "find",
+    "input": {
+      "multicast": true,
+      "queries": [
+        [
+          255,
+          0
+        ],
+        [
+          1,
+          4294967295
+        ]
+      ],
+      "count": 10,
+      "endpoint": false
+    },
+    "expected": "收到包含当前 UDP 和 TCP 端点的单播 Offer。"
+  },
+  {
+    "id": "SOMEIP_ETS_130",
+    "name": "SD_Multicast_FindService_with_unicast_Flag_to_0",
+    "action": "flag_zero",
+    "input": {
+      "steps": "发送 Unicast 标志为零的组播 Find。"
+    },
+    "expected": "周期到来前收到组播 Offer，不收到单播 Offer。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "default policy sends a multicast rather than unicast Offer",
+    "tc8_expected": "单播 Offer。"
+  },
+  {
+    "id": "SOMEIP_ETS_134",
+    "name": "SD_Option_Length_ends_past_Options_Array_Var_A",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000200101000101000003000000050000000c000904007f0000010011{port}000904007f0000010011{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_135",
+    "name": "SD_Option_Length_ends_past_Options_Array_Var_B",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000100101000101000003000000050000000c000e04007f0000010011{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "NACK；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "tc8_expected": "NACK 或不回复。"
+  },
+  {
+    "id": "SOMEIP_ETS_136",
+    "name": "SD_Option_Length_shorter_GT_0_as_specified_for_type",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff81000000002b0000000101010200c0000000000000100600001001010001010000030000000500000007000404007f0000",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_137",
+    "name": "SD_Option_shorter_with_unaligned_next_option",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff81000000003c0000000101010200c0000000000000100600002001010001010000030000000500000018000e04007f0000010006{port}0000000000000404007f0000",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "nack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_138",
+    "name": "SD_Options_Array_longer_than_message_allows",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000100101000101000003000000050000000d000904007f0000010011{port}",
+          "response": "silence"
+        }
+      ]
+    },
+    "expected": "silence；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_139",
+    "name": "SD_Options_Array_too_short",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff81000000003c0000000101010200c0000000000000100600002001010001010000030000000500000002000904007f0000010011{port}000904007f0000010006{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "NACK；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "tc8_expected": "NACK。"
+  },
+  {
+    "id": "SOMEIP_ETS_140",
+    "name": "SD_Request_non_existing_EventgroupID",
+    "action": "reject_subscription",
+    "input": {
+      "group": 19
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_141",
+    "name": "SD_Request_non_existing_InstanceID",
+    "action": "reject_subscription",
+    "input": {
+      "instance": 2
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_142",
+    "name": "SD_Request_non_existing_Major_Version",
+    "action": "reject_subscription",
+    "input": {
+      "major": 2
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_143",
+    "name": "SD_Request_non_existing_ServiceID",
+    "action": "reject_subscription",
+    "input": {
+      "service": 258
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_144",
+    "name": "SD_Reserved_Field_Endpoint_Option_set",
+    "action": "subscribe",
+    "input": {
+      "steps": "订阅组 5，将 IPv4 Endpoint Option 的保留字节设为 55。"
+    },
+    "expected": "核对每次订阅确认及事件组各 Field 的初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_146",
+    "name": "SD_ResetInterface",
+    "action": "lifecycle",
+    "input": {
+      "steps": "先写 Field 再重置接口；等候新 Offer 后再次读取。"
+    },
+    "expected": "重置后恢复 Field 初值并重新 Offer。"
+  },
+  {
+    "id": "SOMEIP_ETS_147",
+    "name": "SD_Send_triggerEventUINT8_Eventgroup_2",
+    "action": "event",
+    "input": {
+      "method": 3,
+      "event": 32769,
+      "group": 2
+    },
+    "expected": "有效订阅在指定传输上收到正确事件；已到期或已退订时不收到。"
+  },
+  {
+    "id": "SOMEIP_ETS_148",
+    "name": "SD_Send_triggerEventUINT8Array_Eventgroup_2",
+    "action": "event",
+    "input": {
+      "method": 4,
+      "event": 32770,
+      "group": 2
+    },
+    "expected": "有效订阅在指定传输上收到正确事件；已到期或已退订时不收到。"
+  },
+  {
+    "id": "SOMEIP_ETS_149",
+    "name": "SD_Send_triggerEventUINT8E2E_Eventgroup_2",
+    "action": "event",
+    "input": {
+      "method": 6,
+      "event": 32772,
+      "group": 2,
+      "data_id": 98308
+    },
+    "expected": "确认组 2 的订阅并向订阅端点发送受 E2E 保护的 UINT8 事件。"
+  },
+  {
+    "id": "SOMEIP_ETS_150",
+    "name": "SD_Send_triggerEventUINT8Multicast_Eventgroup_6",
+    "action": "event",
+    "input": {
+      "method": 58,
+      "event": 32779,
+      "group": 6
+    },
+    "expected": "有效订阅在指定传输上收到正确事件；已到期或已退订时不收到。"
+  },
+  {
+    "id": "SOMEIP_ETS_151",
+    "name": "SD_Send_triggerEventUINT8Reliable_Eventgroup_2",
+    "action": "event",
+    "input": {
+      "method": 5,
+      "event": 32771,
+      "group": 2
+    },
+    "expected": "有效订阅在指定传输上收到正确事件；已到期或已退订时不收到。"
+  },
+  {
+    "id": "SOMEIP_ETS_152",
+    "name": "SD_Session_ID_is_one_after_wrapping",
+    "action": "session_wrap",
+    "input": {
+      "find_count": 65537
+    },
+    "expected": "逐次 Find 收到单播 Offer：Session ID 从 1 连续递增到 65535，Reboot 为 1；随后收到 1、2，Reboot 均为 0。"
+  },
+  {
+    "id": "SOMEIP_ETS_153",
+    "name": "SD_SOMEIP_Length_shorter_as_expected",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff81000000002f0000000101010200c000000000000010060000100101000101000003000000050000000c000904007f0000010011{port}",
+          "response": "nack"
+        }
+      ]
+    },
+    "expected": "NACK；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "tc8_expected": "NACK 或不回复。"
+  },
+  {
+    "id": "SOMEIP_ETS_154",
+    "name": "SD_Specify_an_unexisting_IPv4_Address",
+    "action": "reject_subscription",
+    "input": {
+      "endpoint": "unspecified"
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_155",
+    "name": "SD_Subscribe_after_StopSubscribe",
+    "action": "subscribe",
+    "input": {
+      "steps": "执行两次订阅、接收初值、退订，检查每次退订后的响应。"
+    },
+    "expected": "退出后再订阅，得到新的 ACK 与全部 Field 初值。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "send Subscribe again after StopSubscribe"
+  },
+  {
+    "id": "SOMEIP_ETS_162",
+    "name": "SD_SubscribeEventgroup_with_unallowed_option_ip",
+    "action": "address",
+    "input": {
+      "alternate_required": true
+    },
+    "expected": "拒绝其它订阅者指向提供端自身的业务地址。"
+  },
+  {
+    "id": "SOMEIP_ETS_163",
+    "name": "SD_SubscribeEventgroup_with_unallowed_option_ip_2",
+    "action": "address",
+    "input": {
+      "alternate_required": false
+    },
+    "expected": "拒绝未获本域允许的接收地址。",
+    "verdict": "PASS_WITH_CORRECTION",
+    "reason": "use an unlisted loopback IP instead of the public IP in step 1"
+  },
+  {
+    "id": "SOMEIP_ETS_164",
+    "name": "SD_SuspendInterface",
+    "action": "lifecycle",
+    "input": {
+      "steps": "先写 Field，再挂起接口一秒，监视 SD 和 UDP 套接字。"
+    },
+    "expected": "在挂起期间没有业务或 SD 消息，随后重新 Offer 并恢复初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_166",
+    "name": "SD_TestFieldUINT8",
+    "action": "field",
+    "input": {
+      "getter": 38,
+      "setter": 39,
+      "initial": "07",
+      "value": "2a"
+    },
+    "expected": "Getter 返回初值；有效 Setter 得到回复、通知并读回新值；无效 Setter 返回错误且不改变 Field。"
+  },
+  {
+    "id": "SOMEIP_ETS_167",
+    "name": "SD_TestFieldUINT8Array",
+    "action": "field",
+    "input": {
+      "getter": 40,
+      "setter": 41,
+      "initial": "000000020102",
+      "value": "00000003616263"
+    },
+    "expected": "Getter 返回初值；有效 Setter 得到回复、通知并读回新值；无效 Setter 返回错误且不改变 Field。"
+  },
+  {
+    "id": "SOMEIP_ETS_168",
+    "name": "SD_TestFieldUINT8Reliable",
+    "action": "field",
+    "input": {
+      "getter": 42,
+      "setter": 43,
+      "initial": "09",
+      "value": "58"
+    },
+    "expected": "Getter 返回初值；有效 Setter 得到回复、通知并读回新值；无效 Setter 返回错误且不改变 Field。"
+  },
+  {
+    "id": "SOMEIP_ETS_171",
+    "name": "SD_ Unicast_FindService",
+    "action": "find",
+    "input": {
+      "multicast": false,
+      "queries": [
+        [
+          1,
+          0
+        ]
+      ],
+      "count": 3,
+      "endpoint": false
+    },
+    "expected": "收到包含当前 UDP 和 TCP 端点的单播 Offer。"
+  },
+  {
+    "id": "SOMEIP_ETS_173",
+    "name": "SD_Unicast_SubscribeEventgroup",
+    "action": "subscribe",
+    "input": {
+      "steps": "订阅组 2，先用两个索引区间引用 UDP 和 TCP 端点，退订后用同一区间引用两个端点。"
+    },
+    "expected": "核对每次订阅确认及事件组各 Field 的初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_174",
+    "name": "SD_Unknown_Option_type",
+    "action": "reject_subscription",
+    "input": {
+      "group": 2,
+      "endpoint": "unknown"
+    },
+    "expected": "收到对应服务、实例、版本和组的 NACK，TTL 为零。"
+  },
+  {
+    "id": "SOMEIP_ETS_175",
+    "name": "SD_ Unreferenced_option",
+    "action": "subscribe",
+    "input": {
+      "steps": "发送有效订阅，并附加一个条目未引用的 Configuration Option。"
+    },
+    "expected": "核对每次订阅确认及事件组各 Field 的初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_176",
+    "name": "SD_Unused_data_after_Options_Array",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000350000000101010200c000000000000010060000100101000101000003000000050000000c000904007f0000010011{port}30303a3031",
+          "response": "ack"
+        },
+        {
+          "hex": "ffff8100000000300000000201010200c000000000000010060000100101000101000003000000050000000c000904007f0000010011{port}30303a3031",
+          "response": "ack"
+        }
+      ]
+    },
+    "expected": "ACK；ACK；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "tc8_expected": "连续两次订阅均收到 ACK。"
+  },
+  {
+    "id": "SOMEIP_ETS_177",
+    "name": "SD_ Unused_data_after_Options_Array_wrong_length",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8100000000300000000101010200c000000000000010060000100101000101000003000000050000000c000904007f0000010011{port}00",
+          "response": "ack"
+        }
+      ]
+    },
+    "expected": "ack；随后用有效订阅核对 ACK 和三个 Field 初值。"
+  },
+  {
+    "id": "SOMEIP_ETS_178",
+    "name": "Subscribe_using_wrong_SOMEIP_MessageID",
+    "action": "sd_vector",
+    "input": {
+      "datagrams": [
+        {
+          "hex": "ffff8101000000300000000101010200c000000000000010060000100101000101000003000000050000000c000904007f0000010011{port}",
+          "response": "silence"
+        }
+      ]
+    },
+    "expected": "silence；随后用有效订阅核对 ACK 和三个 Field 初值。",
+    "verdict": "DIFFERS_FROM_TC8",
+    "reason": "首个输入未得到 TC8 要求的 NACK。",
+    "tc8_expected": "NACK。"
+  }
+]

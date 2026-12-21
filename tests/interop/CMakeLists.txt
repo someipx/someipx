@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(someipx_vsomeip_peer LANGUAGES CXX)
+find_package(vsomeip3 3.8 REQUIRED)
+find_package(Threads REQUIRED)
+add_executable(vsomeip_peer vsomeip_peer.cpp)
+target_compile_features(vsomeip_peer PRIVATE cxx_std_17)
+target_compile_options(vsomeip_peer PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(vsomeip_peer PRIVATE vsomeip3 Threads::Threads)

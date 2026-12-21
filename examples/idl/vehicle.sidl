@@ -1,0 +1,52 @@
+enum GearPosition {
+    Park = 0,
+    Reverse = 1,
+    Neutral = 2,
+    Drive = 3,
+}
+
+struct VehicleStatus {
+    float32 speed_kph;
+    GearPosition gear;
+    uint8[17] vin;
+    uint32[] dtcs;
+    string label;
+}
+
+struct DiagnosticMeta {
+    1: uint16 error_code;
+    2: optional string ecu_name;
+}
+
+union SensorPayload {
+    1: float32 Temperature;
+    2: bytes RawBytes;
+}
+
+struct DriveFlags {
+    bool enabled;
+    uint8 mode;
+    uint8 counter;
+}
+
+struct SensorBatch {
+    DriveFlags flags;
+    uint16[2][] samples;
+    bytes[] rows;
+    SensorPayload payload;
+    DiagnosticMeta diagnostic;
+}
+
+struct FixedText {
+    string<10> text;
+}
+
+struct TaggedReading {
+    3: SensorPayload payload;
+    4: optional DiagnosticMeta metadata;
+}
+
+enum DiagnosticMask : uint64 {
+    None = 0,
+    All = 18446744073709551615,
+}

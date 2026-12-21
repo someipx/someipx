@@ -1,0 +1,19 @@
+[package]
+name = "someipx-platform"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+[dependencies]
+someipx-config = { path = "../config" }
+libc = "0.2"
+openssl = "0.10"
+openssl-sys = "0.9"
+foreign-types = "0.3"
+socket2 = {version = "0.6", features = ["all"]}
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+tokio-openssl = "0.6"
+
+[features]
+# Build target-native OpenSSL from source for toolchains without a system package.
+# This changes dependency provisioning only, not TLS/DTLS behavior or supported backends.
+vendored-openssl = ["openssl/vendored"]

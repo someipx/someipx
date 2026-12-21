@@ -1,0 +1,179 @@
+struct CommonDatatypes {
+    bool boolean;
+    uint8 u8_value;
+    uint16 u16_value;
+    uint32 u32_value;
+    int8 i8_value;
+    int16 i16_value;
+    int32 i32_value;
+    float32 f32_value;
+    float64 f64_value;
+}
+
+struct CommonDatatypesReply {
+    float64 f64_value;
+    float32 f32_value;
+    int32 i32_value;
+    int16 i16_value;
+    int8 i8_value;
+    uint32 u32_value;
+    uint16 u16_value;
+    uint8 u8_value;
+    bool boolean;
+}
+
+struct EtsBitfields {
+    uint8 first;
+    uint16 second;
+    uint32 third;
+}
+
+struct ByteValue {
+    uint8 value;
+}
+
+struct SignedByte {
+    int8 value;
+}
+
+struct WideSigned {
+    int64 value;
+}
+
+struct RealValue {
+    float64 value;
+}
+
+struct StaticArray {
+    uint8[5] value;
+}
+
+struct ByteArray {
+    bytes value;
+}
+
+struct ShortArray {
+    bytes value;
+}
+
+struct MediumArray {
+    bytes value;
+}
+
+struct LimitedArray {
+    bytes value;
+}
+
+struct Matrix {
+    bytes[] value;
+}
+
+struct UtfEight {
+    string value;
+}
+
+struct UtfSixteen {
+    string value;
+}
+
+struct FixedEight {
+    string<64> value;
+}
+
+struct FixedSixteen {
+    string<64> value;
+}
+
+enum Mode {
+    Idle = 0,
+    Active = 1,
+    Fault = 255,
+}
+
+union Choice {
+    1: bool Flag;
+    2: uint8 Byte;
+    3: uint16 Word;
+    4: uint32 Count;
+    5: int8 SignedByte;
+    6: int16 SignedWord;
+    7: int32 SignedCount;
+    8: float32 Reading;
+}
+
+struct Summands {
+    uint8 first;
+    uint16 second;
+}
+
+struct Sum {
+    uint32 value;
+}
+
+struct Flags8Big {
+    bool active;
+    uint8 high;
+}
+
+struct Flags8Little {
+    bool active;
+    uint8 high;
+}
+
+struct Flags16Big {
+    bool active;
+    uint8 high;
+}
+
+struct Flags16Little {
+    bool active;
+    uint8 high;
+}
+
+struct Flags32Big {
+    bool active;
+    uint8 high;
+}
+
+struct Flags32Little {
+    bool active;
+    uint8 high;
+}
+
+struct Flags64Big {
+    bool active;
+    uint8 high;
+}
+
+struct Flags64Little {
+    bool active;
+    uint8 high;
+}
+
+struct PackedValues {
+    Flags8Big flags_8_big;
+    Flags8Little flags_8_little;
+    Flags16Big flags_16_big;
+    Flags16Little flags_16_little;
+    Flags32Big flags_32_big;
+    Flags32Little flags_32_little;
+    Flags64Big flags_64_big;
+    Flags64Little flags_64_little;
+}
+
+struct Nested {
+    PackedValues flags;
+    uint16[2][2] grid;
+    uint64 serial;
+}
+
+struct Tagged {
+    1: Choice choice;
+    2: optional string note;
+}
+
+struct TriggerTiming {
+    uint32 delay;
+    uint32 duration;
+    uint32 interval;
+}

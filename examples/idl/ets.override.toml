@@ -1,0 +1,78 @@
+schema_version = 1
+
+# ETS test-specific per-type overrides used alongside `--profile config2`.
+
+[types.ShortArray.fields.value]
+length_field_bytes = 1
+
+[types.MediumArray.fields.value]
+length_field_bytes = 2
+
+[types.LimitedArray.fields.value]
+min_elements = 3
+max_elements = 5
+
+[types.UtfSixteen.fields.value]
+encoding = "utf16be"
+
+[types.FixedSixteen.fields.value]
+encoding = "utf16be"
+
+[types.Flags8Big]
+byte_order = "big"
+
+[types.Flags8Big.bitfield]
+carrier = "uint8"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 5, width = 3 } }
+
+[types.Flags8Little]
+byte_order = "little"
+
+[types.Flags8Little.bitfield]
+carrier = "uint8"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 5, width = 3 } }
+
+[types.Flags16Big]
+byte_order = "big"
+
+[types.Flags16Big.bitfield]
+carrier = "uint16"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 13, width = 3 } }
+
+[types.Flags16Little]
+byte_order = "little"
+
+[types.Flags16Little.bitfield]
+carrier = "uint16"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 13, width = 3 } }
+
+[types.Flags32Big]
+byte_order = "big"
+
+[types.Flags32Big.bitfield]
+carrier = "uint32"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 29, width = 3 } }
+
+[types.Flags32Little]
+byte_order = "little"
+
+[types.Flags32Little.bitfield]
+carrier = "uint32"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 29, width = 3 } }
+
+[types.Flags64Big]
+byte_order = "big"
+
+[types.Flags64Big.bitfield]
+carrier = "uint64"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 61, width = 3 } }
+
+[types.Flags64Little]
+byte_order = "little"
+
+[types.Flags64Little.bitfield]
+carrier = "uint64"
+fields = { active = { offset = 0, width = 1 }, high = { offset = 61, width = 3 } }
+
+[types.Tagged.fields.note]
+encoding = "utf16be"

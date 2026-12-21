@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Benchmark the public SDK and daemon. Alternate saved builds each round."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import selectors
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+Path = pathlib.Path
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def native_libraries(path):
+    if platform.system() == 'Darwin':
+        run = subprocess.check_output(['otool', '-L', path], text=True)
+        names = [line.strip().split(' (', 1)[0] for line in run.splitlines()[1:]]
+    else:
+        run = subprocess.check_output(['ldd', path], text=True)
+        names = [line.strip().split(' => ', 1)[-1].split(' (', 1)[0]
+                 for line in run.splitlines()]
+    return {name: digest(Path(name)) if Path(name).is_file() else None for name in names}
+
+
+def build(destination):
+    cargo = shutil.which('cargo') or Path.home() / '.cargo/bin/cargo'
+    for args in (['-p', 'someipx-runtime'], ['-p', 'someipx-sdk', '--example', 'performance']):
+        subprocess.run([cargo, 'build', '--release', '--locked', '--offline', *args],
+                       cwd=ROOT, check=True)
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ('someipxd', 'someipxctl', 'examples/performance'):
+        shutil.copy2(ROOT / 'target/release' / name, destination)
+    metadata = {
+        'revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+        'dirty_files': subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT,
+                                               text=True).splitlines(),
+        'toolchain': subprocess.check_output([str(Path(cargo).with_name('rustc')), '-Vv'],
+                                             cwd=ROOT, text=True).strip(),
+        'profile': 'cargo build --release --locked --offline',
+        'ipc_backend': 'local Unix domain sockets',
+        'libraries': {name: native_libraries(destination / name)
+                      for name in ('someipxd', 'performance')},
+    }
+    (destination / 'build.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    (destination / 'driver.sha256').write_text(digest(ROOT / 'tests/performance/driver.rs') + '\n')
+
+
+def scenarios(mode, samples):
+    cases = [(kind, size, 1, count) for kind in ('local', 'ipc')
+             for size, count in [(0, 5000), (64, 5000), (1400, 5000),
+                                 (65536, 1000), (524288, 300)]]
+    cases += [('ipc', 64, 4, 2500), ('ipc', 1400, 4, 2500), ('ipc', 65536, 4, 500), ('hol', 262144, 1, 80),
+              ('fanout', 65536, 8, 400), ('network', 65536, 4, 2000), ('network', 1400, 8, 8000)]
+    for kind, size, clients, count in cases:
+        if mode is None or kind == mode:
+            yield kind, size, clients, samples or count
+
+
+@contextlib.contextmanager
+def running(command, log, provider=False, *, env=None):
+    process = subprocess.Popen(command, stdin=subprocess.PIPE if provider else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE if provider else log, stderr=log, text=True, env=env)
+    try:
+        yield process
+    finally:
+        if provider:
+            process.stdin.close()
+        elif process.poll() is None:
+            process.send_signal(signal.SIGINT)
+        try:
+            code = process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+        finally:
+            if provider:
+                process.stdout.close()
+        if code:
+            raise RuntimeError(f'{command[0]} exited with {code}')
+
+
+def verify_online_direct(row, clients):
+    # The unchanged Rust driver samples only after timing. A fresh daemon
+    # starts the counter at zero, so zero proves both warmup and timing had
+    # no centralized forwarding; nonzero cannot be attributed to either phase.
+    direct = row.get('snapshot', {}).get('direct', {})
+    active = direct.get('active_grants')
+    forwarded = direct.get('centralized_calls_forwarded')
+    return dict(active_grants=active, centralized_calls_including_warmup=forwarded,
+                verified=type(active) is int and active == clients and
+                type(forwarded) is int and forwarded == 0)
+
+
+def measure(directory, case, workers, completion, log_mode='console-error'):
+    mode, size, clients, count = case
+    with tempfile.TemporaryDirectory(prefix='sx-perf-', dir='/tmp') as tmp, \
+            tempfile.TemporaryFile(mode='w+') as log:
+        work = Path(tmp)
+        sock = work / 'sdk'
+        env = dict(os.environ)
+        log_dir = work / 'logs'
+        log_dir.mkdir()
+        xdg = work / 'xdg'
+        (xdg / 'someipx').mkdir(parents=True)
+        (xdg / 'someipx/logging.toml').write_text(
+            f'[logging]\ndirectory={json.dumps(str(log_dir))}\n')
+        env.update(XDG_CONFIG_HOME=str(xdg), XDG_STATE_HOME=str(work / 'state'))
+        if log_mode == 'default-file':
+            daemon = [directory / 'someipxd', '--socket', sock, '--allow-unconfigured']
+        else:
+            daemon = [directory / 'someipxd', '--log-console', '--socket', sock,
+                      '--allow-unconfigured', '--log-level', 'error']
+        if workers is not None:
+            daemon += ['--workers', str(workers)]
+        driver = directory / 'performance'
+        try:
+            with running(daemon, log, env=env) as process, contextlib.ExitStack() as stack:
+                deadline = time.monotonic() + 5
+                while not sock.exists():
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError('daemon failed to start')
+                    time.sleep(.01)
+                env.update(SX_DAEMON_PID=str(process.pid),
+                           SOMEIPX_CTL=str(directory / 'someipxctl'))
+                command = [driver, sock, mode, str(size), str(clients), str(count)]
+                provider = None
+                if mode == 'ipc':
+                    provider = stack.enter_context(running([driver, sock, 'provider'], log, True, env=env))
+                    with selectors.DefaultSelector() as ready:
+                        ready.register(provider.stdout, selectors.EVENT_READ)
+                        if not ready.select(15):
+                            raise RuntimeError('provider failed to start')
+                    command += [json.loads(provider.stdout.readline())['config'], completion]
+                    env['SX_PROVIDER_PID'] = str(provider.pid)
+                env.pop('SX_REQUIRE_DIRECT', None)
+                if mode == 'ipc':
+                    env['SX_REQUIRE_DIRECT'] = '1'
+                began = time.perf_counter()
+                row = json.loads(subprocess.check_output(command, env=env, text=True,
+                                                         stderr=log, timeout=120))
+                row['process_elapsed_seconds'] = time.perf_counter() - began
+                row['log_mode'] = log_mode
+                if mode == 'ipc':
+                    row['direct_path'] = verify_online_direct(row, clients)
+                pid = str(process.pid)
+                metrics = subprocess.check_output(['ps', '-o', 'rss=,%cpu=,time=', '-p', pid],
+                                                  text=True).split()
+                row.update(daemon_rss_kib=int(metrics[0]), daemon_cpu_lifetime_percent=float(metrics[1]),
+                           daemon_cpu_time=metrics[2])
+                if provider is not None and provider.poll() is None:
+                    p_metrics = subprocess.check_output(['ps', '-o', 'rss=,time=', '-p', str(provider.pid)],
+                                                        text=True).split()
+                    row['provider_rss_kib'] = int(p_metrics[0])
+                if platform.system() == 'Darwin':
+                    threads = subprocess.check_output(['ps', '-M', '-p', pid], text=True)
+                    row['daemon_threads'] = len(threads.strip().splitlines()) - 1
+                else:
+                    row['daemon_threads'] = len(list(Path(f'/proc/{pid}/task').iterdir()))
+                if log_mode == 'default-file':
+                    row['default_log_bytes'] = sum(p.stat().st_size for p in log_dir.glob('*.log'))
+                return row
+        except Exception:
+            log.seek(0)
+            print(log.read())
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--workers', type=int)
+    parser.add_argument('--rounds', type=int, default=3)
+    parser.add_argument('--output', type=Path, required=True,
+                        help='JSON result, or directory for --build-only')
+    parser.add_argument('--build-only', action='store_true')
+    parser.add_argument('--build', type=Path, nargs='+', help='saved build directories, in first-round order')
+    parser.add_argument('--scenario', choices=['local', 'ipc', 'hol', 'fanout', 'network'])
+    parser.add_argument('--ipc-completion', choices=['async', 'registered', 'once'],
+                        nargs='+', default=['once'])
+    parser.add_argument('--samples', type=int)
+    parser.add_argument('--payload-bytes', type=int)
+    parser.add_argument('--clients', type=int)
+    parser.add_argument('--log-mode', choices=['console-error', 'default-file'], default='console-error',
+                        help='daemon logging mode for measuring default diagnostics overhead')
+    args = parser.parse_args()
+    if args.rounds <= 0 or (args.samples is not None and args.samples <= 0):
+        parser.error('samples and rounds must be positive')
+    if args.build_only and args.build:
+        parser.error('choose either --build or --build-only')
+    cases = [case for case in scenarios(args.scenario, args.samples)
+             if args.payload_bytes in (None, case[1]) and args.clients in (None, case[2])]
+    if not cases:
+        parser.error('no matching benchmark cases')
+    if not args.build:
+        directory = args.output if args.build_only else ROOT / 'target/performance/current'
+        build(directory)
+        if args.build_only:
+            return
+        args.build = [directory]
+    if len(set(p.resolve() for p in args.build)) != len(args.build):
+        parser.error('build directories must be distinct')
+    reports = {}
+    cpu = (subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
+           if platform.system() == 'Darwin' else platform.processor())
+    for directory in args.build:
+        metadata = directory / 'build.json'
+        reports[directory] = dict(build=str(directory), workers=args.workers,
+            log_mode=args.log_mode,
+            metadata=json.loads(metadata.read_text()) if metadata.exists() else None,
+            daemon_sha256=digest(directory / 'someipxd'), driver_sha256=digest(directory / 'performance'),
+            driver_source_sha256=(directory / 'driver.sha256').read_text().strip(),
+            os=platform.platform(), cpu=cpu, logical_cpus=os.cpu_count(), rows=[],
+            timestamp_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+    if len({r['driver_source_sha256'] for r in reports.values()}) != 1:
+        parser.error('rebuild all variants with the same benchmark driver source')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    unverified = 0
+    for index in range(args.rounds):
+        for case in cases:
+            completions = args.ipc_completion if case[0] == 'ipc' else [None]
+            for completion in completions[::1 if index % 2 == 0 else -1]:
+                for directory in args.build[::1 if index % 2 == 0 else -1]:
+                    row = measure(directory, case, args.workers, completion,
+                                  log_mode=args.log_mode)
+                    if row.get('direct_path', {}).get('verified') is False:
+                        unverified += 1
+                    row['round'] = index + 1
+                    reports[directory]['rows'].append(row)
+                    print(directory, case, completion, index + 1,
+                          round(row['operations_per_second']), flush=True)
+                    output = {'rounds': args.rounds, 'builds': list(reports.values())}
+                    args.output.write_text(json.dumps(output, indent=2) + '\n')
+
+    if unverified:
+        raise SystemExit(f'{unverified} rows could not prove direct-only timing; all results retained in {args.output}')
+
+
+if __name__ == '__main__':
+    main()

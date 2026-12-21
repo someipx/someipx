@@ -1,0 +1,423 @@
+{
+  "source": "OPEN Alliance Layer 3-7 v3.0 final \u00a75.1.2 pp408\u2013411; \u00a75.1.5 pp431\u2013563",
+  "parameters": {
+    "SERVICE-ID-2-INITIAL-WAIT-TIME": {
+      "value": null,
+      "description": "Time taken by the DUT before Sending Offer Service message.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "SERVER1-IP-ADDR": {
+      "value": null,
+      "description": "IP Address of SOME/IP-SD Server 1.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "CLIENT1-IP-ADDR": {
+      "value": null,
+      "description": "ANVL client1 IP address.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "CLIENT1-UDP-PORT": {
+      "value": null,
+      "description": "ANVL client1 UDP port.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "FOREGROUND": {
+      "value": false,
+      "description": "Boolean value set to false to indicate script running in foreground.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "BACKGROUND": {
+      "value": true,
+      "description": "Boolean value set to true to indicate script running in background.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "BUSY-WAIT": {
+      "value": null,
+      "description": "It is to indicate ANVL will be listening to incoming packets while waiting.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "LAZY-WAIT": {
+      "value": null,
+      "description": "It is to indicate ANVL will not be listening to incoming packets while waiting.",
+      "source": "\u00a75.1.2.3 p411"
+    },
+    "ListenTime": {
+      "value": 10,
+      "description": "\u79d2\uff1b\u89e6\u53d1 DUT \u4e8b\u4ef6\u540e\u7b49\u5f85\u62a5\u6587\u7684\u6700\u957f\u65f6\u95f4\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "ToleranceTime": {
+      "value": 1,
+      "description": "\u79d2\uff1b\u7b49\u5f85\u6216\u76d1\u542c\u65f6\u52a0\u5230\u539f\u65f6\u95f4\u4e0a\u7684\u5bb9\u5dee\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "ProcessTime": {
+      "value": 2,
+      "description": "DUT \u5904\u7406\u62a5\u6587\u6240\u9700\u7684\u65f6\u95f4\uff1b\u539f\u8868\u672a\u660e\u786e\u5355\u4f4d\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "MillisecToleranceTime": {
+      "value": 100,
+      "description": "\u6beb\u79d2\uff1b\u6beb\u79d2\u7ea7\u54cd\u5e94\u7684\u65f6\u95f4\u5bb9\u5dee\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "DUT Supports Error Messages Setting": {
+      "value": false,
+      "description": "DUT \u662f\u5426\u652f\u6301 SOME/IP \u9519\u8bef\u6d88\u606f\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "DUT Supports SD Reception via Unicast Setting": {
+      "value": true,
+      "description": "DUT \u662f\u5426\u652f\u6301\u5355\u64ad SD \u63a5\u6536\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "DUT Supports Multiple Service Instances Setting": {
+      "value": false,
+      "description": "DUT \u662f\u5426\u652f\u6301\u540c\u4e00\u670d\u52a1\u7684\u591a\u4e2a\u5b9e\u4f8b\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "Server Unknown Method ID Setting": {
+      "value": 15,
+      "description": "DUT \u4e0e\u670d\u52a1 XML \u5747\u672a\u5b9e\u73b0\u7684\u65b9\u6cd5\u7f16\u53f7\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "Server Unknown Interface Version Setting": {
+      "value": 255,
+      "description": "DUT \u4e0e\u670d\u52a1 XML \u5747\u672a\u5b9e\u73b0\u7684\u63a5\u53e3\u7248\u672c\uff1b\u9ed8\u8ba4 0xFF\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "Server Unknown Service ID Setting": {
+      "value": 255,
+      "description": "DUT \u4e0e\u670d\u52a1 XML \u5747\u672a\u5b9e\u73b0\u7684\u670d\u52a1\u7f16\u53f7\uff1b\u9ed8\u8ba4 0xFF\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "Server Unknown EventGroup ID Setting": {
+      "value": 50,
+      "description": "DUT \u4e0e\u670d\u52a1 XML \u5747\u672a\u5b9e\u73b0\u7684\u4e8b\u4ef6\u7ec4\u7f16\u53f7\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "Server Interface Specification XMLSetting": {
+      "value": "someipserverspec.xml",
+      "description": "\u670d\u52a1\u63a5\u53e3 XML \u8def\u5f84\uff1b\u636e\u6b64\u914d\u7f6e\u8bf7\u6c42\u4e0e\u9884\u671f\u54cd\u5e94\u8f7d\u8377\uff0cTester \u4e0d\u81ea\u884c\u89e3\u6790\u5382\u5546 XML\u3002",
+      "source": "\u00a75.1.2.1 pp408\u2013409"
+    },
+    "CLIENT-1": {
+      "value": null,
+      "description": "\u89c4\u8303\u4e2d\u7684\u5ba2\u6237\u7aef\u89d2\u8272\u540d\u79f0\uff1b\u81ea\u52a8\u6536\u53d1\u4f7f\u7528 CLIENT1-IP-ADDR \u548c\u76f8\u5e94\u7aef\u53e3\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "DIface-0": {
+      "value": null,
+      "description": "DUT \u4e0e TESTER \u76f8\u8fde\u7684\u63a5\u53e3\uff1bTopology 1 \u8981\u6c42 DUT \u53ea\u914d\u7f6e\u4e00\u4e2a IP \u63a5\u53e3\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "EVENT-GROUP-ID-1-SI-2": {
+      "value": null,
+      "description": "\u670d\u52a1 2 \u7684\u4e8b\u4ef6\u7ec4 1\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "METHOD-ID-2-SI-1": {
+      "value": null,
+      "description": "\u670d\u52a1 1 \u7684\u7b2c\u4e8c\u4e2a\u65b9\u6cd5\u7f16\u53f7\uff0c\u6309 XML \u586b\u5199\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "METHOD-ID-2-SI-1-RESP-SERIALIZED": {
+      "value": null,
+      "description": "\u7b2c\u4e8c\u4e2a\u65b9\u6cd5\u7684\u5b9e\u9645\u9884\u671f\u5e8f\u5217\u5316\u54cd\u5e94\uff0c\u6309 XML \u586b\u5199\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "METHOD-ID-FIRE-FORGET-SI-1": {
+      "value": null,
+      "description": "\u670d\u52a1 1 \u7684 Fire & Forget \u65b9\u6cd5\u7f16\u53f7\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "METHOD-ID-GET-SI-1": {
+      "value": null,
+      "description": "\u670d\u52a1 1 \u7684 Getter \u65b9\u6cd5\u7f16\u53f7\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "METHOD-ID-GET-SI-1-RESP-PAYLOAD-SERIALIZED": {
+      "value": null,
+      "description": "\u670d\u52a1 1 Getter \u7684\u9884\u671f\u5e8f\u5217\u5316\u54cd\u5e94\u8f7d\u8377\uff0c\u6309 XML \u586b\u5199\u3002",
+      "source": "\u00a75.1.5 \u7528\u4f8b\u6b63\u6587"
+    },
+    "DIface-n": {
+      "value": null,
+      "description": "n-th Interface of DUT",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1": {
+      "value": null,
+      "description": "Service ID of Service 1",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-2": {
+      "value": null,
+      "description": "Service ID of Service 2",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-INSTANCE-ID": {
+      "value": null,
+      "description": "Instance ID of Service 1",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-MAJ-VER": {
+      "value": null,
+      "description": "Major version supported by Service 1",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-INTF-VER-MAJ": {
+      "value": null,
+      "description": "Interface Version of Service 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-2-INTF-VER-MAJ": {
+      "value": null,
+      "description": "Interface Version of Service 2.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-TTL": {
+      "value": null,
+      "description": "TTL value of Service 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-MINOR-VER": {
+      "value": null,
+      "description": "Minor version supported by Service 1",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-INST-1": {
+      "value": null,
+      "description": "First Instance ID of Service 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-GROUP-ID-2": {
+      "value": null,
+      "description": "Eventgroup ID 2.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-GROUP-ID-1-SI-1": {
+      "value": null,
+      "description": "Eventgroup ID 1 of Service 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-UDP-PORT": {
+      "value": null,
+      "description": "UDP port number where Service 1 runs.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SOME_IP_MULTICAST_IP_ADDR": {
+      "value": null,
+      "description": "Multicast Address used by SOME/IP-SD.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "CLIENT1-CURR-REQUEST-ID": {
+      "value": null,
+      "description": "Current Request ID of Client 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-ID-1-EG-ID-1": {
+      "value": null,
+      "description": "Field Event ID 1 of Eventgroup ID 1 that will be sent out initially at initial subscription",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-ID-1-EG-ID-2": {
+      "value": null,
+      "description": "Field Event ID 1 of Eventgroup ID 2 that will be sent out initially at initial subscription",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-ID-2-EG-ID-1": {
+      "value": null,
+      "description": "Event ID 2 of Eventgroup ID 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-ID-2-EG-ID-2": {
+      "value": null,
+      "description": "Event ID 2 of Eventgroup ID 12",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-ID-2-EG-ID-1-CYCLIC-TIME": {
+      "value": null,
+      "description": "Cycle Time of Event ID-2 of Eventgroup 1.(Here Event ID 1 is assumed to be a cyclic event)",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "EVENT-GROUP-ID-1-SI-1-MulticastAddr": {
+      "value": null,
+      "description": "Muticast Address of Eventgroup 1 of Service 1 where the event and notifications will be multicast.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-REP-BASE-INTV": {
+      "value": null,
+      "description": "Repetition Base Interval of Service 1. Unit: seconds.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-TOTAL-REP-INTV": {
+      "value": null,
+      "description": "Total Repetition Period of Service 1. Calculated using Repetition max value as - (Repetition_base_intv) * ((2 ^ repetiton_max) - 1)",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-INITIAL-WAIT-TIME": {
+      "value": null,
+      "description": "Initial Wait time for Service 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-1-CYCLE-INTV": {
+      "value": null,
+      "description": "Offer Cycle interval of Service 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "METHOD-ID-1-SI-1": {
+      "value": null,
+      "description": "First InOut Type Method Listed in XML file for Service 1.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "METHOD-ID-1-SI-2": {
+      "value": null,
+      "description": "First InOut Type Method Listed in XML file for Service 2.",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-2-TRANSPORT-PORT": {
+      "value": null,
+      "description": "Transport port of Service ID 2.(UDP/TCP)",
+      "source": "\u00a75.1.2.3 p410"
+    },
+    "SERVICE-ID-2-MAJ-VER": {
+      "value": null,
+      "description": "Service 2 SD major version from the interface XML.",
+      "source": "Service XML; automatic tester packet template"
+    },
+    "SERVICE-ID-2-INSTANCE-ID": {
+      "value": null,
+      "description": "Service 2 instance ID from the interface XML.",
+      "source": "Service XML; automatic tester packet template"
+    },
+    "METHOD-ID-1-SI-1-REQUEST-SERIALIZED": {
+      "value": null,
+      "description": "Hexadecimal request payload for Service 1 InOut method; empty string is allowed if XML defines empty input.",
+      "source": "Service XML; automatic tester packet template"
+    },
+    "METHOD-ID-1-SI-2-REQUEST-SERIALIZED": {
+      "value": null,
+      "description": "Hexadecimal request payload for Service 2 InOut method.",
+      "source": "Service XML; automatic tester packet template"
+    },
+    "METHOD-ID-2-SI-1-REQUEST-SERIALIZED": {
+      "value": null,
+      "description": "Hexadecimal setter request payload for Service 1.",
+      "source": "Service XML; automatic tester packet template"
+    },
+    "METHOD-ID-FIRE-FORGET-SI-1-REQUEST-SERIALIZED": {
+      "value": null,
+      "description": "Hexadecimal Fire & Forget method request payload.",
+      "source": "Service XML; automatic tester packet template"
+    }
+  },
+  "aliases": {
+    "ParamListenTime": "ListenTime",
+    "CLIENT1-LISTEN-TIME": "ListenTime",
+    "ParamToleranceTime": "ToleranceTime",
+    "ParamToleranceTimeMillisec": "MillisecToleranceTime",
+    "UNKNOWN-METHOD-ID-SI-1": "Server Unknown Method ID Setting",
+    "UNKNOWN-INTF-VER-MAJ-SI-1": "Server Unknown Interface Version Setting",
+    "UNKNOWN-SERVICE-ID": "Server Unknown Service ID Setting",
+    "UNKNOWN-EVENT-GROUP-ID": "Server Unknown EventGroup ID Setting"
+  },
+  "control": {
+    "command": [],
+    "timeout": 10
+  },
+  "network": {
+    "sd_port": 30490,
+    "sd_destination": "multicast",
+    "connect_timeout": 10,
+    "tcp_client_port": 0,
+    "subscribe_ttl": {
+      "expr": "SERVICE-ID-1-TTL"
+    },
+    "max_message_bytes": 16777216,
+    "max_packets": 100000,
+    "multicast_groups": [],
+    "services": [
+      {
+        "service": {
+          "expr": "SERVICE-ID-1"
+        },
+        "major": {
+          "expr": "SERVICE-ID-1-MAJ-VER"
+        },
+        "instance": {
+          "expr": "SERVICE-ID-1-INSTANCE-ID"
+        },
+        "transport": "udp",
+        "methods": [
+          {
+            "method": {
+              "expr": "METHOD-ID-1-SI-1"
+            },
+            "payload": {
+              "expr": "METHOD-ID-1-SI-1-REQUEST-SERIALIZED"
+            }
+          },
+          {
+            "method": {
+              "expr": "METHOD-ID-GET-SI-1"
+            },
+            "payload": ""
+          },
+          {
+            "method": {
+              "expr": "METHOD-ID-2-SI-1"
+            },
+            "payload": {
+              "expr": "METHOD-ID-2-SI-1-REQUEST-SERIALIZED"
+            }
+          },
+          {
+            "method": {
+              "expr": "METHOD-ID-FIRE-FORGET-SI-1"
+            },
+            "payload": {
+              "expr": "METHOD-ID-FIRE-FORGET-SI-1-REQUEST-SERIALIZED"
+            }
+          }
+        ]
+      },
+      {
+        "service": {
+          "expr": "SERVICE-ID-2"
+        },
+        "major": {
+          "expr": "SERVICE-ID-2-MAJ-VER"
+        },
+        "instance": {
+          "expr": "SERVICE-ID-2-INSTANCE-ID"
+        },
+        "transport": "tcp",
+        "methods": [
+          {
+            "method": {
+              "expr": "METHOD-ID-1-SI-2"
+            },
+            "payload": {
+              "expr": "METHOD-ID-1-SI-2-REQUEST-SERIALIZED"
+            }
+          }
+        ]
+      }
+    ],
+    "case_transports": {
+      "SOMEIPSRV_RPC_13": {
+        "SERVICE-ID-2": "udp"
+      },
+      "SOMEIPSRV_RPC_17": {
+        "SERVICE-ID-1": "tcp"
+      }
+    }
+  },
+  "assessment": {
+    "protocol_baseline": "R24-11",
+    "find_response_mode": "half_cycle_multicast",
+    "find_without_unicast_flag": "multicast_reply",
+    "someip_receive_return_code": "low_6_bits"
+  }
+}

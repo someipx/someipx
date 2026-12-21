@@ -1,0 +1,170 @@
+# 运行与运维排错手册
+
+[返回用户手册](README.md) · [命令行工具](cli.md) · [配置参考](configuration.md) · [应用 API](api.md)
+
+本文档面向系统部署工程师与日常运维人员，说明通信守护进程（`someipxd`）的启动管理、状态监控、日志分析以及常见通信故障的定位排查流程。
+
+以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
+
+---
+
+## 启动与管理通信守护进程（daemon）
+
+`someipxd` 是负责整机网络收发与协议状态管理的常驻服务进程。整机只需配置一份[日志配置](configuration.md#整机日志配置)，`someipxd` 会自动创建并维护轮转日志。
+
+```sh
+# 基础启动命令
+bin/someipxd --socket /tmp/someipxd.sock --workers 4 \
+  --config examples/sdk-example.toml
+```
+
+Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速开始](quickstart.md)生成的临时配置。正式部署时，把 `--config` 换成实际配置文件的绝对路径。
+
+### 启动命令行参数
+
+| 参数 | 说明 | 默认值 / 限制 |
+| --- | --- | --- |
+| `--socket PATH` | SDK 和诊断工具连接守护进程的 Unix 套接字 | 默认 `/tmp/someipxd.sock`，权限为 0600 |
+| `--config FILE` | 加载的 TOML 配置文件路径（可重复传入多个文件整体合并） | 可重复；任一配置校验失败则全部不生效 |
+| `--workers N` | 网络收发与协议处理工作线程数 | 默认 `min(可用CPU核心数, 4)`，范围 1～16 |
+| `--allow-unconfigured` | 允许应用在未配置声明的情况下接入（仅供本地开发调试使用） | 默认关闭；未配置的应用默认仅允许状态诊断 |
+| `--log-level LEVEL` | 默认全局日志输出级别 | `info`；可选 `error`、`warn`、`info`、`debug`、`trace` |
+| `--log-filter PREFIX=LEVEL`| 按模块 Target 前缀覆盖日志级别（如 `network=debug`） | 可重复指定；按最长前缀匹配 |
+| `--log-console` | 临时将日志直接输出到标准错误（stderr），便于前台交互调试 | 与 `--log-file`、`--log-udp` 互斥 |
+| `--log-file FILE` | 显式指定日志输出文件路径 | 默认使用系统全局日志配置 |
+| `--log-udp IP:PORT` | 向远程网络端点发送 UDP 格式日志 | 适用于集中式日志收集，不保证加密 |
+
+### 本机方法和事件直连
+
+macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。单一提供者的普通请求响应（RR）、单向方法（FF）和已订阅事件（含启用端到端保护的成员）由本机 SDK 通过守护进程创建并下发的共享 Unix 套接字直接传送。字段、协作提供的服务和远端通信仍由守护进程处理。Windows、QNX 当前不支持这条直连路径，会自动走守护进程集中转发。
+
+直连的单向发送和事件发布成功表示 SDK 已接收发送任务，不保证对端已经执行回调。当某个本机直连订阅者的发送队列或字节上限耗尽时，发布端会收到资源不足错误（`ResourceExhausted`），**SDK 不会改走守护进程向该直连订阅者补发同一条事件**（其他本机直连订阅者及非直连或远端订阅者仍按原路径正常投递）。因此一次发布可能已有部分订阅者收到通知，应用应避免盲目重发。
+
+用 `someipxctl --socket /tmp/someipxd.sock status` 查看 `direct.active_grants`（守护进程已签发且尚未撤销的直连授权数）和 `direct.centralized_calls_forwarded`（经守护进程集中转发的调用计数）。用 `sx_app_method_path` 查看具体方法的当前路径。
+
+控制连接断开时，SDK 关闭直连并结束未完成的调用。恢复连接后，请重新发现服务并取得新令牌。对可能已执行的请求，应先核实业务结果再决定是否重试。
+
+### 进程停止与退出机制
+- **正常停止**：在前台运行时按 `Ctrl-C`，或向进程发送 `SIGINT` / `SIGTERM` 信号。守护进程会依序完成以下收尾动作：
+  1. 停止接受新的网络与 IPC 连接；
+  2. 向外部网络广播服务的 StopOffer 通告；
+  3. 回收网络套接字与线程池；
+  4. 刷新并同步日志写入缓冲区；
+  5. 清理本地 UNIX Socket 文件并正常退出（退出码 0）。
+- **异常恢复**：如果系统断电或进程被强行 kill（`SIGKILL`）导致遗留了旧的 socket 文件，在重新启动前，请先使用 `ps aux | grep someipxd` 确认旧实例确实已退出，然后清理残留的 socket 文件再行启动。
+
+---
+
+## 常见通信症状排查指南
+<a id="按症状排查"></a>
+
+当系统出现调用超时、收不到事件或服务无法发现时，可按照以下诊断路径排查：
+
+### 1. 应用无法连接守护进程（Connection Refused / Not Found）
+- **步骤 1**：检查守护进程是否正在运行：`pgrep -l someipxd`。
+- **步骤 2**：检查双方使用的 Socket 路径是否严格一致：默认使用 `/tmp/someipxd.sock`。
+- **步骤 3**：检查 Socket 文件的读写权限（默认仅限启动 daemon 的同一用户或 root 访问）。
+- **步骤 4**：确认 Socket 路径所在的目录真实存在且有可写权限。
+
+### 2. 服务注册成功，但外部客户端“不可见”或无法调用
+- **检查能力齐备性**：someipx 遵循“整体就绪（All-or-Nothing）”原则。请确认：
+  - 该服务声明的所有 Method 是否均已注册了业务处理函数？
+  - 该服务声明的所有 Field 是否均已注册了 Getter/Setter/Notifier，且已提供有效初始值？
+  - 如果一个方法尚未注册，守护进程不会对外广播 Offer。
+- **检查网络端点与网卡状态**：使用 `someipxctl status` 查看 `diagnostics.domains`，确认网卡（如 `eth0`）是否处于在线状态，IP 地址与端口是否正确绑定。
+- **检查版本契约**：检查消费端要求的 `major` 与最低兼容 `minor` 是否与提供端匹配。
+
+### 3. 订阅了事件但始终收不到数据
+- **检查事件映射**：在配置文件中，该 Event ID 是否已归入某个 Eventgroup（事件组）？
+- **检查订阅状态**：通过消费者 SDK 订阅回调中的 `SubscriptionStatus` 观察：
+  - 若为 `PendingAck`：说明订阅报文已发出，正在等待对端响应。检查网络防火墙是否拦截了 UDP/TCP 单播端口；
+  - 若为 `Active`：说明对端已确认。此时应转向检查提供端是否有调用 `publish_event` 产生新数据。
+- **检查组播支持**：如果配置了组播事件分发，确认网卡是否启用了 MULTICAST 标志，交换机是否开启了 IGMP Snooping。
+
+### 4. 收到数据丢失告警（Data Loss / Gap）
+- **现象**：应用注册的数据丢失告警处理函数被触发。
+- **根因分析**：通常是因为消费端业务处理过慢，导致 SDK 内部的回调队列积压达到上限，新到达的数据包被保护性丢弃。
+- **解决对策**：检查消费端的回调函数是否存在耗时操作（如同步文件 I/O、繁重计算）；将复杂计算移至后台线程池异步处理，保持 SDK 回调轻量快速。
+
+### 5. TLS / DTLS 安全握手失败
+- **检查证书有效性**：使用 `openssl x509 -in cert.pem -text -noout` 检查证书有效期及主题名。
+- **检查 Server Name**：配置中的 `server_name` 必须与对端证书中的 CN（Common Name）或 SAN（Subject Alternative Name）精确匹配。
+- **检查文件权限**：确保证书和私钥文件对 daemon 运行账号可读。注意：**安全握手失败时系统会直接阻断通信，不会静默回退到明文**。
+
+### 6. 小 UDP 正常，但大包或并发调用超时
+
+64 KiB 业务数据需要约 48 个 TP 分片；任一分片丢失都会使整条消息无法交付。排查时先查看守护进程的 TP 重组统计和接收机的内核 UDP 丢包计数，而不是只延长调用超时：
+
+```sh
+# 1. 查看守护进程累计 TP 重组失败计数与最近失败明细
+bin/someipxctl status | jq '.Ok.Snapshot.value.connections | {tp: {tp_timeouts: .metrics.tp_timeouts, tp_session_superseded: .metrics.tp_session_superseded, tp_resource_rejections: .metrics.tp_resource_rejections, tp_invalid_segments: .metrics.tp_invalid_segments}, recent_tp_failures}'
+
+# 2. 在 Linux 上查看内核 UDP 接收/发送缓冲丢包与各套接字的实际队列容量
+nstat -az UdpRcvbufErrors UdpSndbufErrors
+ss -u -a -m -p
+```
+
+结合 `someipxd.log` 中的 `network.tp` 告警日志，可按下面四类原因分别定位：
+
+1. **内核接收缓冲丢包**：`UdpRcvbufErrors` 或套接字丢包增长，说明短时突发超过了接收队列容量。守护进程默认分别为 UDP 域端点和可复用接收端点申请 1 MiB 发送、接收缓冲，实际大小仍受操作系统限制；在 Linux 上可检查内核上限 `net.core.rmem_max`，并在配置 `[domains.socket_buffers]` 中提高 `udp_receive_bytes`（例如大包并发突发场景可设为 `4194304` 即 4 MiB，见[配置参考](configuration.md)）。
+2. **跨会话分片交错覆盖（`tp_session_superseded`）**：内核没有丢包，但 `network.tp` 记录同一对端与方法上相邻 `session_id` 交替覆盖。按协议条款 `PRS_SOMEIP_00742` 与 `PRS_SOMEIP_00750`，同一来源、客户端与方法在同一时刻只保留最新激活的重组会话；该现象通常由同一客户端向同一方法连续并发发送大包、或高频大事件经过会动态切换转发路径的交换机/路由器产生乱序引起，可排查中间网络设备、降低同方法大包并发度或改用 TCP。
+3. **重组超时（`tp_timeouts`）**：收到部分分片后在超时期限内未收齐其余片段，多见于对端中途停止发送或中间链路静默丢片；可排查网络丢包并在 `[domains]` 中检查 `tp_reassembly_timeout_ms`。
+4. **重组容量拒绝（`tp_resource_rejections`）**：在途大消息数或保留字节数达到重组上限。
+
+缓冲只能吸收短时突发；如果持续负载超过物理链路或处理能力，应降低发布速率、并发量或订阅端点数；要求大载荷完整可靠交付时，也可选择 TCP。
+
+---
+
+## 容量与资源上限
+<a id="容量和资源上限"></a>
+
+为了保证内存可控，someipx 内部的所有缓冲区与队列均设有固定容量上限，防止内存无限制增长：
+
+| 资源类别 | 默认容量 / 上限 | 说明与调优建议 |
+| --- | --- | --- |
+| 本地应用会话 | 最大 128 个 | 单台机器上允许同时接入守护进程的独立进程及内部远端代理会话总数 |
+| 入站网络会话 | 最大 512 个 | 远端 TCP/TLS/DTLS 连接与 UDP 端点使用的独立会话上限，不占用本地应用名额，可通过 `someipxctl status` 的 `network_sessions` 字段查看 |
+| 发现服务实例总数 | 最大 4096 个 | 全局发现表中缓存的服务实例上限 |
+| SDK 回调队列 | 收到的业务回调、服务发现回调和订阅状态回调各有 128 项上限 | 正在执行和排队的任务都占名额。某类回调积压时，优先检查对应处理函数是否阻塞 |
+| 单个应用 Field 缓存 | 累计 8 MiB | 缓存所有 Field 当前值的内存上限 |
+| C SDK 输入暂存区 | 每个应用实例 8 MiB | 按 `sx_app` 实例独立计数，同一进程内多个应用互不挤占；超限时返回 `SX_RESOURCE_EXHAUSTED` |
+| UDP TP 分片重组 | 单播 4 MiB / 128 个，组播 2 MiB / 32 个 | 正在等待拼接的在途大消息重组上限 |
+| 报文分段超时 | 默认 1000 毫秒（可配） | 在 `[domains]` 中通过 `tp_reassembly_timeout_ms` 调节 |
+
+当某个资源池达到上限时，SDK 会立即向调用方返回 `ResourceExhausted`（C 为 `SX_RESOURCE_EXHAUSTED` / -14）。排查时可通过 `someipxctl status` 查看各资源池的当前占用。
+
+---
+
+## 日志与故障定位分析
+<a id="日志与故障信息"></a>
+
+### 日志文件分布与命名
+系统默认在 `/var/log/someipx/`（或当前用户的 `~/.local/state/someipx/log/`）下输出日志：
+- **`someipxd.log`**：守护进程的核心日志（网络收发、SD 服务发现、路由变更）；
+- **`app-<进程名>.log`**：各业务应用的 SDK 客户端日志（如 `app-consumer.log`、`app-provider.log`）。如果同一程序多实例运行，后续进程会自动追加后缀（如 `~2`、`~3`）。
+
+### 一行日志怎么看？
+
+daemon 与 Rust/C 应用均输出单行文本日志，例如：
+
+```text
+2026-11-15 16:19:50.240+08:00 WARN pid=20892 tid=12332606 sdk.c elapsed_ms=18 - operation=sx_app_connect status=-5
+```
+
+- **发生时间**：行首为带时区的系统时间（精确到毫秒）；`elapsed_ms` 为该进程自初始化日志以来的单调毫秒数，即使系统校时也可用来对比同一进程内的事件间隔。
+- **产生位置**：`pid` 与 `tid` 分别为进程号和产生事件的操作系统线程号（若当前平台无法获取线程号，则显示 `tid=-`；有线程名时另附 `thread=名称`）。
+- **事件内容**：关注日志级别、模块名和 ` - ` 之后的正文（上例表示 C SDK 连接调用返回配置错误）。正文过长或模块名过长时会有 `truncated=true` 标记；若队列满或写入失败导致丢日志，系统会通过 `logging.loss` 汇总丢失条数。
+
+### 如何快速追踪一次失败的方法调用？
+
+一次调用会经过客户端应用、守护进程和提供端应用等多个线程，因此排查时应**先按编号追踪调用链路，再对照线程号**，不要仅凭同一毫秒内的线程日志猜测。
+
+1. **在客户端日志定位失败操作**：在 `app-<客户端进程名>.log` 中搜索 `sdk.call`，记下 `boot`（守护进程启动编号）、`session`（客户端会话编号）与 `operation`（操作编号）。若记录包含 `stage=local_admission`，说明请求在本地 SDK 内即被拒绝，直接查看同一行的错误原因即可。
+2. **确认调用走的是集中通道还是本机直连**：下面第 3～5 步适用于经 `someipxd` 集中转发的调用（远端调用、Field、协作服务或尚未建立直连的本机调用）。如果该方法走的是**本机直连**（可通过 `someipxctl status` 的 `direct` 字段或 `method_path` / `sx_app_method_path` 确认），请求不经过守护进程，因此 `someipxd.log` 中不会出现该次调用的 `runtime.failure` 记录，`someipxctl trace` 也不会采样该调用，提供端也不会产生守护进程发起的 `sdk.callback` 状态探测记录；此时请直接对比调用端与提供端应用日志中的 `sdk.direct` 和 `sdk.call` 条目，用 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端 `trace_id`）串联排查。
+3. **在守护进程日志核对最后确认的步骤（集中路径）**：在 `someipxd.log` 的 `runtime.failure` 记录中，按相同的 `boot`、`details.app`（客户端会话）和 `details.operation` 匹配条目，查看 `details.call.trace_id`（追踪编号）与 `last_confirmed`（最后确认经过的步骤，例如 `transport_write_complete` 仅表示本机已完成网络写入，不能据此认定对端已经收到）。
+4. **区分“未注册方法”与“服务未就绪”（集中路径）**：若失败原因为 `no_handler`，先查看 `registered_handler` 字段——有记录但 `providing=false` 表示已有应用注册了该方法，但服务尚未满足整体就绪条件；若为 `null` 则说明当时没有匹配的处理函数，可进一步按服务、方法与 `boot` 在 `runtime.registration` 日志中查看 `registered`、`released` 或 `session_ended` 记录。
+5. **已交付本机提供端却超时，检查提供端日志（集中路径）**：按 `boot`、提供端会话和 `trace_id` 在提供端应用日志中查找 `sdk.callback`：
+   - `Queued`：检查时刻回调仍在队列中等待；
+   - `Running`：回调正在执行，此时应重点排查详情中 `callback_tid` 指向的业务线程（行首的 `tid` 属于执行状态检查的 SDK 线程）；
+   - `Deferred`：业务代码已接管延迟回复句柄，需排查业务侧自己的异步处理；
+   - `NotTracked`：检查时刻该回调在 SDK 中已不再处于追踪状态。

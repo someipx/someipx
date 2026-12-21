@@ -1,0 +1,150 @@
+# someipxctl 命令行诊断工具
+
+[返回用户手册](README.md) · [运行与运维](operations.md) · [应用 API](api.md)
+
+部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `trace` 采样请求耗时。
+
+> [!NOTE] 职责边界
+> `someipxctl` 是一项**只读诊断工具**，不参与业务通信，也不充当进程管理器。守护进程的启停与重启请通过系统的服务管理器（如 systemd）或直接发送进程信号（如 SIGINT / SIGTERM）管理。
+
+以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
+
+---
+
+## 命令总览
+
+```text
+someipxctl config check FILE...
+someipxctl [--socket PATH] [status]
+someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
+someipxctl --help
+```
+
+| 命令 / 选项 | 说明 | 默认值 / 备注 |
+| --- | --- | --- |
+| `config check FILE...` | 合并检查 1～64 个部署配置文件并输出格式化 JSON | 不连接守护进程；错误返回非零退出码 |
+| `status`（可省略） | 获取守护进程当前完整的运行时快照（JSON 格式） | 输出到标准输出；只读操作 |
+| `trace <SERVICE> <METHOD> <SECONDS>` | 对指定服务与方法开启限时耗时采样 | 采样窗口 1～60 秒，结束后输出统计 JSON |
+| `--socket PATH` | 指定守护进程的本地 UNIX Socket 路径 | 默认 `/tmp/someipxd.sock` |
+| `--help` | 显示命令行帮助信息 | 打印后退出 |
+
+---
+
+## 部署前离线检查配置
+
+先检查随包示例；检查自己的多文件配置时，可在命令后列出所有文件，顺序不限：
+
+```sh
+bin/someipxctl config check examples/sdk-example.toml
+```
+
+在输出结果中：
+- `services` 展示本地提供服务的事件组、业务端口以及合并继承后的 `offer_timing`；
+- `remote_services` 展示远端依赖配置：静态直连（`static_direct`）会列出对端地址和端口，动态发现（`wait_for_offer`）的 `ports` 在收到 Offer 前为 `null`（`configured_ports` 仅为接口参考值，不代表实际发送目的地）；
+- 各域的 `discovery` 展示本域的本地 SD 端口、组播目标及 Find/订阅时序，若使用了非对称测试端口，会在 `warnings` 中提示；
+- 各域的 `socket_buffers` 展示业务套接字缓冲区的请求值；`null` 表示由操作系统管理。此处不读取内核实际采用的大小。
+
+该命令仅校验 TOML 语法、跨文件引用和配置冲突，不打开套接字，也不检查本机网卡或加载证书；实际端口占用与证书可用性将在守护进程加载配置时检查。
+
+## 常用操作与实战技巧
+
+### 1. 快速检查守护进程健康状态
+
+直接运行 `status` 命令（或省略子命令）获取当前快照：
+
+```sh
+bin/someipxctl --socket /tmp/someipxd.sock status
+```
+
+#### 配合 jq 进行自动化巡检
+输出顶层为 `Ok.Snapshot.value` 结构。在运维脚本或健康检查脚本中，可以提取关键指标：
+
+```sh
+# 检查核心组件与事件循环是否正常就绪
+bin/someipxctl status | jq -e '.Ok.Snapshot.value.core_ready == true'
+
+# 查看当前连接的应用会话数及在途未完成请求数
+bin/someipxctl status | jq '.Ok.Snapshot.value | {applications, pending_calls}'
+
+# 查看各网络域当前的物理端点与健康状态
+bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
+```
+
+---
+
+### 2. 按服务和方法进行分段耗时追踪（`trace`）
+
+排查性能或高延迟问题时，不用修改业务代码或开启 Debug 日志，可以直接在服务端启动限时采样：
+
+```sh
+# 对服务 0x6a61 的方法 1 开启 10 秒的耗时追踪
+bin/someipxctl --socket /tmp/someipxd.sock trace 0x6a61 1 10 > trace.json
+```
+
+参数支持十进制或 `0x` 前缀的十六进制。采样期间在不改动业务代码的情况下计时。到期后，工具将输出包含分位数及最慢请求详情的统计结果：
+
+```sh
+jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' trace.json
+```
+
+#### 关键输出指标解读
+- `complete`：成功走完所有阶段的完整请求数。
+- `incomplete`：采样窗口结束时仍未处理完成、或阶段缺失的在途请求数。
+- `dropped`：超过对应类别的采样上限（4096 条记录）后未记录的请求数。
+
+顶层统计表示网络入站请求；`local` 另报同一守护进程内**经守护进程集中数据通道转发**并由本机 SDK 提供者处理的调用。两类各有独立采样上限。本机计时从 daemon 开始处理请求到结果进入调用方 IPC 队列，不包含调用方收到结果或运行回调的时间；不能把这个数当成应用测到的端到端延迟。
+
+> [!NOTE] 本机直连调用不在 `trace` 采样范围内
+> 走本机直连（`socketpair`）的方法调用不经过 `someipxd` 守护进程，因此不会被 `someipxctl trace` 采样，也不会计入 `local` 统计。如果某个本机方法在 `trace` 中始终显示为 `0`，请先排查它是否已启用本机直连：
+> - 用 `someipxctl status` 查看 `direct.active_grants` 与 `direct.centralized_calls_forwarded`，或在应用中调用 `method_path`（C 为 `sx_app_method_path`）确认该方法当前走的是直连还是集中通道；
+> - 排查直连故障时，直接查看调用端与提供端应用日志（`app-<进程名>.log`）中的 `sdk.direct` / `sdk.call` 记录，按 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端请求上下文中的 `trace_id`）关联两端；
+> - 测量直连路径的延迟与业务耗时时，请在应用调用前后或提供端业务回调中自行计时。
+
+- `stages_us`：对完整请求统计的 P50、P95、P99 分段耗时（单位：微秒）。
+- `slowest`：总耗时最长的前 8 个请求明细，包含各分段的具体耗时。
+
+#### 分段计时边界说明
+
+```mermaid
+flowchart LR
+    NetRecv["网络接收"] -->|receive_to_ipc| DaemonIPC["daemon 写入 IPC"]
+    DaemonIPC -->|ipc_to_sdk| SDKDec["SDK 解码"]
+    SDKDec -->|sdk_to_callback| AppCB["应用业务回调"]
+    AppCB -->|callback_to_submit| RespSub["提交回复"]
+    RespSub -->|submit_to_write| SDKWrite["SDK 写入 IPC"]
+    SDKWrite -->|write_to_daemon| DaemonRecv["daemon 核对回复"]
+    DaemonRecv -->|daemon_to_writer| NetQueue["网络写队列"]
+    NetQueue -->|network_write| NetSent["网络发送完成"]
+```
+
+| 阶段字段名 | 计时起点与终点 | 常见性能瓶颈分析 |
+| --- | --- | --- |
+| `receive_to_ipc` | 从网络层读取完整数据帧（含 TP 分片组包），到 daemon 准备写入本地 IPC | 网络反序列化、大报文 TP 重组或本地 IPC 队列拥塞 |
+| `ipc_to_sdk` | daemon 写入 IPC 到 SDK 完成 IPC 帧解码 | 进程间通信调度延迟或 CPU 抢占 |
+| `sdk_to_callback` | SDK 接收完成到开始调用业务回调函数 | SDK 内部业务调度通道繁忙 |
+| `callback_to_submit` | 业务回调函数开始执行，到业务提交响应（含延迟回复处理） | **最常见的瓶颈**：业务逻辑计算慢、同步磁盘/数据库 I/O 阻塞 |
+| `submit_to_write` | 业务提交回复到 SDK 开始向 IPC 发送 | SDK 内部结果编码与排队耗时 |
+| `write_to_daemon` | SDK 写入 IPC 到 daemon 接收并核实回复归属 | 本地 IPC 写入调度 |
+| `daemon_to_writer` | daemon 确认回复到移交网络发送任务 | daemon 内部网络路由分发 |
+| `network_write` | 网络发送任务开始到套接字写入成功 | 底层网络物理链路拥塞或对端 TCP 窗口已满 |
+
+---
+
+## 状态快照输出字段参考
+
+`status` 命令输出的快照结构反映当前时刻的整机运行状态：
+
+| 字段路径（基于 `.value`） | 含义与排查关注点 |
+| --- | --- |
+| `alive` / `core_ready` | 守护进程与核心通信循环是否就绪 |
+| `health.tasks` | 网络工作线程、服务发现线程及事件循环的心跳情况 |
+| `applications` | 当前已接入的本地应用会话数量 |
+| `resources` | 当前系统内已登记的服务、订阅与 Field 对象总数 |
+| `pending_calls` | 当前全系统处于在途等待响应的方法调用数 |
+| `connections.active[].datagram_retained_bytes` | 该数据报接收端仍占用的字节数，含未收齐的 TP 分片及其管理开销，也含已交付但尚未释放的载荷。`0` 表示已释放；`null` 表示该连接未测量此项 |
+| `connections.metrics` | 守护进程生命周期累计的连接与传输统计，重点关注 `tp_timeouts`（重组超时）、`tp_session_superseded`（同客户端同方法被新会话覆盖）、`tp_resource_rejections`（重组容量拒绝）与 `tp_invalid_segments`（非法分片） |
+| `connections.recent_tp_failures` | 最近最多 64 条 TP 重组失败明细（含时间、连接编号、对端地址、服务、方法、Session ID 及失败原因） |
+| `capacity` | 各类队列容量上限与当前用量，用于定位资源耗尽问题 |
+| `diagnostics.domains` | 各网络域的物理网卡、IP 地址、端口及离线状态 |
+| `diagnostics.services` | 本机已提供服务的就绪状态、版本及关联应用 |
+| `diagnostics.remote_services` | 远端服务的发现与路由绑定状态 |

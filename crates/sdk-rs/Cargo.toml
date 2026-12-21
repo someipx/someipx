@@ -1,0 +1,51 @@
+[package]
+name = "someipx-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+[dependencies]
+someipx-wire = { path = "../wire" }
+someipx-observability = { path = "../observability" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+someipx-ipc = { path = "../ipc" }
+
+someipx-config = { path = "../config" }
+toml = "0.9"
+serde = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"
+[features]
+# Optional zero-copy integration; default business API is independent of Bytes.
+bytes-interop = ["someipx-ipc/bytes-interop"]
+
+[[example]]
+name = "performance"
+path = "../../tests/performance/driver.rs"
+
+[[example]]
+name = "performance-server"
+path = "../../tests/performance/server.rs"
+
+[[example]]
+name = "performance-capacity"
+path = "../../tests/performance/capacity.rs"
+
+[[example]]
+name = "network_acceptance"
+path = "../../tests/acceptance/application.rs"
+
+[[example]]
+name = "tc8_server"
+path = "../../tests/tc8/server/someipx_server.rs"
+
+[[example]]
+name = "tc8_ets"
+path = "../../tests/tc8/ets/provider.rs"
+
+[[example]]
+name = "e2e_peer"
+path = "../../tests/acceptance/e2e.rs"

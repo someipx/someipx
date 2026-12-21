@@ -1,0 +1,12 @@
+/target
+/.vscode
+/.idea
+.DS_Store
+profile.json*
+
+__pycache__/
+
+/tests/tc8/**/*.pcap
+/tests/tc8/**/someipx-results-*.json
+
+.DS_Store

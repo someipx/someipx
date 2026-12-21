@@ -1,0 +1,35 @@
+schema_version = 1
+
+# Rare per-type/per-field exceptions used alongside `--profile config2` to match
+# the reference ETS and cross-language test vectors in `crates/codegen/tests/`.
+
+[types.VehicleStatus.fields.dtcs]
+length_field_bytes = 2
+max_elements = 64
+
+[types.DiagnosticMeta.fields.ecu_name]
+encoding = "utf16le"
+byte_order = "little"
+
+[types.SensorPayload]
+selector_bytes = 2
+
+[types.DriveFlags]
+byte_order = "little"
+
+[types.DriveFlags.bitfield]
+carrier = "uint16"
+fields = { enabled = { offset = 0, width = 1 }, mode = { offset = 3, width = 3 }, counter = { offset = 8, width = 8 } }
+
+[types.SensorBatch]
+length_field_bytes = 2
+
+[types.SensorBatch.fields.samples]
+byte_order = "little"
+length_field_bytes = 1
+min_elements = 1
+max_elements = 3
+alignment_bytes = 4
+
+[types.FixedText.fields.text]
+encoding = "utf16be"

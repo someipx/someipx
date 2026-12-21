@@ -1,0 +1,1286 @@
+//! Platform boundary: domain-scoped UDP/TCP sockets, multicast membership and
+//! interface enumeration, route-change notifications, thread CPU time, and OpenSSL
+//! TLS/DTLS backends.
+pub mod interface_events;
+use someipx_config::SocketBufferSizes;
+use std::{
+    io,
+    net::{IpAddr, SocketAddr, TcpListener, UdpSocket},
+};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    MacOs,
+    Windows,
+    Qnx,
+    Other,
+}
+pub fn current() -> Platform {
+    if cfg!(target_os = "linux") {
+        Platform::Linux
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "nto") {
+        Platform::Qnx
+    } else {
+        Platform::Other
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InterfaceAddress {
+    pub interface: String,
+    pub address: IpAddr,
+    pub up: bool,
+    pub index: u32,
+}
+#[cfg(unix)]
+pub fn interfaces() -> io::Result<Vec<InterfaceAddress>> {
+    unsafe {
+        let mut head = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        struct Guard(*mut libc::ifaddrs);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe { libc::freeifaddrs(self.0) }
+            }
+        }
+        let _guard = Guard(head);
+        let mut result = Vec::new();
+        let mut p = head;
+        while !p.is_null() {
+            let item = &*p;
+            if !item.ifa_addr.is_null() && !item.ifa_name.is_null() {
+                let name = std::ffi::CStr::from_ptr(item.ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                let family = (*item.ifa_addr).sa_family as i32;
+                let address = if family == libc::AF_INET {
+                    let a = &*(item.ifa_addr as *const libc::sockaddr_in);
+                    Some(IpAddr::V4(std::net::Ipv4Addr::from(
+                        a.sin_addr.s_addr.to_ne_bytes(),
+                    )))
+                } else if family == libc::AF_INET6 {
+                    let a = &*(item.ifa_addr as *const libc::sockaddr_in6);
+                    Some(IpAddr::V6(std::net::Ipv6Addr::from(a.sin6_addr.s6_addr)))
+                } else {
+                    None
+                };
+                if let Some(address) = address {
+                    result.push(InterfaceAddress {
+                        interface: name,
+                        address,
+                        up: item.ifa_flags & libc::IFF_UP as u32 != 0
+                            && item.ifa_flags & libc::IFF_RUNNING as u32 != 0,
+                        index: libc::if_nametoindex(item.ifa_name),
+                    });
+                }
+            }
+            p = item.ifa_next;
+        }
+        result.sort();
+        result.dedup();
+        Ok(result)
+    }
+}
+#[cfg(not(unix))]
+pub fn interfaces() -> io::Result<Vec<InterfaceAddress>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "platform interface enumeration not implemented",
+    ))
+}
+/// Restrict a macOS socket to the configured interface index, before bind/connect.
+/// Source-address binding and IPv6 scope alone do not constrain scoped routing.
+#[cfg(target_os = "macos")]
+pub fn bind_macos_interface_index(
+    socket: &impl std::os::fd::AsFd,
+    local: SocketAddr,
+    index: u32,
+) -> io::Result<()> {
+    let index = std::num::NonZeroU32::new(index).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "network interface unavailable",
+        )
+    })?;
+    let socket = socket2::SockRef::from(socket);
+    if local.is_ipv4() {
+        socket.bind_device_by_index_v4(Some(index))
+    } else {
+        socket.bind_device_by_index_v6(Some(index))
+    }
+}
+/// Restrict a macOS socket to the configured interface, before bind/connect.
+/// Source-address binding and IPv6 scope alone do not constrain scoped routing.
+#[cfg(target_os = "macos")]
+pub fn bind_macos_interface(
+    socket: &impl std::os::fd::AsFd,
+    local: SocketAddr,
+    interface: &str,
+) -> io::Result<()> {
+    bind_macos_interface_index(socket, local, interface_index(interface)?)
+}
+/// Bind a Linux socket to the configured network interface via `SO_BINDTODEVICE`.
+/// This isolates both unicast traffic (preventing weak-host cross-NIC delivery)
+/// and IPv4/IPv6 multicast delivery (including non-link-local IPv6 multicast
+/// groups shared across VLANs, where `IPV6_MULTICAST_ALL=0` alone is not
+/// sufficient). Loopback (`"lo"`) is skipped because loopback does not span
+/// multiple NICs/VLANs and some virtualized Linux network stacks deliver
+/// `127.0.0.1` via an OS alias loopback device whose ifindex differs from `lo`.
+/// Unprivileged callers have been allowed to use `SO_BINDTODEVICE` since
+/// Linux 5.7; on older unprivileged kernels `EPERM` is ignored so IP binding
+/// and `IP_MULTICAST_ALL=0` remain active.
+#[cfg(target_os = "linux")]
+pub fn bind_linux_interface(socket: &impl std::os::fd::AsFd, interface: &str) -> io::Result<()> {
+    if interface.is_empty() || interface == "lo" {
+        return Ok(());
+    }
+    match socket2::SockRef::from(socket).bind_device(Some(interface.as_bytes())) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+/// Bind a Linux socket by interface index (`ifindex`) via `SO_BINDTODEVICE`.
+#[cfg(target_os = "linux")]
+pub fn bind_linux_interface_index(socket: &impl std::os::fd::AsFd, index: u32) -> io::Result<()> {
+    if index == 0 {
+        return Ok(());
+    }
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `name` has length `IF_NAMESIZE` as required by POSIX `if_indextoname`.
+    let ptr = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
+    if ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `if_indextoname` NUL-terminates `name` on success.
+    let interface = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 interface name"))?;
+    bind_linux_interface(socket, interface)
+}
+/// Restrict Linux multicast delivery to memberships explicitly joined on this
+/// socket, preventing cross-VLAN leaks when two domains share a group and port.
+#[cfg(target_os = "linux")]
+pub fn disable_linux_multicast_all(
+    socket: &impl std::os::fd::AsFd,
+    local: SocketAddr,
+) -> io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    if local.is_ipv4() {
+        socket.set_multicast_all_v4(false)
+    } else {
+        match socket.set_multicast_all_v6(false) {
+            Ok(()) => Ok(()),
+            // Linux added IPV6_MULTICAST_ALL in 4.20; ignore ENOPROTOOPT on older kernels.
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+/// Read the kernel's actual macOS interface binding, including cloned sockets.
+#[cfg(target_os = "macos")]
+pub fn macos_bound_interface(
+    socket: &impl std::os::fd::AsFd,
+    local: SocketAddr,
+) -> io::Result<Option<std::num::NonZeroU32>> {
+    let socket = socket2::SockRef::from(socket);
+    if local.is_ipv4() {
+        socket.device_index_v4()
+    } else {
+        socket.device_index_v6()
+    }
+}
+fn configure_socket_buffers(
+    socket: &socket2::Socket,
+    buffers: SocketBufferSizes,
+) -> io::Result<()> {
+    let invalid_size = |name, size, error: io::Error| {
+        io::Error::new(error.kind(), format!("{name} ({size} bytes): {error}"))
+    };
+    if let Some(size) = buffers.receive {
+        socket
+            .set_recv_buffer_size(size as usize)
+            .map_err(|error| invalid_size("SO_RCVBUF", size, error))?;
+    }
+    if let Some(size) = buffers.send {
+        socket
+            .set_send_buffer_size(size as usize)
+            .map_err(|error| invalid_size("SO_SNDBUF", size, error))?;
+    }
+    Ok(())
+}
+
+/// Create a domain's unicast UDP endpoint bound to the configured interface on
+/// macOS (`IP_BOUND_IF`/`IPV6_BOUND_IF`) and Linux (`SO_BINDTODEVICE`,
+/// falling back gracefully on pre-5.7 unprivileged kernels).
+pub fn bind_domain_udp(
+    address: SocketAddr,
+    interface: &str,
+    buffers: SocketBufferSizes,
+) -> io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        if address.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        },
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    configure_socket_buffers(&socket, buffers)?;
+    #[cfg(target_os = "macos")]
+    bind_macos_interface(&socket, address, interface)?;
+    #[cfg(target_os = "linux")]
+    bind_linux_interface(&socket, interface)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = interface;
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+/// Prepare a service listener with the same domain binding as its clients.
+pub fn bind_domain_tcp(
+    address: SocketAddr,
+    interface: &str,
+    buffers: SocketBufferSizes,
+) -> io::Result<TcpListener> {
+    let socket = socket2::Socket::new(
+        if address.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        },
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    // Apply before listen so TCP window negotiation can use the requested size.
+    configure_socket_buffers(&socket, buffers)?;
+    #[cfg(target_os = "macos")]
+    bind_macos_interface(&socket, address, interface)?;
+    #[cfg(target_os = "linux")]
+    bind_linux_interface(&socket, interface)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = interface;
+    // Match std::net::TcpListener's Unix rebind behavior after connections
+    // close, without permitting simultaneous listeners on the same endpoint.
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+pub fn bind_async_tcp_client(
+    local: SocketAddr,
+    interface: &str,
+    buffers: SocketBufferSizes,
+) -> io::Result<tokio::net::TcpSocket> {
+    let socket = if local.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    configure_socket_buffers(&socket2::SockRef::from(&socket), buffers)?;
+    #[cfg(target_os = "macos")]
+    bind_macos_interface(&socket, local, interface)?;
+    #[cfg(target_os = "linux")]
+    bind_linux_interface(&socket, interface)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = interface;
+    socket.bind(local)?;
+    Ok(socket)
+}
+pub fn configure_async_tcp_stream(
+    stream: &tokio::net::TcpStream,
+    buffers: SocketBufferSizes,
+) -> io::Result<()> {
+    // macOS can resize both queues during the TCP handshake, even if the
+    // client and listener requested explicit sizes before connect/listen.
+    #[cfg(target_os = "macos")]
+    configure_socket_buffers(&socket2::SockRef::from(stream), buffers)?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = buffers;
+    // R24-11 FO §4.2.1.2 recommends disabling Nagle on both sides.
+    stream.set_nodelay(true)
+}
+pub fn shutdown_async_tcp_write(stream: &tokio::net::TcpStream) -> io::Result<()> {
+    socket2::SockRef::from(stream).shutdown(std::net::Shutdown::Write)
+}
+/// Add the configured domain interface to IPv6 addresses whose zone is local
+/// to this host. SD Endpoint Options carry the address, not its interface zone.
+/// An explicit peer zone is validated rather than silently replaced.
+pub fn scope_socket_addr(mut address: SocketAddr, interface: &str) -> io::Result<SocketAddr> {
+    if let SocketAddr::V6(v6) = &mut address
+        && (v6.ip().is_unicast_link_local() || v6.ip().is_multicast() || v6.scope_id() != 0)
+    {
+        let index = interface_index(interface)?;
+        if v6.scope_id() != 0 && v6.scope_id() != index {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv6 zone differs from network domain interface",
+            ));
+        }
+        v6.set_scope_id(index);
+    }
+    Ok(address)
+}
+#[cfg(unix)]
+pub fn interface_index(interface: &str) -> io::Result<u32> {
+    let name = std::ffi::CString::new(interface)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "network domain interface unavailable",
+        ));
+    }
+    Ok(index)
+}
+#[cfg(not(unix))]
+pub fn interface_index(_interface: &str) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "platform interface lookup not implemented",
+    ))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use someipx_config::SocketBuffers;
+    use std::time::Duration;
+
+    pub(super) fn buffer_sizes(socket: &socket2::Socket) -> (usize, usize) {
+        (
+            socket.recv_buffer_size().unwrap(),
+            socket.send_buffer_size().unwrap(),
+        )
+    }
+
+    #[test]
+    fn configured_udp_buffers_apply_to_unicast_and_multicast_sockets() {
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let buffers = SocketBuffers {
+            udp_receive_bytes: 48 * 1024,
+            udp_send_bytes: 80 * 1024,
+            ..Default::default()
+        };
+        let reference = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        reference
+            .set_recv_buffer_size(buffers.udp_receive_bytes as usize)
+            .unwrap();
+        reference
+            .set_send_buffer_size(buffers.udp_send_bytes as usize)
+            .unwrap();
+        let local = "127.0.0.1:0".parse().unwrap();
+        for socket in [
+            bind_domain_udp(local, interface, buffers.udp()).unwrap(),
+            bind_reusable_udp(local, interface, buffers.udp()).unwrap(),
+            bind_multicast_udp("239.254.114.1:0".parse().unwrap(), interface, buffers.udp())
+                .unwrap(),
+        ] {
+            assert_eq!(
+                buffer_sizes(&socket2::SockRef::from(&socket)),
+                buffer_sizes(&reference)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tcp_clients_and_accepted_streams_use_configured_buffers() {
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let local = "127.0.0.1:0".parse().unwrap();
+        for buffers in [
+            SocketBufferSizes {
+                receive: Some(48 * 1024),
+                send: None,
+            },
+            SocketBufferSizes {
+                receive: Some(48 * 1024),
+                send: Some(80 * 1024),
+            },
+        ] {
+            let reference = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            reference.set_recv_buffer_size(48 * 1024).unwrap();
+            if let Some(bytes) = buffers.send {
+                reference.set_send_buffer_size(bytes as usize).unwrap();
+            }
+            let listener = bind_domain_tcp(local, interface, buffers).unwrap();
+            let client = bind_async_tcp_client(local, interface, buffers).unwrap();
+            for socket in [
+                socket2::SockRef::from(&listener),
+                socket2::SockRef::from(&client),
+            ] {
+                assert_eq!(buffer_sizes(&socket), buffer_sizes(&reference));
+            }
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let client = client
+                .connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            configure_async_tcp_stream(&client, buffers).unwrap();
+            configure_async_tcp_stream(&accepted, buffers).unwrap();
+            for socket in [
+                socket2::SockRef::from(&client),
+                socket2::SockRef::from(&accepted),
+            ] {
+                assert_eq!(
+                    socket.recv_buffer_size().unwrap(),
+                    reference.recv_buffer_size().unwrap()
+                );
+                if buffers.send.is_some() {
+                    assert_eq!(
+                        socket.send_buffer_size().unwrap(),
+                        reference.send_buffer_size().unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn domain_udp_queues_retain_a_bounded_tp_burst_before_the_reader_runs() {
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let buffers = SocketBuffers::default();
+        for reusable in [false, true] {
+            let address = "127.0.0.1:0".parse().unwrap();
+            let receiver = if reusable {
+                bind_reusable_udp(address, interface, buffers.udp())
+            } else {
+                bind_domain_udp(address, interface, buffers.udp())
+            }
+            .unwrap();
+            let reference = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .unwrap();
+            reference
+                .set_recv_buffer_size(buffers.udp_receive_bytes as usize)
+                .unwrap();
+            reference
+                .set_send_buffer_size(buffers.udp_send_bytes as usize)
+                .unwrap();
+            let actual = socket2::SockRef::from(&receiver);
+            assert_eq!(
+                actual.recv_buffer_size().unwrap(),
+                reference.recv_buffer_size().unwrap()
+            );
+            assert_eq!(
+                actual.send_buffer_size().unwrap(),
+                reference.send_buffer_size().unwrap()
+            );
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let target = receiver.local_addr().unwrap();
+            let mut payload = [0u8; 1392];
+            for sequence in 0u32..160 {
+                payload[..4].copy_from_slice(&sequence.to_be_bytes());
+                sender.send_to(&payload, target).unwrap();
+            }
+            for sequence in 0u32..160 {
+                assert_eq!(receiver.recv(&mut payload).unwrap(), payload.len());
+                assert_eq!(&payload[..4], &sequence.to_be_bytes());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    pub(super) fn assert_bound(socket: &impl std::os::fd::AsFd, local: SocketAddr) {
+        let socket = socket2::SockRef::from(socket);
+        let actual = if local.is_ipv4() {
+            socket.device_index_v4()
+        } else {
+            socket.device_index_v6()
+        }
+        .unwrap();
+        assert_eq!(
+            actual.map(std::num::NonZeroU32::get),
+            Some(interface_index("lo0").unwrap())
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn macos_domain_sockets_bind_before_connect_and_accepted_sockets_inherit() {
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let local: SocketAddr = local.parse().unwrap();
+            let udp = bind_domain_udp(local, "lo0", someipx_config::SocketBuffers::default().udp())
+                .unwrap();
+            assert_bound(&udp, local);
+            udp.connect(udp.local_addr().unwrap()).unwrap();
+            assert_bound(&udp, local);
+            let listener =
+                bind_domain_tcp(local, "lo0", someipx_config::SocketBuffers::default().tcp())
+                    .unwrap();
+            assert_bound(&listener, local);
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let socket = if local.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            }
+            .unwrap();
+            bind_macos_interface(&socket, local, "lo0").unwrap();
+            assert_bound(&socket, local);
+            socket.bind(local).unwrap();
+            let client = socket
+                .connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            assert_bound(&client, local);
+            let (accepted, _) = listener.accept().await.unwrap();
+            assert_bound(&accepted, local);
+            let reusable =
+                bind_reusable_udp(local, "lo0", someipx_config::SocketBuffers::default().udp())
+                    .unwrap();
+            assert_bound(&reusable, local);
+            let group = SocketAddr::new(
+                if local.is_ipv4() {
+                    "239.254.114.1".parse().unwrap()
+                } else {
+                    "ff01::114".parse().unwrap()
+                },
+                0,
+            );
+            let multicast =
+                bind_multicast_udp(group, "lo0", someipx_config::SocketBuffers::default().udp())
+                    .unwrap();
+            join_multicast_group(
+                &multicast,
+                group.ip(),
+                scope_socket_addr(local, "lo0").unwrap(),
+            )
+            .unwrap();
+            assert_bound(&multicast, local);
+            set_multicast_interface(&multicast, local).unwrap();
+            use std::os::fd::AsRawFd;
+            let mut selected = 0u32;
+            let mut length = std::mem::size_of_val(&selected) as libc::socklen_t;
+            let (level, option) = if local.is_ipv4() {
+                (libc::IPPROTO_IP, 66 /* IP_MULTICAST_IFINDEX */)
+            } else {
+                (libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF)
+            };
+            assert_eq!(
+                unsafe {
+                    libc::getsockopt(
+                        multicast.as_raw_fd(),
+                        level,
+                        option,
+                        std::ptr::addr_of_mut!(selected).cast(),
+                        &mut length,
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                selected,
+                interface_index("lo0").unwrap(),
+                "multicast routing cannot override the domain binding"
+            );
+        }
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        assert!(
+            bind_macos_interface(
+                &socket,
+                "127.0.0.1:0".parse().unwrap(),
+                "someipx-invalid-interface"
+            )
+            .is_err()
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn scoped_endpoints_use_the_named_interface_and_reject_conflicting_zones() {
+        let name = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let index = interface_index(name).unwrap();
+        let address = scope_socket_addr("[fe80::1]:30500".parse().unwrap(), name).unwrap();
+        assert!(matches!(address, SocketAddr::V6(v) if v.scope_id() == index));
+        let explicit = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            30500,
+            0,
+            index,
+        ));
+        assert_eq!(scope_socket_addr(explicit, name).unwrap(), address);
+        let conflict = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            30500,
+            0,
+            index + 1,
+        ));
+        assert_eq!(
+            scope_socket_addr(conflict, name).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(scope_socket_addr(address, "someipx-no-such-interface").is_err());
+        let global = "[2001:db8::1]:30500".parse().unwrap();
+        assert_eq!(scope_socket_addr(global, name).unwrap(), global);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_link_local_enumeration_and_scoped_udp_roundtrip() {
+        let local = scope_socket_addr("[fe80::1]:0".parse().unwrap(), "lo0").unwrap();
+        assert!(interfaces().unwrap().iter().any(|i| i.interface == "lo0"
+            && i.address == local.ip()
+            && i.index == interface_index("lo0").unwrap()));
+        let buffers = SocketBuffers::default().udp();
+        let receiver = bind_domain_udp(local, "lo0", buffers).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let sender = bind_domain_udp(local, "lo0", buffers).unwrap();
+        sender
+            .send_to(b"scoped", receiver.local_addr().unwrap())
+            .unwrap();
+        let mut bytes = [0u8; 32];
+        let (n, peer) = receiver.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..n], b"scoped");
+        assert_eq!(peer, sender.local_addr().unwrap());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_multicast_receive_socket_disables_multicast_all() {
+        let buffers = SocketBuffers::default().udp();
+        let v4 = bind_multicast_udp("239.254.114.1:0".parse().unwrap(), "lo", buffers).unwrap();
+        assert!(
+            !socket2::SockRef::from(&v4).multicast_all_v4().unwrap(),
+            "Linux IPv4 multicast receiver must disable IP_MULTICAST_ALL"
+        );
+        // Loopback skips SO_BINDTODEVICE (some virtualized stacks route loopback
+        // via an OS alias device); non-loopback interfaces bind via SO_BINDTODEVICE.
+        assert_eq!(socket2::SockRef::from(&v4).device().unwrap(), None);
+        if let Some(non_lo) = interfaces()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.interface != "lo" && entry.address.is_ipv4())
+        {
+            let bound = bind_domain_udp(
+                SocketAddr::new(non_lo.address, 0),
+                &non_lo.interface,
+                buffers,
+            )
+            .unwrap();
+            if let Ok(Some(dev)) = socket2::SockRef::from(&bound).device() {
+                assert_eq!(dev, non_lo.interface.as_bytes());
+            }
+        }
+        if let Ok(group_v6) = scope_socket_addr("[ff02::114]:0".parse().unwrap(), "lo")
+            && let Ok(v6) = bind_multicast_udp(group_v6, "lo", buffers)
+        {
+            match socket2::SockRef::from(&v6).multicast_all_v6() {
+                Ok(all) => assert!(
+                    !all,
+                    "Linux IPv6 multicast receiver must disable IPV6_MULTICAST_ALL"
+                ),
+                Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {}
+                Err(error) => panic!("unexpected IPV6_MULTICAST_ALL getsockopt error: {error}"),
+            }
+        }
+    }
+    #[test]
+    #[cfg(unix)]
+    fn interface_snapshot_contains_loopback() {
+        assert!(
+            interfaces()
+                .unwrap()
+                .iter()
+                .any(|i| i.address.is_loopback())
+        );
+    }
+}
+
+/// TLS server acceptor construction (TLS 1.2+ with Mozilla Intermediate ciphers).
+/// Async TLS/DTLS connections use `async_security` and `async_dtls`.
+pub mod security_material;
+pub mod security {
+    use openssl::ssl::{SslAcceptor, SslMethod, SslVersion};
+    use std::io;
+    fn error(e: impl std::fmt::Display) -> io::Error {
+        io::Error::other(e.to_string())
+    }
+    pub fn tls_acceptor(
+        identity: &super::security_material::IdentityMaterial,
+    ) -> io::Result<SslAcceptor> {
+        let mut acceptor =
+            SslAcceptor::mozilla_intermediate(SslMethod::tls_server()).map_err(error)?;
+        acceptor
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
+            .map_err(error)?;
+        super::security_material::install_identity(&mut acceptor, identity)?;
+        Ok(acceptor.build())
+    }
+}
+#[cfg(test)]
+mod tls_tests {
+    use super::security::*;
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        x509::{
+            X509, X509NameBuilder,
+            extension::{BasicConstraints, SubjectAlternativeName},
+        },
+    };
+    use std::time::Duration;
+    #[cfg(target_os = "macos")]
+    fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Private>) {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let identity = super::security_material::IdentityMaterial::from_pem(
+            &cert.to_pem().unwrap(),
+            &key.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
+        let trust =
+            super::security_material::TrustMaterial::from_pem(&cert.to_pem().unwrap(), None)
+                .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let buffers = someipx_config::SocketBuffers {
+                    udp_receive_bytes: 192 * 1024,
+                    udp_send_bytes: 96 * 1024,
+                    tcp_receive_bytes: Some(48 * 1024),
+                    tcp_send_bytes: Some(80 * 1024),
+                };
+                use super::tests::buffer_sizes;
+                for text in ["127.0.0.1:0", "[::1]:0"] {
+                    let local = text.parse().unwrap();
+                    let listener = super::bind_domain_tcp(local, "lo0", buffers.tcp()).unwrap();
+                    let (_, tcp_send) = buffer_sizes(&socket2::SockRef::from(&listener));
+                    super::tests::assert_bound(&listener, local);
+                    listener.set_nonblocking(true).unwrap();
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let target = listener.local_addr().unwrap();
+                    let acceptor = super::security::tls_acceptor(&identity).unwrap();
+                    let context = super::async_security::client_context(&trust).unwrap();
+                    let server = async {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        super::tests::assert_bound(&stream, local);
+                        let mut tls = super::async_security::tls_accept(
+                            &acceptor,
+                            stream,
+                            buffers.tcp(),
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .unwrap();
+                        super::tests::assert_bound(tls.get_ref(), local);
+                        // TLS handshake traffic can trigger kernel receive
+                        // autotuning. The plain TCP test reads it before I/O.
+                        assert_eq!(
+                            socket2::SockRef::from(tls.get_ref())
+                                .send_buffer_size()
+                                .unwrap(),
+                            tcp_send
+                        );
+                        let mut byte = [0];
+                        tls.read_exact(&mut byte).await.unwrap();
+                        tls.write_all(&byte).await.unwrap();
+                    };
+                    let client = async {
+                        let mut tls = super::async_security::tls_connect_bound_with_context(
+                            local,
+                            "lo0",
+                            buffers.tcp(),
+                            target,
+                            "localhost",
+                            &context,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .unwrap();
+                        super::tests::assert_bound(tls.get_ref(), local);
+                        assert_eq!(
+                            socket2::SockRef::from(tls.get_ref())
+                                .send_buffer_size()
+                                .unwrap(),
+                            tcp_send
+                        );
+                        tls.write_all(&[7]).await.unwrap();
+                        let mut byte = [0];
+                        tls.read_exact(&mut byte).await.unwrap();
+                        assert_eq!(byte, [7]);
+                    };
+                    tokio::join!(server, client);
+                    let socket = super::bind_reusable_udp(local, "lo0", buffers.udp()).unwrap();
+                    let udp_buffers = buffer_sizes(&socket2::SockRef::from(&socket));
+                    super::tests::assert_bound(&socket, local);
+                    socket.set_nonblocking(true).unwrap();
+                    let target = socket.local_addr().unwrap();
+                    let listener = tokio::net::UdpSocket::from_std(socket).unwrap();
+                    let server_context = super::async_dtls::server_context(&identity).unwrap();
+                    let client_context = super::async_dtls::client_context(&trust).unwrap();
+                    let server = async {
+                        let mut peek = [0; 2048];
+                        let (_, peer) = listener.peek_from(&mut peek).await.unwrap();
+                        let socket = listener.into_std().unwrap();
+                        let fd = socket.as_raw_fd();
+                        let dtls = super::async_dtls::Session::accept_with_context(
+                            socket,
+                            peer,
+                            &server_context,
+                            Duration::from_secs(2),
+                            1416,
+                        )
+                        .await
+                        .unwrap();
+                        // Session owns this descriptor until after the assertion.
+                        let socket = unsafe { BorrowedFd::borrow_raw(fd) };
+                        super::tests::assert_bound(&socket, local);
+                        assert_eq!(buffer_sizes(&socket2::SockRef::from(&socket)), udp_buffers);
+                        let bytes = dtls.receive(Duration::from_secs(2)).await.unwrap();
+                        dtls.send(&bytes, Duration::from_secs(2)).await.unwrap();
+                    };
+                    let client = async {
+                        let socket = super::bind_domain_udp(local, "lo0", buffers.udp()).unwrap();
+                        let fd = socket.as_raw_fd();
+                        let dtls = super::async_dtls::Session::connect_with_context(
+                            socket,
+                            target,
+                            "localhost",
+                            &client_context,
+                            Duration::from_secs(2),
+                            1416,
+                        )
+                        .await
+                        .unwrap();
+                        let socket = unsafe { BorrowedFd::borrow_raw(fd) };
+                        super::tests::assert_bound(&socket, local);
+                        assert_eq!(buffer_sizes(&socket2::SockRef::from(&socket)), udp_buffers);
+                        dtls.send(&[9], Duration::from_secs(2)).await.unwrap();
+                        assert_eq!(dtls.receive(Duration::from_secs(2)).await.unwrap(), [9]);
+                    };
+                    tokio::join!(server, client);
+                }
+            });
+    }
+    #[test]
+    fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        cert.set_serial_number(&serial).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("localhost")
+            .build(&cert.x509v3_context(None, None))
+            .unwrap();
+        cert.append_extension(san).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = cert.build();
+        #[cfg(target_os = "macos")]
+        verify_macos_async_bound_security(&cert, &key);
+        let identity = super::security_material::IdentityMaterial::from_pem(
+            &cert.to_pem().unwrap(),
+            &key.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
+        let trust =
+            super::security_material::TrustMaterial::from_pem(&cert.to_pem().unwrap(), None)
+                .unwrap();
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let buffers = someipx_config::SocketBuffers::default();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let acceptor = tls_acceptor(&identity).unwrap();
+                let client_ctx = super::async_security::client_context(&trust).unwrap();
+                let listener = super::bind_domain_tcp(local, interface, buffers.tcp()).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut tls = super::async_security::tls_accept(
+                        &acceptor,
+                        stream,
+                        buffers.tcp(),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap();
+                    let mut bytes = [0; 4];
+                    tls.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(&bytes, b"test");
+                    tls.write_all(b"okay").await.unwrap();
+                };
+                let client = async {
+                    let mut tls = super::async_security::tls_connect_bound_with_context(
+                        local,
+                        interface,
+                        buffers.tcp(),
+                        addr,
+                        "localhost",
+                        &client_ctx,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap();
+                    tls.write_all(b"test").await.unwrap();
+                    let mut response = [0; 4];
+                    tls.read_exact(&mut response).await.unwrap();
+                    assert_eq!(&response, b"okay");
+                };
+                tokio::join!(server, client);
+
+                let bad_server = async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    assert!(
+                        super::async_security::tls_accept(
+                            &acceptor,
+                            stream,
+                            buffers.tcp(),
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .is_err()
+                    );
+                };
+                let bad_client = async {
+                    assert!(
+                        super::async_security::tls_connect_bound_with_context(
+                            local,
+                            interface,
+                            buffers.tcp(),
+                            addr,
+                            "wrong-host.invalid",
+                            &client_ctx,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .is_err()
+                    );
+                };
+                tokio::join!(bad_server, bad_client);
+
+                #[cfg(unix)]
+                {
+                    let raw = super::bind_reusable_udp(local, interface, buffers.udp()).unwrap();
+                    raw.set_nonblocking(true).unwrap();
+                    let target = raw.local_addr().unwrap();
+                    let listener = tokio::net::UdpSocket::from_std(raw).unwrap();
+                    let server_ctx = super::async_dtls::server_context(&identity).unwrap();
+                    let client_ctx = super::async_dtls::client_context(&trust).unwrap();
+                    let dtls_server = async {
+                        let mut first = [0; 2048];
+                        let (_, peer) = listener.peek_from(&mut first).await.unwrap();
+                        let association = super::async_dtls::Session::accept_with_context(
+                            listener.into_std().unwrap(),
+                            peer,
+                            &server_ctx,
+                            Duration::from_secs(3),
+                            1400,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(
+                            association.receive(Duration::from_secs(2)).await.unwrap(),
+                            b"datagram"
+                        );
+                        association
+                            .send(b"secure", Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                    };
+                    let dtls_client = async {
+                        let udp = super::bind_domain_udp(local, interface, buffers.udp()).unwrap();
+                        let association = super::async_dtls::Session::connect_with_context(
+                            udp,
+                            target,
+                            "localhost",
+                            &client_ctx,
+                            Duration::from_secs(3),
+                            1400,
+                        )
+                        .await
+                        .unwrap();
+                        assert!(association.plaintext_budget() > 1000);
+                        association
+                            .send(b"datagram", Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            association.receive(Duration::from_secs(2)).await.unwrap(),
+                            b"secure"
+                        );
+                    };
+                    tokio::join!(dtls_server, dtls_client);
+                }
+            });
+    }
+}
+/// Bind a UDP socket with address reuse enabled before binding.
+/// When binding a multicast destination on Linux, `IP_MULTICAST_ALL` (and
+/// `IPV6_MULTICAST_ALL` where supported) is disabled before bind so only
+/// memberships explicitly joined on this socket deliver.
+pub fn bind_reusable_udp(
+    address: SocketAddr,
+    interface: &str,
+    buffers: SocketBufferSizes,
+) -> io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        if address.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        },
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    configure_socket_buffers(&socket, buffers)?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    #[cfg(target_os = "macos")]
+    bind_macos_interface(&socket, address, interface)?;
+    #[cfg(target_os = "linux")]
+    bind_linux_interface(&socket, interface)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = interface;
+    #[cfg(target_os = "linux")]
+    if address.ip().is_multicast() {
+        disable_linux_multicast_all(&socket, address)?;
+    }
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
+/// Bind only the multicast destination, never a wildcard that can steal
+/// unicast packets intended for another address on the same interface.
+/// On macOS the socket is bound to the domain interface; on Linux
+/// `IP_MULTICAST_ALL` (and `IPV6_MULTICAST_ALL` where supported) is disabled so
+/// only memberships explicitly joined on the domain interface deliver.
+pub fn bind_multicast_udp(
+    local: SocketAddr,
+    interface: &str,
+    buffers: SocketBufferSizes,
+) -> io::Result<UdpSocket> {
+    if !local.ip().is_multicast() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "multicast destination required",
+        ));
+    }
+    bind_reusable_udp(local, interface, buffers)
+}
+
+/// Join a group using the local interface address, for either IP family.
+pub fn join_multicast_group(
+    socket: &UdpSocket,
+    group: IpAddr,
+    interface: SocketAddr,
+) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let index = macos_bound_interface(socket, interface)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multicast socket requires an interface binding",
+                )
+            })?
+            .get();
+        match (group, interface.ip()) {
+            (IpAddr::V4(group), IpAddr::V4(_)) => {
+                use std::os::fd::AsRawFd;
+                // macOS netinet/in.h uses 4-byte packing for RFC 3678 group_req.
+                #[repr(C, packed(4))]
+                struct GroupRequest {
+                    gr_interface: u32,
+                    gr_group: libc::sockaddr_storage,
+                }
+                let mut request: GroupRequest = unsafe { std::mem::zeroed() };
+                request.gr_interface = index;
+                let group = socket2::SockAddr::from(SocketAddr::new(group.into(), 0));
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        group.as_ptr().cast::<u8>(),
+                        std::ptr::addr_of_mut!(request.gr_group).cast::<u8>(),
+                        group.len() as usize,
+                    );
+                }
+                if unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        80, // MCAST_JOIN_GROUP, macOS netinet/in.h
+                        std::ptr::addr_of!(request).cast(),
+                        std::mem::size_of_val(&request) as _,
+                    )
+                } < 0
+                {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+            (IpAddr::V6(group), IpAddr::V6(_)) => socket.join_multicast_v6(&group, index),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multicast address family mismatch",
+            )),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    match (group, interface.ip()) {
+        (IpAddr::V4(group), IpAddr::V4(interface)) => socket.join_multicast_v4(&group, &interface),
+        (IpAddr::V6(group), IpAddr::V6(_)) => {
+            socket.join_multicast_v6(&group, multicast_interface_index(interface)?)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "multicast address family mismatch",
+        )),
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn multicast_interface_index(address: SocketAddr) -> io::Result<u32> {
+    if let SocketAddr::V6(v6) = address
+        && v6.scope_id() != 0
+    {
+        return Ok(v6.scope_id());
+    }
+    interfaces()?
+        .into_iter()
+        .find(|interface| interface.address == address.ip())
+        .map(|interface| interface.index)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "multicast domain interface unavailable",
+            )
+        })
+}
+/// Select the configured network domain for outbound multicast packets.
+pub fn set_multicast_interface(socket: &UdpSocket, address: SocketAddr) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let index = macos_bound_interface(socket, address)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "multicast socket requires an interface binding",
+            )
+        })?;
+        if address.is_ipv6() {
+            return socket2::SockRef::from(socket).set_multicast_if_v6(index.get());
+        }
+        use std::os::fd::AsRawFd;
+        let request = libc::ip_mreqn {
+            imr_multiaddr: libc::in_addr { s_addr: 0 },
+            imr_address: libc::in_addr { s_addr: 0 },
+            imr_ifindex: index.get() as _,
+        };
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_IF,
+                std::ptr::addr_of!(request).cast(),
+                std::mem::size_of_val(&request) as _,
+            )
+        } < 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let socket = socket2::SockRef::from(socket);
+    #[cfg(not(target_os = "macos"))]
+    match address.ip() {
+        IpAddr::V4(address) => socket.set_multicast_if_v4(&address),
+        IpAddr::V6(_) => {
+            let index = multicast_interface_index(address)?;
+            socket.set_multicast_if_v6(index)
+        }
+    }
+}
+#[cfg(unix)]
+pub mod async_dtls;
+pub mod async_security;
+
+/// Cumulative CPU time of the calling reactor thread, excluding network wait.
+#[cfg(unix)]
+pub fn thread_cpu_time() -> io::Result<std::time::Duration> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: value is writable and clock_gettime writes exactly one timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut value) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::time::Duration::new(
+        value.tv_sec as u64,
+        value.tv_nsec as u32,
+    ))
+}
+#[cfg(not(unix))]
+pub fn thread_cpu_time() -> io::Result<std::time::Duration> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "thread CPU clock backend unavailable",
+    ))
+}

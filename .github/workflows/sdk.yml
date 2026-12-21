@@ -1,0 +1,99 @@
+name: SOME/IP SDK checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_cross_package:
+        description: Build cross-platform release packages
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config iproute2 util-linux apparmor
+          # Allow the IPv6 test fixture to create its own user/network namespace.
+          sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+      - name: macOS native dependencies
+        if: runner.os == 'macOS'
+        run: brew install openssl@3 pkg-config
+      - name: Rust tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Typed SDK, tests, clippy, independent daemon peers (PR, no release)
+        if: github.event_name == 'pull_request'
+        run: sh scripts/test.sh --no-release
+      - name: Typed SDK, tests, clippy, release, independent daemon peers
+        if: github.event_name != 'pull_request'
+        run: sh scripts/test.sh
+  windows-core:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy; rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Portable protocol and configuration tests
+        run: cargo test --locked -p someipx-wire -p someipx-config -p someipx-ipc -p someipx-sdk
+      - name: Check the portable Application API and all formal examples
+        run: cargo clippy --locked --all-targets -p someipx-wire -p someipx-config -p someipx-ipc -p someipx-sdk -p someipx-sdk-c -- -D warnings
+      - name: Native OpenSSL dependency
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install openssl:x64-windows-static-md
+          "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-static-md" >> $env:GITHUB_ENV
+          "OPENSSL_STATIC=1" >> $env:GITHUB_ENV
+      - name: Compile all new platform frameworks
+        run: cargo check --locked --all-targets
+      # Windows Named Pipe IPC / WSARecvMsg / DTLS are not claimed functional.
+  cross-package:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_cross_package
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-linux-gnu.2.31, x86_64-unknown-linux-gnu.2.31, x86_64-apple-darwin, x86_64-pc-windows-gnu]
+    env:
+      PACKAGE_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the cross toolchain
+        run: |
+          brew install zig cargo-zigbuild
+          rustup target add "${PACKAGE_TARGET%%.*}"
+      - name: Build and check the extracted target package
+        run: sh scripts/package.sh --zigbuild --vendored-openssl --target "$PACKAGE_TARGET"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: someipx-sdk-${{ matrix.target }}
+          path: |
+            target/package/*.tar.gz
+            target/package/*.tar.gz.sha256
+          if-no-files-found: error

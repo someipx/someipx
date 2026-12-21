@@ -1,0 +1,13 @@
+[package]
+name = "someipx-transport"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+[dependencies]
+someipx-platform = { path = "../platform" }
+someipx-wire = { path = "../wire" }
+libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["net", "time", "rt", "macros"] }
+
+getrandom = "0.3"

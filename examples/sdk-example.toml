@@ -1,0 +1,37 @@
+schema_version = 1
+[[domains]]
+name = "local"
+interface = "lo0"
+address = "127.0.0.1"
+[[services]]
+udp_port = 30401
+domain = "local"
+service_id = 4660
+instance_id = 1
+major = 1
+[[services.methods]]
+id = 1
+transport = "udp"
+[[services.methods]]
+id = 2
+transport = "udp"
+[[services.methods]]
+id = 3
+transport = "udp"
+[[services.methods]]
+id = 4
+transport = "udp"
+fire_and_forget = true
+[[services.events]]
+id = 32769
+transport = "udp"
+groups = [1]
+[[services.events]]
+id = 32770
+transport = "udp"
+groups = [1]
+[[services.fields]]
+name = "value"
+getter = 2
+setter = 3
+notifier = 32770

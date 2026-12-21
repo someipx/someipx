@@ -1,0 +1,29 @@
+schema_version = 1
+
+# Reusable project/service wire profiles (no per-type configuration here).
+
+[profiles.config1]
+alignment_bytes = 1
+byte_order = "big"
+string_encoding = "utf8"
+string_null_terminated = true
+string_bom = true
+string_length_field_bytes = 4
+struct_length_field_bytes = 4
+fixed_array_length_field_bytes = 0
+dynamic_array_length_field_bytes = 4
+union_length_field_bytes = 4
+union_selector_bytes = 4
+
+[profiles.config2]
+alignment_bytes = 1
+byte_order = "big"
+string_encoding = "utf8"
+string_null_terminated = true
+string_bom = true
+string_length_field_bytes = 4
+struct_length_field_bytes = 0
+fixed_array_length_field_bytes = 0
+dynamic_array_length_field_bytes = 4
+union_length_field_bytes = 4
+union_selector_bytes = 4

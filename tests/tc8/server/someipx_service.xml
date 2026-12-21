@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<!-- Local test fixture definition, not an AUTOSAR ARXML document. -->
+<tc8-fixture major="1" minor="0" instances="1,2" ttl-seconds="3">
+  <service id="0x1234" transport="udp" port="30501" second-instance-port="30511">
+    <method id="1" behavior="echo" request-hex="0102"/>
+    <field getter="3" setter="4" notifier="0x8001" initial-hex="aabb" setter-request-hex="ccdd" setter-response-hex="ccdd"/>
+    <method id="5" behavior="fire-and-forget" request-hex="0506"/>
+    <event id="0x8002" groups="10,12" cycle-ms="100" payload-hex="0102"/>
+    <eventgroup id="10" multicast="239.255.43.81" multicast-threshold="1"/>
+  </service>
+  <service id="0x2345" transport="tcp" port="30503" second-instance-port="30513">
+    <method id="2" behavior="echo" request-hex="0304"/>
+    <field getter="3" setter="4" notifier="0x8003" initial-hex="aabb"/>
+    <event id="0x8004" groups="11,12" cycle-ms="100" payload-hex="0102"/>
+    <eventgroup id="11"/>
+  </service>
+  <override case="SOMEIPSRV_RPC_13" service="0x2345" transport="udp" port="30501"/>
+  <override case="SOMEIPSRV_RPC_17" service="0x1234" transport="tcp"/>
+  <offer initial-ms="100" repetition-base-ms="200" repetitions="3" cycle-ms="2000"/>
+</tc8-fixture>

@@ -1,0 +1,159 @@
+# 本机回归与 SDK 接口验证
+
+本文档说明 someipx 的本机自动化回归入口、运行前提、交叉构建与双机功能验证方法。
+
+---
+
+## 1. 完整本机回归
+
+在仓库根目录执行主回归脚本：
+
+```sh
+# 日常快速检查（格式、接口/词表、Clippy 与文档）
+sh scripts/test.sh --fast
+
+# 完整调试回归（跳过 Release 构建）
+sh scripts/test.sh --no-release
+
+# 提交前 / CI 完整回归（含 Release 构建；debug 为 line-tables-only，按需可用 CARGO_PROFILE_RELEASE_DEBUG=2）
+sh scripts/test.sh
+```
+
+脚本按顺序执行以下检查（任一项失败即退出）：
+1. **格式、接口与静态检查**：`cargo fmt --all --check`、`scripts/check-current-api.py`（禁止历史兼容 API）、`scripts/check-protocol-vocabulary.py` 与 `cargo clippy --workspace --locked --all-targets -- -D warnings`（放在构建和测试之前，几秒内拦掉编译与告警问题）。
+2. **测试工具自测**：TC8 Server、ETS、互操作、性能、打包与双机运行器的 Python 单元测试。
+3. **Workspace 单元与 ETS 测试**：`cargo test --workspace --locked`、`tests/tc8/ets/run_ets.py` 与 `network_acceptance`。
+4. **Release 构建**：`cargo build --workspace --release --locked`。
+5. **本地端到端与安全集成测试**：遍历 `tests/integration/` 全部 43 个脚本，以及 `loopback_business.py`、`async_load.py` 和 `crates/platform/tests/verify_secure_daemon.py`。
+6. **C SDK 与文档校验**：`sh scripts/test-c-application.sh` 与 `python3 scripts/check-docs.py`。
+
+### 运行环境与前提
+- **支持平台**：macOS（arm64）与 Linux（x86_64 / aarch64）；Windows 与 QNX 尚未纳入本机完整回归。
+- **工具链与依赖**：Rust 1.85+、C99 编译器（`clang` 或 `gcc`）、OpenSSL 3.x（必要时通过 `OPENSSL_DIR` / `OPENSSL_CLI` 指定路径）、`pkg-config`、Python 3.9+。
+- **Linux IPv6 组播测试**：需要 `unshare`、`ip`、内核 `dummy` 接口及非特权用户命名空间；脚本在隔离网络命名空间内创建临时网卡，不修改宿主机网络。
+
+---
+
+## 2. 分类验证与覆盖范围
+
+### 2.1 协议与核心运行时单元测试
+- **`crates/wire`**：SOME/IP 与 SD 编解码、标准类型序列化、E2E 12 种 Profile 标准测试向量与损坏恢复、TP 分片与乱序重组。
+- **`crates/ipc` & `crates/config`**：控制/数据双通道隔离、多槽大帧复用与字节上限、严格 TOML 合并冲突拒绝与端口预留。
+- **`crates/transport` & `crates/runtime`**：会话清理、服务整体就绪、半周期广播、订阅对端容量保护、迟到响应隔离与请求唯一结果。
+- **`crates/sdk-rs` & `crates/sdk-c`**：异步/阻塞 API、C99 ABI 导出与头文件一致性、回调通道隔离及退出清理。
+
+离线解码器变异测试（默认各 8,192 轮，可通过环境变量加压）：
+
+```sh
+cargo test --offline --locked -p someipx-runtime --test decoder_properties
+SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
+cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
+```
+
+### 2.2 本地端到端与故障注入（`tests/integration/`）
+<a id="22-本地端到端与故障注入testsintegration"></a>
+
+主回归脚本覆盖的关键场景包括：
+- **服务发现与订阅**（`discovery_minor.py`、`sd_subscription.py`、`static_events.py`）：版本筛选、TTL 转换、丢 ACK 重试与迟到恢复、共享事件组退订与容量隔离。
+- **TP 重组超时**（`tp_timeout.py`）：验证不同超时配置（80 / 800 / 2400 ms）下的回收与正常重组。
+- **并发与容量边界**（`application_races.py`、`full_sessions.py`、`loopback_business.py`）：128 在途上限、128 满会话下诊断 CLI 仍可用、多应用并发交错与退出资源归零。异常输入并发见[性能与混合负载验证](performance.md#网络异常输入与正常业务并发)。
+- **安全与故障注入**（`certificate_matrix.py`、`slow_handshake.py`、`sd_secure_conditions.py`、`input_defense.py`、`log_storage_failure.py`）：TLS/DTLS 证书校验（过期、吊销、非信任 CA、主体不符）、慢握手取消、CA 切换隔离及日志存储满隔离。
+
+#### 业务套接字缓冲区
+<a id="业务套接字缓冲区"></a>
+
+按域配置 UDP/TCP/TLS/DTLS 收发缓冲区请求值时，可运行以下专项检查验证平台设置、配置校验与端点重载隔离：
+
+```sh
+cargo test --locked -p someipx-platform
+cargo test --locked -p someipx-runtime changed_buffer_settings
+python3 tests/integration/config_check.py
+python3 tests/integration/network_smoke.py
+python3 crates/platform/tests/verify_secure_daemon.py
+```
+
+### 2.3 C SDK 与发布交付包验证
+<a id="23-c-sdk-与发布交付包验证"></a>
+
+- **C SDK 回归**：`sh scripts/test-c-application.sh` 核对全部导出符号与公开头文件一致，并编译运行 `c_discovery_probe.c`、`c_application_probe.c`、`c_api_contract_probe.c` 与 C 诊断日志检查。
+- **交付包构建与离线自测**：
+
+```sh
+sh scripts/package.sh
+# 解压后验证包内 Rust SDK 离线测试
+(cd rust && cargo test --locked --offline --workspace)
+```
+
+打包脚本仅收录源码、头文件、二进制、随包离线依赖（`rust/vendor/`）和固定测试输入，排除抓包、日志与 macOS 扩展属性，并在空 Cargo 缓存下解压验证 Rust/C 手册示例、代码生成和 ETS 子集。
+
+#### 从 macOS 检查跨目标交付包
+<a id="从-macos-检查跨目标交付包"></a>
+
+通过 `cargo zigbuild` 与内置 OpenSSL 生成带 glibc 2.31 基线的跨目标交付包：
+
+```sh
+sh scripts/package.sh --zigbuild --vendored-openssl --target aarch64-unknown-linux-gnu.2.31
+sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linux-gnu.2.31
+```
+
+已验证状态：
+- **Linux（x86_64 / aarch64，glibc 2.31 基线）**：守护进程静态链接内置 OpenSSL 3.x，ELF 最高符号版本不超过 `GLIBC_2.30`，已在 Linux x86_64 与 aarch64 物理双机上运行通过离线包检查、E2E、TLS/DTLS、C99 探针及 ETS。
+- **macOS（arm64 / x86_64）**：动态库使用 `@rpath/libsomeipx_sdk_c.dylib`，arm64 已完成完整本机运行，x86_64 已通过离线编译检查（未在 Intel Mac 实机运行）。
+- **Windows（`x86_64-pc-windows-gnu`）**：已完成工具链编译、C DLL/导入库链接和离线检查，未在 Windows 实机运行（本地 IPC 后端尚未实现）。QNX 尚无厂商 SDP，未构建。
+
+#### 树莓派与 Fedora 物理有线双机
+<a id="树莓派与-fedora-物理有线双机"></a>
+
+物理双机测试使用两台千兆有线直连主机（MTU 1500），控制机仅通过 SSH 启停和收集数据，业务流量直接走物理网卡：
+
+| 角色 | 硬件与系统 | 业务接口示例 |
+| --- | --- | --- |
+| ARM64 主机 | Raspberry Pi 4B（四核 Cortex-A72，aarch64），Debian 13，内核 6.18 | `eth0`（千兆有线） |
+| x86_64 主机 | AMD Ryzen 5 5600H（x86_64），Fedora 45，内核 7.2 | `br0`（千兆有线） |
+
+在两端部署交付包及交叉编译的测试示例（`network_acceptance`、`e2e_peer`、`performance-server`）后，执行全功能、C99、E2E 与 TLS/DTLS 双向验证（将命令中的 `<arm64-host>`、`<x86-host>` 及地址/接口替换为实际环境值）：
+
+```sh
+python3 tests/acceptance/two_host.py --packages --no-capture \
+  --local-ssh <arm64-host> --local-root "$ARM64_SDK" --local-ip <arm64-ip> --local-interface <arm64-iface> \
+  --ssh <x86-host> --remote-root "$X86_SDK" --remote-ip <x86-ip> --remote-interface <x86-iface> \
+  --output target/physical-functional
+
+for topic in c e2e security; do
+  python3 tests/acceptance/physical.py --packages --topic "$topic" \
+    --local-ssh <arm64-host> --local-root "$ARM64_SDK" --local-ip <arm64-ip> --local-interface <arm64-iface> \
+    --ssh <x86-host> --remote-root "$X86_SDK" --remote-ip <x86-ip> --remote-interface <x86-iface> \
+    --output "target/physical-$topic"
+done
+```
+
+以上四类双向测试在物理双机上均已通过（涵盖 0–64 KiB UDP/TCP、FF、单播/组播 TP 事件、Field、Offer 过期与令牌恢复、C99 结构化通信、P04/P07/P07m/P08m/P44m E2E 注入与恢复，以及 TLS/DTLS 严格证书拒收）；树莓派无 `tcpdump` 时使用 `--no-capture`。性能与 6 小时持续通信见[性能与持续通信验证](performance.md#物理有线链路测量)。
+
+### 2.4 标准数据类型与 E2E 跨语言验证
+<a id="标准数据类型的跨语言验证"></a>
+
+- `cargo test --locked -p someipx-wire -p someipx-codegen`：验证 `.sidl` / `profiles.toml` 代码生成、Rust/C99 字节布局及 12 种 E2E Profile 标准测试向量与损坏恢复。
+- `python3 tests/integration/e2e.py`：双守护进程跨 UDP 与同机 E2E 端到端校验（覆盖 Rust 与 C99 提供端）。
+- `python3 tests/tc8/ets/run_ets.py`：Rust 与 C99 跨语言标准类型与 E2E ETS 逐项校验（见 [TC8 测试文档](tc8.md#在本机运行-516-ets)）。
+
+### 2.5 接口不可用通知延迟检查
+
+```sh
+cargo test --locked -p someipx-runtime --bin someipxd controlled_interface_loss_to_sdk_callback -- --nocapture
+```
+
+验证守护进程在订阅回调繁忙时仍可在毫秒级内将接口下线通知应用回调（不含物理网卡断链及操作系统上报耗时）。
+
+---
+
+### 2.6 本机直连与跨目标检查
+
+- `cargo test --locked -p someipx-ipc --lib rights_`：验证描述符传递的相邻帧、512 KiB 载荷、重复或位置错误描述符以及关闭后的文件结束信号。
+- `python3 tests/integration/direct_rr.py --scenario 1`：验证本机直连请求响应（零集中转发、无重复结果）、未授权方法走集中路径，以及守护进程终止与重启后的令牌失效与重新授权（macOS 已通过，功能验证不测吞吐量）。
+- `cargo test --locked -p someipx-runtime --lib -- ff_and_scoped_event token_notifications_are_scoped`：验证单向方法和事件直连、订阅去重、授权撤销与网络发布队列计数；macOS 上另通过 `SIGSTOP`/`SIGCONT` 暂停守护进程验证直连与集中订阅互不干扰。
+- 开发机已完成 Linux ARM64（IPC、Rust SDK 和 C SDK）交叉编译检查与 Windows GNU x86_64 C SDK DLL 交叉链接；Windows 目标机尚未实际运行。
+
+## 3. 适用范围与已知限制
+- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18）原生通过全部 10 个 crate 单元测试、44 项 Python 集成脚本、`direct_rr.py`、`loopback_business.py`、`async_load.py`、`verify_secure_daemon.py` 与原生 C11 探针；并在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过 `tests/integration/multicast_isolation.py`（双网络命名空间 + 独立 `veth` + 802.1Q `vlan10`/`vlan20`，验证 IPv4/IPv6 共享组播组与端口下的 SD 与业务组播零串收，以及跨网卡单播不会串到错误接口）。
+- SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
+- 尚未接入按代码覆盖率引导的模糊测试（如 `cargo-fuzz` / libFuzzer）。

@@ -1,0 +1,413 @@
+diff --git a/implementation/routing/src/remote_subscription.cpp b/implementation/routing/src/remote_subscription.cpp
+index 1418641..5ceb053 100644
+--- a/implementation/routing/src/remote_subscription.cpp
++++ b/implementation/routing/src/remote_subscription.cpp
+@@ -26,7 +26,7 @@ bool remote_subscription::operator==(const remote_subscription& _other) const {
+     if (unreliable_ && _other.unreliable_) {
+         unreliable_equal = (unreliable_ == _other.unreliable_);
+     }
+-    return (own_egi && other_egi && own_egi == other_egi && unreliable_equal && reliable_equal);
++    return (own_egi && other_egi && own_egi == other_egi && unreliable_equal && reliable_equal && counter_ == _other.counter_);
+ }
+ 
+ bool remote_subscription::equals(const std::shared_ptr<remote_subscription>& _other) const {
+diff --git a/implementation/service_discovery/include/service_discovery_impl.hpp b/implementation/service_discovery/include/service_discovery_impl.hpp
+index 6be933d..82b5e9b 100644
+--- a/implementation/service_discovery/include/service_discovery_impl.hpp
++++ b/implementation/service_discovery/include/service_discovery_impl.hpp
+@@ -122,11 +122,11 @@ private:
+     bool has_unreceived_field_value(const std::shared_ptr<subscription>& _subscription) const;
+ 
+     void insert_subscription_ack(const std::shared_ptr<remote_subscription_ack>& _acknowledgement,
+-                                 const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
++                                 const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl, uint8_t _counter,
+                                  const std::shared_ptr<endpoint_definition>& _target, const std::set<client_t>& _clients);
+ 
+     void insert_subscription_ack_unlocked(const std::shared_ptr<remote_subscription_ack>& _acknowledgement,
+-                                          const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
++                                          const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl, uint8_t _counter,
+                                           const std::shared_ptr<endpoint_definition>& _target, const std::set<client_t>& _clients);
+ 
+     struct sd_acceptance_state_t {
+@@ -153,7 +153,7 @@ private:
+                                  bool _is_multicast, bool _is_stop_subscribe_subscribe, bool _force_initial_events,
+                                  const sd_acceptance_state_t& _sd_ac_state);
+     void handle_eventgroup_subscription(service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major,
+-                                        ttl_t _ttl, session_t _session, const boost::asio::ip::address& _first_address,
++                                        ttl_t _ttl, session_t _session, uint8_t _counter, const boost::asio::ip::address& _first_address,
+                                         uint16_t _first_port, bool _is_first_reliable, const boost::asio::ip::address& _second_address,
+                                         uint16_t _second_port, bool _is_second_reliable,
+                                         std::shared_ptr<remote_subscription_ack>& _acknowledgement, bool _is_stop_subscribe_subscribe,
+diff --git a/implementation/service_discovery/src/eventgroupentry_impl.cpp b/implementation/service_discovery/src/eventgroupentry_impl.cpp
+index 3cc77c8..6daaa21 100644
+--- a/implementation/service_discovery/src/eventgroupentry_impl.cpp
++++ b/implementation/service_discovery/src/eventgroupentry_impl.cpp
+@@ -49,14 +49,15 @@ uint8_t eventgroupentry_impl::get_counter() const {
+ }
+ 
+ void eventgroupentry_impl::set_counter(uint8_t _counter) {
+-    counter_ = _counter;
++    counter_ = _counter & 0x0f;
+ }
+ 
+ bool eventgroupentry_impl::serialize(vsomeip_v3::serializer* _to) const {
+     bool is_successful = entry_impl::serialize(_to);
+     is_successful = is_successful && _to->serialize(major_version_);
+     is_successful = is_successful && _to->serialize(static_cast<uint32_t>(ttl_), true);
+-    is_successful = is_successful && _to->serialize(protocol::reserved_word);
++    // PRS_SOMEIPSD_00391/00394: preserve the four-bit Counter in ACK/NACK.
++    is_successful = is_successful && _to->serialize(static_cast<uint16_t>(counter_ & 0x0f));
+     is_successful = is_successful && _to->serialize(static_cast<uint16_t>(eventgroup_));
+ 
+     return is_successful;
+@@ -73,7 +74,10 @@ bool eventgroupentry_impl::deserialize(vsomeip_v3::deserializer* _from) {
+     is_successful = is_successful && _from->deserialize(its_ttl, true);
+     ttl_ = static_cast<ttl_t>(its_ttl);
+ 
+-    is_successful = is_successful && _from->deserialize(reserved_);
++    uint16_t reserved_counter = 0;
++    is_successful = is_successful && _from->deserialize(reserved_counter);
++    reserved_ = reserved_counter >> 4;
++    counter_ = reserved_counter & 0x0f;
+ 
+     uint16_t its_eventgroup = 0;
+     is_successful = is_successful && _from->deserialize(its_eventgroup);
+diff --git a/implementation/service_discovery/src/service_discovery_impl.cpp b/implementation/service_discovery/src/service_discovery_impl.cpp
+index 5a55835..27449c9 100644
+--- a/implementation/service_discovery/src/service_discovery_impl.cpp
++++ b/implementation/service_discovery/src/service_discovery_impl.cpp
+@@ -873,15 +873,15 @@ entry_data_t service_discovery_impl::create_eventgroup_entry(service_t _service,
+ }
+ 
+ void service_discovery_impl::insert_subscription_ack(const std::shared_ptr<remote_subscription_ack>& _acknowledgement,
+-                                                     const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
++                                                     const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl, uint8_t _counter,
+                                                      const std::shared_ptr<endpoint_definition>& _target,
+                                                      const std::set<client_t>& _clients) {
+     std::scoped_lock its_lock(_acknowledgement->get_mutex());
+-    insert_subscription_ack_unlocked(_acknowledgement, _info, _ttl, _target, _clients);
++    insert_subscription_ack_unlocked(_acknowledgement, _info, _ttl, _counter, _target, _clients);
+ }
+ 
+ void service_discovery_impl::insert_subscription_ack_unlocked(const std::shared_ptr<remote_subscription_ack>& _acknowledgement,
+-                                                              const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
++                                                              const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl, uint8_t _counter,
+                                                               const std::shared_ptr<endpoint_definition>& _target,
+                                                               const std::set<client_t>& _clients) {
+     auto its_message = _acknowledgement->get_current_message();
+@@ -897,7 +897,7 @@ void service_discovery_impl::insert_subscription_ack_unlocked(const std::shared_
+             if (its_eventgroup_entry->get_type() == entry_type_e::SUBSCRIBE_EVENTGROUP_ACK
+                 && its_eventgroup_entry->get_service() == its_service && its_eventgroup_entry->get_instance() == its_instance
+                 && its_eventgroup_entry->get_eventgroup() == its_eventgroup && its_eventgroup_entry->get_major_version() == its_major
+-                && its_eventgroup_entry->get_ttl() == _ttl) {
++                && its_eventgroup_entry->get_ttl() == _ttl && its_eventgroup_entry->get_counter() == _counter) {
+ 
+                 if (_ttl > 0) {
+                     if (_target) {
+@@ -934,7 +934,7 @@ void service_discovery_impl::insert_subscription_ack_unlocked(const std::shared_
+     its_entry->set_eventgroup(its_eventgroup);
+     its_entry->set_major_version(its_major);
+     its_entry->set_reserved(0);
+-    its_entry->set_counter(0);
++    its_entry->set_counter(_counter);
+     // SWS_SD_00315
+     its_entry->set_ttl(_ttl);
+     if (_ttl > 0) {
+@@ -1716,6 +1716,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+     entry_type_e its_type = _entry->get_type();
+     major_version_t its_major = _entry->get_major_version();
+     ttl_t its_ttl = _entry->get_ttl();
++    const uint8_t its_counter = _entry->get_counter();
+ 
+     auto its_info = host_->find_eventgroup(its_service, its_instance, its_eventgroup);
+     if (!its_info) {
+@@ -1728,7 +1729,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                             << hex4(its_service) << "." << hex4(its_instance) << "." << hex4(its_eventgroup)
+                             << "] session: " << hex4(its_session) << ", ttl: " << its_ttl;
+             if (its_ttl > 0) {
+-                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+             }
+         } else {
+             // We received a subscription [n]ack for an eventgroup that does not exist.
+@@ -1745,7 +1746,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+     if (_entry->get_owning_message()->get_return_code() != return_code) {
+         VSOMEIP_ERROR_P << "Invalid return code in SOMEIP/SD header " << its_sender.to_string() << " session: " << hex4(its_session);
+         if (its_ttl > 0) {
+-            insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++            insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+         }
+         return;
+     }
+@@ -1755,7 +1756,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+             VSOMEIP_ERROR_P << "Received a SubscribeEventGroup entry on multicast address " << its_sender.to_string()
+                             << " session: " << hex4(its_session);
+             if (its_ttl > 0) {
+-                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+             }
+             return;
+         }
+@@ -1765,7 +1766,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+             if (its_ttl > 0) {
+                 // increase number of required acks by one as number required acks
+                 // is calculated based on the number of referenced options
+-                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+             }
+             return;
+         }
+@@ -1773,7 +1774,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+             VSOMEIP_ERROR_P << "Invalid options length in SOMEIP/SD message " << its_sender.to_string()
+                             << " session: " << hex4(its_session);
+             if (its_ttl > 0) {
+-                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+             }
+             return;
+         }
+@@ -1786,7 +1787,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                             << its_sender.to_string() << " session: " << hex4(its_session);
+             if (its_ttl > 0) {
+                 // set to 0 to ensure an answer containing at least this subscribe_nack is sent out
+-                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+             }
+             return;
+         }
+@@ -1815,7 +1816,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                 VSOMEIP_ERROR_P << "Fewer options in SD message than referenced in EventGroup entry for option run number: " << i << " "
+                                 << its_sender.to_string() << " session: " << hex4(its_session);
+                 if (entry_type_e::SUBSCRIBE_EVENTGROUP == its_type && its_ttl > 0) {
+-                    insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                    insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                 }
+                 return;
+             }
+@@ -1827,7 +1828,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                     boost::asio::ip::address_v4 its_ipv4_address(its_ipv4_option->get_address());
+                     if (!check_layer_four_protocol(its_ipv4_option)) {
+                         if (its_ttl > 0) {
+-                            insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                            insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                         }
+                         return;
+                     }
+@@ -1841,7 +1842,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                         // type ID: SIP_SD_1144
+                         if (is_first_reliable == is_second_reliable && its_second_port != ILLEGAL_PORT) {
+                             if (its_ttl > 0) {
+-                                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                             }
+                             VSOMEIP_ERROR_P << "Multiple IPv4 endpoint options of same kind referenced! " << its_sender.to_string()
+                                             << " session: " << hex4(its_session) << " is_first_reliable: " << is_first_reliable;
+@@ -1850,7 +1851,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+ 
+                         if (!check_ipv4_address(its_first_address) || 0 == its_first_port) {
+                             if (its_ttl > 0) {
+-                                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                             }
+                             VSOMEIP_ERROR_P << "Invalid port or IP address in first IPv4 endpoint option specified! "
+                                             << its_sender.to_string() << " session: " << hex4(its_session);
+@@ -1865,7 +1866,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                         // type ID: SIP_SD_1144
+                         if (is_second_reliable == is_first_reliable && its_first_port != ILLEGAL_PORT) {
+                             if (its_ttl > 0) {
+-                                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                             }
+                             VSOMEIP_ERROR_P << "Multiple IPv4 endpoint options of same kind referenced! " << its_sender.to_string()
+                                             << " session: " << hex4(its_session) << its_session
+@@ -1875,7 +1876,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+ 
+                         if (!check_ipv4_address(its_second_address) || 0 == its_second_port) {
+                             if (its_ttl > 0) {
+-                                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                             }
+                             VSOMEIP_ERROR_P << "Invalid port or IP address in second IPv4 endpoint option specified! "
+                                             << its_sender.to_string() << " session: " << hex4(its_session);
+@@ -1897,7 +1898,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                     boost::asio::ip::address_v6 its_ipv6_address(its_ipv6_option->get_address());
+                     if (!check_layer_four_protocol(its_ipv6_option)) {
+                         if (its_ttl > 0) {
+-                            insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                            insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                         }
+                         VSOMEIP_ERROR << "Invalid layer 4 protocol type in IPv6 endpoint option specified! " << its_sender.to_string()
+                                       << " session: " << hex4(its_session);
+@@ -1911,7 +1912,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+ 
+                         if (is_first_reliable == is_second_reliable && its_second_port != ILLEGAL_PORT) {
+                             if (its_ttl > 0) {
+-                                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                             }
+                             VSOMEIP_ERROR_P << "Multiple IPv6 endpoint options of same kind referenced! " << its_sender.to_string()
+                                             << " session: " << hex4(its_session) << its_session
+@@ -1925,7 +1926,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+ 
+                         if (is_second_reliable == is_first_reliable && its_first_port != ILLEGAL_PORT) {
+                             if (its_ttl > 0) {
+-                                insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                                insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                             }
+                             VSOMEIP_ERROR_P << "Multiple IPv6 endpoint options of same kind referenced! " << its_sender.to_string()
+                                             << " session: " << hex4(its_session) << its_session << its_session
+@@ -2008,7 +2009,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+                 VSOMEIP_WARNING_P << "Unsupported eventgroup option [" << std::hex << static_cast<int>(its_option->get_type()) << "] "
+                                   << its_sender.to_string() << " session: " << hex4(its_session);
+                 if (its_ttl > 0) {
+-                    insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, its_clients);
++                    insert_subscription_ack(_acknowledgement, its_info, 0, its_counter, nullptr, its_clients);
+                     return;
+                 }
+                 break;
+@@ -2017,7 +2018,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+     }
+ 
+     if (entry_type_e::SUBSCRIBE_EVENTGROUP == its_type) {
+-        handle_eventgroup_subscription(its_service, its_instance, its_eventgroup, its_major, its_ttl, its_session, its_first_address,
++        handle_eventgroup_subscription(its_service, its_instance, its_eventgroup, its_major, its_ttl, its_session, its_counter, its_first_address,
+                                        its_first_port, is_first_reliable, its_second_address, its_second_port, is_second_reliable,
+                                        _acknowledgement, _is_stop_subscribe_subscribe, _force_initial_events, its_clients, _sd_ac_state,
+                                        its_info, _sender);
+@@ -2034,7 +2035,7 @@ void service_discovery_impl::process_eventgroupentry(std::shared_ptr<eventgroupe
+ }
+ 
+ void service_discovery_impl::handle_eventgroup_subscription(
+-        service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major, ttl_t _ttl, session_t _session,
++        service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major, ttl_t _ttl, session_t _session, uint8_t _counter,
+         const boost::asio::ip::address& _first_address, uint16_t _first_port, bool _is_first_reliable,
+         const boost::asio::ip::address& _second_address, uint16_t _second_port, bool _is_second_reliable,
+         std::shared_ptr<remote_subscription_ack>& _acknowledgement, bool _is_stop_subscribe_subscribe, bool _force_initial_events,
+@@ -2079,7 +2080,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
+         }
+     }
+     if (reliablility_nack && _ttl > 0) {
+-        insert_subscription_ack(_acknowledgement, _info, 0, nullptr, _clients);
++        insert_subscription_ack(_acknowledgement, _info, 0, _counter, nullptr, _clients);
+         VSOMEIP_WARNING_P << "SubNack for " << dump_entry() << " due to event reliability "
+                           << static_cast<uint32_t>(_info->get_reliability())
+                           << " not matching provided endpoint options: " << _first_address.to_string() << ":" << _first_port << " "
+@@ -2098,7 +2099,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
+             send_nack = true;
+         }
+         if (send_nack) {
+-            insert_subscription_ack(_acknowledgement, _info, 0, nullptr, _clients);
++            insert_subscription_ack(_acknowledgement, _info, 0, _counter, nullptr, _clients);
+             return;
+         }
+     }
+@@ -2116,7 +2117,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
+         VSOMEIP_ERROR_P << "SubNack for " << dump_entry() << " due to major-version mismatch, " << static_cast<uint32_t>(_major) << " vs "
+                         << static_cast<uint32_t>(_info->get_major());
+         if (_ttl > 0) {
+-            insert_subscription_ack(_acknowledgement, its_info, 0, nullptr, _clients);
++            insert_subscription_ack(_acknowledgement, its_info, 0, _counter, nullptr, _clients);
+         }
+         return;
+     } else {
+@@ -2127,7 +2128,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
+                 its_reliable = its_subscriber;
+                 // check if TCP connection is established by client
+                 if (_ttl > 0 && !is_tcp_connected(_service, _instance, its_reliable)) {
+-                    insert_subscription_ack(_acknowledgement, _info, 0, nullptr, _clients);
++                    insert_subscription_ack(_acknowledgement, _info, 0, _counter, nullptr, _clients);
+                     VSOMEIP_ERROR_P << "SubNack for " << dump_entry() << " due to missing TCP connection to "
+                                     << its_reliable->get_address().to_string() << ":" << its_reliable->get_port();
+                     return;
+@@ -2143,7 +2144,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
+                 its_reliable = its_subscriber;
+                 // check if TCP connection is established by client
+                 if (_ttl > 0 && !is_tcp_connected(_service, _instance, its_reliable)) {
+-                    insert_subscription_ack(_acknowledgement, _info, 0, nullptr, _clients);
++                    insert_subscription_ack(_acknowledgement, _info, 0, _counter, nullptr, _clients);
+                     VSOMEIP_ERROR_P << "SubNack for " << dump_entry() << " due to missing TCP connection to "
+                                     << its_reliable->get_address().to_string() << ":" << its_reliable->get_port();
+                     return;
+@@ -2167,7 +2168,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
+         }
+         if (insert_nack) {
+             VSOMEIP_ERROR_P << "SubNack for " << dump_entry() << " due to missing SD acceptance";
+-            insert_subscription_ack(_acknowledgement, _info, 0, nullptr, _clients);
++            insert_subscription_ack(_acknowledgement, _info, 0, _counter, nullptr, _clients);
+             return;
+         }
+     }
+@@ -2176,6 +2177,7 @@ void service_discovery_impl::handle_eventgroup_subscription(
+         // Create subscription object
+         auto its_subscription = std::make_shared<remote_subscription>();
+         its_subscription->set_eventgroupinfo(_info);
++        its_subscription->set_counter(_counter);
+         its_subscription->set_subscriber(its_subscriber);
+         its_subscription->set_reliable(its_reliable);
+         its_subscription->set_unreliable(its_unreliable);
+@@ -3030,7 +3032,8 @@ bool service_discovery_impl::is_subscribed(const std::shared_ptr<eventgroupentry
+         if (its_reliable || its_unreliable) {
+             for (const auto& its_subscription : its_info->get_remote_subscriptions()) {
+                 if ((!its_reliable || its_subscription->get_reliable() == its_reliable)
+-                    && (!its_unreliable || its_subscription->get_unreliable() == its_unreliable)) {
++                    && (!its_unreliable || its_subscription->get_unreliable() == its_unreliable)
++                    && its_subscription->get_counter() == _entry->get_counter()) {
+                     return true;
+                 }
+             }
+@@ -3346,12 +3349,12 @@ void service_discovery_impl::send_subscription_ack(const std::shared_ptr<remote_
+                         }
+ 
+                         if (0 < its_acked.size()) {
+-                            insert_subscription_ack_unlocked(_acknowledgement, its_info, its_subscription->get_ttl(),
++                            insert_subscription_ack_unlocked(_acknowledgement, its_info, its_subscription->get_ttl(), its_subscription->get_counter(),
+                                                              its_subscription->get_subscriber(), its_acked);
+                         }
+ 
+                         if (0 < its_nacked.size()) {
+-                            insert_subscription_ack_unlocked(_acknowledgement, its_info, 0, its_subscription->get_subscriber(), its_nacked);
++                            insert_subscription_ack_unlocked(_acknowledgement, its_info, 0, its_subscription->get_counter(), its_subscription->get_subscriber(), its_nacked);
+                         }
+                     }
+                 }
+diff --git a/test/unit_tests/message_serializer_tests/ut_serialize.cpp b/test/unit_tests/message_serializer_tests/ut_serialize.cpp
+index 46eab68..6892ab6 100644
+--- a/test/unit_tests/message_serializer_tests/ut_serialize.cpp
++++ b/test/unit_tests/message_serializer_tests/ut_serialize.cpp
+@@ -4,6 +4,8 @@
+ // file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+ #include <gtest/gtest.h>
++#include "../../../implementation/service_discovery/include/eventgroupentry_impl.hpp"
++#include "../../../implementation/message/include/deserializer.hpp"
+ 
+ #include "../../../implementation/message/include/payload_impl.hpp"
+ #include "../../../implementation/message/include/serializer.hpp"
+@@ -194,3 +196,27 @@ TEST(serialize_test, serializer_reset_shrink) {
+     its_serializer->reset();
+     ASSERT_EQ(its_serializer->get_size(), 0);
+ }
++
++TEST(serialize_test, eventgroup_counter_roundtrip_all_values) {
++    for (uint8_t counter = 0; counter < 16; ++counter) {
++        vsomeip_v3::sd::eventgroupentry_impl entry;
++        entry.set_type(vsomeip_v3::sd::entry_type_e::SUBSCRIBE_EVENTGROUP_ACK);
++        entry.set_service(0x1234);
++        entry.set_instance(1);
++        entry.set_major_version(1);
++        entry.set_ttl(7);
++        entry.set_eventgroup(1);
++        entry.set_counter(counter);
++        vsomeip_v3::serializer serializer(1);
++        ASSERT_TRUE(entry.serialize(&serializer));
++        ASSERT_EQ(serializer.get_size(), 16u);
++        EXPECT_EQ(serializer.get_data()[12], 0);
++        EXPECT_EQ(serializer.get_data()[13], counter);
++        std::vector<vsomeip_v3::byte_t> bytes(serializer.get_data(), serializer.get_data() + serializer.get_size());
++        vsomeip_v3::deserializer deserializer(bytes.data(), bytes.size(), 1);
++        vsomeip_v3::sd::eventgroupentry_impl received;
++        ASSERT_TRUE(received.deserialize(&deserializer));
++        EXPECT_EQ(received.get_counter(), counter);
++        EXPECT_EQ(received.get_reserved(), 0);
++    }
++}
