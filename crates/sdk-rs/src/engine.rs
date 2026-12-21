@@ -4,10 +4,12 @@ use someipx_ipc::{
     Command, EncodedFrame, Error as IpcError, ErrorCode, Event, Frame, FrameBurst, IPC_QUEUE_BYTES,
     Lane, MAX_FRAME, Payload, ReceiveBuffers, Reply, Request, ResourceCause, ServerMessage,
     ServiceKey, Session, SubscriptionState, buffered_lane, encode_frame, monotonic_ns,
-    read_message_async, read_message_budgeted, write_message_async,
+    read_message_async, read_message_budgeted,
 };
 #[cfg(all(test, unix))]
-use someipx_ipc::{Handle, read_frame, read_frame_async, write_frame, write_frame_async};
+use someipx_ipc::{
+    Handle, read_frame, read_frame_async, write_frame, write_frame_async, write_message_async,
+};
 #[cfg(unix)]
 use someipx_ipc::{rights, tune_data_socket};
 use someipx_wire::e2e::E2eStatus;
@@ -795,7 +797,7 @@ impl Client {
                 "sdk.connect",
                 format_args!("app={name:?} endpoint={path:?} stage={stage}"),
             );
-            write_message_async(
+            local_transport::write_message_async(
                 &mut control,
                 &Request {
                     id: 1,
@@ -861,7 +863,7 @@ impl Client {
                     #[cfg(unix)]
                     local_transport::verify_peer_identity(&control_id, &data)
                         .map_err(|e| ("bind_data", e))?;
-                    write_message_async(
+                    local_transport::write_message_async(
                         &mut data,
                         &Request {
                             id: 1,

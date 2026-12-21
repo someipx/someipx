@@ -215,6 +215,8 @@ def suite(selected, languages, paths, alternate, out, explicit):
                     (directory / (case['id']+'.json')).write_text(json.dumps(row, ensure_ascii=False, indent=2)+'\n')
                     counts[language][status] += 1
                     print(language, case['id'], status, flush=True)
+                    if status == 'FAIL':
+                        print(row['error'], file=sys.stderr, flush=True)
                     failed |= status == 'FAIL' or bool(explicit and status.startswith('NOT_'))
     return counts, failed
 

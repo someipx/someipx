@@ -8,7 +8,9 @@ pub mod rights;
 mod socket;
 mod timing;
 #[cfg(unix)]
-pub use socket::tune_data_socket;
+pub use socket::{
+    NoSigpipeWriter, disable_sigpipe, try_write_vectored_nosigpipe, tune_data_socket,
+};
 use std::io::{self, Read, Write};
 pub use timing::{LocalClockKind, LocalDeadline, ReplyTiming, monotonic_ns};
 /// Maximum control metadata size; business payload admission uses shared budgets.

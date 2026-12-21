@@ -188,7 +188,7 @@ pub async fn write_attached(
                     send(socket, bytes, &[fd.as_raw_fd()])
                 })
             } else {
-                socket.try_write(bytes)
+                crate::try_write_vectored_nosigpipe(socket, &[io::IoSlice::new(bytes)])
             };
             match result {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),

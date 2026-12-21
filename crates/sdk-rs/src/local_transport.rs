@@ -22,6 +22,7 @@ pub async fn connect(path: &Path) -> Result<Stream, Error> {
         })
         .map_err(super::io_error)?;
     someipx_ipc::local_auth::ensure_cloexec(&stream).map_err(super::io_error)?;
+    someipx_ipc::disable_sigpipe(&stream).map_err(super::io_error)?;
     Ok(stream)
 }
 #[cfg(windows)]
@@ -59,6 +60,26 @@ mod tests {
     }
 }
 
+#[cfg(unix)]
+pub(super) async fn write_message_async<T: someipx_ipc::BinaryMessage>(
+    stream: &mut Stream,
+    value: &T,
+    lane: someipx_ipc::Lane,
+    max: usize,
+) -> std::io::Result<()> {
+    let mut writer = someipx_ipc::NoSigpipeWriter(stream);
+    someipx_ipc::write_message_async(&mut writer, value, lane, max).await
+}
+#[cfg(windows)]
+pub(super) async fn write_message_async<T: someipx_ipc::BinaryMessage>(
+    stream: &mut Stream,
+    value: &T,
+    lane: someipx_ipc::Lane,
+    max: usize,
+) -> std::io::Result<()> {
+    someipx_ipc::write_message_async(stream, value, lane, max).await
+}
+
 /// Async local IPC socket owned by the Tokio executor.
 pub(super) struct Output(pub(super) Stream);
 impl From<Stream> for Output {
@@ -69,6 +90,7 @@ impl From<Stream> for Output {
 impl Output {
     #[cfg(unix)]
     pub(super) fn from_std_unix(socket: std::os::unix::net::UnixStream) -> Result<Self, Error> {
+        someipx_ipc::disable_sigpipe(&socket).map_err(super::io_error)?;
         socket.set_nonblocking(true).map_err(super::io_error)?;
         Stream::from_std(socket).map(Self).map_err(super::io_error)
     }
@@ -87,7 +109,14 @@ impl Output {
         &self,
         parts: &[std::io::IoSlice<'_>],
     ) -> std::io::Result<usize> {
-        self.0.try_write_vectored(parts)
+        #[cfg(unix)]
+        {
+            someipx_ipc::try_write_vectored_nosigpipe(&self.0, parts)
+        }
+        #[cfg(windows)]
+        {
+            self.0.try_write_vectored(parts)
+        }
     }
 }
 pub(super) struct Reader(pub(super) std::sync::Arc<Output>);
