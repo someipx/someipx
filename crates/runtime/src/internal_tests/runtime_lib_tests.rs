@@ -3243,9 +3243,11 @@ fn sd_diagnostics_survive_base_refresh_and_follow_instance_lifecycle() {
     let mut runtime = Runtime::new(1);
     runtime.set_sd_diagnostics("first", Some(serde_json::json!({"peers": 3})));
     runtime.set_sd_diagnostics("second", Some(serde_json::json!({"peers": 7})));
-    runtime.set_diagnostics(serde_json::json!({"configuration_revision": 2}));
+    runtime.update_diagnostics(serde_json::json!({"configuration_revision": 2}));
+    runtime.update_diagnostics(serde_json::json!({"execution_workers": 4}));
     let snapshot = runtime.snapshot();
     assert_eq!(snapshot["diagnostics"]["configuration_revision"], 2);
+    assert_eq!(snapshot["diagnostics"]["execution_workers"], 4);
     assert_eq!(snapshot["diagnostics"]["sd"]["first"]["peers"], 3);
     assert_eq!(snapshot["diagnostics"]["sd"]["second"]["peers"], 7);
     runtime.set_sd_diagnostics("first", None);
@@ -5695,7 +5697,7 @@ fn snapshot_concurrency_bound_applies_to_app_sessions_and_tracks_service_counts(
 
     // Oversized diagnostics are pre-truncated when set, not re-serialized per snapshot.
     let huge = "x".repeat(DIAGNOSTIC_BYTES + 1024);
-    r.set_diagnostics(serde_json::json!({"blob": huge}));
+    r.update_diagnostics(serde_json::json!({"blob": huge}));
 
     // Fill all APP_SNAPSHOT_SLOTS with unread app-session snapshots in flight.
     for op in 2..(2 + APP_SNAPSHOT_SLOTS as u64) {

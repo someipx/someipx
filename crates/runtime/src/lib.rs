@@ -560,13 +560,24 @@ impl Runtime {
     pub fn try_acquire_app_snapshot_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.app_snapshot_permits.clone().try_acquire_owned().ok()
     }
-    pub fn set_diagnostics(&mut self, mut value: serde_json::Value) {
-        // Configuration diagnostics are refreshed independently of the SD
-        // domains. Preserve their latest observations across that refresh.
-        if let Some(sd) = self.diagnostics.get("sd") {
-            value["sd"] = sd.clone();
+    /// Merge top-level diagnostic fields published by an independent subsystem
+    /// (configuration commits or periodic runtime telemetry) without clobbering
+    /// fields owned by other subsystems (such as SD domain status).
+    pub fn update_diagnostics(&mut self, fields: serde_json::Value) {
+        if let serde_json::Value::Object(entries) = fields {
+            if !self.diagnostics.is_object() {
+                self.diagnostics = serde_json::Value::Object(serde_json::Map::new());
+            }
+            let target = self
+                .diagnostics
+                .as_object_mut()
+                .expect("diagnostics initialized as JSON object");
+            for (key, value) in entries {
+                target.insert(key, value);
+            }
+        } else {
+            self.diagnostics = fields;
         }
-        self.diagnostics = value;
         self.refresh_diagnostics_projection();
     }
     /// Update one live SD instance. Removing the instance removes its view;

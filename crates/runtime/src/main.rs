@@ -252,6 +252,117 @@ mod configuration_cleanup_tests {
         assert_eq!(store.effective().revision, rev);
         assert!(detach_configuration(&mut store, "a"));
     }
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn committed_configuration_is_visible_in_diagnostics_immediately() {
+        let _pool = endpoint_pool::TEST_POOL.lock().await;
+        let state = State::new(someipx_runtime::Runtime::new(1));
+        let (configuration, worker) =
+            Configuration::new(someipx_config::ConfigStore::new(), state.clone()).unwrap();
+        execution::publish_runtime_diagnostics(&state, 2);
+        state
+            .borrow_mut()
+            .set_sd_diagnostics("d", Some(serde_json::json!({"peers": 1})));
+        let snapshot = || {
+            state
+                .borrow()
+                .capture_observer_snapshot(1)
+                .unwrap()
+                .into_value()
+        };
+        let initial = snapshot();
+        assert_eq!(initial["diagnostics"]["configuration_revision"], 0);
+        assert_eq!(
+            initial["diagnostics"]["security_profiles"],
+            serde_json::json!([])
+        );
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "sx-config-diag-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let trust = directory.0.join("ca.pem");
+        let pem = {
+            use openssl::{
+                asn1::Asn1Time,
+                bn::BigNum,
+                hash::MessageDigest,
+                pkey::PKey,
+                rsa::Rsa,
+                x509::{X509, X509NameBuilder, extension::BasicConstraints},
+            };
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let mut subject = X509NameBuilder::new().unwrap();
+            subject.append_entry_by_text("CN", "diag-test-ca").unwrap();
+            let subject = subject.build();
+            let mut cert = X509::builder().unwrap();
+            cert.set_version(2).unwrap();
+            cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+                .unwrap();
+            cert.set_subject_name(&subject).unwrap();
+            cert.set_issuer_name(&subject).unwrap();
+            cert.set_pubkey(&key).unwrap();
+            cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                .unwrap();
+            cert.sign(&key, MessageDigest::sha256()).unwrap();
+            cert.build().to_pem().unwrap()
+        };
+        std::fs::write(&trust, &pem).unwrap();
+        let text = format!(
+            "schema_version=1\n[[security_profiles]]\nname=\"peer\"\ntrust_file=\"{}\"\n",
+            trust.display()
+        );
+        configuration
+            .change("application:owner:1", Some(text))
+            .await
+            .unwrap();
+        // Visible right after commit without waiting for any reactor worker.
+        let attached = snapshot();
+        assert_eq!(attached["diagnostics"]["configuration_revision"], 1);
+        assert_eq!(
+            attached["diagnostics"]["security_profiles"],
+            serde_json::json!(["peer"])
+        );
+        assert_eq!(attached["diagnostics"]["execution_workers"], 2);
+        assert_eq!(attached["diagnostics"]["sd"]["d"]["peers"], 1);
+
+        // Periodic runtime telemetry refresh must not clobber configuration fields.
+        execution::publish_runtime_diagnostics(&state, 2);
+        let after_telemetry = snapshot();
+        assert_eq!(after_telemetry["diagnostics"]["configuration_revision"], 1);
+        assert_eq!(
+            after_telemetry["diagnostics"]["security_profiles"],
+            serde_json::json!(["peer"])
+        );
+        assert_eq!(after_telemetry["diagnostics"]["sd"]["d"]["peers"], 1);
+
+        configuration
+            .change("application:owner:1", None)
+            .await
+            .unwrap();
+        let detached = snapshot();
+        assert_eq!(detached["diagnostics"]["configuration_revision"], 2);
+        assert_eq!(
+            detached["diagnostics"]["security_profiles"],
+            serde_json::json!([])
+        );
+        drop(configuration);
+        worker.join().unwrap();
+    }
 }
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -300,6 +411,7 @@ impl Configuration {
         state
             .borrow_mut()
             .expect_task(MAX_REACTORS, "configuration", false);
+        execution::publish_config_diagnostics(&state, &initial);
         let (snapshots, _) = tokio::sync::watch::channel(initial.effective_view());
         let (sender, mut receiver) =
             tokio::sync::mpsc::channel::<ConfigCommand>(CONFIG_INBOX_ITEMS);
@@ -311,7 +423,8 @@ impl Configuration {
         let join = std::thread::Builder::new()
             .name("someipx-config".into())
             .spawn(move || {
-                let _guard = execution::CriticalThread::new(state, MAX_REACTORS, "configuration");
+                let _guard =
+                    execution::CriticalThread::new(state.clone(), MAX_REACTORS, "configuration");
                 let mut store = initial;
                 let mut last_network_revision = None;
                 let mut retry = false;
@@ -384,6 +497,9 @@ impl Configuration {
                     if result.is_ok() && effective_changed {
                         last_network_revision = None;
                         log::info!("configuration committed revision={} attaching={attaching} source={source:?}", store.effective().revision);
+                        // Publish config diagnostics before replying so an immediate Snapshot
+                        // after Attach/Detach never observes stale configuration fields.
+                        execution::publish_config_diagnostics(&state, &store);
                         publications.send_replace(store.effective_view());
                     }
                     if let Err(Ok(_)) = reply.send(result)
@@ -391,6 +507,7 @@ impl Configuration {
                         && detach_configuration(&mut store, &source)
                     {
                         last_network_revision = None;
+                        execution::publish_config_diagnostics(&state, &store);
                         publications.send_replace(store.effective_view());
                     }
                 }

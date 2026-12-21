@@ -296,6 +296,7 @@ impl WorkerPool {
         *routers().lock().unwrap() = Some(Routers {
             senders: senders.clone(),
         });
+        publish_runtime_diagnostics(&state, count);
         Ok(Self {
             boot,
             senders,
@@ -350,10 +351,31 @@ impl WorkerPool {
     }
 }
 
-fn diagnostics(state: &SharedState, store: &someipx_config::ConfigStore, workers: usize) {
+#[cfg(unix)]
+pub(crate) fn publish_config_diagnostics(state: &SharedState, store: &someipx_config::ConfigStore) {
     let effective = store.effective();
-    let value = serde_json::json!({"configuration_revision":effective.revision,"domains":effective.domains.values().collect::<Vec<_>>(),"services":effective.services.values().collect::<Vec<_>>(),"remote_services":effective.remote_services.values().collect::<Vec<_>>(),"configuration_sources":effective.sources,"security_profiles":effective.security_profiles.keys().collect::<Vec<_>>(),"platform":format!("{:?}",someipx_platform::current()),"protocol_baseline":"AUTOSAR R24-11","interface_monitor":crate::host::monitor_name(),"execution_workers":workers,"runtime_lock":state.metrics(),"reactor_work":reports().lock().unwrap().clone()});
-    state.borrow_mut().set_diagnostics(value);
+    let value = serde_json::json!({
+        "configuration_revision": effective.revision,
+        "domains": effective.domains.values().collect::<Vec<_>>(),
+        "services": effective.services.values().collect::<Vec<_>>(),
+        "remote_services": effective.remote_services.values().collect::<Vec<_>>(),
+        "configuration_sources": effective.sources,
+        "security_profiles": effective.security_profiles.keys().collect::<Vec<_>>(),
+    });
+    state.borrow_mut().update_diagnostics(value);
+}
+
+#[cfg(unix)]
+pub(crate) fn publish_runtime_diagnostics(state: &SharedState, workers: usize) {
+    let value = serde_json::json!({
+        "platform": format!("{:?}", someipx_platform::current()),
+        "protocol_baseline": "AUTOSAR R24-11",
+        "interface_monitor": crate::host::monitor_name(),
+        "execution_workers": workers,
+        "runtime_lock": state.metrics(),
+        "reactor_work": reports().lock().unwrap().clone(),
+    });
+    state.borrow_mut().update_diagnostics(value);
 }
 
 #[cfg(unix)]
@@ -431,7 +453,6 @@ async fn run_worker(
             "interface_monitor",
             crate::host::monitor(configuration.clone(), stop.clone()),
         ));
-        diagnostics(&state, &updates.borrow(), count);
     }
     for (name, _) in &workers {
         state
@@ -461,7 +482,6 @@ async fn run_worker(
                 if update.is_err() { break; }
                 *configs.borrow_mut() = updates.borrow_and_update().partition(index, count);
                 config_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
-                if index == 0 { diagnostics(&state, &updates.borrow(), count); }
             },
             Some(incoming) = inbox.recv() => {
                 let state = state.clone();
@@ -503,7 +523,7 @@ async fn run_worker(
                 }
                 if last_diagnostics.elapsed() >= DIAGNOSTIC_INTERVAL {
                     report_worker(index);
-                    if index == 0 { diagnostics(&state, &updates.borrow(), count); }
+                    if index == 0 { publish_runtime_diagnostics(&state, count); }
                     last_diagnostics = Instant::now();
                 }
             }

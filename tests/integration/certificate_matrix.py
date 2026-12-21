@@ -107,6 +107,7 @@ def drained(path):
     while True:
         v=json.loads(subprocess.check_output(ctl,timeout=3))['Ok']['Snapshot']['value']
         if (v['applications']==v['resources']==v['pending_calls']==0 and
+            not v['diagnostics']['security_profiles'] and
             not any(c['role']=='outbound' for c in v['connections']['active'])): return
         assert time.monotonic()<deadline,'old session/connection still alive'
         time.sleep(.01)
@@ -274,7 +275,8 @@ def stalled(directory, transport, action):
         if action=='replace':
             new=Peer(path,'new-security-owner',config.replace('/ca.pem','/other.pem'))
             stack.enter_context(new.socket); new_data=stack.enter_context(PEERS[new.socket]['data'])
-            assert new.ok('Snapshot')['Snapshot']['value']['diagnostics']['security_profiles']==['peer']
+            diag = new.ok('Snapshot')['Snapshot']['value']['diagnostics']
+            assert diag['security_profiles']==['peer'], diag
             new_data.close();new.socket.close();drained(path)
         if peer.fileno()!=-1:
             peer.setblocking(False)
