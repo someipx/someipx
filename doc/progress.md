@@ -1,5 +1,7 @@
 # 实现进度与需求状态
 
+[English](en/progress.md) | 简体中文
+
 本文档统一记录 64 项产品需求的实现状态、已测范围与剩余工作。需求定义请参阅 [requirements.md](requirements.md)，系统架构设计请参阅 [design.md](design.md)，标准条款复核情况请参阅 [standards.md](standards.md)。
 
 ## 1. 现状摘要

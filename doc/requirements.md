@@ -1,5 +1,7 @@
 # someipx 产品需求
 
+[English](en/requirements.md) | 简体中文
+
 本文档定义 someipx 作为 SOME/IP 通信 SDK 应提供的产品行为，是设计与实现的基线。全文共 64 项需求（PR-001 至 PR-065，其中 PR-017 未使用），每项给出需求描述和验收条件；Q01 至 Q05 是第 3 章的量化目标。各项需求当前的实现状态和剩余工作见 [progress.md](progress.md)，对 AUTOSAR 标准的遵循范围和已知偏差见 [standards.md](standards.md)。
 
 本文档面向使用、测试和评审本项目的开发者：先读第 1 章了解产品目标和范围，再按需要查阅具体需求。

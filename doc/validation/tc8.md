@@ -1,5 +1,7 @@
 # TC8 SOME/IP Server 和 ETS 测试
 
+[English](../en/validation/tc8.md) | 简体中文
+
 本文档说明如何运行基于 OPEN Alliance *Automotive Ethernet ECU Test Specification Layer 3–7* v3.0 的 §5.1.5 Server（93 项）与 §5.1.6 ETS（137 项）自动化一致性测试，以及协议基线设置、DUT 控制接入与当前测试范围说明。
 
 Server 测试位于 `tests/tc8/server/`，ETS 测试位于 `tests/tc8/ets/`，共享报文编解码位于 `tests/tc8/wire.py`。

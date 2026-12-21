@@ -128,7 +128,12 @@ copy_sources('crates/codegen/tests', out / 'rust/crates/codegen/tests',
 copy_sources('examples', out / 'examples', ('**/*.c', '**/*.h', '**/*.rs', '**/*.toml', '**/*.sidl'))
 copy_sources('doc', out / 'doc', ('design.md', 'standards.md'))
 copy_sources('doc/en', out / 'doc/en', ('design.md', 'standards.md'))
-for folder, patterns in (('user', ('*.md',)), ('en/user', ('*.md',)), ('diagrams', ('*.drawio.svg',))):
+for folder, patterns in (
+    ('user', ('*.md',)),
+    ('en/user', ('*.md',)),
+    ('diagrams', ('*.drawio.svg',)),
+    ('en/diagrams', ('*.drawio.svg',)),
+):
     copy_sources(f'doc/{folder}', out / f'doc/{folder}', patterns)
 for packaged_doc in (
     'doc/user/README.md',

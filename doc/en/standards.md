@@ -4,7 +4,7 @@ English | [简体中文](../standards.md)
 
 This document records the SOME/IP specification baseline followed by someipx, how standard clauses are referenced in source code, per-topic review conclusions, TC8 interoperability differences, and intentional product deviations.
 <!-- repository-only:start -->
-For functional requirements see [requirements.md](../requirements.md) (Chinese), and for per-requirement status see [progress.md](../progress.md) (Chinese).
+For functional requirements see [requirements.md](requirements.md), and for per-requirement status see [progress.md](progress.md).
 <!-- repository-only:end -->
 
 ---
@@ -119,7 +119,7 @@ OPEN Alliance *Automotive Ethernet ECU Test Specification Layer 3–7* v3.0 (§5
 
 In addition, the ETS harness fills minor missing setup steps in a few cases (e.g., ETS_001/002 use an array method to test length fields; ETS_081/082/103/104/105/155 subscribe explicitly after activating the client; ETS_120/162/163 adjust ACK addresses and disallowed loopback addresses).
 <!-- repository-only:start -->
-See [TC8 validation documentation](../validation/tc8.md#在本机运行-516-ets) (Chinese) for execution instructions.
+See [TC8 validation documentation](validation/tc8.md#running-516-ets-locally) for execution instructions.
 <!-- repository-only:end -->
 
 ---

@@ -84,15 +84,15 @@ These documents cover system architecture and protocol conformance; for SDK inst
 <!-- repository-only:start -->
 ## Maintainer & Validation Documentation
 
-The following maintainer documents are maintained in Chinese as the single source of truth in the source repository and are excluded from the SDK delivery package:
+The following maintainer and validation documents are maintained in the source repository and are excluded from the SDK delivery package:
 
-- [Product Requirements (Chinese)](doc/requirements.md): Acceptance criteria and behavioral definitions for all 64 product requirements.
-- [Implementation Progress (Chinese)](doc/progress.md): Per-requirement status tracking, known limitations, and remaining work.
-- **Validation Reports (Chinese)**:
-  - [Local Regression & SDK API Validation](doc/validation/local.md)
-  - [Performance, Capacity & Endurance Validation](doc/validation/performance.md)
-  - [vSomeIP Bidirectional Interoperability](doc/validation/interop.md)
-  - [TC8 §5.1.5 Server Suite](doc/validation/tc8.md) and [§5.1.6 ETS Suite](doc/validation/tc8.md#在本机运行-516-ets)
+- [Product Requirements](doc/en/requirements.md): Acceptance criteria and behavioral definitions for all 64 product requirements.
+- [Implementation Progress](doc/en/progress.md): Per-requirement status tracking, known limitations, and remaining work.
+- **Validation Reports**:
+  - [Local Regression & SDK API Validation](doc/en/validation/local.md)
+  - [Performance, Capacity & Endurance Validation](doc/en/validation/performance.md)
+  - [vSomeIP Bidirectional Interoperability](doc/en/validation/interop.md)
+  - [TC8 §5.1.5 Server Suite](doc/en/validation/tc8.md) and [§5.1.6 ETS Suite](doc/en/validation/tc8.md#running-516-ets-locally)
 <!-- repository-only:end -->
 
 ---
@@ -122,7 +122,7 @@ doc/              Bilingual user manual, architecture & standards docs, diagrams
 
 ## Contributing
 
-Before modifying code or submitting pull requests, please read [AGENTS.md](AGENTS.md) (Chinese), which documents the repository's conventions on clean convergence (no legacy compatibility shims), documentation ownership, and code readability.
+Before modifying code or submitting pull requests, please read [AGENTS.md](AGENTS.md), which documents the repository's conventions on clean convergence (no legacy compatibility shims), documentation ownership, and code readability.
 <!-- repository-only:end -->
 
 ---

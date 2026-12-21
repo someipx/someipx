@@ -1,5 +1,7 @@
 # 性能、容量与持续通信验证
 
+[English](../en/validation/performance.md) | 简体中文
+
 记录 someipx 当前版本的性能基线、容量承载、持续通信结果、已知瓶颈和复现命令。历史调优过程见 Git 记录。
 
 ---

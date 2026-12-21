@@ -27,6 +27,9 @@ REQUIRED_FILES = [
     'doc/diagrams/runtime-architecture.drawio.svg',
     'doc/diagrams/workspace-layers.drawio.svg',
     'doc/diagrams/thread-model.drawio.svg',
+    'doc/en/diagrams/runtime-architecture.drawio.svg',
+    'doc/en/diagrams/workspace-layers.drawio.svg',
+    'doc/en/diagrams/thread-model.drawio.svg',
     'rust/examples/sdk-example.toml',
     'examples/logging.toml', 'rust/.cargo/config.toml',
     'examples/idl/profiles.toml', 'examples/idl/vehicle.sidl', 'examples/idl/vehicle.override.toml',
@@ -100,7 +103,19 @@ def unwanted_path(path):
         return True
     # Internal development rules, requirement/progress trackers, and dev validation logs
     # belong in the source repository, never in the user-facing SDK delivery package.
-    if path.as_posix() in {'AGENTS.md', 'doc/requirements.md', 'doc/progress.md'} or path.parts[:2] == ('doc', 'validation'):
+    if (
+        path.as_posix()
+        in {
+            'AGENTS.md',
+            'AGENTS.zh-CN.md',
+            'doc/requirements.md',
+            'doc/progress.md',
+            'doc/en/requirements.md',
+            'doc/en/progress.md',
+        }
+        or path.parts[:2] == ('doc', 'validation')
+        or path.parts[:3] == ('doc', 'en', 'validation')
+    ):
         return True
     # Cargo ships the upstream manifest alongside its normalized Cargo.toml.
     if path.parts[:2] == ('rust', 'vendor') and path.name == 'Cargo.toml.orig':

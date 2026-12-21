@@ -4,7 +4,7 @@ English | [简体中文](../design.md)
 
 This document describes the architecture, key mechanisms, and core design trade-offs of someipx.
 <!-- repository-only:start -->
-For product requirements see [requirements.md](../requirements.md) (Chinese), and for per-requirement status see [progress.md](../progress.md) (Chinese).
+For product requirements see [requirements.md](requirements.md), and for per-requirement status see [progress.md](progress.md).
 <!-- repository-only:end -->
 
 ---
@@ -36,13 +36,13 @@ Core architectural principles:
 
 The diagram below illustrates process boundaries and communication paths at runtime: eligible same-host traffic flows directly over `socketpair` channels bypassing the daemon, while control operations, Fields, collaborative services, and remote traffic traverse `someipxd`.
 
-![someipx Runtime Architecture: Process Boundaries and Communication Paths](../diagrams/runtime-architecture.drawio.svg)
+![someipx Runtime Architecture: Process Boundaries and Communication Paths](diagrams/runtime-architecture.drawio.svg)
 
 ### 2.2 Workspace Crate Layers
 
 The diagram and table below show crate layering from a developer perspective:
 
-![someipx Workspace Crate Layers and Shared Foundations](../diagrams/workspace-layers.drawio.svg)
+![someipx Workspace Crate Layers and Shared Foundations](diagrams/workspace-layers.drawio.svg)
 
 | Crate Path | Responsibilities & Boundaries |
 | --- | --- |
@@ -180,7 +180,7 @@ Fields unify state storage and change notifications:
 
 `someipxd` runs a fixed-size worker pool (default 4, configurable 1–16) for network I/O and IPC sessions. Each network domain pins to one worker, and application sessions prefer their declared domain's worker so same-domain local and network paths often write inline on the same thread. Config, NIC, binding, offer, and subscription changes wake dependent tasks via watch/notify signals with low-frequency fallback checks.
 
-![someipx Threading Model and Callback Lane Isolation](../diagrams/thread-model.drawio.svg)
+![someipx Threading Model and Callback Lane Isolation](diagrams/thread-model.drawio.svg)
 
 Inside the application SDK (`crates/sdk-rs/src/pools.rs`), connect creates 3 pools by default (5–7 threads) and lazily creates the subscription pool on first subscribe (2 threads, 7–9 total), with independent item/byte ceilings and serialized per-handler queues:
 - **I/O pool (`io`, default 1, configurable 1–16)**: Single-threaded Tokio event loops driving IPC, direct channels, and timers; with multiple workers, control, data, and direct sockets distribute round-robin and register on their assigned loop.

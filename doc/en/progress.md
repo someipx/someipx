@@ -1,0 +1,179 @@
+# Implementation Progress & Requirement Status
+
+English | [简体中文](../progress.md)
+
+This document tracks the implementation status, validated scope, and remaining work for all 64 product requirements. See [requirements.md](requirements.md) for definitions, [design.md](design.md) for architecture, and [standards.md](standards.md) for standards review scope.
+
+## 1. Current Summary
+
+The core daemon-centric and local-direct communication stack is implemented and validated:
+
+- Resident daemon (`someipxd`) runs stably with local IPC;
+- Rust and C99 applications attach independently for SOME/IP-SD discovery, events, RR/FF methods, and Field getter/setter/notifier operations;
+- Supports UDP, TCP, transparent SOME/IP-TP segmentation/reassembly, and TLS/DTLS secure channels;
+- Ships `someipx-gen` (`.sidl` + `profiles.toml`) for cross-language Rust and C99 standard-type serialization;
+- Validated across local loopback, cross-VM regressions, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server and §5.1.6 ETS suites, plus a 6-hour physical dual-host Gigabit soak (Raspberry Pi 4B ↔ Fedora) with fault injection and restarts.
+
+### 1.1 Known Limits and Open Items
+
+**Local direct transport & daemon restart.** Verified on macOS (online grant, centralized fallback, revoke on control loss, re-grant) and benchmarked on Linux `x86_64` and `ARM64` ([local IPC baseline](validation/performance.md#1-local-ipc-baseline)). Linux restart recovery, concurrent registration races on recovery, tightened permissions, and partial service recovery still need additional tests.
+
+1. **Cross-platform deployment**: Validated primarily on macOS and Linux (`x86_64`/`aarch64`); Windows local IPC, QNX, and target automotive ECU qualification belong to Phase 2.
+2. **Standard data types & E2E**: Protected echo and events pass on both Rust and C99 providers; full 65,537-message unicast SD Session ID wrap passes locally; real ECU / CP-AP peer validation remains pending (`PR-064`).
+3. **Long-duration & target ECU benchmarks**: Linux ARM64 local direct (6 points) and [cross-host network baselines](validation/performance.md#2-cross-host-network-baseline) meet the current `Q01` reference baseline (local small-packet P50 78–87 µs, 11,000+ calls/s; 64 KiB 4,600+ calls/s; provider RSS 15–16 MiB), pending final target ECU qualification. Physical GbE passed the 6-hour soak and 16-subscriber 64 KiB event tiers (zero drops at 50 Hz both ways; Pi 100 Hz send zero drops, 16-SDK receive 4690/4800 bounded by single-core Pi reassembly), and 4/16/32 concurrent 64 KiB UDP echo passed with zero drops under sufficient receive buffers and flow warmup. >8 h soak and target ECU `Q01`–`Q03` remain open.
+
+## 2. Status Definitions
+
+| Status | Meaning |
+| --- | --- |
+| **Implemented** | Core code paths complete; unit tests and local integration suites pass |
+| **Partial** | Core scenarios work; additional features, platform support, or target qualification remain |
+| **Not Implemented** | Business logic not yet written or interface types only |
+
+"Implemented" reflects coverage by the current test suite and does not imply final qualification on every physical ECU target.
+
+## 3. Requirement Status Overview
+
+Of 64 requirements: **52 Implemented**, **12 Partial**, **0 Not Implemented**.
+
+### 3.1 Runtime Environment, Attachment, and Configuration
+
+| Requirement | Status | Current Status & Tested Scope | Remaining Work |
+| --- | --- | --- | --- |
+| PR-001 Phase 2 Target Platform Support | Partial | macOS & Linux local regressions pass; cross-built packages ran bidirectionally on [physical Linux ARM64 & x86_64](validation/local.md#physical-dual-host-validation); Windows GNU links C SDK & binaries ([cross-packaging](validation/local.md#cross-target-packaging-from-macos)) | Windows local IPC backend, QNX vendor SDP build, and automotive ECU link/resource qualification |
+| PR-002 Independent Application Attachment | Implemented | Multi-app RR/FF, Event, and Field isolation verified locally | Complex physical multi-topology tests |
+| PR-003 SDK Delivery and Documentation | Implemented | Rust/C SDK, headers, examples, and bilingual manual complete; Linux packages run on target hosts; package checks and extracted manual commands pass ([package validation](validation/local.md#23-c-sdk-and-package-validation)) | Intel macOS and Windows target execution |
+| PR-004 Independent Configuration Composition | Implemented | Order-independent merge and conflict pinpointing tested | Additional endpoint failure combinations |
+| PR-005 Configuration Validation | Implemented | Provider/consumer validation, eventgroup derivation, dynamic SD endpoints, reserved IDs, and socket buffer checks tested | Remaining special-value edge combinations |
+| PR-006 Effective Configuration Query | Implemented | `someipxctl config check` prints merged ports, eventgroups, timing, socket buffers, and warnings offline | Additional default/special combinations |
+| PR-007 Runtime Application Attachment | Implemented | Dynamic attach and conflict rejection without impacting active apps tested | Interleaved attach + port reservation failures |
+| PR-008 Multi-App Collaboration | Implemented | Multi-app cooperative providing, all-or-nothing readiness, and exit withdrawal tested | Physical multi-node collaboration |
+| PR-009 Service Operation Ownership | Implemented | Ownership tracking, duplicate requests/releases, and failure isolation tested | Additional partial-failure scenarios |
+| PR-010 Exclusive Method Registration | Partial | Daemon enforces exclusive ownership per active session | Multi-provider race on daemon restart |
+| PR-011 Exit, Control Loss & Local Direct | Partial | macOS verified direct grants, centralized fallback, disconnect revocation, standalone FF, and mixed direct+centralized fan-out; Linux ARM64 verified local direct + centralized | Linux control-loss/restart recovery, simultaneous remote+direct sends, cross-process revoke races |
+| PR-012 Startup, Shutdown & Lifecycle | Partial | macOS verified concurrent close, post-timeout worker exit, serial callback drain, C SDK shutdown guards & token release safety, plus daemon-restart restoration of methods, Fields (with cached values), offers, and direct channels | Tightened permissions, registration conflicts, and varied recovery orders |
+
+### 3.2 Discovery, Events, and Subscriptions
+
+| Requirement | Status | Current Status & Tested Scope | Remaining Work |
+| --- | --- | --- | --- |
+| PR-013 Offer & Withdraw | Implemented | Offer/StopOffer, all-or-nothing trigger, and withdrawal isolation tested locally & in interop | Complex physical network interleavings |
+| PR-014 Discovery & Version Matching | Implemented | Exact/wildcard queries, minor filtering, multi-major coexistence, and cache limits tested | Multi-domain physical networks |
+| PR-015 TTL & Availability | Implemented | Discovery, renewal, TTL expiry, and notification order verified with controlled clocks & dual hosts | Additional TTL + reboot interleavings |
+| PR-016 Discovery Timing | Implemented | Initial Wait, repetition intervals, Main Phase half-cycle unicast/multicast, and asymmetric test ports tested | Additional random timing / physical link mixes |
+| PR-018 Peer Reboot & Recovery | Implemented | Session/Reboot detection, route cleanup, Find halt, and resubscription tested | More reboot + in-flight call races |
+| PR-019 Static Configuration | Implemented | Static RR/FF/Field and SD-coexistence override tested | Complex mixed physical setups |
+| PR-020 Events & Eventgroups | Implemented | Single/multi-group mapping, 17-group concurrent multicast, and resubscribe verified against independent peer | Multi-group mixed transport setups |
+| PR-021 Subscription States | Implemented | ACK/NACK checks, 1,024-peer cap protection, overflow rejection, and retries tested (see [deviations](standards.md#intentional-deviations)) | Multi-group + TLS/DTLS concurrency |
+| PR-022 Renewal & Retries | Implemented | Retry counts, ACK exhaustion, late ACK recovery, and mixed-transport readiness wait tested | Long-run physical link fault combos |
+| PR-023 Unsubscribe & Shared Subs | Implemented | Ref-counted shared subscriptions, last-exit StopSubscribe, and resubscribe isolation tested | Concurrent multi-group secure unsubscribes |
+| PR-024 Subscription Transports & Endpoints | Implemented | Source/whitelist validation, fixed-multicast exception, IPv4/IPv6 multicast, and link-local addresses tested | Multi-group pressure scenarios |
+| PR-025 Publish & Fan-Out | Implemented | Queue-full admission, re-offer isolation, mixed delivery ordering, token binding, collaborative gating, and round-robin fairness tested | Cross-domain mixed stress |
+| PR-026 Notification Semantics | Implemented | Source/ID filtering, Notification Session IDs, and partial TP counters tested | Additional fault edge cases |
+
+### 3.3 Method Calls
+
+| Requirement | Status | Current Status & Tested Scope | Remaining Work |
+| --- | --- | --- | --- |
+| PR-027 Request-Response Calls | Implemented | Local & cross-host RR, out-of-order replies, deferred replies, and zero-redundant-ACK proxy replies tested | Remaining error edge cases |
+| PR-028 Fire-and-Forget Calls | Implemented | Zero wire replies, local queue rejections, and send-status separation tested | Network send fault injection |
+| PR-029 Request Correlation | Implemented | `client_id_prefix`, ID allocation/cooldown, and premature/reused reply isolation tested | Extended wrap loops across all transports |
+| PR-030 Timeouts & Cancellation | Implemented | Early-deadline wakeup, cancel, late replies, disconnect, E2E timeout status, and dropped-future token drain tested | Full cross-transport matrix |
+| PR-031 Method Errors | Implemented | Explicit `Response` vs. `Error` in Rust/C, reserved-code rejection, and owner-exit handling tested | Remaining return-code combinations |
+
+### 3.4 Fields
+
+| Requirement | Status | Current Status & Tested Scope | Remaining Work |
+| --- | --- | --- | --- |
+| PR-032 Field Combinations | Implemented | All valid Getter/Setter/Notifier combinations and reserved-ID rejections tested | Exhaustive network matrix |
+| PR-033 Field Current Value | Implemented | Cache reads, pause/resume preservation, and unregister release tested | High-concurrency cross-process races |
+| PR-034 Getter & Setter | Implemented | Serialized Setters, value clamping, and Getter readback tested | Complex secure-channel combinations |
+| PR-035 Field Initial Values | Implemented | Post-ACK unicast initial value, cache-full protection/recovery, and no plain-event replay tested | Async write failure + security load |
+| PR-036 Field Updates & Notifications | Implemented | Stored-value broadcast, collaborative pause, and recovery initial-value replay tested | Full transport matrix |
+
+### 3.5 Protocol and Transport
+
+| Requirement | Status | Current Status & Tested Scope | Remaining Work |
+| --- | --- | --- | --- |
+| PR-037 Standard Message Handling | Implemented | Header, length, version, and error combinations pass unit & peer tests | Additional message edge combos |
+| PR-038 UDP Message Boundaries | Implemented | Multi-message datagrams, 1,400 B direct limit, and malformed isolation tested | Additional cross-transport edge cases |
+| PR-039 TCP Communication | Implemented | Client connection reuse, keep-open on StopOffer, and stream framing tested | Additional stream sync edge cases |
+| PR-040 Service Instance Endpoints | Implemented | Shared endpoints across services, multi-instance port isolation, and teardown tested | Physical multi-NIC & VLAN hardware |
+| PR-041 IP Config & Communication | Implemented | IPv4/IPv6 unicast/multicast, interface binding, and route updates pass locally & cross-VM; Linux non-`lo` `SO_BINDTODEVICE` + disabled `IP(V6)_MULTICAST_ALL` verified on ARM64 (6.18) & x86_64 (6.6) with 802.1Q VLAN isolation; per-domain socket buffers tested ([local validation](validation/local.md#business-socket-buffers)) | Multi-NIC/VLAN ECU switching, Phase 2 OSes, explicit buffer checks on other targets |
+| PR-042 Network Up & Down | Implemented | Route event monitoring, per-domain offline/recovery, and loss notifications tested | Physical cable pull end-to-end tests |
+| PR-043 Large Message Transport | Implemented | Automatic SOME/IP-TP (0 B to hundreds of KiB) tested; 6-hour physical soak included 64 KiB UDP TP | High-concurrency large-packet ECU qualification |
+| PR-044 Segment Reassembly | Implemented | Out-of-order, duplicate, missing, and multi-peer parallel reassembly tested (bounded out-of-order is a documented deviation) | Secure + multicast + stress combos |
+| PR-045 Reassembly Timeout | Implemented | Per-domain timeout cleanup (including under delivery backpressure) tested locally & in 6-hour soak | Phase 2 target platforms |
+| PR-046 Capacity & Resources | Implemented | Slice-hold reuse protection, truncated-read release, full-table isolation, per-`sx_app` 8 MiB C staging budget, and 4-target loopback delivery tested | Multi-peer mixed-load benchmarks |
+| PR-047 Phase 1 Byte Stream | Implemented | Byte-stream IPC/API verified across all four communication patterns | Additional transport mixes |
+| PR-048 Protocol Validation & Interop | Implemented | Independent peer & offline tests cover SD option bounds, TP overlap, nested payloads, bitfields, and 12 E2E profiles | Coverage-guided fuzzing |
+
+### 3.6 Extensibility, Security, and Diagnostics
+
+| Requirement | Status | Current Status & Tested Scope | Remaining Work |
+| --- | --- | --- | --- |
+| PR-049 External IAM Hook | Implemented | Unforgeable context propagation and policy contract verified via stub | Production IAM (outside Phase 1) |
+| PR-050 Malformed Input Defense | Implemented | Seeded mutation, full-table recovery, 300 s invalid-IPC stress, and [6-hour physical fault-injection soak](validation/performance.md#six-hour-physical-soak) passed with zero leaks | Coverage-guided fuzzing, sustained fragment floods, TLS/DTLS malformed concurrency |
+| PR-051 TLS & DTLS | Implemented | Cert checks, slow-handshake cancel, weak-cipher exclusion, CA rotation locally; [physical dual-host](validation/local.md#physical-dual-host-validation) verified bidirectional traffic and expired/untrusted/wrong-name rejection | Phase 2 platforms, third-party TLS/DTLS interop, real ECU |
+| PR-052 Diagnostic Data Protection | Implemented | Snapshot redaction, zero payload/key logging, and log-failure resilience tested | Real full-filesystem recovery re-check |
+| PR-053 Logging & Fault Correlation | Partial | Rotating logs and centralized call correlation verified | Re-verify direct rejections/recovery and real-device disk overhead/retention |
+| PR-054 Status & Diagnostics | Implemented | Read-only `status` and `trace` stay responsive at 128 full sessions; clean zeroing on exit | Target-platform concurrency qualification |
+| PR-055 Runtime Metrics | Implemented | Per-process call outcomes, undeliverable counts, recoveries, and TP errors verified | Target workload & soak overhead |
+| PR-056 Health & Readiness | Partial | Centralized health, partial degradation, and log/callback isolation verified | Dedicated public direct-readiness state (currently distinguishable in app logs); physical link + callback saturation mixes |
+
+### 3.7 Quality Targets and Acceptance
+
+| Requirement | Status | Current Status & Tested Scope | Remaining Work |
+| --- | --- | --- | --- |
+| PR-057 Performance Benchmarking | Partial | Linux `x86_64` & `ARM64` [local IPC](validation/performance.md#1-local-ipc-baseline) and [cross-host baselines](validation/performance.md#2-cross-host-network-baseline) completed (ARM64 local direct leads vSomeIP 3.8.0 across all 6 tiers; cross-host small-call P50 on par; 64 KiB UDP 4/16/32 and [large-UDP tiers](validation/performance.md#physical-dual-host-tiers) zero-drop) | Reduce multi-domain centralized lock contention; target ECU qualification |
+| PR-058 Capacity Measurement | Partial | Capacity rejections and recovery swept across apps, services, calls, and TP; [16-subscriber events](validation/performance.md#physical-dual-host-tiers) pass 50 Hz baseline and 200 Hz recovery (Pi 100 Hz send 4800/4800, SDK recv 4690/4800) | Combined target workload & final `Q02` numbers |
+| PR-059 Standard Overload Behavior | Implemented | Guaranteed SD reply reservation, send-gated Session/Reboot advance, and overload `E_NOT_READY` recovery tested | Additional overload combinations |
+| PR-060 Mixed Workload Measurement | Partial | 300 s local mixed stress, 8-way TP + 4-target events, and 6-hour physical mixed soak passed | Target hardware qualification |
+| PR-061 Long-Term Stability | Partial | [6-hour physical soak](validation/performance.md#six-hour-physical-soak) passed (78 app restarts/direction, 19 forward daemon restarts, flattening RSS, clean zeroing) | >8 h / multi-day soak, continuous single-app run, target ECU `Q03` |
+| PR-062 Interface Unavailability | Implemented | Controlled injection & Linux veth link-down notify apps within milliseconds even under saturated subscription callbacks | Real physical NIC & ECU 200 ms qualification |
+| PR-063 Interop & TC8 | Partial | vSomeIP 3.8.0 (with 2 patches) bidirectional functional + crash recovery passed; TC8 §5.1.5 Server (93) and §5.1.6 ETS (137, including E2E) passed ([TC8 Validation](validation/tc8.md)) | Third-party TLS/DTLS, IPv6, E2E interop, and real ECU qualification |
+| PR-064 Standard Type Serialization | Partial | `someipx-gen` Rust/C99 codecs verified across layout, C free, and ETS types; all 12 E2E profiles pass vectors, dual-daemon, ETS, and [physical dual-host](validation/local.md#physical-dual-host-validation) | CP/AP peer E2E interop & real ECU qualification (see [E2E scope](standards.md#4-e2e-protection-scope)) |
+| PR-065 Standards Traceability | Implemented | Code comments cite AUTOSAR clauses; `standards.md` tracks review scope and deviations | Expand alongside future protocol additions |
+
+Detailed validation procedures and scopes live in [Local Regression](validation/local.md), [Performance & Capacity](validation/performance.md), [vSomeIP Interoperability](validation/interop.md), and [TC8 Testing](validation/tc8.md).
+
+---
+
+## 4. Remaining Work
+
+### 4.1 Phase 2 Target Platforms
+1. **Windows**: Named-pipe local IPC, destination-address metadata, DTLS backend, daemon port/credential binding, and native Rust/C app validation.
+2. **QNX (Tier 3)**: Build with vendor SDP and verify NIC enumeration, destination metadata, UDP/TCP/multicast, security, and shutdown on target hardware.
+3. **Linux/macOS & constrained `aarch64` deployment**: End-to-end target deployment, resource footprint, and exit qualification.
+
+### 4.2 Expanded Validation Scope
+1. **Physical dual-host topologies**: Expand beyond Raspberry Pi ↔ Fedora ([dual-host results](validation/local.md#physical-dual-host-validation)) to automotive ECUs.
+2. **Multi-NIC / VLAN / IPv6 physical networks**: Real multi-NIC VLAN isolation, IP changes, and repeated link toggles.
+3. **High-concurrency TP & complex races**: Evaluate multi-session same-source bursts, single-loop near-gigabit inbound scaling, and secure multi-group unsubscribe + Field initial-value races.
+4. **Malformed input (Fuzz)**: Coverage-guided fuzzing, sustained fragment floods, and TLS/DTLS malformed concurrency.
+5. **E2E & real ECU qualification**: CP/AP wire interop and final `Q01`–`Q03` qualification on target ECUs.
+
+### 4.3 External Inputs Pending Confirmation
+1. Target ECU hardware, topology, and benchmark baselines (to finalize `Q01`–`Q03` and the 200 ms `Q04` boundaries).
+2. Target ECU E2E configs, service definitions, and peer toolchain versions.
+
+---
+
+## 5. Known Limitations
+
+- Windows daemon local IPC is unimplemented; QNX has only partial Unix code reuse.
+- Interface-loss latency is verified on controlled injection and Linux virtual interfaces (excluding physical link-down/OS delay); the 200 ms target awaits physical ECU verification.
+- Local log retention rotates by file count (oldest overwritten); remote UDP logging is best-effort.
+- DTLS currently supports server authentication only (no stateless cookies or mTLS).
+- No uniform hard ceiling on single message size; practical limits depend on available shared byte budgets.
+- `someipx-gen` supports `.sidl`, `profiles.toml`, and overrides (no direct ARXML import); live config hot-reload and production external IAM are not included.
+
+Out-of-scope enhancements excluded from the completion count above: config hot-reload, per-field source explainer, production IAM, mTLS, DTLS cookies, per-service granular metrics, automatic task respawn, ARXML import, and multicast hop TTL config.
+
+---
+
+## 6. Maintenance Rules
+
+- Track progress only in `progress.md`, requirements only in `requirements.md`, standards scope/deviations only in `standards.md`, and architecture only in `design.md`.
+- Update `requirements.md` and `progress.md` together when requirements change; update only affected rows and remaining work without dumping transient machine logs.
+- Replace or delete obsolete docs directly rather than keeping historical copies.

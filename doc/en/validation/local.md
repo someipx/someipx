@@ -1,0 +1,161 @@
+# Local Regression & SDK API Validation
+
+English | [简体中文](../../validation/local.md)
+
+This document describes local automated regression entry points, prerequisites, cross-build checks, and dual-host functional validation procedures for someipx.
+
+---
+
+## 1. Full Local Regression
+
+Run the primary regression script from the repository root:
+
+```sh
+# Fast check during iteration (formatting, API/vocabulary checks, Clippy, and docs)
+sh scripts/test.sh --fast
+
+# Full debug regression (skips Release LTO build)
+sh scripts/test.sh --no-release
+
+# Pre-commit / CI full regression (includes Release build; line-tables-only debug, override with CARGO_PROFILE_RELEASE_DEBUG=2)
+sh scripts/test.sh
+```
+
+The script runs these stages in order (aborting on the first failure):
+1. **Formatting, API & Static Analysis**: `cargo fmt --all --check`, `scripts/check-current-api.py` (forbids legacy compatibility APIs), `scripts/check-protocol-vocabulary.py`, and `cargo clippy --workspace --locked --all-targets -- -D warnings`.
+2. **Test Harness Self-Tests**: Python unit tests for the TC8 Server, ETS, interoperability, performance, packaging, and dual-host runners.
+3. **Workspace Unit & ETS Tests**: `cargo test --workspace --locked`, `tests/tc8/ets/run_ets.py`, and `network_acceptance`.
+4. **Release Build**: `cargo build --workspace --release --locked`.
+5. **Local End-to-End & Security Integration Tests**: All 43 scripts under `tests/integration/`, plus `loopback_business.py`, `async_load.py`, and `crates/platform/tests/verify_secure_daemon.py`.
+6. **C SDK & Documentation Checks**: `sh scripts/test-c-application.sh` and `python3 scripts/check-docs.py`.
+
+### Environment and Prerequisites
+- **Supported Platforms**: macOS (`arm64`) and Linux (`x86_64` / `aarch64`); Windows and QNX are not yet part of the full local regression suite.
+- **Toolchain & Dependencies**: Rust 1.85+, C99 compiler (`clang` or `gcc`), OpenSSL 3.x (set `OPENSSL_DIR` / `OPENSSL_CLI` if needed), `pkg-config`, Python 3.9+.
+- **Linux IPv6 Multicast Tests**: Require `unshare`, `ip`, kernel `dummy` interfaces, and unprivileged user namespaces; tests run inside an isolated network namespace without modifying host networking.
+
+---
+
+## 2. Validation Categories and Coverage
+
+### 2.1 Protocol and Core Runtime Unit Tests
+- **`crates/wire`**: SOME/IP and SD codecs, primitive/typed serialization, standard test vectors and corruption recovery for all 12 E2E profiles, and TP segmentation/out-of-order reassembly.
+- **`crates/ipc` & `crates/config`**: Control/data lane isolation, multi-slot large-frame buffer reuse and byte budgets, strict TOML conflict rejection, and atomic port reservation.
+- **`crates/transport` & `crates/runtime`**: Session cleanup, all-or-nothing readiness, half-cycle multicast replies, SD peer capacity protection, late-reply isolation, and single-outcome RPC semantics.
+- **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, C99 ABI symbol/header parity, callback lane isolation, and clean shutdown.
+
+Offline decoder mutation tests (8,192 rounds each by default; stress-testable via env var):
+
+```sh
+cargo test --offline --locked -p someipx-runtime --test decoder_properties
+SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
+cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
+```
+
+### 2.2 Local End-to-End & Fault Injection (`tests/integration/`)
+<a id="22-local-e2e-and-fault-injection"></a>
+
+Key integration scenarios covered by `scripts/test.sh`:
+- **Discovery & Subscriptions** (`discovery_minor.py`, `sd_subscription.py`, `static_events.py`): Version filtering, TTL transitions, dropped-ACK retries and late recovery, shared Eventgroup teardown, and capacity isolation.
+- **TP Reassembly Timeouts** (`tp_timeout.py`): Cleanup and normal reassembly across `80 / 800 / 2400 ms` timeout settings.
+- **Concurrency & Capacity Ceilings** (`application_races.py`, `full_sessions.py`, `loopback_business.py`): 128 in-flight call ceiling, diagnostic CLI availability at 128 full sessions, multi-app races, and zero resource leak on exit. For malformed-input concurrency see [Performance & Mixed-Load Validation](performance.md#malformed-input-with-live-traffic).
+- **Security & Fault Injection** (`certificate_matrix.py`, `slow_handshake.py`, `sd_secure_conditions.py`, `input_defense.py`, `log_storage_failure.py`): TLS/DTLS certificate validation (expired, revoked, untrusted CA, wrong subject), slow-handshake cancellation, CA rotation isolation, and full-disk log isolation.
+
+#### Business Socket Buffers
+<a id="business-socket-buffers"></a>
+
+Run these focused checks when verifying per-domain UDP/TCP/TLS/DTLS socket buffer requests, config validation, and endpoint reload isolation:
+
+```sh
+cargo test --locked -p someipx-platform
+cargo test --locked -p someipx-runtime changed_buffer_settings
+python3 tests/integration/config_check.py
+python3 tests/integration/network_smoke.py
+python3 crates/platform/tests/verify_secure_daemon.py
+```
+
+### 2.3 C SDK and Release Package Validation
+<a id="23-c-sdk-and-package-validation"></a>
+
+- **C SDK Regression**: `sh scripts/test-c-application.sh` verifies all exported symbols against the public header and builds/runs `c_discovery_probe.c`, `c_application_probe.c`, `c_api_contract_probe.c`, and C diagnostic log checks.
+- **Package Build & Offline Self-Test**:
+
+```sh
+sh scripts/package.sh
+# After extracting, verify offline Rust SDK tests inside the package
+(cd rust && cargo test --locked --offline --workspace)
+```
+
+The packager includes only shipped sources, headers, binaries, vendored dependencies (`rust/vendor/`), and fixed test inputs—excluding captures, logs, and macOS extended attributes—and verifies extracted Rust/C manual examples, codegen, and an ETS subset under an empty Cargo cache.
+
+#### Cross-Target Packaging from macOS
+<a id="cross-target-packaging-from-macos"></a>
+
+Build Linux GNU delivery packages pinned to glibc 2.31 using `cargo zigbuild` and vendored OpenSSL:
+
+```sh
+sh scripts/package.sh --zigbuild --vendored-openssl --target aarch64-unknown-linux-gnu.2.31
+sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linux-gnu.2.31
+```
+
+Verified status:
+- **Linux (`x86_64` / `aarch64`, glibc 2.31 baseline)**: Daemon statically links vendored OpenSSL 3.x with ELF symbol versions `<= GLIBC_2.30`; verified on physical `x86_64` and `aarch64` Linux hosts across offline package tests, E2E, TLS/DTLS, C99 probes, and ETS.
+- **macOS (`arm64` / `x86_64`)**: Dynamic library uses `@rpath/libsomeipx_sdk_c.dylib`; `arm64` fully executed natively, `x86_64` offline-compile verified (not executed on an Intel Mac).
+- **Windows (`x86_64-pc-windows-gnu`)**: Toolchain build, C DLL/import-lib link, and offline checks pass; not yet executed on Windows (named-pipe local IPC not yet implemented). QNX has not been built (requires vendor SDP).
+
+#### Physical Dual-Host Gigabit Link (Raspberry Pi & Fedora)
+<a id="physical-dual-host-validation"></a>
+
+Dual-host tests use two Gigabit-Ethernet-connected Linux hosts (MTU 1500); the controller only orchestrates start/stop and result collection over SSH while all SOME/IP traffic crosses physical NICs:
+
+| Role | Hardware & OS | Example Business Interface |
+| --- | --- | --- |
+| ARM64 Host | Raspberry Pi 4B (quad-core Cortex-A72, `aarch64`), Debian 13, Kernel 6.18 | `eth0` (GbE) |
+| x86_64 Host | AMD Ryzen 5 5600H (`x86_64`), Fedora 45, Kernel 7.2 | `br0` (GbE) |
+
+After deploying the packages and cross-compiled examples (`network_acceptance`, `e2e_peer`, `performance-server`) to both hosts, run bidirectional functional, C99, E2E, and TLS/DTLS validation (replacing `<arm64-host>`, `<x86-host>`, IPs, and interfaces with your environment):
+
+```sh
+python3 tests/acceptance/two_host.py --packages --no-capture \
+  --local-ssh <arm64-host> --local-root "$ARM64_SDK" --local-ip <arm64-ip> --local-interface <arm64-iface> \
+  --ssh <x86-host> --remote-root "$X86_SDK" --remote-ip <x86-ip> --remote-interface <x86-iface> \
+  --output target/physical-functional
+
+for topic in c e2e security; do
+  python3 tests/acceptance/physical.py --packages --topic "$topic" \
+    --local-ssh <arm64-host> --local-root "$ARM64_SDK" --local-ip <arm64-ip> --local-interface <arm64-iface> \
+    --ssh <x86-host> --remote-root "$X86_SDK" --remote-ip <x86-ip> --remote-interface <x86-iface> \
+    --output "target/physical-$topic"
+done
+```
+
+All four bidirectional suites passed on the physical hosts (covering 0–64 KiB UDP/TCP, FF, unicast/multicast TP events, Fields, Offer expiry and token recovery, C99 typed communication, `P04`/`P07`/`P07m`/`P08m`/`P44m` E2E fault injection and recovery, and strict TLS/DTLS certificate rejection; `--no-capture` is used when the Pi lacks `tcpdump`). For throughput and 6-hour soak results see [Performance & Endurance Validation](performance.md#physical-gigabit-link-measurements).
+
+### 2.4 Standard Data Types and Cross-Language E2E Validation
+<a id="standard-types-cross-language-validation"></a>
+
+- `cargo test --locked -p someipx-wire -p someipx-codegen`: Verifies `.sidl` / `profiles.toml` codegen, Rust/C99 wire layout, and all 12 E2E profiles.
+- `python3 tests/integration/e2e.py`: Dual-daemon UDP and same-host E2E validation covering Rust and C99 providers.
+- `python3 tests/tc8/ets/run_ets.py`: Per-case Rust and C99 ETS checks for standard types and E2E (see [TC8 Validation](tc8.md#running-516-ets-locally)).
+
+### 2.5 Interface-Loss Notification Latency Check
+
+```sh
+cargo test --locked -p someipx-runtime --bin someipxd controlled_interface_loss_to_sdk_callback -- --nocapture
+```
+
+Verifies the daemon delivers interface-loss callbacks within milliseconds even while subscription callbacks are saturated (excluding physical link-down and OS reporting time).
+
+---
+
+### 2.6 Local Direct Transport & Cross-Target Checks
+
+- `cargo test --locked -p someipx-ipc --lib rights_`: Tests adjacent frames around descriptor passing, 512 KiB payloads, duplicate/misplaced descriptors, and post-close EOF.
+- `python3 tests/integration/direct_rr.py --scenario 1`: Tests local direct RR (zero centralized forwarding, no duplicate outcomes), centralized fallback for ungranted methods, and token invalidation + re-grant across daemon restart (verified on macOS; functional check, not throughput).
+- `cargo test --locked -p someipx-runtime --lib -- ff_and_scoped_event token_notifications_are_scoped`: Verifies FF and event direct channels, subscription deduplication, revocation, and publish queue accounting; on macOS also pauses `someipxd` via `SIGSTOP`/`SIGCONT` to verify direct and centralized subscriptions stay isolated.
+- Cross-compilation verified on host for Linux ARM64 (IPC, Rust SDK, C SDK) and Windows GNU `x86_64` C SDK DLL; Windows host execution remains pending.
+
+## 3. Scope and Known Limitations
+- Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Native execution on Linux ARM64 (Raspberry Pi 4B, Debian 13, Kernel 6.18) passed all 10 crate unit-test suites, 44 Python integration scripts, `direct_rr.py`, `loopback_business.py`, `async_load.py`, `verify_secure_daemon.py`, and native C11 probes; `tests/integration/multicast_isolation.py` passed on both Linux ARM64 (Kernel 6.18) and Linux `x86_64` (Kernel 6.6) using dual network namespaces + `veth` + 802.1Q `vlan10`/`vlan20` (zero cross-interface multicast bleed on shared IPv4/IPv6 groups/ports and zero cross-NIC unicast bleed).
+- For SD unicast Session ID wrap validation see [TC8 Validation](tc8.md#22-standalone-sd-session-id-wrap-check).
+- Coverage-guided fuzzing (`cargo-fuzz` / libFuzzer) has not yet been integrated.

@@ -9,6 +9,8 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENTS = ROOT / 'doc/requirements.md'
 PROGRESS = ROOT / 'doc/progress.md'
+EN_REQUIREMENTS = ROOT / 'doc/en/requirements.md'
+EN_PROGRESS = ROOT / 'doc/en/progress.md'
 REQUIREMENT_DEFINITION = re.compile(r'^#{3,4}\s+(PR-\d{3})\b', re.M)
 REQUIREMENT_ID = re.compile(r'\bPR-\d{3}\b')
 MARKDOWN_LINK = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
@@ -19,32 +21,42 @@ EXPECTED_REQUIREMENTS = {f'PR-{number:03d}' for number in range(1, 66)} - {'PR-0
 
 
 def documents():
-    paths = [ROOT / 'README.md', ROOT / 'README.zh-CN.md']
-    for folder in ['doc', 'doc/user', 'doc/en', 'doc/en/user']:
+    paths = [ROOT / 'README.md', ROOT / 'README.zh-CN.md', ROOT / 'AGENTS.md', ROOT / 'AGENTS.zh-CN.md']
+    for folder in ['doc', 'doc/user', 'doc/validation', 'doc/en', 'doc/en/user', 'doc/en/validation']:
         paths.extend(sorted((ROOT / folder).glob('*.md')))
     return paths
 
 
-def check_requirement_ids():
+def check_requirement_pair(requirements_path, progress_path):
     errors = []
-    defined = REQUIREMENT_DEFINITION.findall(REQUIREMENTS.read_text())
+    req_rel = requirements_path.relative_to(ROOT)
+    prog_rel = progress_path.relative_to(ROOT)
+    defined = REQUIREMENT_DEFINITION.findall(requirements_path.read_text())
     duplicated = sorted(ident for ident, count in Counter(defined).items() if count > 1)
     if duplicated:
-        errors.append(f'doc/requirements.md 重复定义需求：{", ".join(duplicated)}')
+        errors.append(f'{req_rel} 重复定义需求：{", ".join(duplicated)}')
     missing = sorted(EXPECTED_REQUIREMENTS - set(defined))
     if missing:
-        errors.append(f'doc/requirements.md 缺少需求定义：{", ".join(missing)}')
+        errors.append(f'{req_rel} 缺少需求定义：{", ".join(missing)}')
     unexpected = sorted(set(defined) - EXPECTED_REQUIREMENTS)
     if unexpected:
-        errors.append(f'doc/requirements.md 含 PR-001～PR-065 之外的需求编号：{", ".join(unexpected)}')
-    listed = set(REQUIREMENT_ID.findall(PROGRESS.read_text()))
+        errors.append(f'{req_rel} 含 PR-001～PR-065 之外的需求编号：{", ".join(unexpected)}')
+    listed = set(REQUIREMENT_ID.findall(progress_path.read_text()))
     missing = sorted(EXPECTED_REQUIREMENTS - listed)
     if missing:
-        errors.append(f'doc/progress.md 缺少需求编号：{", ".join(missing)}')
+        errors.append(f'{prog_rel} 缺少需求编号：{", ".join(missing)}')
     unexpected = sorted(listed - EXPECTED_REQUIREMENTS)
     if unexpected:
-        errors.append(f'doc/progress.md 含未定义的需求编号：{", ".join(unexpected)}')
+        errors.append(f'{prog_rel} 含未定义的需求编号：{", ".join(unexpected)}')
     return errors, len(defined), len(listed)
+
+
+def check_requirement_ids():
+    errors, req_count, listed_count = check_requirement_pair(REQUIREMENTS, PROGRESS)
+    if EN_REQUIREMENTS.is_file() and EN_PROGRESS.is_file():
+        en_errors, _, _ = check_requirement_pair(EN_REQUIREMENTS, EN_PROGRESS)
+        errors.extend(en_errors)
+    return errors, req_count, listed_count
 
 
 def check_links(docs):

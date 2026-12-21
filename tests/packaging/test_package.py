@@ -25,7 +25,9 @@ class PackageContents(unittest.TestCase):
             'tests/tc8/server/someipx-results-20261114.json',
             'tests/interop/results.csv', 'tests/interop/daemon.log',
             'rust/target/debug/example', 'rust/crates/config/config.rlib', 'examples/sdk-example.toml.tmp', 'examples/server.toml~',
-            'AGENTS.md', 'doc/requirements.md', 'doc/progress.md', 'doc/validation/local.md',
+            'AGENTS.md', 'AGENTS.zh-CN.md', 'doc/requirements.md', 'doc/progress.md',
+            'doc/en/requirements.md', 'doc/en/progress.md',
+            'doc/validation/local.md', 'doc/en/validation/local.md',
         ]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -138,9 +140,14 @@ class PackageContents(unittest.TestCase):
             'doc/diagrams/runtime-architecture.drawio.svg',
             'doc/diagrams/workspace-layers.drawio.svg',
             'doc/diagrams/thread-model.drawio.svg',
+            'doc/en/diagrams/runtime-architecture.drawio.svg',
+            'doc/en/diagrams/workspace-layers.drawio.svg',
+            'doc/en/diagrams/thread-model.drawio.svg',
         ]
         unwanted = [
-            'AGENTS.md', 'doc/requirements.md', 'doc/progress.md', 'doc/validation/local.md',
+            'AGENTS.md', 'AGENTS.zh-CN.md', 'doc/requirements.md', 'doc/progress.md',
+            'doc/en/requirements.md', 'doc/en/progress.md',
+            'doc/validation/local.md', 'doc/en/validation/local.md',
             'crates/sdk-rs/src/.DS_Store', 'crates/sdk-rs/src/daemon.log',
             'crates/codegen/tests/__pycache__/reference_vectors.pyc',
             'crates/codegen/tests/results.json', 'examples/.DS_Store',

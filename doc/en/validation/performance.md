@@ -1,0 +1,218 @@
+# Performance, Capacity & Endurance Validation
+
+English | [简体中文](../../validation/performance.md)
+
+This document records the current performance baselines, capacity limits, endurance (soak) results, known bottlenecks, and reproduction commands for someipx. Historical optimization commits live in Git history.
+
+---
+
+## 1. Local Inter-Process Call Baseline
+<a id="1-local-ipc-baseline"></a>
+
+Measured on 2026-12-20 on two Linux hosts with daemon, provider, and consumer running in three separate processes. Binaries were cross-compiled with `cargo zigbuild --release --locked --features vendored-openssl` (rustc 1.99.1) and driven via `scripts/performance.py --log-mode console-error` (5 rounds per point, median reported; latencies from the slowest client).
+
+Two call styles are reported:
+- **Async await**: Client calls Rust `call().await` with 1 in-flight request per client.
+- **Registered callback**: Each client registers one persistent callback reused for every reply (used for vSomeIP comparison).
+
+All 120 local benchmark runs across both hosts used local direct transport (zero centralized forwarding, zero errors, zero timeouts). The daemon ran with 9 default threads at 8.6–9.6 MiB RSS; the provider used 4.4–5.2 MiB RSS. Daemon CPU was `0.00–1.00 µs/call` on x86_64 and `0.00–0.33 µs/call` for 64 B–64 KiB (`33.33 µs/call` at 512 KiB) on ARM64.
+
+### 1.1 Linux x86_64 (Intel Core i7-14700F, 28 vCPU, WSL2 Ubuntu 22.04.5, Kernel 6.6.87)
+
+| Case | Payload / Concurrency | Samples/Round | Throughput (calls/s, CV) | P50 (µs) | P95 (µs) | P99 (µs) | Total CPU (µs/call) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Async await | 64 B, 1 client | 100,000 | 13,340 (0.51%) | 74.08 | 79.18 | 99.53 | 75.30 |
+| Registered callback | 64 B, 1 client | 100,000 | 11,720 (1.12%) | 85.07 | 95.14 | 122.50 | 83.00 |
+| Async await | 1400 B, 1 client | 100,000 | 13,281 (0.99%) | 74.41 | 79.30 | 104.67 | 75.90 |
+| Registered callback | 1400 B, 1 client | 100,000 | 11,557 (2.29%) | 85.48 | 92.43 | 120.41 | 84.70 |
+| Async await | 64 B, 4 clients | 50,000 | 54,175 (5.79%) | 75.07 | 96.08 | 111.58 | 55.30 |
+| Registered callback | 64 B, 4 clients | 50,000 | 43,285 (6.02%) | 93.09 | 116.58 | 132.89 | 70.80 |
+| Async await | 1400 B, 4 clients | 50,000 | 49,467 (2.59%) | 81.42 | 108.15 | 138.99 | 60.95 |
+| Registered callback | 1400 B, 4 clients | 50,000 | 38,235 (3.07%) | 102.40 | 140.88 | 199.14 | 80.90 |
+| Async await | 64 KiB, 1 client | 10,000 | 10,701 (1.35%) | 89.56 | 109.88 | 142.71 | 101.00 |
+| Registered callback | 64 KiB, 1 client | 10,000 | 9,573 (2.15%) | 101.40 | 123.39 | 160.52 | 110.00 |
+| Async await | 512 KiB, 1 client | 1,500 | 6,023 (2.72%) | 162.08 | 187.12 | 224.23 | 240.00 |
+| Registered callback | 512 KiB, 1 client | 1,500 | 5,534 (3.12%) | 171.91 | 207.28 | 247.67 | 240.00 |
+| Event fan-out | 64 KiB, 8 subscribers | 400 | 6,203 (6.87%) | 156.65 | 192.21 | 228.59 | 425.00 |
+| In-process loopback | 64 B, 1 client | 20,000 | 11,616 (2.00%) | 85.30 | 91.87 | 118.97 | 85.00 |
+
+### 1.2 Linux ARM64 (Raspberry Pi 4B Cortex-A72, 4 cores, Debian 13, Kernel 6.18.60, `ondemand`)
+
+| Case | Payload / Concurrency | Samples/Round | Throughput (calls/s, CV) | P50 (µs) | P95 (µs) | P99 (µs) | Total CPU (µs/call) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Async await | 64 B, 1 client | 30,000 | 12,825 (0.62%) | 77.59 | 79.24 | 89.59 | 120.00 |
+| Registered callback | 64 B, 1 client | 30,000 | 11,929 (1.57%) | 82.48 | 98.42 | 100.96 | 127.67 |
+| Async await | 1400 B, 1 client | 30,000 | 12,283 (0.74%) | 81.03 | 82.74 | 93.22 | 123.33 |
+| Registered callback | 1400 B, 1 client | 30,000 | 11,181 (1.93%) | 86.87 | 104.07 | 129.55 | 133.67 |
+| Async await | 64 B, 4 clients | 15,000 | 27,759 (1.38%) | 137.11 | 212.10 | 266.47 | 110.50 |
+| Registered callback | 64 B, 4 clients | 15,000 | 23,407 (2.06%) | 169.01 | 256.80 | 310.43 | 128.17 |
+| Async await | 1400 B, 4 clients | 15,000 | 25,861 (2.21%) | 148.61 | 223.68 | 280.47 | 117.67 |
+| Registered callback | 1400 B, 4 clients | 15,000 | 21,965 (1.54%) | 177.79 | 268.25 | 326.32 | 137.83 |
+| Async await | 64 KiB, 1 client | 3,000 | 4,900 (2.26%) | 202.57 | 228.53 | 258.88 | 300.00 |
+| Registered callback | 64 KiB, 1 client | 3,000 | 4,675 (1.84%) | 208.18 | 242.84 | 272.21 | 310.00 |
+| Async await | 512 KiB, 1 client | 600 | 575 (0.69%) | 1,738.73 | 1,800.34 | 1,846.98 | 3,066.67 |
+| Registered callback | 512 KiB, 1 client | 600 | 567 (1.26%) | 1,760.91 | 1,809.58 | 1,852.50 | 3,066.67 |
+| Event fan-out | 64 KiB, 8 subscribers | 200 | 857 (1.15%) | 1,156.27 | 1,286.75 | 1,371.67 | 3,400.00 |
+| In-process loopback | 64 B, 1 client | 10,000 | 12,020 (1.31%) | 81.09 | 90.07 | 97.01 | 126.00 |
+
+### 1.3 Linux ARM64 Local Comparison vs. vSomeIP 3.8.0
+
+5 interleaved rounds (30 pairs total, zero errors): someipx with registered callbacks + local direct transport vs. vSomeIP 3.8.0 with standalone `routingmanagerd`, debounce/max-retention set to `0`, log level `error`. Cells show `someipx / vSomeIP`:
+
+| Payload / Concurrency | Throughput (calls/s) | Delta | P50 (µs) | P95 (µs) | P99 (µs) | Total CPU (µs/call) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 B, 1 client | 11,739 / 9,678 | +21.3% | 82.83 / 99.01 | 98.98 / 117.51 | 102.22 / 123.09 | 128.5 / 161.5 |
+| 64 B, 4 clients | 23,222 / 19,543 | +18.8% | 168.72 / 198.05 | 255.10 / 293.04 | 313.82 / 338.91 | 128.5 / 162.8 |
+| 1400 B, 1 client | 11,191 / 9,236 | +21.2% | 86.68 / 104.22 | 102.79 / 124.18 | 107.44 / 131.81 | 134.0 / 166.5 |
+| 1400 B, 4 clients | 21,806 / 19,098 | +14.2% | 180.62 / 202.53 | 274.73 / 297.54 | 332.89 / 345.23 | 137.2 / 171.0 |
+| 64 KiB, 1 client | 4,669 / 2,651 | +76.1% | 210.01 / 373.34 | 245.55 / 431.63 | 276.99 / 474.67 | 315.0 / 510.0 |
+| 512 KiB, 1 client | 563 / 291 | +93.7% | 1,772.21 / 3,436.99 | 1,841.35 / 3,503.03 | 1,871.08 / 3,534.93 | 3,100.0 / 4,725.0 |
+
+---
+
+## 2. Cross-Host Network Baseline
+<a id="2-cross-host-network-baseline"></a>
+
+### 2.1 Physical Wired Dual-Host Comparison vs. vSomeIP 3.8.0 (2026-12-21)
+<a id="linux-dual-host-vs-vsomeip"></a>
+
+Client on Fedora `x86_64` (~1.5 ms base LAN RTT), provider on Raspberry Pi 4B (see [Physical Dual-Host Setup](local.md#physical-dual-host-validation), default buffers, all 4 cores pinned to `performance` 1500 MHz to eliminate `ondemand` frequency jitter). 5 interleaved rounds comparing someipx against unmodified [vSomeIP 3.8.0](interop.md#11-building-the-vsomeip-380-peer) (90 measurements total, zero errors), driven by `tests/performance/rr_window.py` with standalone router + echo processes on both stacks (vSomeIP SD disabled, debounce/retention `0`, log level `error`). Provider CPU sums `/proc/<pid>/task/<tid>/schedstat` col 1 across router and echo threads divided by total calls including warmup.
+
+Cells show `someipx / vSomeIP` ("16 in-flight" = pipelined window of 16):
+
+| Transport, Payload, Window | Throughput (calls/s) | Delta | P50 (µs) | Paired P50 Δ (µs) | P95 (µs) | P99 (µs) | Provider CPU (µs/call) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| UDP 64 B, window 1 | 626 / 639 | -2.1% | 1,537 / 1,515 | +31.8 | 1,977 / 1,933 | 2,376 / 2,348 | 205 / 142 |
+| TCP 64 B, window 1 | 624 / 632 | -1.3% | 1,549 / 1,526 | +29.1 | 1,965 / 1,931 | 2,379 / 2,358 | 189 / 143 |
+| UDP 1400 B, window 1 | 581 / 592 | -1.9% | 1,639 / 1,614 | +28.5 | 2,051 / 2,020 | 2,484 / 2,446 | 217 / 154 |
+| TCP 1400 B, window 1 | 576 / 591 | -2.7% | 1,663 / 1,640 | +29.4 | 2,069 / 2,040 | 2,491 / 2,464 | 200 / 152 |
+| UDP 64 B, window 16 | 9,547 / 10,618 | -10.1% | 1,679 / 1,494 | +175.9 | 1,777 / 1,601 | 1,865 / 1,666 | 55 / 88 |
+| TCP 64 B, window 16 | 9,602 / 10,315 | -6.9% | 1,652 / 1,544 | +102.0 | 1,740 / 1,603 | 1,828 / 1,660 | 58 / 104 |
+| UDP 64 KiB, window 1 | 276 / 256 | +7.8% | 3,613 / 3,920 | -270.5 | 3,957 / 4,195 | 4,054 / 4,273 | 1,526 / 1,903 |
+| TCP 64 KiB, window 1 | 400 / 396 | +1.0% | 2,491 / 2,516 | -25.5 | 2,595 / 2,621 | 2,720 / 2,687 | 845 / 834 |
+| TCP 64 KiB, window 16 | 1,246 / 1,322 | -5.7% | 13,398 / 11,973 | +1,425.8 | 13,694 / 14,173 | 14,990 / 15,928 | 1,054 / 1,456 |
+
+- **Small single-in-flight calls**: Paired P50 delta is steady (+28.5 to +31.8 µs); echo-app CPU matches vSomeIP (70–78 µs vs. 69–77 µs), with the difference in the router daemon (119–139 µs vs. 67–79 µs).
+- **Concurrency & large payloads**: At window 16 / 64 B, provider total CPU is 37%–44% lower (55–58 µs vs. 88–104 µs); 64 KiB UDP single-call throughput is +7.8% higher, P50 is 270.5 µs lower, and CPU is 20% lower.
+- **Memory**: Both stacks stay at 15–16 MiB provider RSS.
+
+Reverse direction (ARM64 client → x86_64 provider, ~0.3 ms base RTT), 3 rounds (someipx only, zero errors):
+
+| Transport, Payload, Window | Throughput (calls/s) | P50 / P95 / P99 (ms) |
+| --- | ---: | ---: |
+| UDP 64 B, window 1 | 3,061 | 0.307 / 0.381 / 0.490 |
+| TCP 64 B, window 1 | 2,912 | 0.324 / 0.408 / 0.494 |
+| UDP 64 B, window 16 | 16,615 | 0.924 / 1.120 / 1.178 |
+| TCP 64 B, window 16 | 16,582 | 0.954 / 1.132 / 1.190 |
+| UDP 1400 B, window 1 | 2,358 | 0.409 / 0.470 / 0.602 |
+| TCP 1400 B, window 1 | 2,248 | 0.431 / 0.495 / 0.613 |
+| UDP 64 KiB, window 1 | 211 | 4.675 / 4.922 / 4.993 |
+| TCP 64 KiB, window 1 | 465 | 2.148 / 2.245 / 2.303 |
+| TCP 64 KiB, window 16 | 1,738 | 9.023 / 9.287 / 10.139 |
+
+### 2.2 Physical Wired Large-UDP Load & 16-Subscriber Events
+<a id="physical-gigabit-link-measurements"></a>
+<a id="physical-dual-host-tiers"></a>
+
+Tested on the Raspberry Pi ↔ Fedora Gigabit link with `tests/acceptance/physical.py --topic udp-load`:
+
+- **64 KiB UDP concurrent echo**: With adequate socket receive buffers (e.g., `net.core.rmem_max >= 4 MiB`) and serial warmup of new UDP 5-tuples, concurrency `4 / 16 / 32` passed with zero drops or timeouts across repeated rounds. Timeouts in misconfigured environments stem from two causes: (1) default `net.core.rmem_max` (212 KiB) cannot hold a ~1.1 MiB 16-way TP reply burst (`RcvbufErrors`); (2) un-warmed UDP flows switching from software to hardware fast-path on intermediate switches interleave segments across sessions, triggering `PRS_SOMEIP_00742` / `00750` superseding (`tp_session_superseded` with 0 kernel drops).
+- **16-subscriber 64 KiB unicast events**:
+
+| Rate Tier | Pi → Fedora | Fedora → Pi |
+| --- | --- | --- |
+| 10 / 25 / 50 Hz (~84 / 210 / 419 Mbit/s) | 4800/4800, 0 drops | 4800/4800, 0 drops |
+| 50 Hz (16 real SDK receivers) | 4800/4800, 0 kernel drops | 4800/4800, 0 kernel drops |
+| 100 Hz (~892 Mbit/s line rate, 4 MiB buffers) | Python receiver 4800/4800 | 16 SDK receivers 4690/4800 (Pi single-core inbound reassembly bound) |
+| 200 Hz overload (~1.68 Gbit/s) | Expected drops; recovers immediately to 1600/1600 at 10 Hz | Expected drops; recovers immediately to 1600/1600 at 10 Hz |
+
+---
+
+## 3. Cross-Host Endurance (6-Hour Soak)
+<a id="six-hour-physical-soak"></a>
+
+Run on 2026-11-18 for 6 hours on the Pi ↔ Fedora physical link with bidirectional mixed traffic (64 B / 64 KiB UDP & TCP echo, FF, Fields, unicast/multicast TP & TCP events), injecting malformed packets and missing TP segments every 5 s, alternating `SIGKILL` and graceful provider stops every 240 s, and restarting the forward daemon every 4 cycles while keeping the reverse daemon resident:
+
+- Completed 183,106 mixed traffic cycles, 7,626 malformed/TP-recovery rounds, 78 app restarts per direction, and 19 forward daemon restarts—with zero errors, corruptions, duplicates, reorders, or event gaps during healthy windows.
+- 360 per-minute samples showed flattening RSS in the second half; after stopping traffic, apps, resources, and pending calls returned to `0` and FDs dropped back to `16`.
+
+| Resident Daemon | RSS Start / End / Peak (KiB) | Full / Last-3h Slope (KiB/h) | FD Range |
+| --- | ---: | ---: | ---: |
+| Fedora Provider | 10,968 / 16,800 / 16,800 | 266.2 / 35.3 | 16–29 |
+| Pi Consumer | 8,936 / 13,916 / 14,200 | 562.8 / 67.2 | 16–31 |
+
+---
+
+## 4. Known Bottlenecks and Evaluated Trade-Offs
+
+- **Cross-host single-call fixed overhead**: +29–32 µs P50 vs. vSomeIP 3.8.0 at 64 B / 1400 B stems from daemon-side Tokio task scheduling, shared runtime lock, byte-budget accounting, and single-writer forwarding; echo app CPU is on par.
+- **Multi-domain centralized lock contention**: 4 domains × 8 clients contend on one runtime lock; read-only route snapshots saved at most ~4% lock time and were not adopted.
+- **Cross-process UDS queueing**: Single-writer UDS queueing adds ~22 µs across both hops; idle direct UDS writes were prototyped and rejected due to coordination complexity vs. marginal gain.
+- **Near-gigabit inbound reassembly**: Pi Cortex-A72 hits single-worker inbound reassembly ceiling at 100 Hz × 16 subscribers × 64 KiB UDP.
+- **Unmerged experiments**: Method-pattern indexes, domain-keyed member indexes, inline first-request proxy forwarding, immediate `WouldBlock` vectored retry, direct publish-result pop, idle UDS direct writes, split TCP readers, reused close-notify waits, stack `MaybeUninit` buffers, and empty-buffer TCP fast paths were evaluated and dropped (skipping redundant proxy ACKs was merged).
+
+---
+
+## 5. Reproduction Commands
+
+### Local Mixed Load & Malformed-Input Concurrency
+<a id="malformed-input-with-live-traffic"></a>
+
+```sh
+cargo build --release --locked
+python3 tests/integration/async_load.py --duration 3 --output target/mixed-load.json
+python3 tests/integration/loopback_business.py --burst --duration 3
+python3 tests/integration/loopback_business.py --network-check --duration 3
+python3 tests/integration/full_sessions.py
+```
+
+### Local IPC Benchmark & Paired vSomeIP Run
+
+```sh
+python3 scripts/performance.py --build-only --output "$BUILD_DIR"
+python3 scripts/performance.py --scenario ipc --ipc-completion async registered \
+  --payload-bytes 64 --clients 1 --rounds 5 --samples 100000 \
+  --build "$BUILD_DIR" --output target/ipc.json
+python3 scripts/summarize-performance.py target/ipc.json
+
+VSOMEIP_PREFIX="$PREFIX" sh tests/performance/build.sh target/performance-tools
+python3 tests/performance/paired_vsomeip_ipc.py \
+  --someipx-build "$BUILD_DIR" --vsomeip-source "$VSOMEIP_SRC" \
+  --router "$ROUTINGMANAGERD" --library-path "$PREFIX/lib" \
+  --provider target/performance-tools/vsomeip-performance-server \
+  --client target/performance-tools/vsomeip-performance-ipc-client \
+  --rounds 5 --samples 20000 --clients 1 --payload-bytes 64 \
+  --output target/validation/vsomeip-ipc-64
+```
+
+### Cross-Host Benchmark, Capacity & Endurance
+
+```sh
+run=target/performance-$(date +%Y%m%d-%H%M%S)
+python3 tests/performance/run_vm.py \
+  --ssh <peer-host> --remote-source <remote-src> --remote-root <remote-perf> \
+  --vsomeip-root /path/to/someipx-interop \
+  --output "$run" --samples 1000 --events 200 --repeats 3 --windows 1 4 16
+python3 tests/performance/run_capacity_vm.py \
+  --ssh <peer-host> --remote-source <remote-src> --remote-root <remote-perf> \
+  --output "${run}-sdk"
+python3 tests/performance/summarize.py "$run/results.json" --output "$run/summary.json"
+
+python3 tests/acceptance/physical.py --topic udp-load --samples 200 --events 100 --repeats 3 --overload \
+  --local-ssh <arm64-host> --local-root "$ARM64_BUILD" --local-ip <arm64-ip> --local-interface <arm64-iface> \
+  --ssh <x86-host> --remote-root "$X86_BUILD" --remote-ip <x86-ip> --remote-interface <x86-iface> \
+  --output target/udp-load
+
+python3 tests/acceptance/vm_soak.py --packages --seconds 21600 --hold 240 --sample-seconds 60 \
+  --local-ssh <arm64-host> --local-root "$ARM64_SDK" --local-ip <arm64-ip> --local-interface <arm64-iface> \
+  --ssh <x86-host> --remote-root "$X86_SDK" --remote-ip <x86-ip> --remote-interface <x86-iface> \
+  --output target/soak-six-hour
+```
+
+---
+
+## 6. Untested Scope
+
+- Soak runs beyond 8 hours, continuous single-app endurance, and target automotive ECU `Q01`–`Q03` qualification.
+- `x86_64` local IPC and ARM64 → `x86_64` cross-host comparisons against vSomeIP 3.8.0.
+- Physical link-down pulls, sustained fragment floods, and malformed-traffic concurrency over TLS/DTLS.

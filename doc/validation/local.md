@@ -1,5 +1,7 @@
 # 本机回归与 SDK 接口验证
 
+[English](../en/validation/local.md) | 简体中文
+
 本文档说明 someipx 的本机自动化回归入口、运行前提、交叉构建与双机功能验证方法。
 
 ---
