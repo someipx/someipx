@@ -217,6 +217,12 @@ def suite(selected, languages, paths, alternate, out, explicit):
                     print(language, case['id'], status, flush=True)
                     if status == 'FAIL':
                         print(row['error'], file=sys.stderr, flush=True)
+                        if row['exchanges']:
+                            summary = {
+                                k: (len(v) if isinstance(v, list) else v)
+                                for k, v in row['exchanges'][-1].items()
+                            }
+                            print(f'--- exchange summary ---\n{summary}', file=sys.stderr, flush=True)
                         log.flush()
                         tail = (out / 'fixture.log').read_text(errors='replace').splitlines()[-40:]
                         if tail:

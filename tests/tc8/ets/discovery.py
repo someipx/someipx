@@ -74,10 +74,27 @@ class Discovery:
         return msg.request
 
     def session_wrap(self, count, udp, tcp):
-        # Only one Find outstanding. Cyclic multicast announcements belong to
-        # a different counter and never substitute for a missing unicast reply.
+        # Only one Find outstanding. Cyclic or PRS_SOMEIPSD_00423 half-cycle
+        # multicast announcements belong to a different counter and never
+        # substitute for a missing unicast reply.
         entry = wire.entry(0, SERVICE, 1, 1, minor=0)
         self.net.connect((HOST, self.sd))
+        self.broadcast.setblocking(False)
+        try:
+            while self.broadcast.recv(65535):
+                pass
+        except BlockingIOError:
+            pass
+        # Synchronize with a fresh Offer so Find #1 arrives within the first
+        # half of cyclic_offer_ms (400 ms) and gets a unicast response.
+        self.offer(self.broadcast, udp, tcp)
+        self.record['replies'].clear()
+        self.broadcast.setblocking(False)
+        try:
+            while self.broadcast.recv(65535):
+                pass
+        except BlockingIOError:
+            pass
         self.net.setblocking(False)
         try:
             while self.net.recv(65535):
@@ -91,29 +108,83 @@ class Discovery:
         self.net.send(primer)
         self.record['unmatched_find'] = primer.hex()
         self.record['checked_unicast_offers'] = 0
+        self.record['multicast_find_responses'] = 0
         last_raw = None
         start = monotonic()
-        for i in range(count):
+        i = 0
+        find_index = 1
+        multicast_responses = 0
+        while i < count:
             session = i % 65535 + 1
             reboot = i < 65535
-            find = wire.discovery([entry], session=(i+1) % 65535 + 1, flags=0xc0 if i+1 < 65535 else 0x40)
+            find = wire.discovery([entry], session=find_index % 65535 + 1,
+                                  flags=0xc0 if find_index < 65535 else 0x40)
+            find_index += 1
             self.net.send(find)
-            try:
-                raw = self.net.recv(65535)
-            except TimeoutError:
-                self.record['elapsed_seconds'] = monotonic() - start
-                self.record['last_sent_find'] = find.hex()
-                if last_raw is not None:
-                    self.record['last_received_offer'] = last_raw.hex()
-                raise
+            deadline = monotonic() + 2.0
+            raw = None
+            while raw is None:
+                remaining = deadline - monotonic()
+                ready = select([self.net, self.broadcast], [], [], remaining)[0] if remaining > 0 else []
+                if not ready:
+                    self.record['elapsed_seconds'] = monotonic() - start
+                    self.record['last_sent_find'] = find.hex()
+                    if last_raw is not None:
+                        self.record['last_received_offer'] = last_raw.hex()
+                    raise TimeoutError('timed out')
+                if self.net in ready:
+                    raw = self.net.recv(65535)
+                    if self.broadcast in ready:
+                        try:
+                            while self.broadcast.recv(65535):
+                                pass
+                        except BlockingIOError:
+                            pass
+                    break
+                # Only multicast became readable. Under host scheduling pauses
+                # >= half of cyclic_offer_ms, PRS_SOMEIPSD_00423 legitimately
+                # answers a Find via multicast and resets the cyclic timer
+                # without advancing the peer's unicast Session ID counter.
+                saw_multicast_offer = False
+                try:
+                    while True:
+                        mraw, maddr = self.broadcast.recvfrom(65535)
+                        if maddr != (HOST, self.sd):
+                            continue
+                        for frame in wire.split_datagram(mraw):
+                            mmsg = wire.decode(frame)
+                            for mentry in mmsg.entries:
+                                if self.offered(mentry):
+                                    assert (mmsg.protocol, mmsg.interface, mmsg.message_type, mmsg.return_code) == (1, 1, 2, 0)
+                                    self.check_endpoints(mmsg, mentry, udp, tcp)
+                                    saw_multicast_offer = True
+                except BlockingIOError:
+                    pass
+                if saw_multicast_offer:
+                    # Wait briefly in case a cyclic multicast Offer raced ahead
+                    # of a unicast reply that is already on the way.
+                    grace = min(0.05, max(0.0, deadline - monotonic()))
+                    if select([self.net], [], [], grace)[0]:
+                        raw = self.net.recv(65535)
+                        break
+                    multicast_responses += 1
+                    self.record['multicast_find_responses'] = multicast_responses
+                    assert multicast_responses <= 64, (
+                        f'too many multicast Find responses ({multicast_responses}) '
+                        f'at checked_unicast_offers={i}'
+                    )
+                    break
+            if raw is None:
+                continue
             last_raw = raw
             msg = wire.decode(raw)
             assert (msg.is_sd, msg.protocol, msg.interface, msg.message_type, msg.return_code) == (True,1,1,2,0)
             assert len(msg.entries) == 1 and self.offered(msg.entries[0]), raw.hex()
             self.check_endpoints(msg, msg.entries[0], udp, tcp)
             assert (msg.request, bool(msg.flags & 0x80)) == (session, reboot), (i+1,raw.hex())
-            self.record['checked_unicast_offers'] = i+1
-            if i == 0 or i >= 65534:
+            i += 1
+            self.record['checked_unicast_offers'] = i
+            if i == 1 or i >= 65535:
                 self.record['requests'].append(find.hex())
                 self.record['replies'].append(raw.hex())
         self.record['elapsed_seconds'] = monotonic() - start
