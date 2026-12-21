@@ -1383,7 +1383,13 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         .attach_network(format!("network-async-{generation}"), tx)
     {
         Ok(s) => s,
-        Err(_) => return,
+        Err(error) => {
+            log::warn!(
+                target: "network.connection",
+                "inbound session attach failed peer={peer} transport={transport:?} error={error:?}"
+            );
+            return;
+        }
     };
     let _guard = SessionGuard {
         state: state.clone(),
@@ -1528,6 +1534,7 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
     let binding_invalidated = crate::endpoint_pool::wait_invalidated(|| (writer.binding)());
     tokio::pin!(responder, binding_invalidated);
     let mut last_queue: Option<(usize, usize)> = None;
+    let mut exit_reason = "unknown";
     loop {
         let services = table.borrow().clone();
         let queue_state = (
@@ -1538,7 +1545,16 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
             diagnostic.queue(queue_state.0, Some(queue_state.1));
             last_queue = Some(queue_state);
         }
-        if services.is_empty() || *stop.borrow() || !(writer.binding)() {
+        if services.is_empty() {
+            exit_reason = "services_empty";
+            break;
+        }
+        if *stop.borrow() {
+            exit_reason = "stop_initial";
+            break;
+        }
+        if !(writer.binding)() {
+            exit_reason = "binding_initial";
             break;
         }
         if registered
@@ -1559,15 +1575,28 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         }
         tokio::select! {
             biased;
-            _ = &mut binding_invalidated => break,
-            _ = stop.changed() => break,
-            _ = writer.tx.closed() => { if !*stop.borrow(){diagnostic.failed(io::ErrorKind::BrokenPipe);} break },
+            _ = &mut binding_invalidated => {
+                exit_reason = "binding_invalidated";
+                break;
+            }
+            _ = stop.changed() => {
+                exit_reason = "stop_changed";
+                break;
+            }
+            _ = writer.tx.closed() => {
+                exit_reason = "writer_closed";
+                if !*stop.borrow() {
+                    diagnostic.failed(io::ErrorKind::BrokenPipe);
+                }
+                break;
+            }
             _ = tick.tick(), if !reassembly.is_empty() || !peers.is_empty() => {
                 let now = started.elapsed().as_millis() as u64;
                 reassembly.expire(now);
                 peers.retain(|_, seen| now.saturating_sub(*seen) < tp_timeout_ms);
             },
             result = &mut responder => {
+                exit_reason = if result.is_ok() { "responder_ok" } else { "responder_err" };
                 if let Err(error) = result {
                     diagnostic.failed(error.kind());
                 }
@@ -1577,6 +1606,11 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                 let chunk = match data {
                     Ok(chunk) => chunk,
                     Err(error) => {
+                        exit_reason = if error.kind() == io::ErrorKind::UnexpectedEof {
+                            "peer_eof"
+                        } else {
+                            "read_err"
+                        };
                         if error.kind() != io::ErrorKind::UnexpectedEof {
                             diagnostic.failed(error.kind());
                         }
@@ -1995,6 +2029,13 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         }
     }
     // Stop accepting subscriptions immediately, before graceful output drain.
+    if transport == Transport::Tcp {
+        log::info!(
+            target: "network.connection",
+            "inbound tcp closed peer={peer} reason={exit_reason} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
     writer.active.set(false);
     writer.flush().await;
 }

@@ -58,8 +58,9 @@ def check_vectors(params, sd, notices):
     sd.subscription([ep], ttl=0)
 
 
-def wait_tcp_ready(ctl, ipc, local_addr, timeout=3.0):
+def wait_tcp_ready(ctl, ipc, stream, timeout=3.0):
     """Wait until the daemon has accepted and registered this inbound TCP socket."""
+    local_addr = stream.getsockname()
     peer = f'{local_addr[0]}:{local_addr[1]}'
     deadline = monotonic() + timeout
     last_summary = {}
@@ -81,9 +82,16 @@ def wait_tcp_ready(ctl, ipc, local_addr, timeout=3.0):
                            for c in connections.get('recent_closed', [])[-6:]],
         )
         sleep(0.01)
+    try:
+        peek = stream.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        stream_state = 'eof' if peek == b'' else f'data({len(peek)})'
+    except BlockingIOError:
+        stream_state = 'open_idle'
+    except OSError as exc:
+        stream_state = f'err({exc!r})'
     raise TimeoutError(
         f'daemon did not register inbound TCP peer {peer} within {timeout}s '
-        f'(connections={last_summary})'
+        f'(stream={stream_state}, connections={last_summary})'
     )
 
 
@@ -138,7 +146,7 @@ def execute(case, ports, ctl, ipc, exchanges, wrap_peer=None):
             group = 2 if getter == 42 else 5
             options = [wire.ipv4_option(*notices.getsockname())]
             if group == 2:
-                wait_tcp_ready(ctl, ipc, stream.getsockname())
+                wait_tcp_ready(ctl, ipc, stream)
                 options.append(wire.ipv4_option(*stream.getsockname(), protocol=6))
             sd.subscription(options, group=group)
             sd.initial(notices, INITIAL)
@@ -174,22 +182,22 @@ def execute(case, ports, ctl, ipc, exchanges, wrap_peer=None):
         elif action == 'address':
             sd.address(number, stack)
         elif action == 'multiple_groups':
-            wait_tcp_ready(ctl, ipc, stream.getsockname())
+            wait_tcp_ready(ctl, ipc, stream)
             sd.multiple_groups(notices, stream, read_tcp)
         elif action == 'reboot_history':
             sd.reboot_history(notices, INITIAL)
         elif action == 'reboot_events':
-            wait_tcp_ready(ctl, ipc, stream.getsockname())
+            wait_tcp_ready(ctl, ipc, stream)
             sd.reboot_events(notices, stream, read_tcp, net, INITIAL)
         elif action == 'reject_subscription':
             sd.reject_subscription(params, notices, stream)
         elif action == 'subscribe':
             if number in (86, 173):
-                wait_tcp_ready(ctl, ipc, stream.getsockname())
+                wait_tcp_ready(ctl, ipc, stream)
             sd.subscribe_case(number, notices, stream, read_tcp, INITIAL)
         elif action == 'event':
             if params['group'] == 2:
-                wait_tcp_ready(ctl, ipc, stream.getsockname())
+                wait_tcp_ready(ctl, ipc, stream)
             multicast = None
             if params['group']==6:
                 multicast = datagram()
