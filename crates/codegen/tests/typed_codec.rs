@@ -470,7 +470,8 @@ fn rust_roundtrip_via_someipxd() {
         .wait_active_blocking(Duration::from_secs(2))
         .unwrap();
 
-    // 1. Events with both union variants.
+    // 1. Events with both union variants (receive each before sending the next so
+    // an asynchronous daemon-to-direct cutover cannot reorder the two publications).
     provider
         .publish_event(
             service,
@@ -480,6 +481,10 @@ fn rust_roundtrip_via_someipxd() {
         .unwrap()
         .wait_blocking(Duration::from_secs(2))
         .unwrap();
+    assert_eq!(
+        ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        SensorPayload::Temperature(36.5)
+    );
     provider
         .publish_event(
             service,
@@ -492,10 +497,6 @@ fn rust_roundtrip_via_someipxd() {
         .unwrap()
         .wait_blocking(Duration::from_secs(2))
         .unwrap();
-    assert_eq!(
-        ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        SensorPayload::Temperature(36.5)
-    );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         SensorPayload::RawBytes(vec![0xCA, 0xFE, 0xBA, 0xBE])

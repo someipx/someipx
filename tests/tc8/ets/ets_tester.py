@@ -62,20 +62,28 @@ def wait_tcp_ready(ctl, ipc, local_addr, timeout=3.0):
     """Wait until the daemon has accepted and registered this inbound TCP socket."""
     peer = f'{local_addr[0]}:{local_addr[1]}'
     deadline = monotonic() + timeout
-    last_inbound = []
+    last_summary = {}
     while monotonic() < deadline:
         raw = subprocess.check_output([str(ctl), '--socket', str(ipc), 'status'], timeout=5)
         connections = json.loads(raw)['Ok']['Snapshot']['value']['connections']
         active = connections['active']
-        last_inbound = [(c.get('peer'), c.get('state')) for c in active
-                        if c.get('role') == 'inbound' and c.get('transport') == 'tcp']
         if any(c.get('role') == 'inbound' and c.get('transport') == 'tcp'
                and c.get('state') == 'ready' and c.get('peer') == peer for c in active):
             return
+        last_summary = dict(
+            active_count=connections.get('active_count'),
+            truncated=connections.get('truncated'),
+            inbound_tcp=[(c.get('peer'), c.get('state'), c.get('error_kind')) for c in active
+                         if c.get('role') == 'inbound' and c.get('transport') == 'tcp'],
+            listeners=[(c.get('local'), c.get('transport'), c.get('state'), c.get('error_kind')) for c in active
+                       if c.get('role') == 'listener'],
+            recent_closed=[(c.get('role'), c.get('transport'), c.get('peer'), c.get('state'), c.get('error_kind'))
+                           for c in connections.get('recent_closed', [])[-6:]],
+        )
         sleep(0.01)
     raise TimeoutError(
         f'daemon did not register inbound TCP peer {peer} within {timeout}s '
-        f'(active inbound tcp={last_inbound})'
+        f'(connections={last_summary})'
     )
 
 

@@ -217,6 +217,11 @@ def suite(selected, languages, paths, alternate, out, explicit):
                     print(language, case['id'], status, flush=True)
                     if status == 'FAIL':
                         print(row['error'], file=sys.stderr, flush=True)
+                        log.flush()
+                        tail = (out / 'fixture.log').read_text(errors='replace').splitlines()[-40:]
+                        if tail:
+                            print('--- fixture.log tail ---', file=sys.stderr, flush=True)
+                            print('\n'.join(tail), file=sys.stderr, flush=True)
                     failed |= status == 'FAIL' or bool(explicit and status.startswith('NOT_'))
     return counts, failed
 
