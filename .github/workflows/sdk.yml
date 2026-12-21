@@ -78,7 +78,11 @@ jobs:
       # Windows Named Pipe IPC / WSARecvMsg / DTLS are not claimed functional.
   package:
     if: github.event_name == 'workflow_dispatch' && (inputs.run_cross_package || inputs.release_tag != '')
-    runs-on: macos-15-intel
+    runs-on: >-
+      ${{ matrix.target == 'aarch64-unknown-linux-gnu.2.31' && 'ubuntu-24.04-arm'
+          || matrix.target == 'aarch64-apple-darwin' && 'macos-15'
+          || matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel'
+          || 'ubuntu-latest' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -104,10 +108,12 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add "${PACKAGE_TARGET%%.*}"
-          case "$PACKAGE_TARGET" in
-            *-apple-darwin) ;;
-            *) brew install zig cargo-zigbuild ;;
-          esac
+      - name: Install Zig and cargo-zigbuild for GNU targets
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig-tools"
+          "$RUNNER_TEMP/zig-tools/bin/pip" install --only-binary=:all: ziglang==0.15.2 cargo-zigbuild==0.24.1
+          echo "$RUNNER_TEMP/zig-tools/bin" >> "$GITHUB_PATH"
       - name: Build and check the extracted target package
         run: |
           case "$PACKAGE_TARGET" in

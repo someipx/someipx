@@ -94,7 +94,7 @@ The packager includes only shipped sources, headers, binaries, vendored dependen
 
 Select `main` under **Actions → SOME/IP SDK checks and release → Run workflow**. Set `release_tag` to the version shared by every crate (for example, `v0.1.0`) to publish the commit captured at dispatch. Leave it empty for checks only. Enable `run_cross_package` to include Windows GNU build verification or to build all packages without publishing.
 
-Publication requires both Linux architectures, macOS and Windows core checks to pass. Intel Mac runners build Linux GNU (glibc 2.31) and macOS packages for both architectures. The Intel Mac package runs extracted self-tests. Other targets get extraction and offline compilation checks. Only the publishing job can write releases. It verifies SHA-256 for four archives from that run, uploads them to a draft and checks GitHub’s digests before publishing. Existing tags are never replaced. If upload fails, inspect and remove the unpublished draft from that run before rerunning failed jobs.
+Publication requires both Linux architectures, macOS and Windows core checks to pass. Each of the four packages runs extracted self-tests on a matching OS and architecture. Linux GNU builds use Zig with a glibc 2.31 baseline and check symbol versions. The optional Windows GNU package is cross-built and checked for extraction and offline compilation only. Only the publishing job can write releases. It verifies SHA-256 for four archives from that run, uploads them to a draft and checks GitHub’s digests before publishing. Existing tags are never replaced. If upload fails, inspect and remove the unpublished draft from that run before rerunning failed jobs.
 
 #### Cross-Target Packaging from macOS
 <a id="cross-target-packaging-from-macos"></a>
