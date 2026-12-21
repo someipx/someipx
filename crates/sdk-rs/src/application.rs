@@ -87,6 +87,10 @@ struct Book {
     // The value is the local offer generation: a request admitted under one offer
     // must not run after StopOffer, even if the service is offered again.
     local_offers: HashMap<ServiceId, u64>,
+    // In-flight `offer_service` generations open local request admission before
+    // `Command::Provide` returns on the control lane, without exposing an
+    // unconfirmed offer to reconnect reconciliation.
+    pending_offers: HashMap<ServiceId, u64>,
     next_offer_generation: u64,
     publications: HashMap<(ServiceId, u16), u64>,
     fields: HashMap<(ServiceId, FieldAccessors), u64>,
@@ -101,16 +105,41 @@ struct Book {
     retired_subscriptions: std::collections::VecDeque<u64>,
 }
 impl Book {
+    fn allocate_offer_generation(&mut self) -> u64 {
+        self.next_offer_generation = self.next_offer_generation.wrapping_add(1);
+        self.next_offer_generation
+    }
     /// Open local admission for `service`. Repeating an Offer that is still open
     /// keeps its generation; offering again after StopOffer starts a new one.
     fn open_local_offer(&mut self, service: ServiceId) -> u64 {
         if let Some(generation) = self.local_offers.get(&service) {
             return *generation;
         }
-        self.next_offer_generation = self.next_offer_generation.wrapping_add(1);
-        let generation = self.next_offer_generation;
+        let generation = self
+            .pending_offers
+            .remove(&service)
+            .unwrap_or_else(|| self.allocate_offer_generation());
         self.local_offers.insert(service, generation);
         generation
+    }
+    fn begin_pending_offer(&mut self, service: ServiceId) -> u64 {
+        if let Some(generation) = self.local_offers.get(&service) {
+            return *generation;
+        }
+        let generation = self.allocate_offer_generation();
+        self.pending_offers.insert(service, generation);
+        generation
+    }
+    fn cancel_pending_offer(&mut self, service: ServiceId, generation: u64) {
+        if self.pending_offers.get(&service) == Some(&generation) {
+            self.pending_offers.remove(&service);
+        }
+    }
+    pub(super) fn admitted_offer_generation(&self, service: ServiceId) -> Option<u64> {
+        self.local_offers
+            .get(&service)
+            .or_else(|| self.pending_offers.get(&service))
+            .copied()
     }
     /// The final check before user code runs, shared by the centralized and
     /// direct paths: the request still belongs to the offer that admitted it
@@ -122,7 +151,7 @@ impl Book {
         offer_generation: u64,
         handler: &RequestHandler,
     ) -> bool {
-        self.local_offers.get(&service) == Some(&offer_generation)
+        self.admitted_offer_generation(service) == Some(offer_generation)
             && self
                 .requests
                 .get(&(service, method))
@@ -1054,15 +1083,30 @@ impl Application {
         let _administration = self.inner.administration.lock().unwrap();
         let (service, interface) = self.interface(service)?;
         let service_key = key(service, interface);
-        let mut book = self.inner.book.lock().unwrap();
-        if book.offers.contains_key(&service) {
-            book.open_local_offer(service);
-            return Ok(());
-        }
-        drop(book);
-        let handle = self.handle(Command::Provide {
+        let pending_generation = {
+            let mut book = self.inner.book.lock().unwrap();
+            if book.offers.contains_key(&service) {
+                book.open_local_offer(service);
+                return Ok(());
+            }
+            // Open local admission before `Command::Provide`: the daemon advertises
+            // the service and may route an inbound `Event::Invoke` on the data lane
+            // before `Reply::Handle` returns on the control lane.
+            book.begin_pending_offer(service)
+        };
+        let handle = match self.handle(Command::Provide {
             service: service_key.clone(),
-        })?;
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.inner
+                    .book
+                    .lock()
+                    .unwrap()
+                    .cancel_pending_offer(service, pending_generation);
+                return Err(error);
+            }
+        };
         let mut book = self.inner.book.lock().unwrap();
         book.offers.insert(service, handle);
         book.open_local_offer(service);
@@ -3154,7 +3198,7 @@ impl Inner {
                     .get(&(service_id, method))
                     .map(|(_, handler)| handler.clone());
                 // A request admitted under one Offer belongs to that Offer only.
-                let offer_generation = book.local_offers.get(&service_id).copied();
+                let offer_generation = book.admitted_offer_generation(service_id);
                 let not_offered = offer_generation.is_none();
                 let handler_missing = handler.is_none() || not_offered;
                 let admitted = handler.zip(offer_generation).and_then(

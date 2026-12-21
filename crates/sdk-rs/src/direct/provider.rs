@@ -152,7 +152,7 @@ impl DirectConnection {
                 )
             } else {
                 let book = app.book.lock().unwrap();
-                if let Some(offer_generation) = book.local_offers.get(&service).copied() {
+                if let Some(offer_generation) = book.admitted_offer_generation(service) {
                     let handler = book
                         .requests
                         .get(&(service, method))

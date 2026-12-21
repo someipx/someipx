@@ -1283,3 +1283,30 @@ fn shutdown_timeout_after_closed_still_signals_workers_on_completion() {
     eventually(|| mock.app.inner.pools.io.handle().is_err());
     assert!(*mock.app.inner.shutdown_tx.borrow());
 }
+
+#[test]
+fn pending_offer_admits_requests_before_provide_reply_and_rolls_back_on_error() {
+    let mut book = Book::default();
+    let handler: RequestHandler = Arc::new(|_, _| {});
+    book.requests.insert((service(), 25), (1, handler.clone()));
+
+    let pending = book.begin_pending_offer(service());
+    assert_eq!(book.admitted_offer_generation(service()), Some(pending));
+    assert!(book.request_still_admitted(service(), 25, pending, &handler));
+    assert!(!book.local_offers.contains_key(&service()));
+
+    let committed = book.open_local_offer(service());
+    assert_eq!(committed, pending);
+    assert!(book.pending_offers.is_empty());
+    assert!(book.request_still_admitted(service(), 25, pending, &handler));
+
+    book.local_offers.remove(&service());
+    assert!(!book.request_still_admitted(service(), 25, pending, &handler));
+
+    let failed = book.begin_pending_offer(service());
+    assert_ne!(failed, pending);
+    assert!(book.request_still_admitted(service(), 25, failed, &handler));
+    book.cancel_pending_offer(service(), failed);
+    assert_eq!(book.admitted_offer_generation(service()), None);
+    assert!(!book.request_still_admitted(service(), 25, failed, &handler));
+}
