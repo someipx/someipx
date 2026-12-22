@@ -96,7 +96,9 @@ sh scripts/package.sh
 
 手动运行 **Release** 时，[打包工作流](../../.github/workflows/package.yml)并行构建 Linux x86-64、Linux ARM64 和 macOS ARM64 三个包。Linux GNU 使用 Zig 指定 glibc 2.31 基线并检查符号版本。单独运行 **SDK package** 可交叉验证 Windows GNU 包，该包只做解包与离线编译检查。
 
-每个平台先用 `sh scripts/package.sh --build-only` 生成归档和校验文件。构建缓存按目标分开。另一个同架构运行器下载该归档，用 `sh scripts/test-package.sh TARGET ARCHIVE` 核对 SHA-256 并在空 Cargo 缓存下离线测试。包内示例复用解包测试的编译结果，外部工程仍独立构建。若解包测试失败，重跑失败任务即可复用原包。编解码测试会主动占用一个 UDP 端口，验证首次挂载遇到端口冲突时能更换端口，其他配置错误立即失败。
+每个平台先用 `sh scripts/package.sh --build-only` 生成归档和校验文件。构建缓存按目标分开。macOS 在同一任务中验证归档，通过后才上传，避免再次排队。若验证失败，重跑该任务会重新构建。Linux 在另一个同架构运行器上下载并验证归档，重跑验证任务可复用原包。
+
+各平台都用 `sh scripts/test-package.sh TARGET ARCHIVE` 核对 SHA-256 并在空 Cargo 缓存下离线测试。包内示例复用解包测试的编译结果，外部工程仍独立构建。编解码测试会主动占用一个 UDP 端口，验证首次挂载遇到端口冲突时能更换端口，其他配置错误立即失败。
 
 1. 打开 **Actions → Release → Run workflow**，选择 `main`，填写与全部 crate 版本一致的 `release_tag`。默认勾选 `dry_run`，可用现有版本号验证流程，不写入标签或 Release。
 2. [发布工作流](../../.github/workflows/release.yml)检查本仓库 `main` 上同一提交的最近一次 CI。已通过则直接打包，运行中则等待，失败或取消则停止，找不到对应运行时先补跑 CI。每次 Release 都会重新打包，只下载本次运行中通过解包测试的三个包，核对 SHA-256 并生成 `SHA256SUMS`。校验失败会阻止发布。

@@ -53,6 +53,12 @@ jobs:
             *) set -- --zigbuild ;;
           esac
           sh scripts/package.sh --build-only "$@" --vendored-openssl --target "$PACKAGE_TARGET"
+      - name: Test the macOS SDK offline before upload
+        if: endsWith(inputs.target, '-apple-darwin')
+        run: |
+          set -- target/package/*.tar.gz
+          test "$#" = 1
+          sh scripts/test-package.sh "$PACKAGE_TARGET" "$1"
       - uses: actions/upload-artifact@v7
         id: archive
         with:
@@ -68,6 +74,7 @@ jobs:
 
   verify:
     needs: build
+    if: ${{ !endsWith(inputs.target, '-apple-darwin') }}
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
