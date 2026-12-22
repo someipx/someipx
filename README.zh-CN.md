@@ -41,7 +41,7 @@ someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议
 
 ## 使用 SDK 交付包
 
-在 Linux 或 macOS 上，解压后进入包根目录，先检查随包配置，再按[快速开始](doc/user/quickstart.md)运行提供者和消费者。Windows GNU 包可用于编译和链接 SDK，其守护进程尚不支持本地通信。
+在 Linux x86-64、Linux ARM64 或 Apple 芯片 Mac 上，解压后进入包根目录，先检查随包配置，再按[快速开始](doc/user/quickstart.md)运行提供者和消费者。Windows GNU 包可用于编译和链接 SDK，其守护进程尚不支持本地通信。
 
 ```sh
 bin/someipxctl config check examples/sdk-example.toml
@@ -65,7 +65,9 @@ cargo build --release --locked
 cargo build --locked -p someipx-sdk --examples
 ```
 
-需要交付 SDK 时，在源码仓库根目录运行 `sh scripts/package.sh`。脚本完成解压自测后会打印 `target/package/` 下的输出位置；仅修改文档或打包清单时，可用 `sh scripts/package.sh --fast` 复用已有 Release 产物快速校验目录结构、文档剥离与归档链接。为另一台设备生成交付包，见[从源码为另一台设备打包](doc/user/README.md#从源码为另一台设备打包)。
+推送到 `main` 后，GitHub Actions 自动构建并验证三个 SDK 包。发布前的检查和操作步骤见[在 GitHub Actions 发布 SDK](doc/validation/local.md#在-github-actions-发布-sdk)。
+
+本地打包时，在源码仓库根目录运行 `sh scripts/package.sh`。脚本完成解压自测后会打印 `target/package/` 下的输出位置；仅修改文档或打包清单时，可用 `sh scripts/package.sh --fast` 复用已有 Release 产物快速校验目录结构、文档剥离与归档链接。为另一台设备生成交付包，见[从源码为另一台设备打包](doc/user/README.md#从源码为另一台设备打包)。
 
 - **开发迭代与回归**：日常改动先运行 `sh scripts/test.sh --fast`（格式、接口/词表、Clippy 与文档检查）和受影响的单测或集成脚本；需要跳过 Release 构建跑完整调试回归时使用 `sh scripts/test.sh --no-release`；提交前或 CI 在根目录运行 `sh scripts/test.sh` 执行含 Release 构建的完整本机回归套件（集成脚本默认并行执行，可通过 `SOMEIPX_TEST_JOBS=1` 切回串行排查）。Linux 的 IPv6 组播测试需要 `ip`、`unshare` 和可用的非特权用户命名空间；测试会创建独立的虚拟网卡，不修改宿主机网络。
 - **文档基础校验**：运行 `python3 scripts/check-docs.py` 验证文档链接与需求引用完整性。

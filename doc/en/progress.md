@@ -14,7 +14,7 @@ The core daemon-centric and local-direct communication stack is implemented and 
 - Ships `someipx-gen` (`.sidl` + `profiles.toml`) for cross-language Rust and C99 standard-type serialization;
 - Validated across local loopback, cross-VM regressions, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server and §5.1.6 ETS suites, plus a 6-hour physical dual-host Gigabit soak (Raspberry Pi 4B ↔ Fedora) with fault injection and restarts.
 
-GitHub Actions provides a manual workflow for [publishing the SDK from a commit](validation/local.md#publishing-the-sdk-with-github-actions).
+CI builds and tests Linux x86-64, Linux ARM64 and macOS ARM64 packages on `main`. [Manual releases](validation/local.md#publishing-the-sdk-with-github-actions) reuse the verified archives for the same commit.
 
 The [local regression](validation/local.md) synchronizes the initial Offer in the ETS wrap fixture and the first notification in the direct event test.
 
@@ -46,7 +46,7 @@ Of 64 requirements: **52 Implemented**, **12 Partial**, **0 Not Implemented**.
 | --- | --- | --- | --- |
 | PR-001 Phase 2 Target Platform Support | Partial | macOS & Linux local regressions pass; cross-built packages ran bidirectionally on [physical Linux ARM64 & x86_64](validation/local.md#physical-dual-host-validation); Windows GNU links C SDK & binaries ([cross-packaging](validation/local.md#cross-target-packaging-from-macos)) | Windows local IPC backend, QNX vendor SDP build, and automotive ECU link/resource qualification |
 | PR-002 Independent Application Attachment | Implemented | Multi-app RR/FF, Event, and Field isolation verified locally | Complex physical multi-topology tests |
-| PR-003 SDK Delivery and Documentation | Implemented | Rust/C SDK, headers, examples, and bilingual manual complete; Linux packages run on target hosts; package checks and extracted manual commands pass ([package validation](validation/local.md#23-c-sdk-and-package-validation)) | Intel macOS and Windows target execution |
+| PR-003 SDK Delivery and Documentation | Implemented | Rust/C SDK, headers, examples, and bilingual manual complete; Linux packages run on target hosts; package checks and extracted manual commands pass ([package validation](validation/local.md#23-c-sdk-and-package-validation)) | Windows target execution |
 | PR-004 Independent Configuration Composition | Implemented | Order-independent merge and conflict pinpointing tested | Additional endpoint failure combinations |
 | PR-005 Configuration Validation | Implemented | Provider/consumer validation, eventgroup derivation, dynamic SD endpoints, reserved IDs, and socket buffer checks tested | Remaining special-value edge combinations |
 | PR-006 Effective Configuration Query | Implemented | `someipxctl config check` prints merged ports, eventgroups, timing, socket buffers, and warnings offline | Additional default/special combinations |

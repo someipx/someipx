@@ -10,7 +10,7 @@ task_cargo=$(command -v cargo)
 task_rustc=$(command -v rustc)
 host=$("$task_rustc" -vV | sed -n 's/^host: //p')
 usage() {
- echo "usage: $0 [--target TRIPLE[.GLIBC]] [--zigbuild] [--vendored-openssl] [--check-layout] [--fast]" >&2
+ echo "usage: $0 [--target TRIPLE[.GLIBC]] [--zigbuild] [--vendored-openssl] [--check-layout | --fast | --build-only]" >&2
  exit 2
 }
 requested=${CARGO_BUILD_TARGET:-}
@@ -19,15 +19,13 @@ requested=${CARGO_BUILD_TARGET:-}
 unset CARGO_BUILD_TARGET
 builder=build
 vendored=false
-layout=false
-fast=false
+mode=full
 while [ "$#" -gt 0 ]; do
  case "$1" in
   --target) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; requested=$2; shift ;;
   --zigbuild) builder=zigbuild ;;
   --vendored-openssl) vendored=true ;;
-  --check-layout) layout=true ;;
-  --fast) fast=true ;;
+  --check-layout|--fast|--build-only) [ "$mode" = full ] || usage; mode=$1 ;;
   *) usage ;;
  esac
  shift
@@ -43,7 +41,7 @@ fi
 exe=
 import_lib=
 case "$triple" in
- *-apple-darwin) dynamic=libsomeipx_sdk_c.dylib ;;
+ aarch64-apple-darwin) dynamic=libsomeipx_sdk_c.dylib ;;
  *-linux-*) dynamic=libsomeipx_sdk_c.so ;;
  x86_64-pc-windows-gnu) exe=.exe; dynamic=someipx_sdk_c.dll; import_lib=libsomeipx_sdk_c.dll.a ;;
  *-nto-*) echo 'QNX requires the vendor SDP; this packager does not build QNX targets.' >&2; exit 2 ;;
@@ -56,9 +54,9 @@ if [ -n "$requested" ] || [ "$builder" = zigbuild ]; then
  release_dir=${CARGO_TARGET_DIR:-target}/$triple/release
 fi
 need_build=true
-if "$layout"; then
+if [ "$mode" = --check-layout ]; then
  need_build=false
-elif "$fast"; then
+elif [ "$mode" = --fast ]; then
  need_build=false
  for artifact in "someipxd$exe" "someipxctl$exe" "someipx-gen$exe" "examples/tc8_ets$exe" "$dynamic" libsomeipx_sdk_c.a $import_lib; do
   if [ ! -f "$release_dir/$artifact" ]; then
@@ -76,7 +74,7 @@ for artifact in "someipxd$exe" "someipxctl$exe" "someipx-gen$exe" "$dynamic" lib
  [ -f "$release_dir/$artifact" ] || { echo "Missing artifact: $release_dir/$artifact" >&2; exit 1; }
 done
 [ -f crates/sdk-c/include/someipx.h ] || { echo "Missing C header" >&2; exit 1; }
-if "$layout"; then echo "Release artifacts found for $target"; exit 0; fi
+if [ "$mode" = --check-layout ]; then echo "Release artifacts found for $target"; exit 0; fi
 mkdir -p target/package
 name="someipx-sdk-$target-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 stage=$(mktemp -d "target/package/.stage-XXXXXX")
@@ -219,44 +217,14 @@ python3 scripts/check-package.py "$out" --target "$target" --fix-links
 set --
 if [ "$(uname -s)" = Darwin ]; then set -- --no-xattrs; fi
 COPYFILE_DISABLE=1 tar "$@" -czf "$stage/$name.tar.gz" -C "$stage" "$name"
-python3 scripts/check-package.py "$stage/$name.tar.gz" --archive
-# Test the extracted archive, not the staging tree or the developer's dependency cache.
-check="$stage/check"
-mkdir "$check"
-check=$(cd "$check" && pwd)
-tar -xzf "$stage/$name.tar.gz" -C "$check"
-python3 scripts/check-package.py "$check/$name" --target "$target"
-if "$fast"; then
- echo "PASS: fast package check (staging, archive, extracted layout/docs/links) for $target"
- exit 0
-fi
-if [ "$triple" != "$host" ]; then
- (cd "$check/$name/rust" && CARGO_HOME="$check/cargo" CARGO_TARGET_DIR="$check/build" "$task_cargo" check --workspace --locked --offline --target "$triple")
- echo "Checked extracted SDK and offline sources for $target; target programs were not executed."
-else
- (cd "$check/$name/rust" && CARGO_HOME="$check/cargo" CARGO_TARGET_DIR="$check/build" "$task_cargo" test --locked --offline --workspace)
- python3 scripts/test-package-usage.py "$check/$name" "$task_cargo"
- python3 "$check/$name/tests/tc8/ets/run_ets.py" --case SOMEIP_ETS_068,SOMEIP_ETS_166,SOMEIP_ETS_167 --output-dir "$check/ets-results"
- python3 - "$check/ets-results" <<'PYTHON'
-import json
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-daemons = set()
-for language in ('rust','c99'):
-    tcp, first, next_field = [json.loads((root/language/f'SOMEIP_ETS_{n}.json').read_text())['fixture']
-                              for n in ('068','166','167')]
-    daemons.update(row['daemon_pid'] for row in (tcp, first, next_field))
-    assert first == next_field and tcp['provider_pid'] == first['provider_pid']
-    assert tcp['deployment'] == 'tcp' and first['deployment'] == 'udp'
-assert len(daemons) == 1
-print('PASS: packaged ETS cases shared one daemon and one provider process per language')
-PYTHON
-fi
 if command -v shasum >/dev/null 2>&1; then
  (cd "$stage" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
 else
  (cd "$stage" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 fi
+if [ "$mode" != --build-only ]; then
+ sh scripts/test-package.sh "$target" "$stage/$name.tar.gz" "$mode"
+fi
+if [ "$mode" = --fast ]; then exit 0; fi
 mv "$out" "$stage/$name.tar.gz" "$stage/$name.tar.gz.sha256" target/package/
 printf '%s\n' "target/package/$name" "target/package/$name.tar.gz" "target/package/$name.tar.gz.sha256"

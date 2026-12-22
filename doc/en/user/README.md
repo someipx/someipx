@@ -41,7 +41,7 @@ After obtaining an SDK delivery package, run all setup and integration commands 
 - `examples/` contains sample configs, C examples, and `.sidl` schemas; `tests/` contains bundled TC8 and interoperability test sources.
 - `doc/en/user/` (English) and `doc/user/` (Chinese) contain the User Manual; `doc/en/design.md` and `doc/en/standards.md` (with Chinese counterparts under `doc/`) cover architecture and AUTOSAR standards conformance.
 
-Packaged binaries run only on their matching OS and CPU architecture. When built against system OpenSSL, the target machine must provide the `libssl` and `libcrypto` versions linked by `someipxd` (inspect with `otool -L bin/someipxd` on macOS or `readelf -d bin/someipxd` on Linux). When built with `vendored-openssl`, OpenSSL is statically linked into the daemon; Linux GNU packages still require a compatible glibc. Building the Rust examples requires a Rust toolchain and building C examples requires a C compiler; all crate dependencies are vendored in the package, so no network access is needed for Rust builds.
+Choose the release package matching your platform (Linux x86-64, Linux ARM64 or macOS ARM64). When built against system OpenSSL, the target machine must provide the `libssl` and `libcrypto` versions linked by `someipxd` (inspect with `otool -L bin/someipxd` on macOS or `readelf -d bin/someipxd` on Linux). When built with `vendored-openssl`, OpenSSL is statically linked into the daemon; Linux GNU packages still require a compatible glibc. Building the Rust examples requires a Rust toolchain and building C examples requires a C compiler; all crate dependencies are vendored in the package, so no network access is needed for Rust builds.
 
 <!-- repository-only:start -->
 ### Packaging from Source for Another Device
@@ -63,7 +63,7 @@ cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 \
   -p someipx-runtime -p someipx-codegen -p someipx-sdk-c --features vendored-openssl
 ```
 
-On macOS targeting Intel or Apple Silicon, install the Rust target and pass `x86_64-apple-darwin` or `aarch64-apple-darwin` with no glibc suffix (requires the Apple SDK). For the local host, simply run `sh scripts/package.sh` to use the native toolchain and system OpenSSL. `CARGO_BUILD_TARGET` is also honored, with `--target` taking precedence.
+macOS support covers Apple silicon only. Use the Apple SDK and `aarch64-apple-darwin` without a glibc suffix. For the local host, simply run `sh scripts/package.sh` to use the native toolchain and system OpenSSL. `CARGO_BUILD_TARGET` is also honored, with `--target` taking precedence.
 
 For Windows GNU artifacts, run `rustup target add x86_64-pc-windows-gnu` and pass `--target x86_64-pc-windows-gnu` to the same packaging command.
 

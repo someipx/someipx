@@ -41,7 +41,7 @@ The current release is the `v0.1.0` maintenance baseline (bug fixes only; no new
 
 ## Using the SDK Package
 
-On Linux or macOS, extract the archive, enter the package root, validate the bundled configuration, and follow the [Quick Start](doc/en/user/quickstart.md) to run the provider and consumer. The Windows GNU package can compile and link the SDK, though its daemon does not yet support local IPC.
+For Linux x86-64, Linux ARM64 or macOS on Apple silicon, extract the archive, enter the package root, validate the bundled configuration, and follow the [Quick Start](doc/en/user/quickstart.md) to run the provider and consumer. The Windows GNU package can compile and link the SDK, though its daemon does not yet support local IPC.
 
 ```sh
 bin/someipxctl config check examples/sdk-example.toml
@@ -65,7 +65,9 @@ cargo build --release --locked
 cargo build --locked -p someipx-sdk --examples
 ```
 
-To build a distributable SDK archive, run `sh scripts/package.sh` from the repository root; after extracting and self-testing the archive, it prints the output paths under `target/package/`. When only documentation or packaging manifests changed, `sh scripts/package.sh --fast` reuses existing Release artifacts to verify package layout, doc stripping, and archive links quickly. For cross-target packaging, see [Packaging from Source for Another Device](doc/en/user/README.md#packaging-from-source-for-another-device).
+GitHub Actions builds and tests the three SDK archives on pushes to `main`. See [Publishing the SDK](doc/en/validation/local.md#publishing-the-sdk-with-github-actions) for verification and release instructions.
+
+To build a distributable SDK archive locally, run `sh scripts/package.sh` from the repository root; after extracting and self-testing the archive, it prints the output paths under `target/package/`. When only documentation or packaging manifests changed, `sh scripts/package.sh --fast` reuses existing Release artifacts to verify package layout, doc stripping, and archive links quickly. For cross-target packaging, see [Packaging from Source for Another Device](doc/en/user/README.md#packaging-from-source-for-another-device).
 
 - **Local Development & Regression**: Run `sh scripts/test.sh --fast` during iteration (formatting, API/vocabulary checks, Clippy, and doc checks) alongside affected unit tests or integration scripts; use `sh scripts/test.sh --no-release` for a full debug regression without Release LTO; run `sh scripts/test.sh` before committing or in CI for the full suite including Release builds (integration scripts run in parallel by default; set `SOMEIPX_TEST_JOBS=1` to serialize). Linux IPv6 multicast tests require `ip`, `unshare`, and unprivileged user namespaces and run inside an isolated virtual interface without touching host networking.
 - **Documentation Checks**: Run `python3 scripts/check-docs.py` to validate documentation links, requirement IDs, and referenced repository paths.

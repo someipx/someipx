@@ -81,22 +81,70 @@ fn free_udp_port() -> u16 {
     sock.local_addr().unwrap().port()
 }
 
-fn temp_config_file(root: &Path) -> TempFile {
+fn fixture_template(root: &Path) -> String {
     let raw = std::fs::read_to_string(root.join("examples/sdk-example.toml"))
         .expect("read examples/sdk-example.toml");
-    let port = free_udp_port().to_string();
     let iface = if cfg!(target_os = "linux") {
         "lo"
     } else {
         "lo0"
     };
-    let patched = raw
-        .replace("30401", &port)
-        .replace("\"lo0\"", &format!("\"{iface}\""))
-        .replace("\"lo\"", &format!("\"{iface}\""));
+    raw.replace("\"lo0\"", &format!("\"{iface}\""))
+        .replace("\"lo\"", &format!("\"{iface}\""))
+}
+
+// An ephemeral port is only a candidate until the daemon binds it. Keep the
+// first attachment alive so every subsequent Rust or C peer uses that endpoint.
+fn attach_fixture(
+    daemon: &DaemonGuard,
+    name: &str,
+    template: &str,
+    mut candidate: impl FnMut() -> u16,
+) -> (Application, String) {
+    for attempt in 1..=4 {
+        let port = candidate();
+        let text = template.replace("udp_port = 30401", &format!("udp_port = {port}"));
+        let config = Config::from_toml(text.clone()).unwrap();
+        match Application::connect_blocking(&daemon.socket, name, config) {
+            Ok(app) => return (app, text),
+            Err(error)
+                if attempt < 4
+                    && error.code == someipx_sdk::ErrorCode::InvalidConfig
+                    && error.message.contains(&format!(
+                        "endpoint 127.0.0.1:{port}: Address already in use"
+                    )) =>
+            {
+                eprintln!("UDP fixture port {port} taken before attach, retrying");
+            }
+            Err(error) => panic!("failed to attach {name}: {error:?}"),
+        }
+    }
+    unreachable!()
+}
+
+fn temp_config_file(root: &Path, daemon: &DaemonGuard, name: &str) -> (Application, TempFile) {
+    let (app, text) = attach_fixture(daemon, name, &fixture_template(root), free_udp_port);
     let path = unique_tmp_path("sx-codegen-cfg", "toml");
-    std::fs::write(&path, patched).expect("write temp config");
-    TempFile(path)
+    std::fs::write(&path, text).expect("write temp config");
+    (app, TempFile(path))
+}
+
+#[test]
+fn occupied_fixture_port_is_replaced_before_starting_peers() {
+    let root = repo_root();
+    let daemon = spawn_daemon(&root);
+    let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let busy = occupied.local_addr().unwrap().port();
+    let mut first = Some(busy);
+    let (owner, text) = attach_fixture(&daemon, "fixture-owner", &fixture_template(&root), || {
+        first.take().unwrap_or_else(free_udp_port)
+    });
+    assert!(
+        !text
+            .lines()
+            .any(|line| line == format!("udp_port = {busy}"))
+    );
+    owner.shutdown_blocking().unwrap();
 }
 
 struct TempFile(PathBuf);
@@ -417,15 +465,8 @@ fn codegen_validation_and_codec_errors() {
 #[test]
 fn rust_roundtrip_via_someipxd() {
     let root = repo_root();
-    let cfg_file = temp_config_file(&root);
     let daemon = spawn_daemon(&root);
-
-    let provider = Application::connect_blocking(
-        &daemon.socket,
-        "rust-typed-provider",
-        Config::from_file(&cfg_file.0).unwrap(),
-    )
-    .unwrap();
+    let (provider, cfg_file) = temp_config_file(&root, &daemon, "rust-typed-provider");
     let consumer = Application::connect_blocking(
         &daemon.socket,
         "rust-typed-consumer",
@@ -647,8 +688,8 @@ fn c_and_cross_language_via_someipxd() {
 
     // 1. Pure C <-> someipx <-> C
     {
-        let cfg = temp_config_file(&root);
         let daemon = spawn_daemon(&root);
+        let (_owner, cfg) = temp_config_file(&root, &daemon, "fixture-owner");
         let out = Command::new(&bin_path)
             .args([
                 daemon.socket.to_str().unwrap(),
@@ -667,14 +708,8 @@ fn c_and_cross_language_via_someipxd() {
 
     // 2. Rust Provider <-> someipx <-> C Consumer
     {
-        let cfg = temp_config_file(&root);
         let daemon = spawn_daemon(&root);
-        let provider = Application::connect_blocking(
-            &daemon.socket,
-            "rust-cross-provider",
-            Config::from_file(&cfg.0).unwrap(),
-        )
-        .unwrap();
+        let (provider, cfg) = temp_config_file(&root, &daemon, "rust-cross-provider");
         let (ff_tx, ff_rx) = mpsc::channel();
         let rr_seen = Arc::new(AtomicBool::new(false));
         let setter_seen = Arc::new(AtomicBool::new(false));
@@ -720,8 +755,8 @@ fn c_and_cross_language_via_someipxd() {
 
     // 3. C Provider <-> someipx <-> Rust Consumer
     {
-        let cfg = temp_config_file(&root);
         let daemon = spawn_daemon(&root);
+        let (_owner, cfg) = temp_config_file(&root, &daemon, "fixture-owner");
         let mut c_provider = Command::new(&bin_path)
             .args([
                 daemon.socket.to_str().unwrap(),
@@ -1307,22 +1342,14 @@ fn compound_methods_over_daemon() {
     );
     for c_provider in [false, true] {
         let daemon = spawn_daemon(&root);
-        let base = std::fs::read_to_string(temp_config_file(&root).0.as_path()).unwrap();
+        let base = fixture_template(&root);
         let cfg = base
             .split_once("[[services.methods]]")
             .unwrap()
             .0
             .to_owned()
             + "\n[[services.methods]]\nid=112\ntransport='udp'\n[[services.methods]]\nid=113\ntransport='udp'\n";
-        let connect = |name| {
-            Application::connect_blocking(
-                &daemon.socket,
-                name,
-                Config::from_toml(cfg.clone()).unwrap(),
-            )
-            .unwrap()
-        };
-        let consumer = connect("composite-consumer");
+        let (consumer, cfg) = attach_fixture(&daemon, "composite-consumer", &cfg, free_udp_port);
         let mut process = None;
         let mut application = None;
         if c_provider {
@@ -1340,7 +1367,12 @@ fn compound_methods_over_daemon() {
             assert_eq!(ready.trim(), "READY");
             process = Some(child);
         } else {
-            let app = connect("composite-rust");
+            let app = Application::connect_blocking(
+                &daemon.socket,
+                "composite-rust",
+                Config::from_toml(cfg).unwrap(),
+            )
+            .unwrap();
             for method in [0x70, 0x71] {
                 app.register_request_handler(service_id(), method, move |request| {
                     let raw = request.payload.as_slice();

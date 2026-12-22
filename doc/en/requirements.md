@@ -50,7 +50,7 @@ The product reports these states distinctly and lets applications correlate stat
 
 #### PR-001 Phase 2 Target Platform Support
 
-**Requirement**: Phase 2 shall support Linux, QNX, macOS, and Windows, including resource-constrained `aarch64` embedded OS targets with consistent core communication behavior.
+**Requirement**: Phase 2 shall support Linux, QNX, macOS on Apple silicon, and Windows, including resource-constrained `aarch64` embedded OS targets with consistent core communication behavior.
 
 **Acceptance**: Complete installation, application attach, service communication, network up/down, and shutdown tests on each target OS and `aarch64` embedded target, recording CPU, memory, and resource usage.
 

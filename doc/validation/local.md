@@ -92,9 +92,13 @@ sh scripts/package.sh
 
 #### 在 GitHub Actions 发布 SDK
 
-在 **Actions → SOME/IP SDK checks and release → Run workflow** 选择 `main`。填写与所有 crate 一致的 `release_tag`（如 `v0.1.0`），即可发布本次运行锁定的提交。留空只跑检查。勾选 `run_cross_package` 可额外验证 Windows GNU 包，标签留空时也会构建全套包供下载。
+[CI](../../.github/workflows/ci.yml) 在 PR 上运行调试回归和 Windows 核心检查。推送到 `main` 会并行执行完整回归、Windows 检查和三个平台的[打包与解包自测](../../.github/workflows/package.yml)。Linux GNU 使用 Zig 指定 glibc 2.31 基线并检查符号版本。单独运行 **SDK package** 可交叉验证 Windows GNU 包，该包只做解包与离线编译检查。
 
-发布要求 Linux 两种架构、macOS 和 Windows 核心检查成功。四个包分别在对应操作系统和架构的运行器上执行解包自测。Linux GNU 包使用 Zig 指定 glibc 2.31 基线并检查符号版本。可选的 Windows GNU 包仅交叉编译并检查解包和离线编译。只有发布任务可写入 Release。它从同一次运行读取四个包，检查 SHA-256，上传至草稿，再核对 GitHub 摘要后发布。已有标签不会被覆盖。若上传失败，核对并清理本次未发布的草稿后，仅重跑失败的任务。
+每个平台先用 `sh scripts/package.sh --build-only` 生成归档和校验文件。构建缓存按目标分开。另一个同架构运行器下载该归档，用 `sh scripts/test-package.sh TARGET ARCHIVE` 核对 SHA-256 并在空 Cargo 缓存下离线测试。包内示例复用解包测试的编译结果，外部工程仍独立构建。若解包测试失败，重跑失败任务即可复用原包。编解码测试会主动占用一个 UDP 端口，验证首次挂载遇到端口冲突时能更换端口，其他配置错误立即失败。
+
+1. 打开 **Actions → Release → Run workflow**，选择 `main`，填写与全部 crate 版本一致的 `release_tag`。默认勾选 `dry_run`，可用现有版本号验证流程，不写入标签或 Release。
+2. [发布工作流](../../.github/workflows/release.yml)只接受本仓库 `main` 同一提交的 CI。正在运行时等待完成，失败时停止。找不到对应运行或归档已缺失、过期时，工作流会重新执行 CI。校验和不匹配会阻止发布。
+3. 正式发布前确认提交和版本号，取消勾选 `dry_run`。发布任务上传三个包和 `SHA256SUMS`，核对草稿附件的摘要后公开。已有标签不会被覆盖。若上传失败，核对并清理本次未发布的草稿后再重跑失败任务。
 
 #### 从 macOS 检查跨目标交付包
 <a id="从-macos-检查跨目标交付包"></a>
@@ -108,7 +112,7 @@ sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linu
 
 已验证状态：
 - **Linux（x86_64 / aarch64，glibc 2.31 基线）**：守护进程静态链接内置 OpenSSL 3.x，ELF 最高符号版本不超过 `GLIBC_2.30`，已在 Linux x86_64 与 aarch64 物理双机上运行通过离线包检查、E2E、TLS/DTLS、C99 探针及 ETS。
-- **macOS（arm64 / x86_64）**：动态库使用 `@rpath/libsomeipx_sdk_c.dylib`，arm64 已完成完整本机运行，x86_64 已通过离线编译检查（未在 Intel Mac 实机运行）。
+- **macOS（arm64）**：动态库使用 `@rpath/libsomeipx_sdk_c.dylib`，已完成本机运行验证。
 - **Windows（`x86_64-pc-windows-gnu`）**：已完成工具链编译、C DLL/导入库链接和离线检查，未在 Windows 实机运行（本地 IPC 后端尚未实现）。QNX 尚无厂商 SDP，未构建。
 
 #### 树莓派与 Fedora 物理有线双机

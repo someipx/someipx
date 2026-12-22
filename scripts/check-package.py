@@ -52,7 +52,7 @@ JSON_INPUTS = {
 
 
 def binary_layout(target):
-    if target.endswith('-apple-darwin'):
+    if target == 'aarch64-apple-darwin':
         libraries = ['libsomeipx_sdk_c.dylib']
     elif '-linux-' in target:
         libraries = ['libsomeipx_sdk_c.so']
@@ -260,7 +260,8 @@ def main():
             suffix = {'Darwin': 'apple-darwin', 'Linux': 'unknown-linux-gnu'}.get(platform.system())
             if not suffix:
                 parser.error('specify --target when checking a renamed package on this host')
-            target = f'{platform.machine()}-{suffix}'
+            arch = 'aarch64' if platform.machine() == 'arm64' else platform.machine()
+            target = f'{arch}-{suffix}'
         errors = validate(args.package.resolve(), args.fix_links, target)
     if errors:
         raise SystemExit('\n'.join(errors))

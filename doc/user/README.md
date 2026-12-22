@@ -41,7 +41,7 @@
 - `examples/` 提供配置、C 示例及 `.sidl` 类型定义；`tests/` 提供随包的 TC8 和互操作测试源文件。
 - `doc/user/` 是使用手册；`doc/design.md` 与 `doc/standards.md` 说明系统架构与 AUTOSAR 规范遵循情况。
 
-包内二进制只能在对应的操作系统和 CPU 架构上运行。使用系统 OpenSSL 构建时，目标机须提供守护进程实际链接的 libssl 和 libcrypto 版本。macOS 可用 `otool -L bin/someipxd` 查看，Linux 可用 `readelf -d bin/someipxd` 查看。使用 `vendored-openssl` 构建时，OpenSSL 随守护进程静态链接。Linux GNU 包仍需兼容的 glibc。编译 Rust 示例需要 Rust 工具链，编译 C 示例需要 C 编译器；依赖源码随包提供，Rust 示例构建不需要下载 crate。
+正式包面向 Linux x86-64、Linux ARM64 和 macOS ARM64。请按操作系统和 CPU 架构选择对应的包。使用系统 OpenSSL 构建时，目标机须提供守护进程实际链接的 libssl 和 libcrypto 版本。macOS 可用 `otool -L bin/someipxd` 查看，Linux 可用 `readelf -d bin/someipxd` 查看。使用 `vendored-openssl` 构建时，OpenSSL 随守护进程静态链接。Linux GNU 包仍需兼容的 glibc。编译 Rust 示例需要 Rust 工具链，编译 C 示例需要 C 编译器；依赖源码随包提供，Rust 示例构建不需要下载 crate。
 
 <!-- repository-only:start -->
 ### 从源码为另一台设备打包
@@ -62,7 +62,7 @@ cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 \
   -p someipx-runtime -p someipx-codegen -p someipx-sdk-c --features vendored-openssl
 ```
 
-在 Mac 上面向 Intel 或 Apple 芯片时，先安装对应 Rust 目标，再将打包目标换为 `x86_64-apple-darwin` 或 `aarch64-apple-darwin`，不加 glibc 后缀；开发机需有 Apple SDK。只给本机打包可直接运行 `sh scripts/package.sh`，默认使用原生工具链和系统 OpenSSL。也可通过 `CARGO_BUILD_TARGET` 指定目标，命令行的 `--target` 优先。
+macOS 仅支持 Apple 芯片。使用 Apple SDK 和 `aarch64-apple-darwin` 目标，不加 glibc 后缀。只给本机打包可直接运行 `sh scripts/package.sh`，默认使用原生工具链和系统 OpenSSL。也可通过 `CARGO_BUILD_TARGET` 指定目标，命令行的 `--target` 优先。
 
 构建 Windows GNU 产物时，先运行 `rustup target add x86_64-pc-windows-gnu`，再用同一条打包命令将目标换为 `x86_64-pc-windows-gnu`。
 

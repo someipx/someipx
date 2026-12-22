@@ -1,0 +1,74 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Stable tag matching all workspace crates (e.g. v0.1.0)
+        type: string
+        required: true
+      dry_run:
+        description: Verify packages without creating a tag or a release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency: release-${{ inputs.release_tag }}
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      run: ${{ steps.select.outputs.run }}
+      rebuild: ${{ steps.select.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Select verified main artifacts for this commit
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: python3 scripts/publish-release.py resolve
+
+  rebuild:
+    needs: resolve
+    if: needs.resolve.outputs.rebuild == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [resolve, rebuild]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      ((needs.resolve.outputs.rebuild == 'false' && needs.rebuild.result == 'skipped') ||
+       (needs.resolve.outputs.rebuild == 'true' && needs.rebuild.result == 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.resolve.outputs.run }}
+          pattern: someipx-sdk-*
+          path: packages
+      - name: Verify checksums and prepare release assets
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 scripts/publish-release.py prepare
+      - name: Publish the verified commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CI_RUN_ID: ${{ needs.resolve.outputs.run }}
+        run: python3 scripts/publish-release.py publish

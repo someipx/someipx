@@ -1,0 +1,91 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config iproute2 util-linux apparmor
+          # Allow the IPv6 test fixture to create its own user/network namespace.
+          sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+      - name: macOS native dependencies
+        if: runner.os == 'macOS'
+        run: brew install openssl@3 pkg-config
+      - name: Rust tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Typed SDK, tests, clippy, independent daemon peers (PR, no release)
+        if: github.event_name == 'pull_request'
+        run: sh scripts/test.sh --no-release
+      - name: Typed SDK, tests, clippy, release, independent daemon peers
+        if: github.event_name != 'pull_request'
+        run: sh scripts/test.sh
+  windows-core:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy; rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Portable protocol and configuration tests
+        run: cargo test --locked -p someipx-wire -p someipx-config -p someipx-ipc -p someipx-sdk
+      - name: Check the portable Application API and all formal examples
+        run: cargo clippy --locked --all-targets -p someipx-wire -p someipx-config -p someipx-ipc -p someipx-sdk -p someipx-sdk-c -- -D warnings
+      - name: Native OpenSSL dependency
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install openssl:x64-windows-static-md
+          "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-static-md" >> $env:GITHUB_ENV
+          "OPENSSL_STATIC=1" >> $env:GITHUB_ENV
+      - name: Compile all new platform frameworks
+        run: cargo check --locked --all-targets
+      # Windows Named Pipe IPC / WSARecvMsg / DTLS are not claimed functional.
+
+  sdk:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu.2.31
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu.2.31
+            runner: ubuntu-latest
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    uses: ./.github/workflows/package.yml
+    with:
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}

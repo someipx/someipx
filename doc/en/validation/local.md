@@ -92,9 +92,13 @@ The packager includes only shipped sources, headers, binaries, vendored dependen
 
 #### Publishing the SDK with GitHub Actions
 
-Select `main` under **Actions → SOME/IP SDK checks and release → Run workflow**. Set `release_tag` to the version shared by every crate (for example, `v0.1.0`) to publish the commit captured at dispatch. Leave it empty for checks only. Enable `run_cross_package` to include Windows GNU build verification or to build all packages without publishing.
+[CI](../../../.github/workflows/ci.yml) runs debug regression and Windows core checks on pull requests. A push to `main` runs full regression, Windows checks and [SDK packaging](../../../.github/workflows/package.yml) for three platforms in parallel. Linux builds use Zig with a glibc 2.31 baseline and check symbol versions. Run **SDK package** separately for optional Windows GNU cross-build, extraction and offline compilation checks.
 
-Publication requires both Linux architectures, macOS and Windows core checks to pass. Each of the four packages runs extracted self-tests on a matching OS and architecture. Linux GNU builds use Zig with a glibc 2.31 baseline and check symbol versions. The optional Windows GNU package is cross-built and checked for extraction and offline compilation only. Only the publishing job can write releases. It verifies SHA-256 for four archives from that run, uploads them to a draft and checks GitHub’s digests before publishing. Existing tags are never replaced. If upload fails, inspect and remove the unpublished draft from that run before rerunning failed jobs.
+Each platform runs `sh scripts/package.sh --build-only` with its own build cache. A separate runner of the same architecture downloads the archive and runs `sh scripts/test-package.sh TARGET ARCHIVE` to verify SHA-256 and test offline with an empty Cargo home. The bundled examples reuse the extracted workspace build. The external client builds independently. Rerunning a failed verification job reuses the archive. The codec fixture deliberately occupies a UDP port to test recovery from a collision on first attachment. Other configuration errors fail immediately.
+
+1. Open **Actions → Release → Run workflow**, select `main` and set `release_tag` to the version shared by all workspace crates. Leave `dry_run` enabled to verify an existing version without writing a tag or release.
+2. The [release workflow](../../../.github/workflows/release.yml) selects CI for the same commit on this repository’s `main`, waits for pending checks and stops on failure. Missing runs or missing or expired archives trigger a fresh CI run. A checksum mismatch blocks publication.
+3. Confirm the commit and version, then clear `dry_run` to publish. The publishing job uploads three archives and `SHA256SUMS`, verifies the draft asset digests and publishes. Existing tags are never replaced. If upload fails, inspect and remove the unpublished draft from that run before rerunning failed jobs.
 
 #### Cross-Target Packaging from macOS
 <a id="cross-target-packaging-from-macos"></a>
@@ -108,7 +112,7 @@ sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linu
 
 Verified status:
 - **Linux (`x86_64` / `aarch64`, glibc 2.31 baseline)**: Daemon statically links vendored OpenSSL 3.x with ELF symbol versions `<= GLIBC_2.30`; verified on physical `x86_64` and `aarch64` Linux hosts across offline package tests, E2E, TLS/DTLS, C99 probes, and ETS.
-- **macOS (`arm64` / `x86_64`)**: Dynamic library uses `@rpath/libsomeipx_sdk_c.dylib`; `arm64` fully executed natively, `x86_64` offline-compile verified (not executed on an Intel Mac).
+- **macOS (`arm64`)** runs natively with the dynamic library at `@rpath/libsomeipx_sdk_c.dylib`.
 - **Windows (`x86_64-pc-windows-gnu`)**: Toolchain build, C DLL/import-lib link, and offline checks pass; not yet executed on Windows (named-pipe local IPC not yet implemented). QNX has not been built (requires vendor SDP).
 
 #### Physical Dual-Host Gigabit Link (Raspberry Pi & Fedora)

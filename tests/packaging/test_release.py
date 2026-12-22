@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('publish', ROOT / 'scripts/publish-release.py')
@@ -24,8 +25,10 @@ class Release(unittest.TestCase):
     def test_require_exactly_one_verified_archive_per_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            packages = root / "packages"
+            packages.mkdir()
             for target in publish.TARGETS:
-                directory = root / f"someipx-sdk-{target}"
+                directory = packages / f"someipx-sdk-{target}"
                 directory.mkdir()
                 archive = directory / f"someipx-sdk-{target}-time.tar.gz"
                 archive.write_bytes(target.encode())
@@ -33,22 +36,28 @@ class Release(unittest.TestCase):
                 digest = hashlib.sha256(target.encode()).hexdigest()
                 checksum.write_text(f"{digest}  {archive.name}\n")
             dest = root / "out"
-            publish.prepare_assets(root, dest, "v1.2.3")
-            self.assertEqual(len(list(dest.iterdir())), 5)
+            publish.prepare_assets(packages, dest, "v1.2.3")
+            self.assertEqual(len(list(dest.iterdir())), 4)
+            self.assertEqual(len((dest / "SHA256SUMS").read_text().splitlines()), 3)
+            extra = packages / "someipx-sdk-unexpected"
+            extra.mkdir()
+            with self.assertRaises(ValueError):
+                publish.prepare_assets(packages, root / "extra", "v1.2.3")
+            extra.rmdir()
             for line in (dest / "SHA256SUMS").read_text().splitlines():
                 digest, name = line.split()
                 self.assertEqual(digest, hashlib.sha256((dest / name).read_bytes()).hexdigest())
             duplicate = directory / f"someipx-sdk-{target}-duplicate.tar.gz"
             duplicate.touch()
             with self.assertRaises(ValueError):
-                publish.prepare_assets(root, root / "duplicate", "v1.2.3")
+                publish.prepare_assets(packages, root / "duplicate", "v1.2.3")
             duplicate.unlink()
             archive.write_bytes(b"modified")
             with self.assertRaises(ValueError):
-                publish.prepare_assets(root, root / "corrupt", "v1.2.3")
+                publish.prepare_assets(packages, root / "corrupt", "v1.2.3")
             archive.unlink()
             with self.assertRaises(ValueError):
-                publish.prepare_assets(root, root / "missing", "v1.2.3")
+                publish.prepare_assets(packages, root / "missing", "v1.2.3")
 
     def test_only_publish_the_verified_draft(self):
         asset = Path(__file__)
@@ -61,3 +70,39 @@ class Release(unittest.TestCase):
                        dict(assets=[dict(uploaded, state="starter")]), dict(assets=[dict(uploaded, digest="wrong")])):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 publish.verify_upload({**draft, **change}, "v1.2.3", "abc", [asset])
+
+
+class ReleaseSource(unittest.TestCase):
+    def setUp(self):
+        self.run_info = dict(id=42, event="push", head_branch="main", head_sha="abc",
+                             head_repository=dict(full_name="org/project"),
+                             status="completed", conclusion="success")
+        self.artifacts = [dict(name=f"someipx-sdk-{target}", expired=False)
+                          for target in publish.TARGETS]
+
+    def test_only_matching_main_ci_can_supply_archives(self):
+        for change in (dict(event="pull_request"), dict(head_branch="topic"), dict(head_sha="def"),
+                       dict(head_repository=None), dict(head_repository=dict(full_name="fork/project"))):
+            api = Mock(return_value={"workflow_runs": [dict(self.run_info, **change)]})
+            with self.subTest(change=change):
+                self.assertIsNone(publish.select_run(api, "org/project", "abc"))
+                self.assertEqual(api.call_count, 1)
+
+    @patch.object(publish.time, "sleep")
+    def test_wait_for_current_run_instead_of_rebuilding(self, sleep):
+        pending = dict(self.run_info, status="in_progress", conclusion=None)
+        api = Mock(side_effect=[{"workflow_runs": [pending]}, self.run_info, {"artifacts": self.artifacts}])
+        self.assertEqual(publish.select_run(api, "org/project", "abc"), 42)
+        sleep.assert_called_once()
+        api.assert_called_with("actions/runs/42/artifacts?per_page=100")
+
+    def test_newer_failure_blocks_release_even_if_older_run_passed(self):
+        for conclusion in ("failure", "cancelled"):
+            api = Mock(return_value={"workflow_runs": [self.run_info, dict(self.run_info, id=43, conclusion=conclusion)]})
+            with self.assertRaisesRegex(RuntimeError, "43"):
+                publish.select_run(api, "org/project", "abc")
+
+    def test_missing_or_expired_archives_require_rebuild(self):
+        for artifacts in (self.artifacts[:-1], self.artifacts[:-1] + [dict(self.artifacts[-1], expired=True)]):
+            api = Mock(side_effect=[{"workflow_runs": [self.run_info]}, {"artifacts": artifacts}])
+            self.assertIsNone(publish.select_run(api, "org/project", "abc"))

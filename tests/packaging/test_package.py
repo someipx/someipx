@@ -75,7 +75,7 @@ class PackageContents(unittest.TestCase):
 
     def test_target_binary_inventory_rejects_foreign_and_missing_files(self):
         for target, library, suffix in [('aarch64-unknown-linux-gnu', 'libsomeipx_sdk_c.so', ''),
-                                        ('x86_64-apple-darwin', 'libsomeipx_sdk_c.dylib', ''),
+                                        ('aarch64-apple-darwin', 'libsomeipx_sdk_c.dylib', ''),
                                         ('x86_64-pc-windows-gnu', 'someipx_sdk_c.dll', '.exe')]:
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -125,6 +125,26 @@ class PackageContents(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             result = subprocess.run([*cmd, '--zigbuild'], env=env, check=True, capture_output=True, text=True)
             self.assertIn('aarch64-unknown-linux-gnu.2.31', result.stdout)
+
+    def test_intel_mac_is_not_a_package_target(self):
+        target = 'x86_64-apple-darwin'
+        with self.assertRaisesRegex(ValueError, 'Unsupported package target'):
+            package.binary_layout(target)
+        result = subprocess.run(['sh', str(ROOT / 'scripts/package.sh'), '--check-layout', '--target', target],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Unsupported package target', result.stderr)
+
+    def test_reject_invalid_archive_before_extraction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = 'aarch64-apple-darwin'
+            archive = Path(directory) / f'someipx-sdk-{target}-fixture.tar.gz'
+            archive.write_bytes(b'corrupt')
+            Path(str(archive) + '.sha256').write_text('0' * 64 + '  ' + archive.name)
+            result = subprocess.run(['sh', str(ROOT / 'scripts/test-package.sh'), target, str(archive)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Invalid checksum', result.stderr)
 
     def test_source_copy_uses_file_types_and_named_json_inputs(self):
         script = (ROOT / 'scripts/package.sh').read_text()

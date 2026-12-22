@@ -14,7 +14,7 @@
 - 已提供 `.sidl` 与 `profiles.toml` 代码生成器（`someipx-gen`），支持 Rust 与 C99 跨语言标准类型序列化；
 - 已在本机回环与跨虚拟机环境完成回归、vSomeIP 3.8.0 双向互操作、TC8 §5.1.5 Server 及 §5.1.6 ETS 核心验证；另完成树莓派与 Fedora 物理双机六小时双向混合通信、异常输入与重启恢复。
 
-GitHub Actions 提供[按提交发布 SDK](validation/local.md#在-github-actions-发布-sdk)的手动入口。
+主分支 CI 构建并验证 Linux x86-64、Linux ARM64 和 macOS ARM64 三个包。[手动发布](validation/local.md#在-github-actions-发布-sdk)复用同一提交通过验证的归档。
 
 ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步初始 Offer 和首次通知的发送时机。
 
@@ -46,7 +46,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | --- | --- | --- | --- |
 | PR-001 二期目标平台支持 | 部分实现 | macOS 与 Linux 已有本机回归；Mac 交叉包已在 [Linux ARM64 与 x86_64 物理主机](validation/local.md#树莓派与-fedora-物理有线双机)之间双向通信，Windows GNU 已链接 C SDK 和程序，详见[交叉构建实测](validation/local.md#从-macos-检查跨目标交付包) | Windows 本地通信后端、QNX 厂商 SDP 构建，以及车载目标设备的网络上下线与资源测量 |
 | PR-002 应用独立接入 | 已实现 | 多应用独立接入完成 RR/FF、Event 与 Field 通信已通过本机验证 | 复杂实网多拓扑测试 |
-| PR-003 SDK 交付与使用资料 | 已实现 | Rust/C SDK、头文件、示例与手册齐全；两种 Linux 交付包已在目标机运行，交付包内容、离线测试及 macOS 解压目录中的手册命令通过，范围见[本机验证](validation/local.md#23-c-sdk-与发布交付包验证) | Intel macOS 与 Windows 仍待目标机验证 |
+| PR-003 SDK 交付与使用资料 | 已实现 | Rust/C SDK、头文件、示例与手册齐全；两种 Linux 交付包已在目标机运行，交付包内容、离线测试及 macOS 解压目录中的手册命令通过，范围见[本机验证](validation/local.md#23-c-sdk-与发布交付包验证) | Windows 仍待目标机验证 |
 | PR-004 独立配置组合 | 已实现 | 多文件合并无序一致；冲突配置明确拒绝并定位双方来源已测 | 更多端点失败组合 |
 | PR-005 配置检查 | 已实现 | 分别校验提供与消费声明，支持事件组推导、SD 动态端点、保留 ID 和业务套接字缓冲区大小检查 | 其余特殊参数边界组合 |
 | PR-006 有效配置查询 | 已实现 | `someipxctl config check` 可离线查看合并后的端口、事件组、继承时序、业务套接字缓冲区请求值与告警 | 更多默认与特殊值组合 |

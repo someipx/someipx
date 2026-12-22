@@ -1,0 +1,89 @@
+name: SDK package
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Optional Windows cross-build and offline verification
+        type: choice
+        options: [x86_64-pc-windows-gnu]
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_TARGET: ${{ inputs.target }}
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the target toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${PACKAGE_TARGET%%.*}"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ inputs.target }}
+          workspaces: ". -> target/sdk-build"
+      - name: Install Zig and cargo-zigbuild for GNU targets
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig-tools"
+          "$RUNNER_TEMP/zig-tools/bin/pip" install --only-binary=:all: ziglang==0.15.2 cargo-zigbuild==0.24.1
+          echo "$RUNNER_TEMP/zig-tools/bin" >> "$GITHUB_PATH"
+      - name: Build the SDK archive
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/sdk-build
+        run: |
+          case "$PACKAGE_TARGET" in
+            *-apple-darwin) set -- ;;
+            *) set -- --zigbuild ;;
+          esac
+          sh scripts/package.sh --build-only "$@" --vendored-openssl --target "$PACKAGE_TARGET"
+      - uses: actions/upload-artifact@v7
+        id: archive
+        with:
+          name: someipx-sdk-${{ inputs.target }}
+          path: |
+            target/package/*.tar.gz
+            target/package/*.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+    outputs:
+      artifact: ${{ steps.archive.outputs.artifact-id }}
+
+  verify:
+    needs: build
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: packages
+      - name: Test the extracted SDK offline
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${PACKAGE_TARGET%%.*}"
+          set -- packages/*.tar.gz
+          test "$#" = 1
+          sh scripts/test-package.sh "$PACKAGE_TARGET" "$1"
