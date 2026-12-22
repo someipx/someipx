@@ -92,12 +92,14 @@ sh scripts/package.sh
 
 #### 在 GitHub Actions 发布 SDK
 
-[CI](../../.github/workflows/ci.yml) 在 PR 上运行调试回归和 Windows 核心检查。推送到 `main` 会并行执行完整回归、Windows 检查和三个平台的[打包与解包自测](../../.github/workflows/package.yml)。Linux GNU 使用 Zig 指定 glibc 2.31 基线并检查符号版本。单独运行 **SDK package** 可交叉验证 Windows GNU 包，该包只做解包与离线编译检查。
+[CI](../../.github/workflows/ci.yml) 在 PR 上运行调试回归，推送到 `main` 后运行含 Release 模式编译的完整回归。两者都包含 Windows 核心检查和打包脚本单元测试，均不生成 SDK 压缩包。
+
+手动运行 **Release** 时，[打包工作流](../../.github/workflows/package.yml)并行构建 Linux x86-64、Linux ARM64 和 macOS ARM64 三个包。Linux GNU 使用 Zig 指定 glibc 2.31 基线并检查符号版本。单独运行 **SDK package** 可交叉验证 Windows GNU 包，该包只做解包与离线编译检查。
 
 每个平台先用 `sh scripts/package.sh --build-only` 生成归档和校验文件。构建缓存按目标分开。另一个同架构运行器下载该归档，用 `sh scripts/test-package.sh TARGET ARCHIVE` 核对 SHA-256 并在空 Cargo 缓存下离线测试。包内示例复用解包测试的编译结果，外部工程仍独立构建。若解包测试失败，重跑失败任务即可复用原包。编解码测试会主动占用一个 UDP 端口，验证首次挂载遇到端口冲突时能更换端口，其他配置错误立即失败。
 
 1. 打开 **Actions → Release → Run workflow**，选择 `main`，填写与全部 crate 版本一致的 `release_tag`。默认勾选 `dry_run`，可用现有版本号验证流程，不写入标签或 Release。
-2. [发布工作流](../../.github/workflows/release.yml)只接受本仓库 `main` 同一提交的 CI。正在运行时等待完成，失败时停止。找不到对应运行或归档已缺失、过期时，工作流会重新执行 CI。校验和不匹配会阻止发布。
+2. [发布工作流](../../.github/workflows/release.yml)检查本仓库 `main` 上同一提交的最近一次 CI。已通过则直接打包，运行中则等待，失败或取消则停止，找不到对应运行时先补跑 CI。每次 Release 都会重新打包，只下载本次运行中通过解包测试的三个包，核对 SHA-256 并生成 `SHA256SUMS`。校验失败会阻止发布。
 3. 正式发布前确认提交和版本号，取消勾选 `dry_run`。发布任务上传三个包和 `SHA256SUMS`，核对草稿附件的摘要后公开。已有标签不会被覆盖。若上传失败，核对并清理本次未发布的草稿后再重跑失败任务。
 
 #### 从 macOS 检查跨目标交付包

@@ -65,7 +65,7 @@ cargo build --release --locked
 cargo build --locked -p someipx-sdk --examples
 ```
 
-推送到 `main` 后，GitHub Actions 自动构建并验证三个 SDK 包。发布前的检查和操作步骤见[在 GitHub Actions 发布 SDK](doc/validation/local.md#在-github-actions-发布-sdk)。
+推送到 `main` 时，GitHub Actions 运行回归测试。手动启动 [Release](.github/workflows/release.yml) 后，工作流会确认当前提交通过 CI，再构建并验证三个 SDK 包。操作步骤见[在 GitHub Actions 发布 SDK](doc/validation/local.md#在-github-actions-发布-sdk)。
 
 本地打包时，在源码仓库根目录运行 `sh scripts/package.sh`。脚本完成解压自测后会打印 `target/package/` 下的输出位置；仅修改文档或打包清单时，可用 `sh scripts/package.sh --fast` 复用已有 Release 产物快速校验目录结构、文档剥离与归档链接。为另一台设备生成交付包，见[从源码为另一台设备打包](doc/user/README.md#从源码为另一台设备打包)。
 

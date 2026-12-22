@@ -77,32 +77,36 @@ class ReleaseSource(unittest.TestCase):
         self.run_info = dict(id=42, event="push", head_branch="main", head_sha="abc",
                              head_repository=dict(full_name="org/project"),
                              status="completed", conclusion="success")
-        self.artifacts = [dict(name=f"someipx-sdk-{target}", expired=False)
-                          for target in publish.TARGETS]
 
-    def test_only_matching_main_ci_can_supply_archives(self):
+    def test_only_matching_main_ci_can_authorize_packaging(self):
         for change in (dict(event="pull_request"), dict(head_branch="topic"), dict(head_sha="def"),
                        dict(head_repository=None), dict(head_repository=dict(full_name="fork/project"))):
             api = Mock(return_value={"workflow_runs": [dict(self.run_info, **change)]})
             with self.subTest(change=change):
-                self.assertIsNone(publish.select_run(api, "org/project", "abc"))
+                self.assertIsNone(publish.select_ci_run(api, "org/project", "abc"))
                 self.assertEqual(api.call_count, 1)
 
     @patch.object(publish.time, "sleep")
-    def test_wait_for_current_run_instead_of_rebuilding(self, sleep):
+    def test_wait_for_current_ci_before_packaging(self, sleep):
         pending = dict(self.run_info, status="in_progress", conclusion=None)
-        api = Mock(side_effect=[{"workflow_runs": [pending]}, self.run_info, {"artifacts": self.artifacts}])
-        self.assertEqual(publish.select_run(api, "org/project", "abc"), 42)
+        api = Mock(side_effect=[{"workflow_runs": [pending]}, self.run_info])
+        self.assertEqual(publish.select_ci_run(api, "org/project", "abc"), 42)
         sleep.assert_called_once()
-        api.assert_called_with("actions/runs/42/artifacts?per_page=100")
+        api.assert_called_with("actions/runs/42")
 
     def test_newer_failure_blocks_release_even_if_older_run_passed(self):
         for conclusion in ("failure", "cancelled"):
             api = Mock(return_value={"workflow_runs": [self.run_info, dict(self.run_info, id=43, conclusion=conclusion)]})
             with self.assertRaisesRegex(RuntimeError, "43"):
-                publish.select_run(api, "org/project", "abc")
+                publish.select_ci_run(api, "org/project", "abc")
 
-    def test_missing_or_expired_archives_require_rebuild(self):
-        for artifacts in (self.artifacts[:-1], self.artifacts[:-1] + [dict(self.artifacts[-1], expired=True)]):
-            api = Mock(side_effect=[{"workflow_runs": [self.run_info]}, {"artifacts": artifacts}])
-            self.assertIsNone(publish.select_run(api, "org/project", "abc"))
+    def test_successful_ci_requires_no_archives(self):
+        for event in ("push", "workflow_dispatch"):
+            api = Mock(return_value={"workflow_runs": [dict(self.run_info, event=event)]})
+            with self.subTest(event=event):
+                self.assertEqual(publish.select_ci_run(api, "org/project", "abc"), 42)
+                api.assert_called_once_with("actions/workflows/ci.yml/runs?branch=main&head_sha=abc&per_page=100")
+
+    def test_missing_ci_requires_checks_before_packaging(self):
+        api = Mock(return_value={"workflow_runs": []})
+        self.assertIsNone(publish.select_ci_run(api, "org/project", "abc"))

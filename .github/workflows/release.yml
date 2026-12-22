@@ -22,13 +22,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
-      run: ${{ steps.select.outputs.run }}
-      rebuild: ${{ steps.select.outputs.rebuild }}
+      ci_run_id: ${{ steps.select.outputs.ci_run_id }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Select verified main artifacts for this commit
+      - name: Check main CI for this commit
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
@@ -36,20 +35,38 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: python3 scripts/publish-release.py resolve
 
-  rebuild:
+  ci:
     needs: resolve
-    if: needs.resolve.outputs.rebuild == 'true'
+    if: needs.resolve.outputs.ci_run_id == ''
     uses: ./.github/workflows/ci.yml
 
-  publish:
-    needs: [resolve, rebuild]
+  sdk:
+    needs: [resolve, ci]
+    # Skip the extra CI run when this exact commit already passed on main.
     if: >-
       !cancelled() && needs.resolve.result == 'success' &&
-      ((needs.resolve.outputs.rebuild == 'false' && needs.rebuild.result == 'skipped') ||
-       (needs.resolve.outputs.rebuild == 'true' && needs.rebuild.result == 'success'))
+      (needs.ci.result == 'success' ||
+       (needs.ci.result == 'skipped' && needs.resolve.outputs.ci_run_id != ''))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu.2.31
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu.2.31
+            runner: ubuntu-latest
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    uses: ./.github/workflows/package.yml
+    with:
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+
+  publish:
+    needs: [resolve, sdk]
+    if: ${{ !cancelled() && !failure() && needs.sdk.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
-      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v7
@@ -57,8 +74,6 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.resolve.outputs.run }}
           pattern: someipx-sdk-*
           path: packages
       - name: Verify checksums and prepare release assets
@@ -70,5 +85,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          CI_RUN_ID: ${{ needs.resolve.outputs.run }}
+          CI_RUN_ID: ${{ needs.resolve.outputs.ci_run_id || github.run_id }}
         run: python3 scripts/publish-release.py publish

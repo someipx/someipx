@@ -92,12 +92,14 @@ The packager includes only shipped sources, headers, binaries, vendored dependen
 
 #### Publishing the SDK with GitHub Actions
 
-[CI](../../../.github/workflows/ci.yml) runs debug regression and Windows core checks on pull requests. A push to `main` runs full regression, Windows checks and [SDK packaging](../../../.github/workflows/package.yml) for three platforms in parallel. Linux builds use Zig with a glibc 2.31 baseline and check symbol versions. Run **SDK package** separately for optional Windows GNU cross-build, extraction and offline compilation checks.
+[CI](../../../.github/workflows/ci.yml) runs debug regression on pull requests and full regression including a Release build on pushes to `main`. Both run Windows core checks and packaging script unit tests. Neither produces SDK archives.
+
+Starting **Release** manually runs [SDK packaging](../../../.github/workflows/package.yml) in parallel for Linux x86-64, Linux ARM64 and macOS ARM64. Linux builds use Zig with a glibc 2.31 baseline and check symbol versions. Run **SDK package** separately for optional Windows GNU cross-build, extraction and offline compilation checks.
 
 Each platform runs `sh scripts/package.sh --build-only` with its own build cache. A separate runner of the same architecture downloads the archive and runs `sh scripts/test-package.sh TARGET ARCHIVE` to verify SHA-256 and test offline with an empty Cargo home. The bundled examples reuse the extracted workspace build. The external client builds independently. Rerunning a failed verification job reuses the archive. The codec fixture deliberately occupies a UDP port to test recovery from a collision on first attachment. Other configuration errors fail immediately.
 
 1. Open **Actions → Release → Run workflow**, select `main` and set `release_tag` to the version shared by all workspace crates. Leave `dry_run` enabled to verify an existing version without writing a tag or release.
-2. The [release workflow](../../../.github/workflows/release.yml) selects CI for the same commit on this repository’s `main`, waits for pending checks and stops on failure. Missing runs or missing or expired archives trigger a fresh CI run. A checksum mismatch blocks publication.
+2. The [release workflow](../../../.github/workflows/release.yml) checks the latest CI run for the same commit on this repository’s `main`. It reuses a passing result, waits for pending checks, stops on failure or cancellation, and runs CI if no matching run exists. Each Release run builds fresh archives. After offline tests pass, it downloads all three archives from that run, verifies SHA-256 and generates `SHA256SUMS`. A checksum mismatch blocks publication.
 3. Confirm the commit and version, then clear `dry_run` to publish. The publishing job uploads three archives and `SHA256SUMS`, verifies the draft asset digests and publishes. Existing tags are never replaced. If upload fails, inspect and remove the unpublished draft from that run before rerunning failed jobs.
 
 #### Cross-Target Packaging from macOS

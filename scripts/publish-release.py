@@ -53,7 +53,7 @@ def verify_upload(release, tag, sha, assets):
         raise ValueError("GitHub release assets differ from the checked packages")
 
 
-def select_run(api, repo, sha):
+def select_ci_run(api, repo, sha):
     # The workflow endpoint scopes results to CI. A PR can have the same SHA as main.
     query = f"actions/workflows/ci.yml/runs?branch=main&head_sha={sha}&per_page=100"
     runs = [run for run in api(query)["workflow_runs"]
@@ -70,10 +70,6 @@ def select_run(api, repo, sha):
         run = api(f"actions/runs/{run_id}")
     if run["conclusion"] != "success":
         raise RuntimeError(f"CI run {run_id} did not pass. Rerun its failed jobs before releasing.")
-    artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
-    names = {artifact["name"] for artifact in artifacts if not artifact["expired"]}
-    if not all(f"someipx-sdk-{target}" in names for target in TARGETS):
-        return None
     return run_id
 
 
@@ -102,14 +98,13 @@ def main():
     if step == "resolve":
         if os.environ["DRY_RUN"] != "true":
             require_new_tag()
-        run_id = select_run(api, repo, sha)
+        run_id = select_ci_run(api, repo, sha)
         if run_id is None:
-            print("No complete retained SDK set. Running CI for this commit.")
+            print(f"No main CI run found for {sha}. Running CI before packaging.")
         else:
-            print(f"Reusing verified SDKs from CI run {run_id} on {sha}")
+            print(f"Reusing successful main CI run {run_id} on {sha}")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print(f"run={run_id or os.environ['GITHUB_RUN_ID']}", file=output)
-            print(f"rebuild={str(run_id is None).lower()}", file=output)
+            print(f"ci_run_id={run_id or ''}", file=output)
         return
 
     destination = Path("release-assets")
@@ -129,7 +124,7 @@ The SDK includes the daemon, CLI, code generator, C libraries and an offline Rus
 下载 Linux x86-64、Linux ARM64 或 macOS Apple 芯片版 SDK 压缩包并用 `SHA256SUMS` 校验，解压后按[快速入门]({url}/blob/{tag}/doc/user/quickstart.md)运行示例。
 Windows 守护进程本地 IPC、QNX 和目标 ECU 验收不在发布范围内。详见[已知限制]({url}/blob/{tag}/doc/progress.md)。
 
-[Build and tests]({url}/actions/runs/{os.environ['CI_RUN_ID']}) · [Release]({url}/actions/runs/{os.environ['GITHUB_RUN_ID']}) · {sha} · MIT OR Apache-2.0"""
+[CI]({url}/actions/runs/{os.environ['CI_RUN_ID']}) · [SDK build and release]({url}/actions/runs/{os.environ['GITHUB_RUN_ID']}) · {sha} · MIT OR Apache-2.0"""
 
     require_new_tag()
     draft = api("releases", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}",
