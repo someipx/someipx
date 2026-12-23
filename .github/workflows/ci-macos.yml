@@ -1,0 +1,33 @@
+name: macOS CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: macOS native dependencies
+        run: brew install openssl@3 pkg-config
+      - name: Rust tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Typed SDK, tests, clippy, independent daemon peers (PR, no release)
+        if: github.event_name == 'pull_request'
+        run: sh scripts/test.sh --no-release
+      - name: Typed SDK, tests, clippy, release, independent daemon peers
+        if: github.event_name != 'pull_request'
+        run: sh scripts/test.sh

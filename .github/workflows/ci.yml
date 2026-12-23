@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -26,7 +26,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Linux native dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config iproute2 util-linux apparmor
@@ -37,9 +36,6 @@ jobs:
             userns,
           }
           PROFILE
-      - name: macOS native dependencies
-        if: runner.os == 'macOS'
-        run: brew install openssl@3 pkg-config
       - name: Rust tools
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - uses: Swatinem/rust-cache@v2

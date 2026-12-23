@@ -65,7 +65,7 @@ cargo build --release --locked
 cargo build --locked -p someipx-sdk --examples
 ```
 
-Pushes to `main` run regression tests. Start [Release](.github/workflows/release.yml) manually to check CI for the selected commit, then build and verify all three SDK archives. See [Publishing the SDK](doc/en/validation/local.md#publishing-the-sdk-with-github-actions) for instructions.
+Linux and Windows CI runs independently of macOS. Start [Release](.github/workflows/release.yml) manually to publish the two Linux SDKs. A separate workflow adds the macOS SDK to the same release after verification. See [Publishing the SDK](doc/en/validation/local.md#publishing-the-sdk-with-github-actions) for instructions.
 
 To build a distributable SDK archive locally, run `sh scripts/package.sh` from the repository root; after extracting and self-testing the archive, it prints the output paths under `target/package/`. When only documentation or packaging manifests changed, `sh scripts/package.sh --fast` reuses existing Release artifacts to verify package layout, doc stripping, and archive links quickly. For cross-target packaging, see [Packaging from Source for Another Device](doc/en/user/README.md#packaging-from-source-for-another-device).
 

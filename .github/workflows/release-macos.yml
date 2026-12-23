@@ -1,0 +1,79 @@
+name: macOS Release
+run-name: macOS ${{ inputs.release_tag }} · ${{ inputs.source_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Version from the Linux release
+        required: true
+        type: string
+      source_sha:
+        description: Full commit SHA verified by the Linux release
+        required: true
+        type: string
+      release_id:
+        description: Numeric Linux release ID (0 for a dry run)
+        required: true
+        type: string
+      dry_run:
+        description: Verify the package without uploading
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency: release-macos-${{ inputs.release_tag }}-${{ inputs.dry_run }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the commit selected by the Linux workflow
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          test "$GITHUB_SHA" = "$SOURCE_SHA"
+          if [ "$DRY_RUN" = true ]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$RELEASE_ID" = 0
+          else
+            test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+            test "$RELEASE_ID" -gt 0
+          fi
+
+  sdk:
+    needs: check
+    uses: ./.github/workflows/package.yml
+    with:
+      target: aarch64-apple-darwin
+      runner: macos-26
+
+  attach:
+    needs: sdk
+    if: ${{ !cancelled() && !failure() && needs.sdk.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      RELEASE_ID: ${{ inputs.release_id }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: someipx-sdk-*
+          path: packages
+      - name: Verify macOS archive and checksum
+        run: python3 scripts/publish-release.py prepare-macos
+      - name: Attach verified macOS SDK to the Linux release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publish-release.py attach

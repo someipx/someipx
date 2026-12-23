@@ -33,7 +33,7 @@ def retry(run_id):
     run = api(path)
     for attempt in (1, 2):
         if (run["run_attempt"] != attempt or run["conclusion"] != "failure"
-                or run["path"] not in (".github/workflows/ci.yml", ".github/workflows/release.yml")):
+                or run["path"] not in (".github/workflows/ci-macos.yml", ".github/workflows/release-macos.yml")):
             return
         result = api(f"{path}/attempts/{attempt}/jobs?per_page=100")
         if len(result["jobs"]) != result["total_count"]:

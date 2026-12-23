@@ -9,7 +9,7 @@ spec = importlib.util.spec_from_file_location("retry_macos", ROOT / "scripts/ret
 mac = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mac)
 
-RUN = dict(path=".github/workflows/release.yml", status="completed", conclusion="failure", run_attempt=1)
+RUN = dict(path=".github/workflows/release-macos.yml", status="completed", conclusion="failure", run_attempt=1)
 MAC = dict(id=11, labels=["macos-26"], runner_id=0, runner_name="", steps=[], conclusion="cancelled")
 ANNOTATIONS = [
     dict(annotation_level="failure", message="The job was not acquired by Runner of type hosted even after multiple attempts"),
@@ -62,7 +62,7 @@ class MacCapacity(unittest.TestCase):
                        [dict(RUN, run_attempt=3)],
                        [dict(RUN, run_attempt=2, status="in_progress", conclusion=None),
                         dict(jobs=[dict(MAC, steps=[{"name": "Set up job"}])])]]:
-            responses = [dict(RUN, path=".github/workflows/ci.yml"), jobs(MAC), ANNOTATIONS, None, *status]
+            responses = [dict(RUN, path=".github/workflows/ci-macos.yml"), jobs(MAC), ANNOTATIONS, None, *status]
             with self.subTest(status=status), patch.object(mac, "api", side_effect=responses) as api:
                 mac.retry(42)
                 self.assertEqual(api.call_count, len(responses))

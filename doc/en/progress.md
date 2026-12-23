@@ -14,7 +14,7 @@ The core daemon-centric and local-direct communication stack is implemented and 
 - Ships `someipx-gen` (`.sidl` + `profiles.toml`) for cross-language Rust and C99 standard-type serialization;
 - Validated across local loopback, cross-VM regressions, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server and §5.1.6 ETS suites, plus a 6-hour physical dual-host Gigabit soak (Raspberry Pi 4B ↔ Fedora) with fault injection and restarts.
 
-CI builds and tests Linux x86-64, Linux ARM64 and macOS ARM64 packages on `main`. [Manual releases](validation/local.md#publishing-the-sdk-with-github-actions) reuse the verified archives for the same commit.
+The main CI and macOS regression run independently. [Manual releases](validation/local.md#publishing-the-sdk-with-github-actions) publish Linux x86-64 and ARM64 first and add the macOS ARM64 archive to the same release after verification.
 
 The [local regression](validation/local.md) synchronizes the initial Offer in the ETS wrap fixture and the first notification in the direct event test.
 

@@ -55,8 +55,6 @@ jobs:
             runner: ubuntu-24.04-arm
           - target: x86_64-unknown-linux-gnu.2.31
             runner: ubuntu-latest
-          - target: aarch64-apple-darwin
-            runner: macos-26
     uses: ./.github/workflows/package.yml
     with:
       target: ${{ matrix.target }}
@@ -66,6 +64,11 @@ jobs:
     needs: [resolve, sdk]
     if: ${{ !cancelled() && !failure() && needs.sdk.result == 'success' }}
     runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.publish.outputs.release_id }}
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      DRY_RUN: ${{ inputs.dry_run }}
     permissions:
       contents: write
     steps:
@@ -77,13 +80,35 @@ jobs:
           pattern: someipx-sdk-*
           path: packages
       - name: Verify checksums and prepare release assets
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: python3 scripts/publish-release.py prepare
-      - name: Publish the verified commit
+        run: python3 scripts/publish-release.py prepare-linux
+      - name: Publish Linux SDKs
+        id: publish
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
           CI_RUN_ID: ${{ needs.resolve.outputs.ci_run_id || github.run_id }}
         run: python3 scripts/publish-release.py publish
+
+  dispatch-macos:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Start independent macOS packaging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_ID: ${{ needs.publish.outputs.release_id || '0' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          ref=main
+          if [ "$DRY_RUN" = false ]; then
+            test "$RELEASE_ID" != 0
+            ref="$RELEASE_TAG"
+          fi
+          gh workflow run release-macos.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" \
+            -f release_tag="$RELEASE_TAG" -f source_sha="$GITHUB_SHA" \
+            -f release_id="$RELEASE_ID" -f dry_run="$DRY_RUN"

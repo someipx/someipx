@@ -92,19 +92,21 @@ sh scripts/package.sh
 
 #### 在 GitHub Actions 发布 SDK
 
-[CI](../../.github/workflows/ci.yml) 在 PR 上运行调试回归，推送到 `main` 后运行含 Release 模式编译的完整回归。两者都包含 Windows 核心检查和打包脚本单元测试，均不生成 SDK 压缩包。
+[主 CI](../../.github/workflows/ci.yml)运行 Linux x86-64、Linux ARM64 回归和 Windows 核心检查。[macOS CI](../../.github/workflows/ci-macos.yml)独立运行，同一分支或 PR 有新提交时取消旧的 Mac 回归。PR 运行调试回归，推送到 `main` 后运行含 Release 模式编译的完整回归。日常检查包含打包脚本单元测试，不生成 SDK 压缩包。
 
-手动运行 **Release** 时，[打包工作流](../../.github/workflows/package.yml)并行构建 Linux x86-64、Linux ARM64 和 macOS ARM64 三个包。Linux GNU 使用 Zig 指定 glibc 2.31 基线并检查符号版本。单独运行 **SDK package** 可交叉验证 Windows GNU 包，该包只做解包与离线编译检查。
+手动运行 **Release** 时，[打包工作流](../../.github/workflows/package.yml)先并行构建 Linux x86-64 和 Linux ARM64 两个包。Linux GNU 使用 Zig 指定 glibc 2.31 基线并检查符号版本。单独运行 **SDK package** 可交叉验证 Windows GNU 包，该包只做解包与离线编译检查。
 
 每个平台先用 `sh scripts/package.sh --build-only` 生成归档和校验文件。构建缓存按目标分开。macOS 在同一任务中验证归档，通过后才上传，避免再次排队。若验证失败，重跑该任务会重新构建。Linux 在另一个同架构运行器上下载并验证归档，重跑验证任务可复用原包。
 
-本仓库的 CI 和 Release 使用 `macos-26`。如果唯一失败的任务未获得 Mac、没有执行任何步骤，且 GitHub 明确提示容量不足，[自动重试工作流](../../.github/workflows/retry-macos.yml)会在原运行中重试该任务及其后续任务，最多两次。已通过的 Linux 任务会保留。手动取消、编译或测试失败不会触发重试。查看原运行的各次尝试确认最终结果。
+本仓库的 macOS CI 和 macOS Release 使用 `macos-26`。如果唯一失败的任务未获得 Mac、没有执行任何步骤，且 GitHub 明确提示容量不足，[自动重试工作流](../../.github/workflows/retry-macos.yml)会在原运行中重试该任务及其后续任务，最多两次。手动取消、编译或测试失败不会触发重试。
 
 各平台都用 `sh scripts/test-package.sh TARGET ARCHIVE` 核对 SHA-256 并在空 Cargo 缓存下离线测试。包内示例复用解包测试的编译结果，外部工程仍独立构建。编解码测试会主动占用一个 UDP 端口，验证首次挂载遇到端口冲突时能更换端口，其他配置错误立即失败。
 
 1. 打开 **Actions → Release → Run workflow**，选择 `main`，填写与全部 crate 版本一致的 `release_tag`。默认勾选 `dry_run`，可用现有版本号验证流程，不写入标签或 Release。
-2. [发布工作流](../../.github/workflows/release.yml)检查本仓库 `main` 上同一提交的最近一次 CI。已通过则直接打包，运行中则等待，失败或取消则停止，找不到对应运行时先补跑 CI。每次 Release 都会重新打包，只下载本次运行中通过解包测试的三个包，核对 SHA-256 并生成 `SHA256SUMS`。校验失败会阻止发布。
-3. 正式发布前确认提交和版本号，取消勾选 `dry_run`。发布任务上传三个包和 `SHA256SUMS`，核对草稿附件的摘要后公开。已有标签不会被覆盖。若上传失败，核对并清理本次未发布的草稿后再重跑失败任务。
+2. [Linux 发布工作流](../../.github/workflows/release.yml)只检查本仓库 `main` 同一提交的主 CI。运行中则等待，失败或取消则停止，找不到时先补跑。两个 Linux 包验证通过后，每个压缩包生成独立的 `.sha256` 文件。
+3. 正式发布前确认提交和版本号，取消勾选 `dry_run`。工作流上传两个 Linux 包和对应校验文件，核对草稿附件摘要后公开。已有标签不会被覆盖。若上传失败，核对并清理本次未发布的草稿后再重跑失败任务。
+4. Linux 流程自动启动独立的 [macOS Release](../../.github/workflows/release-macos.yml)，不等待 Mac。只校验时两边都跳过发布，若派发时 `main` 已改变则停止 Mac 校验。正式发布时 Mac 使用原标签，核对提交和 Release ID 后补传归档和校验文件。仓库需允许向已发布的版本添加附件。
+5. 若派发失败，只重跑派发任务。Mac 构建或补传失败时，在 macOS Release 中重跑失败任务。已存在的同名文件摘要一致时跳过，不一致时停止。Linux 附件保持不变。
 
 #### 从 macOS 检查跨目标交付包
 <a id="从-macos-检查跨目标交付包"></a>

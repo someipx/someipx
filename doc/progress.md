@@ -14,7 +14,7 @@
 - 已提供 `.sidl` 与 `profiles.toml` 代码生成器（`someipx-gen`），支持 Rust 与 C99 跨语言标准类型序列化；
 - 已在本机回环与跨虚拟机环境完成回归、vSomeIP 3.8.0 双向互操作、TC8 §5.1.5 Server 及 §5.1.6 ETS 核心验证；另完成树莓派与 Fedora 物理双机六小时双向混合通信、异常输入与重启恢复。
 
-主分支 CI 构建并验证 Linux x86-64、Linux ARM64 和 macOS ARM64 三个包。[手动发布](validation/local.md#在-github-actions-发布-sdk)复用同一提交通过验证的归档。
+主 CI 与 macOS 回归已分开。[手动发布](validation/local.md#在-github-actions-发布-sdk)先交付 Linux x86-64 和 ARM64 包，macOS ARM64 包通过验证后补传到同一版本。
 
 ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步初始 Offer 和首次通知的发送时机。
 
