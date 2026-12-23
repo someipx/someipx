@@ -147,6 +147,76 @@ async fn main() {
             app.shutdown_blocking().unwrap();
             return;
         }
+        if args[1] == "concurrent-ordinary" {
+            let token_b = app
+                .resolve_service(
+                    ServiceMatch {
+                        service_id: 4661,
+                        instance: Instance::Exact(1),
+                        major: 1,
+                        minor: MinorMatch::Exact(0),
+                        domain: None,
+                    },
+                    WAIT,
+                )
+                .await
+                .unwrap();
+            let token_plain = app
+                .resolve_service(
+                    ServiceMatch {
+                        service_id: 4662,
+                        instance: Instance::Exact(1),
+                        major: 1,
+                        minor: MinorMatch::Exact(0),
+                        domain: None,
+                    },
+                    WAIT,
+                )
+                .await
+                .unwrap();
+            let send = |svc: &ServiceToken, method: u16, tag: u8| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.call_with(
+                    svc,
+                    method,
+                    vec![tag].into(),
+                    WAIT,
+                    0,
+                    Some(move |r: MethodResult| tx.send(r).unwrap()),
+                )
+                .unwrap();
+                rx
+            };
+            // All three Ordinary Profile calls start at session_id=1 under the same
+            // client_id lease on the shared outbound Association; the plain service
+            // shares the same Association without wire_prefix.
+            let rx_a2 = send(&token, 2, 11);
+            let rx_a6 = send(&token, 6, 22);
+            let rx_b2 = send(&token_b, 2, 33);
+            let rx_plain = send(&token_plain, 2, 44);
+            for (rx, tag, expect_e2e) in [
+                (rx_plain, 44, false),
+                (rx_b2, 33, true),
+                (rx_a6, 22, true),
+                (rx_a2, 11, true),
+            ] {
+                let r = rx.recv_timeout(WAIT).unwrap();
+                if expect_e2e {
+                    assert_eq!(r.e2e.unwrap().profile, ProfileCheckStatus::Ok);
+                } else {
+                    assert!(r.e2e.is_none());
+                }
+                let RequestOutcome::Response(reply) = r.outcome else {
+                    panic!("missing reply for tag {tag}: {:?}", r.outcome);
+                };
+                assert_eq!(reply.payload.as_slice(), [tag]);
+            }
+            app.release_service(&token_plain).unwrap();
+            app.release_service(&token_b).unwrap();
+            app.release_service(&token).unwrap();
+            app.shutdown_blocking().unwrap();
+            return;
+        }
         if args[1].ends_with("faults") {
             use ProfileCheckStatus as P;
             use SmState as S;

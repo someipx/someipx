@@ -133,6 +133,97 @@ def reordered_responses(work, ipc, peer):
     print('PASS reverse-order P07m replies, cancellation and late reply isolation')
 
 
+def concurrent_ordinary(work, ipc, peer):
+    """Single app concurrently calling multiple Ordinary Profile methods and services
+    (all starting at session_id=1 under one client_id) plus a plain non-E2E service
+    on the same shared outbound Association."""
+    import struct
+    interface = 'lo0' if os.uname().sysname == 'Darwin' else 'lo'
+    with socket.socket(type=socket.SOCK_DGRAM) as net:
+        net.bind(('127.0.0.1', 0))
+        net.settimeout(5)
+        udp = net.getsockname()[1]
+        cfg = work / 'concurrent-ordinary.toml'
+        cfg.write_text(f"""schema_version=1
+[[domains]]
+name='concurrent-ordinary'
+interface='{interface}'
+address='127.0.0.1'
+[[remote_services]]
+address='127.0.0.1'
+domain='concurrent-ordinary'
+service_id=4660
+instance_id=1
+major=1
+udp_port={udp}
+[[remote_services.methods]]
+id=2
+transport='udp'
+e2e={{profile='p07',data_id=2,min_data_length=224,max_data_length=524288,max_delta_counter=1,{SM}}}
+[[remote_services.methods]]
+id=6
+transport='udp'
+e2e={{profile='p07',data_id=6,min_data_length=224,max_data_length=524288,max_delta_counter=1,{SM}}}
+[[remote_services]]
+address='127.0.0.1'
+domain='concurrent-ordinary'
+service_id=4661
+instance_id=1
+major=1
+udp_port={udp}
+[[remote_services.methods]]
+id=2
+transport='udp'
+e2e={{profile='p07',data_id=2,min_data_length=224,max_data_length=524288,max_delta_counter=1,{SM}}}
+[[remote_services]]
+address='127.0.0.1'
+domain='concurrent-ordinary'
+service_id=4662
+instance_id=1
+major=1
+udp_port={udp}
+[[remote_services.methods]]
+id=2
+transport='udp'
+""")
+        client = subprocess.Popen([peer, 'concurrent-ordinary', ipc, cfg])
+        try:
+            packets = [net.recvfrom(512) for _ in range(4)]
+            by_key = {}
+            for raw, addr in packets:
+                service_id, method_id, _, client_id, session_id = struct.unpack('>HHIHH', raw[:12])
+                by_key[(service_id, method_id)] = (raw, addr, client_id, session_id)
+            assert set(by_key) == {(4660, 2), (4660, 6), (4661, 2), (4662, 2)}, by_key.keys()
+            # All three Ordinary Profile calls share the exact same (client_id, session_id=1).
+            ordinary_ids = {
+                (by_key[k][2], by_key[k][3]) for k in ((4660, 2), (4660, 6), (4661, 2))
+            }
+            assert len(ordinary_ids) == 1, ordinary_ids
+            e2e_client_id, e2e_session_id = next(iter(ordinary_ids))
+            assert e2e_session_id == 1
+            # The plain non-E2E service uses the association's own client_id lease.
+            assert by_key[(4662, 2)][2] != e2e_client_id
+            # Reply in reverse order.
+            for key in ((4662, 2), (4661, 2), (4660, 6), (4660, 2)):
+                raw, addr, _, _ = by_key[key]
+                header = raw[:14] + b'\x80\x00'
+                if key == (4662, 2):
+                    assert raw[16:] == bytes([44])
+                    net.sendto(header + raw[16:], addr)
+                else:
+                    crc, length, counter, data_id = struct.unpack('>QIII', raw[16:36])
+                    assert crc == crc64(raw[8:16] + raw[24:])
+                    assert (length, counter, data_id) == (29, 0, key[1])
+                    body = struct.pack('>III', length, counter, data_id) + raw[-1:]
+                    net.sendto(header + struct.pack('>Q', crc64(header[8:16] + body)) + body, addr)
+            assert client.wait(6) == 0
+        finally:
+            if client.poll() is None:
+                client.terminate()
+                client.wait()
+    print('PASS concurrent Ordinary Profile methods/services and mixed plain service on shared Association')
+
+
 def request_errors(udp, host="127.0.0.1"):
     # The same SOME/IP client and endpoint carry two independent Method Source IDs.
     import struct
@@ -207,6 +298,7 @@ def main():
                 if language=='Rust':
                     request_errors(udp)
                     reordered_responses(work,sockets[1],peer)
+                    concurrent_ordinary(work,sockets[1],peer)
                     for ordinary in (False,True): fault_responses(work,sockets[1],peer,ordinary)
                     cfg=work/'local-client.toml'
                     cfg.write_text(config(udp,3))

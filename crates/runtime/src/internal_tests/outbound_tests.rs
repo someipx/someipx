@@ -1099,8 +1099,9 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
             });
             let deadline = Instant::now() + Duration::from_secs(2);
             let (result, mut reply) = oneshot::channel();
+            let key = PendingKey::from_message(&request);
             let mut pending = HashMap::from([(
-                (request.client_id, request.session_id),
+                key,
                 PendingRequest {
                     result,
                     header: request.clone(),
@@ -1159,10 +1160,10 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
             )
             .await
             .unwrap();
-            assert!(matches!(sent_event, Some(Event::Sent(cid, 1)) if cid == request.client_id));
+            assert!(matches!(sent_event, Some(Event::Sent(k)) if k == key));
             assert!(sent.get().is_some());
             handle_event(early, &def, &mut pending, &mut connection);
-            assert!(pending.contains_key(&(request.client_id, 1)));
+            assert!(pending.contains_key(&key));
             assert!(matches!(
                 reply.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -1369,7 +1370,7 @@ async fn send_completion_is_per_job_and_not_set_for_cancelled_or_failed_writes()
             assert_eq!(frame[16], 2); // The cancelled job sent no bytes.
             assert!(matches!(
                 connection.events.recv().await,
-                Some(Event::Sent(_, 2))
+                Some(Event::Sent(k)) if k.session_id == 2
             ));
             assert!(cancelled_sent.get().is_none());
             assert!(successful_sent.get().is_some());
@@ -1607,6 +1608,7 @@ async fn cancelled_queued_call_does_not_transmit() {
                 major: def.interface.major,
                 cancelled: Rc::new(Cell::new(true)),
                 method: 1,
+                ordinary_e2e: false,
                 payload: b"cancelled".to_vec().into(),
                 ff: false,
                 deadline: Instant::now() + Duration::from_secs(1),
@@ -1629,4 +1631,473 @@ async fn cancelled_queued_call_does_not_transmit() {
             );
         })
         .await;
+}
+
+fn ordinary_prefix(client_id: u16, session_id: u16, msg_type: u8) -> [u8; 8] {
+    let [c0, c1] = client_id.to_be_bytes();
+    let [s0, s1] = session_id.to_be_bytes();
+    [
+        c0,
+        c1,
+        s0,
+        s1,
+        someipx_wire::protocol::PROTOCOL_VERSION,
+        1,
+        msg_type,
+        return_code::OK,
+    ]
+}
+
+fn remote_outbound_config(
+    interface: &str,
+    port: u16,
+    service_id: u16,
+    methods: &[(u16, bool, bool)],
+) -> (crate::remote::Route, someipx_config::Domain) {
+    let mut text = format!(
+        "schema_version=1\n\
+         [[domains]]\nname='d'\ninterface='{interface}'\naddress='127.0.0.1'\n\
+         [[remote_services]]\naddress='127.0.0.1'\ndomain='d'\n\
+         service_id={service_id}\ninstance_id=1\nmajor=1\nudp_port={port}\n"
+    );
+    for &(id, ff, ordinary_e2e) in methods {
+        text.push_str(&format!(
+            "[[remote_services.methods]]\nid={id}\ntransport='udp'\n"
+        ));
+        if ff {
+            text.push_str("fire_and_forget=true\n");
+        }
+        if ordinary_e2e {
+            text.push_str(&format!(
+                "e2e={{profile='p04',data_id={id},min_data_length=160,max_data_length=256,max_delta_counter=2}}\n"
+            ));
+        }
+    }
+    let doc = someipx_config::ConfigDocument::parse("outbound-e2e-test", &text).unwrap();
+    let domain = doc.domains[0].clone();
+    let route = crate::remote::Route::from_config(&doc.remote_services[0]).unwrap();
+    (route, domain)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_e2e_concurrent_methods_and_services_share_client_id_and_session_id() {
+    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
+    crate::host::sample_interfaces().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let interface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let (route_a, domain) = remote_outbound_config(
+                interface,
+                port,
+                0x1234,
+                &[(1, false, true), (2, false, true), (3, true, true)],
+            );
+            let (route_b, _) = remote_outbound_config(interface, port, 0x1235, &[(1, false, true)]);
+            let outbound_a = Outbound::new(route_a, &domain, None);
+            let outbound_b = Outbound::new(route_b, &domain, None);
+
+            let client_id = 0x0042;
+            let session_id = 1;
+            let rr_prefix = ordinary_prefix(client_id, session_id, message_type::REQUEST);
+            let ff_prefix = ordinary_prefix(client_id, session_id, message_type::REQUEST_NO_RETURN);
+
+            let call_a1 = tokio::task::spawn_local({
+                let o = outbound_a.clone();
+                async move {
+                    o.call(
+                        None,
+                        1,
+                        b"a1".to_vec(),
+                        Some(rr_prefix),
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                }
+            });
+            let call_a2 = tokio::task::spawn_local({
+                let o = outbound_a.clone();
+                async move {
+                    o.call(
+                        None,
+                        2,
+                        b"a2".to_vec(),
+                        Some(rr_prefix),
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                }
+            });
+            let call_b1 = tokio::task::spawn_local({
+                let o = outbound_b.clone();
+                async move {
+                    o.call(
+                        None,
+                        1,
+                        b"b1".to_vec(),
+                        Some(rr_prefix),
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                }
+            });
+            let call_a3_ff = tokio::task::spawn_local({
+                let o = outbound_a.clone();
+                async move {
+                    o.call(
+                        None,
+                        3,
+                        b"ff".to_vec(),
+                        Some(ff_prefix),
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                }
+            });
+
+            // Receive all four concurrent datagrams before sending any reply.
+            let mut received = Vec::new();
+            let mut buf = [0u8; 256];
+            for _ in 0..4 {
+                let (n, src) =
+                    tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let msg = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                assert_eq!((msg.client_id, msg.session_id), (client_id, session_id));
+                received.push((msg, src));
+            }
+            assert!(call_a3_ff.await.unwrap().unwrap().is_none());
+
+            // An exact duplicate (service_id, method_id, client_id, session_id) while
+            // still pending must still be rejected.
+            let dup = outbound_a
+                .call(
+                    None,
+                    1,
+                    b"dup".to_vec(),
+                    Some(rr_prefix),
+                    false,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(dup.kind(), io::ErrorKind::WouldBlock);
+
+            // Reply to all three RR requests in reverse arrival order.
+            for (req, src) in received
+                .into_iter()
+                .filter(|(m, _)| m.message_type == message_type::REQUEST)
+                .rev()
+            {
+                let mut body = b"ok:".to_vec();
+                body.extend_from_slice(&req.payload);
+                let reply = Message {
+                    message_type: message_type::RESPONSE,
+                    return_code: return_code::OK,
+                    payload: body.into(),
+                    ..req
+                };
+                peer.send_to(&reply.encode().unwrap(), src).await.unwrap();
+            }
+
+            assert_eq!(
+                call_a1.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"ok:a1"
+            );
+            assert_eq!(
+                call_a2.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"ok:a2"
+            );
+            assert_eq!(
+                call_b1.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"ok:b1"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_association_uses_calling_service_ordinary_e2e_contract() {
+    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
+    crate::host::sample_interfaces().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let interface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+
+            // Order 1: Ordinary-E2E service opens the shared Association first,
+            // then a non-E2E service on the same endpoint calls method 1 without wire_prefix.
+            let peer1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port1 = peer1.local_addr().unwrap().port();
+            let (route_e2e_first, domain) =
+                remote_outbound_config(interface, port1, 0x2001, &[(1, false, true)]);
+            let (route_plain_second, _) =
+                remote_outbound_config(interface, port1, 0x2002, &[(1, false, false)]);
+            let e2e_first = Outbound::new(route_e2e_first, &domain, None);
+            let plain_second = Outbound::new(route_plain_second, &domain, None);
+
+            let prefix1 = ordinary_prefix(0x0051, 1, message_type::REQUEST);
+            let server1 = tokio::task::spawn_local(async move {
+                let mut buf = [0u8; 256];
+                for _ in 0..2 {
+                    let (n, src) = peer1.recv_from(&mut buf).await.unwrap();
+                    let req = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                    let reply = Message {
+                        message_type: message_type::RESPONSE,
+                        return_code: return_code::OK,
+                        payload: req.payload.clone(),
+                        ..req
+                    };
+                    peer1.send_to(&reply.encode().unwrap(), src).await.unwrap();
+                }
+            });
+
+            let r1 = e2e_first
+                .call(
+                    None,
+                    1,
+                    b"e2e".to_vec(),
+                    Some(prefix1),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r1.client_id, 0x0051);
+            assert_eq!(r1.payload.as_ref(), b"e2e");
+
+            let r2 = plain_second
+                .call(
+                    None,
+                    1,
+                    b"plain".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r2.payload.as_ref(), b"plain");
+            assert_ne!(r2.client_id, 0x0051);
+            server1.await.unwrap();
+
+            let bad_plain = plain_second
+                .call(
+                    None,
+                    1,
+                    b"bad".to_vec(),
+                    Some(prefix1),
+                    false,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(bad_plain.kind(), io::ErrorKind::InvalidInput);
+
+            // Order 2: Non-E2E service opens a new shared Association first,
+            // then an Ordinary-E2E service on the same endpoint must still require wire_prefix.
+            let peer2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port2 = peer2.local_addr().unwrap().port();
+            let (route_plain_first, domain2) =
+                remote_outbound_config(interface, port2, 0x2003, &[(1, false, false)]);
+            let (route_e2e_second, _) =
+                remote_outbound_config(interface, port2, 0x2004, &[(1, false, true)]);
+            let plain_first = Outbound::new(route_plain_first, &domain2, None);
+            let e2e_second = Outbound::new(route_e2e_second, &domain2, None);
+
+            let prefix2 = ordinary_prefix(0x0052, 7, message_type::REQUEST);
+            let server2 = tokio::task::spawn_local(async move {
+                let mut buf = [0u8; 256];
+                for _ in 0..2 {
+                    let (n, src) = peer2.recv_from(&mut buf).await.unwrap();
+                    let req = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                    let reply = Message {
+                        message_type: message_type::RESPONSE,
+                        return_code: return_code::OK,
+                        payload: req.payload.clone(),
+                        ..req
+                    };
+                    peer2.send_to(&reply.encode().unwrap(), src).await.unwrap();
+                }
+            });
+
+            let r3 = plain_first
+                .call(
+                    None,
+                    1,
+                    b"plain2".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r3.payload.as_ref(), b"plain2");
+
+            let missing_prefix = e2e_second
+                .call(
+                    None,
+                    1,
+                    b"missing".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(missing_prefix.kind(), io::ErrorKind::InvalidInput);
+
+            let r4 = e2e_second
+                .call(
+                    None,
+                    1,
+                    b"e2e2".to_vec(),
+                    Some(prefix2),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((r4.client_id, r4.session_id), (0x0052, 7));
+            assert_eq!(r4.payload.as_ref(), b"e2e2");
+            server2.await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
+    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
+    crate::host::sample_interfaces().unwrap();
+    let def = definition(12345);
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(2);
+    let used = Rc::new(Cell::new(0));
+    let mk_permit = || {
+        Rc::new(Reservation {
+            used: used.clone(),
+            bytes: 0,
+        })
+    };
+    let rr_header = Message {
+        service_id: 0x1234,
+        method_id: 1,
+        client_id: 0x0042,
+        session_id: 1,
+        interface_version: 1,
+        message_type: message_type::REQUEST,
+        return_code: return_code::OK,
+        payload: Default::default(),
+    };
+    let ff_header = Message {
+        method_id: 2,
+        message_type: message_type::REQUEST_NO_RETURN,
+        ..rr_header.clone()
+    };
+    let rr_key = PendingKey::from_message(&rr_header);
+    let ff_key = PendingKey::from_message(&ff_header);
+    let (rr_tx, mut rr_rx) = oneshot::channel();
+    let (ff_tx, ff_rx) = oneshot::channel();
+    let mut pending = HashMap::from([
+        (
+            rr_key,
+            PendingRequest {
+                result: rr_tx,
+                header: rr_header.clone(),
+                deadline,
+                ff: false,
+                sent: Rc::new(Cell::new(Some(now))),
+                _permit: mk_permit(),
+            },
+        ),
+        (
+            ff_key,
+            PendingRequest {
+                result: ff_tx,
+                header: ff_header.clone(),
+                deadline,
+                ff: true,
+                sent: Rc::new(Cell::new(Some(now))),
+                _permit: mk_permit(),
+            },
+        ),
+    ]);
+    let mut connection = None;
+
+    // Completing the FF send for method 2 must not touch the pending RR call on method 1.
+    handle_event(
+        Some(Event::Sent(ff_key)),
+        &def,
+        &mut pending,
+        &mut connection,
+    );
+    assert!(ff_rx.await.unwrap().unwrap().is_none());
+    assert!(pending.contains_key(&rr_key));
+    assert!(!pending.contains_key(&ff_key));
+
+    // Responses with a wrong service_id or method_id (same client_id + session_id) must be ignored.
+    let wrong_service = Message {
+        service_id: 0x9999,
+        message_type: message_type::RESPONSE,
+        ..rr_header.clone()
+    };
+    let wrong_method = Message {
+        method_id: 9,
+        message_type: message_type::RESPONSE,
+        ..rr_header.clone()
+    };
+    let after = now + Duration::from_millis(1);
+    handle_event(
+        Some(Event::Message(wrong_service, after)),
+        &def,
+        &mut pending,
+        &mut connection,
+    );
+    handle_event(
+        Some(Event::Message(wrong_method, after)),
+        &def,
+        &mut pending,
+        &mut connection,
+    );
+    assert!(pending.contains_key(&rr_key));
+    assert!(matches!(
+        rr_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    // Exact (service_id, method_id, client_id, session_id) response completes the RR call.
+    let ok_reply = Message {
+        message_type: message_type::RESPONSE,
+        payload: b"matched".to_vec().into(),
+        ..rr_header
+    };
+    handle_event(
+        Some(Event::Message(ok_reply, after)),
+        &def,
+        &mut pending,
+        &mut connection,
+    );
+    assert!(pending.is_empty());
+    assert_eq!(
+        rr_rx.await.unwrap().unwrap().unwrap().payload.as_ref(),
+        b"matched"
+    );
 }

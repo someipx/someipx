@@ -66,6 +66,7 @@ struct Call {
     service_id: u16,
     major: u8,
     method: u16,
+    ordinary_e2e: bool,
     wire_prefix: Option<[u8; 8]>,
     payload: someipx_ipc::Payload,
     ff: bool,
@@ -273,6 +274,11 @@ impl Outbound {
                 .insert(id, association.clone());
             association
         };
+        let ordinary_e2e = self
+            .inner
+            .service
+            .member_e2e(method)
+            .is_some_and(|c| !c.protection.profile.method());
         let cancelled = Rc::new(Cell::new(false));
         let _cancellation = Cancellation(cancelled.clone());
         let (tx, rx) = oneshot::channel();
@@ -284,6 +290,7 @@ impl Outbound {
                 service_id: self.inner.service.service_id,
                 major: self.inner.service.major,
                 method,
+                ordinary_e2e,
                 wire_prefix,
                 payload,
                 ff,
@@ -810,10 +817,27 @@ impl SendJob {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct PendingKey {
+    service_id: u16,
+    method_id: u16,
+    client_id: u16,
+    session_id: u16,
+}
+impl PendingKey {
+    fn from_message(message: &Message) -> Self {
+        Self {
+            service_id: message.service_id,
+            method_id: message.method_id,
+            client_id: message.client_id,
+            session_id: message.session_id,
+        }
+    }
+}
 enum Event {
     Message(Message, Instant),
     Rejected(Message, io::Error, Instant),
-    Sent(u16, u16),
+    Sent(PendingKey),
     Failed(io::Error),
 }
 struct Connection {
@@ -1064,7 +1088,7 @@ async fn plain_tcp(
                     job.mark_written();
                     if job.ff
                         && tx
-                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .send(Event::Sent(PendingKey::from_message(&job.message)))
                             .await
                             .is_err()
                     {
@@ -1194,7 +1218,7 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin + 'static>(
                     job.mark_written();
                     if job.ff
                         && tx
-                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .send(Event::Sent(PendingKey::from_message(&job.message)))
                             .await
                             .is_err()
                     {
@@ -1560,7 +1584,7 @@ async fn datagram(
                     job.mark_written();
                     if job.ff
                         && tx
-                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .send(Event::Sent(PendingKey::from_message(&job.message)))
                             .await
                             .is_err()
                     {
@@ -1666,7 +1690,7 @@ async fn dtls(
                     job.mark_written();
                     if job.ff
                         && tx
-                            .send(Event::Sent(job.message.client_id, job.message.session_id))
+                            .send(Event::Sent(PendingKey::from_message(&job.message)))
                             .await
                             .is_err()
                     {
@@ -1894,7 +1918,7 @@ async fn actor_at(
     shared: Rc<Shared>,
 ) {
     let definition = Rc::new(definition);
-    let mut pending: HashMap<(u16, u16), PendingRequest> = HashMap::new();
+    let mut pending: HashMap<PendingKey, PendingRequest> = HashMap::new();
     let mut connection: Option<Connection> = None;
     let mut notifications: VecDeque<(mpsc::Sender<Message>, Rc<tokio::sync::Notify>, Message)> =
         VecDeque::new();
@@ -2096,12 +2120,11 @@ fn response_mismatch(
 fn handle_event(
     event: Option<Event>,
     definition: &Definition,
-    pending: &mut HashMap<(u16, u16), PendingRequest>,
+    pending: &mut HashMap<PendingKey, PendingRequest>,
     connection: &mut Option<Connection>,
 ) {
     match event {
-        Some(Event::Sent(client_id, session_id)) => {
-            let id = (client_id, session_id);
+        Some(Event::Sent(id)) => {
             if pending.get(&id).is_some_and(|p| p.ff)
                 && let Some(p) = pending.remove(&id)
             {
@@ -2110,7 +2133,7 @@ fn handle_event(
         }
         Some(Event::Message(message, received_at)) => {
             crate::execution::record_network(&definition.interface.domain, message.payload.len());
-            let id = (message.client_id, message.session_id);
+            let id = PendingKey::from_message(&message);
             let mismatch = match pending.get(&id) {
                 Some(p) => response_mismatch(&message, received_at, p),
                 None if pending.values().any(|p| {
@@ -2120,6 +2143,22 @@ fn handle_event(
                 }) =>
                 {
                     Some("client_id")
+                }
+                None if pending.values().any(|p| {
+                    p.header.client_id == message.client_id
+                        && p.header.session_id == message.session_id
+                        && p.header.method_id == message.method_id
+                }) =>
+                {
+                    Some("service_id")
+                }
+                None if pending.values().any(|p| {
+                    p.header.client_id == message.client_id
+                        && p.header.session_id == message.session_id
+                        && p.header.service_id == message.service_id
+                }) =>
+                {
+                    Some("method_id")
                 }
                 None => Some("no_pending_session"),
             };
@@ -2132,7 +2171,7 @@ fn handle_event(
             let _ = p.result.send(result);
         }
         Some(Event::Rejected(message, error, received_at)) => {
-            let id = (message.client_id, message.session_id);
+            let id = PendingKey::from_message(&message);
             if pending
                 .get(&id)
                 .is_some_and(|p| response_mismatch(&message, received_at, p).is_none())
@@ -2159,7 +2198,7 @@ fn handle_event(
 async fn submit(
     mut call: Call,
     definition: &Rc<Definition>,
-    pending: &mut HashMap<(u16, u16), PendingRequest>,
+    pending: &mut HashMap<PendingKey, PendingRequest>,
     connection: &mut Option<Connection>,
     ids: &mut RequestIds,
     shared: &Shared,
@@ -2230,32 +2269,41 @@ async fn submit(
         lease.observe_deadline(call.deadline.into_std());
     }
     // Ordinary Profile E2E requests carry their SDK-chosen (client_id, session_id) verbatim
-    // so the wire header matches the bytes covered by the SDK's E2E CRC. Never fall back
-    // to daemon-allocated IDs when an Ordinary Profile call is missing wire_prefix.
-    let is_ordinary = definition
-        .interface
-        .member_e2e(call.method)
-        .is_some_and(|c| !c.protection.profile.method());
-    let (client_id, session_id, advance_next) = if let Some(prefix) = call.wire_prefix {
-        (
+    // so the wire header matches the bytes covered by the SDK's E2E CRC. Use the calling
+    // service's own contract (not `definition.interface`, which belongs to whichever service
+    // opened the shared Association first) and never fall back to daemon-allocated IDs.
+    let (client_id, session_id, advance_next) = match (call.ordinary_e2e, call.wire_prefix) {
+        (true, Some(prefix)) => (
             u16::from_be_bytes([prefix[0], prefix[1]]),
             u16::from_be_bytes([prefix[2], prefix[3]]),
             false,
-        )
-    } else if is_ordinary {
-        let _ = call.result.send(Err(failure(
-            io::ErrorKind::InvalidInput,
-            "Ordinary Profile E2E call requires wire_prefix",
-        )));
-        return;
-    } else {
-        (shared.client_id.get(), *next as u16, true)
+        ),
+        (true, None) => {
+            let _ = call.result.send(Err(failure(
+                io::ErrorKind::InvalidInput,
+                "Ordinary Profile E2E call requires wire_prefix",
+            )));
+            return;
+        }
+        (false, Some(_)) => {
+            let _ = call.result.send(Err(failure(
+                io::ErrorKind::InvalidInput,
+                "wire_prefix is only allowed for Ordinary Profile E2E calls",
+            )));
+            return;
+        }
+        (false, None) => (shared.client_id.get(), *next as u16, true),
     };
-    let id = (client_id, session_id);
+    let id = PendingKey {
+        service_id: call.service_id,
+        method_id: call.method,
+        client_id,
+        session_id,
+    };
     if pending.contains_key(&id) {
         let _ = call.result.send(Err(failure(
             io::ErrorKind::WouldBlock,
-            "request (client_id, session_id) already pending",
+            "request (service_id, method_id, client_id, session_id) already pending",
         )));
         return;
     }
