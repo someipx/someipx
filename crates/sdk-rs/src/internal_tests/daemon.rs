@@ -2667,6 +2667,10 @@ fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
         subs.push(sub);
         ev_counts.push(cnt);
     }
+    // Each client must receive the initial event as well as the 16 concurrent publications.
+    for sub in &subs {
+        sub.wait_active_blocking(WAIT).unwrap();
+    }
     provider
         .publish_event(svc, 0x8001, b"init".as_slice().into())
         .unwrap()
@@ -2759,7 +2763,15 @@ fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
             .iter()
             .any(|c| c.load(std::sync::atomic::Ordering::Relaxed) < 17)
     {
-        assert!(Instant::now() < deadline);
+        assert!(
+            Instant::now() < deadline,
+            "received {} of 160 FF calls, event counts per client (expected 17 each): {:?}",
+            ff_hits.load(std::sync::atomic::Ordering::Relaxed),
+            ev_counts
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 
