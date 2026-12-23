@@ -1547,11 +1547,24 @@ fn check_pending_call(scenario: FakeCall) {
                     let _ = late_sent.send(());
                     let _ = read_message_async::<Request>(&mut data, MAX_FRAME).await;
                 });
+                // Dropping the data lane can close the peer's control lane during either
+                // a read or a reply. Only accept that race after the call reached the peer.
+                let peer_closed = |error: &std::io::Error| {
+                    use std::io::ErrorKind;
+                    scenario == FakeCall::AsyncDisconnect
+                        && data_task.is_finished()
+                        && matches!(
+                            error.kind(),
+                            ErrorKind::UnexpectedEof
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::ConnectionReset
+                        )
+                };
                 let mut cancelled = false;
                 loop {
                     let request: Frame<Request> =
                         match read_message_async(&mut control, MAX_FRAME).await {
-                            Err(_) if scenario == FakeCall::AsyncDisconnect => break,
+                            Err(error) if peer_closed(&error) => break,
                             result => result.unwrap(),
                         };
                     let close = matches!(request.value.command, Command::Close);
@@ -1571,7 +1584,7 @@ fn check_pending_call(scenario: FakeCall) {
                         }
                         _ => Reply::Accepted,
                     };
-                    write_message_async(
+                    match write_message_async(
                         &mut control,
                         &ServerMessage::Result {
                             id: request.value.id,
@@ -1581,7 +1594,10 @@ fn check_pending_call(scenario: FakeCall) {
                         MAX_FRAME,
                     )
                     .await
-                    .unwrap();
+                    {
+                        Err(error) if peer_closed(&error) => break,
+                        result => result.unwrap(),
+                    }
                     if let Some(service) = available {
                         write_message_async(
                             &mut control,
@@ -1603,7 +1619,11 @@ fn check_pending_call(scenario: FakeCall) {
                         break;
                     }
                 }
-                data_task.abort();
+                if scenario == FakeCall::AsyncDisconnect {
+                    data_task.await.unwrap();
+                } else {
+                    data_task.abort();
+                }
             });
     });
     let config = include_str!("../../../../examples/sdk-example.toml").replace(
