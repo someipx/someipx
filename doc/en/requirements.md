@@ -44,6 +44,19 @@ Network behavior shall conform to AUTOSAR Foundation R24-11 [SOME/IP](https://ww
 
 The product reports these states distinctly and lets applications correlate state changes and outcomes with specific services and requests.
 
+### 1.5 Product Positioning and Scope Boundaries
+
+someipx is a **pure SOME/IP communication protocol stack and foundational SDK**. In production automotive software architectures it can be used standalone or embedded as the SOME/IP communication binding beneath an upper-layer framework (such as `ara::com` in an AUTOSAR Adaptive Platform); it is **not** a full AUTOSAR AP framework.
+
+Accordingly, product responsibilities are bounded as follows:
+
+- **In scope for someipx**: standard SOME/IP and SOME/IP-SD protocol behavior, transport multiplexing and transparent SOME/IP-TP segmentation/reassembly, transport security (TLS/DTLS), application-side E2E protection (covering Ordinary Profiles that depend on SOME/IP header fields as well as Method Profiles), local IPC and direct same-host transport, strict deployment configuration, socket QoS markings, and thin integration hooks required by an enclosing platform (such as pluggable authorization, logging, thread initialization, and domain-level communication control).
+- **Explicitly out of scope for someipx (owned by the enclosing platform or sibling components)**:
+  - **ARXML parsing and toolchain conversion**: vehicle communication-matrix ARXML ingestion and artifact generation belong to the upper platform toolchain, which emits someipx deployment configs; `someipx-gen` remains a lightweight wire-codec generator rather than a full ARXML/IDL ecosystem.
+  - **Upper-layer language stubs (such as C++14/17 `ara::com` Proxy/Skeleton)**: generated and owned by the upper communication framework; someipx provides the underlying byte-stream SDK and stable C99 ABI.
+  - **Same-host high-bandwidth shared-memory (SHM) zero-copy data planes**: camera frames, point clouds, and similar high-throughput local zero-copy streams belong to a dedicated IPC/SHM binding in the upper framework rather than the SOME/IP stack.
+  - **Vehicle Network Management (AUTOSAR NM) state machines, IAM Policy Decision Points (PDPs), Platform Health Management (PHM), and process-wide OS policies**: owned by the enclosing platform's functional clusters; someipx exposes thin hooks where needed, does not embed parallel platform state machines, and does not unilaterally apply process-global policies such as `mlockall` inside the application SDK.
+
 ## 2. Functional Requirements
 
 ### 2.1 Runtime Environment and Application Attachment

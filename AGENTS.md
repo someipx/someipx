@@ -1,11 +1,10 @@
 # Project Development Rules (Required Reading for All Agents)
 
-English | [简体中文](AGENTS.zh-CN.md)
-
 This document applies across the entire repository and to every agent picking up tasks, executing subtasks, or reviewing code.
 
 ## Understand Requirements and Design by Task
 
+- **Respect product positioning and scope boundaries**: `someipx` is a pure SOME/IP protocol stack designed to run standalone or as a communication binding beneath an upper framework (such as AUTOSAR AP `ara::com`), not a full AUTOSAR AP framework. Check [doc/en/requirements.md](doc/en/requirements.md#15-product-positioning-and-scope-boundaries) before proposing, reviewing, or implementing features so upper-platform responsibilities (ARXML ingestion, C++ Proxy/Skeleton stubs, SHM zero-copy data planes, NM state machines, IAM PDPs) are not pulled into the stack.
 - Document entry points and ownership are defined under "Fixed Structure and Single Source of Truth" below; build, test, and repository layout live in `README.md`. Identify the task goal and blast radius first, then read the relevant requirement, design section, interfaces, and callers.
 - Do not mechanically reread all requirements and design before every edit. Typo fixes or non-behavioral local edits only need local context; feature changes consult the relevant section; cross-module, protocol-state, or architecture changes widen the reading scope. Avoid rereading unchanged material already in context.
 - When documentation and implementation disagree, verify against product goals, applicable specifications, and the user's latest decisions rather than treating current code as the specification. Decide implementation details autonomously; ask the user only when a key product-behavior decision is missing and cannot be inferred from available sources.

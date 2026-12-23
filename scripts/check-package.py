@@ -107,7 +107,6 @@ def unwanted_path(path):
         path.as_posix()
         in {
             'AGENTS.md',
-            'AGENTS.zh-CN.md',
             'doc/requirements.md',
             'doc/progress.md',
             'doc/en/requirements.md',

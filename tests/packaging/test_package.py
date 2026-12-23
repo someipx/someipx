@@ -25,7 +25,7 @@ class PackageContents(unittest.TestCase):
             'tests/tc8/server/someipx-results-20261114.json',
             'tests/interop/results.csv', 'tests/interop/daemon.log',
             'rust/target/debug/example', 'rust/crates/config/config.rlib', 'examples/sdk-example.toml.tmp', 'examples/server.toml~',
-            'AGENTS.md', 'AGENTS.zh-CN.md', 'doc/requirements.md', 'doc/progress.md',
+            'AGENTS.md', 'doc/requirements.md', 'doc/progress.md',
             'doc/en/requirements.md', 'doc/en/progress.md',
             'doc/validation/local.md', 'doc/en/validation/local.md',
         ]
@@ -165,7 +165,7 @@ class PackageContents(unittest.TestCase):
             'doc/en/diagrams/thread-model.drawio.svg',
         ]
         unwanted = [
-            'AGENTS.md', 'AGENTS.zh-CN.md', 'doc/requirements.md', 'doc/progress.md',
+            'AGENTS.md', 'doc/requirements.md', 'doc/progress.md',
             'doc/en/requirements.md', 'doc/en/progress.md',
             'doc/validation/local.md', 'doc/en/validation/local.md',
             'crates/sdk-rs/src/.DS_Store', 'crates/sdk-rs/src/daemon.log',

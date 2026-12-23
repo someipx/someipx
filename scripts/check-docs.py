@@ -21,7 +21,7 @@ EXPECTED_REQUIREMENTS = {f'PR-{number:03d}' for number in range(1, 66)} - {'PR-0
 
 
 def documents():
-    paths = [ROOT / 'README.md', ROOT / 'README.zh-CN.md', ROOT / 'AGENTS.md', ROOT / 'AGENTS.zh-CN.md']
+    paths = [ROOT / 'README.md', ROOT / 'README.zh-CN.md', ROOT / 'AGENTS.md']
     for folder in ['doc', 'doc/user', 'doc/validation', 'doc/en', 'doc/en/user', 'doc/en/validation']:
         paths.extend(sorted((ROOT / folder).glob('*.md')))
     return paths
