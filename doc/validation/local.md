@@ -98,6 +98,8 @@ sh scripts/package.sh
 
 每个平台先用 `sh scripts/package.sh --build-only` 生成归档和校验文件。构建缓存按目标分开。macOS 在同一任务中验证归档，通过后才上传，避免再次排队。若验证失败，重跑该任务会重新构建。Linux 在另一个同架构运行器上下载并验证归档，重跑验证任务可复用原包。
 
+本仓库的 CI 和 Release 使用 `macos-26`。如果唯一失败的任务未获得 Mac、没有执行任何步骤，且 GitHub 明确提示容量不足，[自动重试工作流](../../.github/workflows/retry-macos.yml)会在原运行中重试该任务及其后续任务，最多两次。已通过的 Linux 任务会保留。手动取消、编译或测试失败不会触发重试。查看原运行的各次尝试确认最终结果。
+
 各平台都用 `sh scripts/test-package.sh TARGET ARCHIVE` 核对 SHA-256 并在空 Cargo 缓存下离线测试。包内示例复用解包测试的编译结果，外部工程仍独立构建。编解码测试会主动占用一个 UDP 端口，验证首次挂载遇到端口冲突时能更换端口，其他配置错误立即失败。
 
 1. 打开 **Actions → Release → Run workflow**，选择 `main`，填写与全部 crate 版本一致的 `release_tag`。默认勾选 `dry_run`，可用现有版本号验证流程，不写入标签或 Release。

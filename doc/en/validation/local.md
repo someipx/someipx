@@ -98,6 +98,8 @@ Starting **Release** manually runs [SDK packaging](../../../.github/workflows/pa
 
 Each platform runs `sh scripts/package.sh --build-only` with its own build cache. On macOS, the build job verifies the archive before uploading it to avoid waiting for a second runner. Rerunning a failed verification also rebuilds the macOS archive. On Linux, a separate runner of the same architecture downloads and verifies the archive. Rerunning that verification job reuses the original archive.
 
+CI and Release use `macos-26`. For runs from this repository, the [retry workflow](../../../.github/workflows/retry-macos.yml) retries the Mac job and its dependent jobs up to twice when GitHub reports insufficient capacity, the Mac was never assigned, no steps ran and no other job failed. Successful Linux jobs are retained. Manual cancellation, build errors and test failures do not trigger retries. Check the attempts of the original run for the final result.
+
 All platforms run `sh scripts/test-package.sh TARGET ARCHIVE` to verify SHA-256 and test offline with an empty Cargo home. The bundled examples reuse the extracted workspace build. The external client builds independently. The codec fixture deliberately occupies a UDP port to test recovery from a collision on first attachment. Other configuration errors fail immediately.
 
 1. Open **Actions → Release → Run workflow**, select `main` and set `release_tag` to the version shared by all workspace crates. Leave `dry_run` enabled to verify an existing version without writing a tag or release.
