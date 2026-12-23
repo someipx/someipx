@@ -532,7 +532,7 @@ impl Callbacks {
         })
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(in crate::engine) fn worker_count(&self) -> usize {
         self.ready.worker_count()
     }
