@@ -96,7 +96,11 @@ Before adding or editing a section, ask: "Who reads this, when, and what action 
 
 ### Clear, Reader-Focused Language
 
-Write in clear, direct prose for application developers, system integrators, and maintainers rather than internal jargon. Define domain/protocol terms briefly on first use and keep terminology consistent. Never sacrifice technical precision for vagueness.
+Write in clear, direct prose for application developers, system integrators, and test/platform engineers rather than internal jargon. Define domain/protocol terms briefly on first use and keep terminology consistent across both Chinese and English docs as well as `.drawio.svg` diagrams. Never sacrifice technical precision for vagueness.
+
+- **Automotive ECU middleware perspective (no IT/cloud-ops framing)**: `someipx` is an automotive communication middleware stack, not a web backend or cloud service. Do not use IT-operations framing (`运维`, `operations.md`, `operators`, `自动化巡检`, `symptom playbooks`, `集中式日志收集`), cloud/backend terms (`微服务`/`microservices`, `数据库 I/O`/`DB I/O`, `容量限流`, `系统级可观测性`, `热重载`/`hot-reload`), or server/PC hardware phrasing in guides (`整机`/`host-wide`, `单机`/`双机` config templates, `生产部署`/`production deployments`). Use ECU/node-level equivalents instead (`本节点`/`node-wide`, `跨 ECU`, `目标 ECU 部署`, `在线更新`, `运行诊断与日志`, `系统集成与测试工程师`, `ara::exec`/`ara::sm`).
+- **Accurate AUTOSAR SOME/IP protocol terminology**: use `Method` / `Request-Response (RR)` / `Fire-and-Forget (FF)` (not `RPC`), `周期续订`/`TTL 续订` (not `心跳续订`—SOME/IP-SD has no heartbeat), `服务可用`/`不可用` and `停止提供服务`/`StopOffer` (not `服务上线`/`下线`, `停服`), `TCP 字节流成帧与跨包重组` (not `黏包`/`分包`), `允许列表`/`allowlist` (not `白名单`/`whitelist`), and `运行状态与就绪` (avoid implying AUTOSAR `PHM`).
+- **Plain, concrete engineering prose (no AI buzzwords or test slang)**: describe concretely what a command, flag, or check actually does instead of stacking abstract nouns (avoid vague phrases such as `受权控制`, `受权管理写操作`, `只读观察者通道`, `紧急管理命令`). Avoid colloquial test shorthand (`长跑`, `长稳`, `压测`, `短压`, `强制杀死`, `强行 kill`, `实战技巧`, `排错`) and raw test-file names (`探针`/`probe`) in user-facing docs. In English docs, write `applications` / `application logic` / `application payloads` rather than `business applications` / `business code` (keep actual config/code identifiers such as `business_workers` verbatim).
 
 ### Formatting and Consistency
 
@@ -119,4 +123,4 @@ Record validation outcomes honestly; update docs in the same change as code.
 
 ### Scope of the Documentation Check Script
 
-`scripts/check-docs.py` verifies objective basics only: relative Markdown links resolve, requirement IDs match 1:1 between `requirements.md` and `progress.md`, and referenced repository paths exist. Correctness comes from builds, unit tests, and integration tests, and readability requires human review.
+`scripts/check-docs.py` verifies objective basics: relative Markdown links resolve, requirement IDs match 1:1 between `requirements.md` and `progress.md`, referenced repository paths exist, and user/repo docs and diagrams do not reintroduce disallowed IT-ops, web-backend, or colloquial terms. Correctness comes from builds, unit tests, and integration tests, and prose clarity and tone still require human review.
