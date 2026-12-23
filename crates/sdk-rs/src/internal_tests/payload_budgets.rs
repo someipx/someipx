@@ -2,7 +2,7 @@ use super::*;
 use std::io::{Read, Write};
 #[test]
 fn large_payloads_and_retained_response_exhaustion_recover_without_losing_terminals() {
-    let _serial = APPLICATION_TEST_LOCK.lock().unwrap();
+    let _serial = APPLICATION_TEST_LOCK.lock();
     let daemon = daemon_mode(false);
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -90,7 +90,7 @@ R24-11 E2E §6.7–6.14、§6.16–6.19 定义了本项目使用的 P04、P05、
 
 **SOME/IP 上的保护范围。** PRS_SOMEIP_00941 和 PRS_E2E_UC_00238 规定了保护头的位置与默认偏移。普通 Profile 从 Request ID 开始保护到报文末尾，即 `message[8..]`：Client ID、Session ID、Protocol Version、Interface Version、Message Type、Return Code 和整个载荷都参与保护，CRC 字段自身按各 Profile 的规则排除。默认偏移 64 位，保护头紧跟 Return Code。PRS_E2E_UC_00239 明列的 Profile 中，本项目实现 P04、P05、P06、P07、P11、P22；P08、P44 也使用相同的 SOME/IP 映射。PRS_E2E_USE_00741 则明确规定四个方法专用 Profile 只保护载荷；它们以载荷起点为偏移零点，默认偏移为 0。
 
-对方法使用普通 Profile 时，服务端用收到并验证的请求计数器保护正常或错误响应。§9.2 的标准配置在服务端取计数器最大值作为跳变阈值，客户端取 1；TC8 本机配置使用较小的服务端阈值来验证跳变错误。
+对方法使用普通 Profile 时，服务端用收到并验证的请求计数器保护正常或错误响应。§9.2 的标准配置在服务端取计数器最大值作为跳变阈值，客户端取 1；TC8 本机配置使用较小的服务端阈值来验证跳变错误。客户端发送普通 Profile E2E 请求时，守护进程按 `(service_id, method_id, client_id)` 跟踪当前传输纪元内已发送的最大 Session ID；按 `PRS_SOMEIP_00521` / `PRS_SOMEIP_00932`，在 `65535 -> 1` 回绕时等待在途请求结束后轮转 UDP 临时端口或 TCP/TLS/DTLS 连接（并对旧 UDP 套接字执行隔离期保留），避免迟到响应错配新请求。
 
 E2E §6.20 的单帧映射按 00920 将 OK 和 OKSomeLost 一起计入成功数；重复、跳变和无数据不是 CRC 错误。状态机分别按 Init、Valid、Invalid 的窗口计算，扩展迁移及 NoData/Init 共用计数见 01437。
 
@@ -153,3 +153,7 @@ OPEN Alliance *Automotive Ethernet ECU Test Specification Layer 3–7* v3.0（§
 
 ### 5. 业务载荷的严格解码选项
 字符串默认使用 BOM 和终止符，UTF-16 的接收长度和定长上限处理见上文 ETS_044、047；仅当两端显式约定无 BOM、无终止符时才关闭对应检查。动态数组超过配置的元素上限时整段拒绝，不采用 `PRS_SOMEIP_00919` 仅保留前面元素的截断做法，通信双方应约定一致的上限策略。
+
+### 6. 会话回绕与传输安全基线
+- **Session ID 回绕（`PRS_SOMEIP_00521`）**：非 E2E 与 Ordinary Profile E2E 远端调用在 `session_id` 从 `65535` 回绕到 `1` 时均轮转传输纪元，隔离旧周期迟到响应。
+- **TLS 1.2+ / DTLS 1.2 安全与 mTLS**：客户端校验服务端信任链、有效期、主体名与可选 CRL；启用 `require_client_auth` 后，服务端在 TLS 与 DTLS 上同样强制执行客户端证书链、有效期、CRL 与可选 `allowed_client_names` 校验，任何握手或策略失败均拒绝连接且不降级明文。

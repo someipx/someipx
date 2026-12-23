@@ -186,6 +186,83 @@ pub struct SocketBufferSizes {
     pub send: Option<u32>,
 }
 
+/// Optional socket QoS marking for Ethernet/IP traffic classification.
+/// `dscp` maps to IPv4 `IP_TOS` / IPv6 `IPV6_TCLASS` (`dscp << 2`).
+/// `so_priority` maps to Linux `SO_PRIORITY` (used for 802.1Q VLAN PCP egress mapping).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SocketQos {
+    pub dscp: Option<u8>,
+    pub so_priority: Option<u32>,
+}
+impl SocketQos {
+    /// Override fields present in `other` while preserving unset fields from `self`.
+    pub fn merge_override(self, other: Self) -> Self {
+        Self {
+            dscp: other.dscp.or(self.dscp),
+            so_priority: other.so_priority.or(self.so_priority),
+        }
+    }
+    pub fn is_empty(self) -> bool {
+        self.dscp.is_none() && self.so_priority.is_none()
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.dscp.is_some_and(|v| v > 63) {
+            return Err("dscp must be in 0..=63");
+        }
+        if self.so_priority.is_some_and(|v| v > i32::MAX as u32) {
+            return Err("so_priority must be in 0..=2147483647");
+        }
+        Ok(())
+    }
+}
+
+/// Per-domain QoS defaults for SD control plane and business transport planes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DomainQos {
+    pub discovery: SocketQos,
+    pub transport: SocketQos,
+    pub udp: SocketQos,
+    pub tcp: SocketQos,
+}
+impl DomainQos {
+    pub fn discovery(self) -> SocketQos {
+        self.discovery
+    }
+    pub fn udp(self) -> SocketQos {
+        self.transport.merge_override(self.udp)
+    }
+    pub fn tcp(self) -> SocketQos {
+        self.transport.merge_override(self.tcp)
+    }
+    pub fn for_transport(self, transport: &Transport) -> SocketQos {
+        match transport {
+            Transport::Udp | Transport::Dtls => self.udp(),
+            Transport::Tcp | Transport::Tls => self.tcp(),
+        }
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.discovery.validate()?;
+        self.transport.validate()?;
+        self.udp.validate()?;
+        self.tcp.validate()?;
+        Ok(())
+    }
+}
+
+/// Combined kernel socket buffer and QoS settings applied when opening a socket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SocketTuning {
+    pub buffers: SocketBufferSizes,
+    pub qos: SocketQos,
+}
+impl SocketTuning {
+    pub fn new(buffers: SocketBufferSizes, qos: SocketQos) -> Self {
+        Self { buffers, qos }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SocketBuffers {
@@ -234,6 +311,8 @@ pub struct Domain {
     pub discovery: Option<Discovery>,
     #[serde(default)]
     pub socket_buffers: SocketBuffers,
+    #[serde(default)]
+    pub qos: DomainQos,
     /// UDP/DTLS inactivity timeout, shared by all TP receive roles in this domain.
     #[serde(default = "default_tp_reassembly_timeout_ms")]
     pub tp_reassembly_timeout_ms: u64,
@@ -521,6 +600,8 @@ pub struct ServiceContract {
     pub ttl_seconds: u32,
     #[serde(default)]
     pub security: Option<String>,
+    #[serde(default)]
+    pub qos: SocketQos,
 }
 /// Default lease for OfferService and SubscribeEventgroup, in seconds.
 pub const DEFAULT_SERVICE_TTL_SECONDS: u32 = 3;
@@ -700,6 +781,16 @@ pub struct SecurityProfile {
     pub server_name: Option<String>,
     pub certificate_file: Option<String>,
     pub private_key_file: Option<String>,
+    #[serde(default)]
+    pub private_key_uri: Option<String>,
+    #[serde(default)]
+    pub openssl_providers: Vec<String>,
+    #[serde(default)]
+    pub openssl_property_query: Option<String>,
+    #[serde(default)]
+    pub require_client_auth: bool,
+    #[serde(default)]
+    pub allowed_client_names: Vec<String>,
     #[serde(default = "handshake")]
     pub handshake_timeout_ms: u64,
 }
@@ -877,7 +968,22 @@ fn estimate_document_bytes(doc: &ConfigDocument) -> usize {
                 + profile.crl_file.as_ref().map_or(0, String::len)
                 + profile.server_name.as_ref().map_or(0, String::len)
                 + profile.certificate_file.as_ref().map_or(0, String::len)
-                + profile.private_key_file.as_ref().map_or(0, String::len),
+                + profile.private_key_file.as_ref().map_or(0, String::len)
+                + profile.private_key_uri.as_ref().map_or(0, String::len)
+                + profile
+                    .openssl_property_query
+                    .as_ref()
+                    .map_or(0, String::len)
+                + profile
+                    .openssl_providers
+                    .iter()
+                    .map(|s| 16 + s.len())
+                    .sum::<usize>()
+                + profile
+                    .allowed_client_names
+                    .iter()
+                    .map(|s| 16 + s.len())
+                    .sum::<usize>(),
         );
     }
     total
@@ -973,10 +1079,17 @@ pub struct ConfigStore {
     effective: EffectiveConfig,
     total_documents: usize,
     total_bytes: usize,
+    platform_config_locked: bool,
 }
 impl ConfigStore {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn set_platform_config_locked(&mut self, locked: bool) {
+        self.platform_config_locked = locked;
+    }
+    pub fn platform_config_locked(&self) -> bool {
+        self.platform_config_locked
     }
     pub fn effective(&self) -> &EffectiveConfig {
         &self.effective
@@ -988,6 +1101,7 @@ impl ConfigStore {
             effective: self.effective.clone(),
             total_documents: 0,
             total_bytes: 0,
+            platform_config_locked: self.platform_config_locked,
         }
     }
     /// Read-only execution view. Ownership and validation remain in the central store.
@@ -998,6 +1112,7 @@ impl ConfigStore {
             effective: self.effective.clone(),
             total_documents: 0,
             total_bytes: 0,
+            platform_config_locked: self.platform_config_locked,
         };
         result
             .effective
@@ -1092,6 +1207,22 @@ impl ConfigStore {
             return Ok(self.effective.revision);
         }
         let attached: Vec<AttachedDocument> = documents.into_iter().map(Into::into).collect();
+        if self.platform_config_locked && !deployment {
+            for entry in &attached {
+                if !entry.document.domains.is_empty() {
+                    return Err(ConfigAttachError::Config(entry.document.error(
+                        "domains",
+                        "platform configuration is locked; applications may only reference preloaded domains",
+                    )));
+                }
+                if !entry.document.security_profiles.is_empty() {
+                    return Err(ConfigAttachError::Config(entry.document.error(
+                        "security_profiles",
+                        "platform configuration is locked; applications may only reference preloaded security_profiles",
+                    )));
+                }
+            }
+        }
         let configuration = OwnerConfiguration::new(&owner, deployment, attached, &self.effective);
         let added_documents = configuration.document_count();
         let added_bytes = configuration.charged_bytes;
@@ -1197,6 +1328,16 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
                     ));
                 }
             }
+            for (field, qos) in [
+                ("discovery", &domain.qos.discovery),
+                ("transport", &domain.qos.transport),
+                ("udp", &domain.qos.udp),
+                ("tcp", &domain.qos.tcp),
+            ] {
+                if let Err(reason) = qos.validate() {
+                    return Err(d.error(format!("domains.qos.{field}"), reason));
+                }
+            }
             if let Some(sd) = &domain.discovery
                 && sd.allowed_subscriber_addresses.iter().any(|ip| {
                     (!unicast_business_address(*ip) && !ip.is_multicast())
@@ -1254,14 +1395,75 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
                 || p.private_key_file.as_ref().is_some_and(|v| v.len() > 4096)
                 || p.trust_file.is_empty()
                 || p.handshake_timeout_ms == 0
-                || p.certificate_file.is_some() != p.private_key_file.is_some()
+                || (p.private_key_file.is_some() && p.private_key_uri.is_some())
+                || p.certificate_file.is_some()
+                    != (p.private_key_file.is_some() || p.private_key_uri.is_some())
             {
                 return Err(d.error("security_profiles", "invalid trust, identity or timeout"));
             }
+            if let Some(uri) = &p.private_key_uri {
+                let valid_scheme = uri.split_once(':').is_some_and(|(scheme, rest)| {
+                    !scheme.is_empty()
+                        && !rest.is_empty()
+                        && scheme
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                });
+                if uri.is_empty()
+                    || uri.len() > 4096
+                    || uri.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+                    || !valid_scheme
+                {
+                    return Err(d.error("security_profiles", "invalid private_key_uri"));
+                }
+            }
+            if p.openssl_providers.len() > 16
+                || p.openssl_providers.iter().any(|name| {
+                    name.is_empty()
+                        || name.len() > 128
+                        || name.bytes().any(|b| b == 0 || b <= 0x20 || b == 0x7f)
+                })
+            {
+                return Err(d.error("security_profiles", "invalid openssl_providers"));
+            }
+            if p.openssl_property_query.as_ref().is_some_and(|q| {
+                q.is_empty() || q.len() > 256 || q.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+            }) {
+                return Err(d.error("security_profiles", "invalid openssl_property_query"));
+            }
+            if !p.require_client_auth && !p.allowed_client_names.is_empty() {
+                return Err(d.error(
+                    "security_profiles",
+                    "allowed_client_names requires require_client_auth = true",
+                ));
+            }
+            if p.require_client_auth && p.certificate_file.is_none() {
+                return Err(d.error(
+                    "security_profiles",
+                    "require_client_auth requires certificate_file and private_key_file or private_key_uri",
+                ));
+            }
+            if p.allowed_client_names.len() > 256
+                || p.allowed_client_names.iter().any(|name| {
+                    name.is_empty()
+                        || name.len() > 253
+                        || name.bytes().any(|b| b == 0 || b <= 0x20 || b == 0x7f)
+                })
+            {
+                return Err(d.error("security_profiles", "invalid allowed_client_names"));
+            }
+            let mut normalized = p.clone();
+            // Deduplicate providers while preserving load order.
+            let mut seen_providers = BTreeSet::new();
+            normalized
+                .openssl_providers
+                .retain(|name| seen_providers.insert(name.clone()));
+            normalized.allowed_client_names.sort();
+            normalized.allowed_client_names.dedup();
             merge(
                 &mut out.security_profiles,
-                p.name.clone(),
-                p.clone(),
+                normalized.name.clone(),
+                normalized,
                 d,
                 "security",
                 &mut out.sources,
@@ -1459,6 +1661,48 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
             }
         }
     }
+    // Distinct provided services in one domain sharing a UDP/DTLS or TCP/TLS
+    // endpoint must agree on its effective socket QoS.
+    for (i, a) in services.iter().enumerate() {
+        let domain_a = &out.domains[&a.domain];
+        for b in &services[i + 1..] {
+            if a.domain != b.domain {
+                continue;
+            }
+            if a.udp_port.is_some() && a.udp_port == b.udp_port {
+                let qa = domain_a.qos.udp().merge_override(a.qos);
+                let qb = domain_a.qos.udp().merge_override(b.qos);
+                if qa != qb {
+                    return Err(ConfigError {
+                        source_name: out.sources[&format!("service:{:?}", a.key())].join(", "),
+                        field: format!("services.{:?}.qos", a.key()),
+                        reason: "shared UDP/DTLS endpoint requires identical effective QoS".into(),
+                        other: format!(
+                            "; conflicts with {:?} in sources {:?}",
+                            b.key(),
+                            out.sources[&format!("service:{:?}", b.key())]
+                        ),
+                    });
+                }
+            }
+            if a.tcp_port.is_some() && a.tcp_port == b.tcp_port {
+                let qa = domain_a.qos.tcp().merge_override(a.qos);
+                let qb = domain_a.qos.tcp().merge_override(b.qos);
+                if qa != qb {
+                    return Err(ConfigError {
+                        source_name: out.sources[&format!("service:{:?}", a.key())].join(", "),
+                        field: format!("services.{:?}.qos", a.key()),
+                        reason: "shared TCP/TLS endpoint requires identical effective QoS".into(),
+                        other: format!(
+                            "; conflicts with {:?} in sources {:?}",
+                            b.key(),
+                            out.sources[&format!("service:{:?}", b.key())]
+                        ),
+                    });
+                }
+            }
+        }
+    }
     Ok(out)
 }
 fn merge<K: Ord + Clone + std::fmt::Debug, V: PartialEq>(
@@ -1499,6 +1743,9 @@ fn validate_service(
         ));
     }
     let err = |reason| d.error(format!("{collection}.{:?}", s.key()), reason);
+    s.qos
+        .validate()
+        .map_err(|reason| d.error(format!("{collection}.{:?}.qos", s.key()), reason))?;
     if s.methods.len() > 4096
         || s.events.len() > 4096
         || s.fields.len() > 1024

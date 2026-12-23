@@ -812,6 +812,17 @@ fn encode_command(v: &Command, e: &mut Encoder) {
         Command::Snapshot => {
             e.u8(&16);
         }
+        Command::ReloadSecurity => {
+            e.u8(&30);
+        }
+        Command::PauseDomain { domain } => {
+            e.u8(&31);
+            e.str(domain);
+        }
+        Command::ResumeDomain { domain } => {
+            e.u8(&32);
+            e.str(domain);
+        }
         Command::BindData {
             session,
             credential,
@@ -941,6 +952,9 @@ fn decode_command(d: &mut Decoder<'_>) -> io::Result<Command> {
             deadline_elapsed: d.bool()?,
         },
         16 => Command::Snapshot,
+        30 => Command::ReloadSecurity,
+        31 => Command::PauseDomain { domain: d.str()? },
+        32 => Command::ResumeDomain { domain: d.str()? },
         18 => Command::BindData {
             session: d.session()?,
             credential: d.str()?,

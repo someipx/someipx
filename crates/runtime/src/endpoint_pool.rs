@@ -1,10 +1,13 @@
 //! Retained socket preparation: failed configuration leaves the old pool intact.
-use someipx_config::{EffectiveConfig, SocketBufferSizes, SocketBuffers, Transport};
+use parking_lot::Mutex;
+use someipx_config::{
+    EffectiveConfig, SocketBufferSizes, SocketBuffers, SocketQos, SocketTuning, Transport,
+};
 use std::{
     collections::BTreeMap,
     io,
     net::{SocketAddr, TcpListener, UdpSocket},
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
 };
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -62,7 +65,7 @@ impl Endpoint {
 }
 struct Prepared {
     endpoint: Endpoint,
-    buffers: SocketBufferSizes,
+    tuning: SocketTuning,
     interface: String,
     address: std::net::IpAddr,
     network_generation: u64,
@@ -72,7 +75,7 @@ impl Prepared {
     fn duplicate(&self) -> io::Result<Self> {
         Ok(Self {
             endpoint: self.endpoint.duplicate()?,
-            buffers: self.buffers,
+            tuning: self.tuning,
             interface: self.interface.clone(),
             address: self.address,
             network_generation: self.network_generation,
@@ -112,7 +115,6 @@ pub fn generation(addr: SocketAddr, udp: bool, secure: bool) -> Option<u64> {
     };
     pool()
         .lock()
-        .unwrap()
         .get(&(addr, kind))
         .filter(|entry| entry.current())
         .map(|entry| entry.epoch)
@@ -141,6 +143,13 @@ fn binding_changes_sender() -> &'static tokio::sync::watch::Sender<u64> {
 pub(crate) fn binding_changes() -> tokio::sync::watch::Receiver<u64> {
     binding_changes_sender().subscribe()
 }
+pub(crate) fn notify_binding_change() {
+    binding_changes_sender().send_modify(|revision| {
+        *revision = revision
+            .checked_add(1)
+            .expect("prepared binding observation exhausted")
+    });
+}
 /// Wake on actual network observations or prepared endpoint/context changes.
 /// Callers still decide validity from their precise captured identities.
 pub(crate) async fn wait_invalidated(current: impl Fn() -> bool) {
@@ -157,7 +166,6 @@ impl SecurityContexts {
     pub fn current(&self) -> bool {
         profile_cache()
             .lock()
-            .unwrap()
             .get(&self.definition.name)
             .is_some_and(|current| current.context_generation == self.context_generation)
     }
@@ -167,7 +175,6 @@ pub fn security_profile(
 ) -> io::Result<SecurityContexts> {
     profile_cache()
         .lock()
-        .unwrap()
         .get(&definition.name)
         .filter(|context| context.definition == *definition)
         .cloned()
@@ -179,11 +186,21 @@ pub fn security_profile(
         })
 }
 fn build_profiles(config: &EffectiveConfig) -> io::Result<BTreeMap<String, SecurityContexts>> {
+    build_profiles_inner(config, false)
+}
+fn build_profiles_inner(
+    config: &EffectiveConfig,
+    force_reload: bool,
+) -> io::Result<BTreeMap<String, SecurityContexts>> {
     use someipx_platform::security_material::{
         IdentityMaterial, MAX_SECURITY_FILE_BYTES, MAX_SECURITY_SETUP_BYTES,
-        MAX_SECURITY_SETUP_CERTIFICATES, TrustMaterial,
+        MAX_SECURITY_SETUP_CERTIFICATES, ServerAuthPolicy, TrustMaterial,
     };
-    let previous = profile_cache().lock().unwrap().clone();
+    let previous = if force_reload {
+        BTreeMap::new()
+    } else {
+        profile_cache().lock().clone()
+    };
     let mut contexts = BTreeMap::new();
     let mut bytes = 0usize;
     let mut certificates = 0usize;
@@ -204,9 +221,10 @@ fn build_profiles(config: &EffectiveConfig) -> io::Result<BTreeMap<String, Secur
         Ok(data)
     };
     for (name, p) in &config.security_profiles {
-        if let Some(contexts_for_profile) = previous
-            .get(name)
-            .filter(|existing| existing.definition == *p)
+        if !force_reload
+            && let Some(contexts_for_profile) = previous
+                .get(name)
+                .filter(|existing| existing.definition == *p)
         {
             if contexts_for_profile.input_bytes > MAX_SECURITY_SETUP_BYTES.saturating_sub(bytes) {
                 return Err(invalid("security setup exceeds 32 MiB input budget"));
@@ -226,10 +244,16 @@ fn build_profiles(config: &EffectiveConfig) -> io::Result<BTreeMap<String, Secur
             .map(|path| read(path, &mut bytes))
             .transpose()?;
         let trust = TrustMaterial::from_pem(&read(&p.trust_file, &mut bytes)?, crl.as_deref())?;
-        let identity = match (&p.certificate_file, &p.private_key_file) {
-            (Some(cert), Some(key)) => Some(IdentityMaterial::from_pem(
+        let identity = match (&p.certificate_file, &p.private_key_file, &p.private_key_uri) {
+            (Some(cert), Some(key), None) => Some(IdentityMaterial::from_pem(
                 &read(cert, &mut bytes)?,
                 &read(key, &mut bytes)?,
+            )?),
+            (Some(cert), None, Some(key_uri)) => Some(IdentityMaterial::from_pem_and_store_uri(
+                &read(cert, &mut bytes)?,
+                key_uri,
+                &p.openssl_providers,
+                p.openssl_property_query.as_deref(),
             )?),
             _ => None,
         };
@@ -241,17 +265,28 @@ fn build_profiles(config: &EffectiveConfig) -> io::Result<BTreeMap<String, Secur
         if certificates > MAX_SECURITY_SETUP_CERTIFICATES {
             return Err(invalid("security setup exceeds 4096 certificate budget"));
         }
-        let tls_client = someipx_platform::async_security::client_context(&trust)?;
+        let client_auth = p.require_client_auth.then_some(ServerAuthPolicy {
+            trust: &trust,
+            allowed_client_names: &p.allowed_client_names,
+        });
+        let tls_client =
+            someipx_platform::async_security::client_context(&trust, identity.as_ref())?;
         let tls_server = identity
             .as_ref()
-            .map(someipx_platform::security::tls_acceptor)
+            .map(|id| someipx_platform::security::tls_acceptor(id, client_auth))
             .transpose()?;
         #[cfg(unix)]
-        let dtls_client = someipx_platform::async_dtls::client_context(&trust)?;
+        let dtls_client = someipx_platform::async_dtls::client_context(&trust, identity.as_ref())?;
         #[cfg(unix)]
         let dtls_server = identity
             .as_ref()
-            .map(someipx_platform::async_dtls::server_context)
+            .map(|id| {
+                let policy = p.require_client_auth.then_some(ServerAuthPolicy {
+                    trust: &trust,
+                    allowed_client_names: &p.allowed_client_names,
+                });
+                someipx_platform::async_dtls::server_context(id, policy)
+            })
             .transpose()?;
         static NEXT_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let context_generation = NEXT_CONTEXT
@@ -279,6 +314,51 @@ fn build_profiles(config: &EffectiveConfig) -> io::Result<BTreeMap<String, Secur
     }
     Ok(contexts)
 }
+/// Atomically rebuild every configured security profile from disk/URI and bump
+/// `context_generation` on success. On any error the existing profile cache and
+/// in-flight connections remain untouched.
+pub fn reload_security(config: &EffectiveConfig) -> io::Result<BTreeMap<String, u64>> {
+    let profiles = build_profiles_inner(config, true)?;
+    for service in config.services.values() {
+        let secure = service
+            .methods
+            .iter()
+            .map(|m| &m.transport)
+            .chain(service.events.iter().map(|e| &e.transport))
+            .any(|t| matches!(t, Transport::Tls | Transport::Dtls));
+        if !secure {
+            continue;
+        }
+        let name = service
+            .security
+            .as_deref()
+            .ok_or_else(|| invalid("missing endpoint security profile"))?;
+        let ctx = profiles
+            .get(name)
+            .ok_or_else(|| invalid("missing endpoint security profile"))?;
+        if ctx.tls_server.is_none() {
+            return Err(invalid("server identity missing"));
+        }
+        #[cfg(unix)]
+        if ctx.dtls_server.is_none() {
+            return Err(invalid("server identity missing"));
+        }
+    }
+    let generations: BTreeMap<String, u64> = profiles
+        .iter()
+        .map(|(name, ctx)| (name.clone(), ctx.context_generation))
+        .collect();
+    let changed = {
+        let mut cache = profile_cache().lock();
+        let any_change = !profiles.is_empty() || !cache.is_empty();
+        *cache = profiles;
+        any_change
+    };
+    if changed {
+        notify_binding_change();
+    }
+    Ok(generations)
+}
 fn transport_error(error: someipx_transport::Error) -> io::Error {
     match error {
         someipx_transport::Error::Io(error) => error,
@@ -299,7 +379,7 @@ pub fn refresh(
     config: &EffectiveConfig,
     snapshot: &crate::host::NetworkSnapshot,
 ) -> io::Result<Vec<(SocketAddr, io::ErrorKind)>> {
-    let profiles = profile_cache().lock().unwrap().clone();
+    let profiles = profile_cache().lock().clone();
     prepare_endpoints(config, snapshot, profiles, true)
 }
 fn prepare_endpoints(
@@ -332,6 +412,7 @@ fn prepare_endpoints(
     let mut discovery_groups = BTreeMap::new();
     let mut identities = BTreeMap::new();
     let mut domains = BTreeMap::new();
+    let mut qos_map: BTreeMap<(SocketAddr, Kind), SocketQos> = BTreeMap::new();
     for service in config.services.values() {
         let domain = config
             .domains
@@ -373,6 +454,15 @@ fn prepare_endpoints(
                 return Err(invalid(
                     "distinct network domains cannot share an undifferentiated local endpoint",
                 ));
+            }
+            let effective_qos = domain
+                .qos
+                .for_transport(transport)
+                .merge_override(service.qos);
+            if let Some(previous) = qos_map.insert((addr, kind), effective_qos)
+                && previous != effective_qos
+            {
+                return Err(invalid("shared endpoint requires identical effective QoS"));
             }
             if matches!(kind, Kind::Tls | Kind::Dtls) {
                 let profile = service
@@ -428,6 +518,10 @@ fn prepare_endpoints(
             let address =
                 someipx_platform::scope_socket_addr(sub.local_endpoint, &domain.interface)?;
             domains.insert((address, Kind::StaticReceiver), &domain.name);
+            qos_map.insert(
+                (address, Kind::StaticReceiver),
+                domain.qos.udp().merge_override(remote.qos),
+            );
             desired.insert(
                 (address, Kind::StaticReceiver),
                 sub.local_endpoint.ip().is_multicast(),
@@ -437,7 +531,7 @@ fn prepare_endpoints(
     // Network changes are not configuration transactions. Withdraw known
     // offline endpoints even if another domain cannot be rebound yet.
     if refreshing {
-        pool().lock().unwrap().retain(|key, endpoint| {
+        pool().lock().retain(|key, endpoint| {
             if !desired.contains_key(key) || !online[domains[key]] {
                 return false;
             }
@@ -457,7 +551,6 @@ fn prepare_endpoints(
     }
     let current: Pool = pool()
         .lock()
-        .unwrap()
         .iter()
         .map(|(k, v)| Ok((*k, v.duplicate()?)))
         .collect::<io::Result<_>>()?;
@@ -478,6 +571,12 @@ fn prepare_endpoints(
         let domain = &config.domains[domains[&(addr, kind)]];
         let interface = &domain.interface;
         let buffers = kind.buffers(domain.socket_buffers);
+        let qos = if kind == Kind::Discovery {
+            domain.qos.discovery()
+        } else {
+            qos_map.get(&(addr, kind)).copied().unwrap_or_default()
+        };
+        let tuning = SocketTuning::new(buffers, qos);
         let existing = current
             .get(&(addr, kind))
             .filter(|entry| entry.matches_network(snapshot, domain));
@@ -487,15 +586,17 @@ fn prepare_endpoints(
             let endpoint = if let Some(existing) = existing {
                 // Cloned descriptors share kernel options. Never modify a
                 // published socket while validating a new configuration.
-                if existing.buffers != buffers {
-                    return Err(invalid("active endpoint socket buffers cannot change"));
+                if existing.tuning != tuning {
+                    return Err(invalid(
+                        "active endpoint socket buffers or QoS cannot change",
+                    ));
                 }
                 if let Endpoint::Discovery(socket) = &existing.endpoint
                     && socket.group() != discovery_groups.get(&addr).copied()
                 {
                     Endpoint::Discovery(
                         socket
-                            .with_group(discovery_groups.get(&addr).copied())
+                            .with_group(discovery_groups.get(&addr).copied(), tuning.qos)
                             .map_err(transport_error)?,
                     )
                 } else {
@@ -504,14 +605,13 @@ fn prepare_endpoints(
             } else {
                 match kind {
                     Kind::Tcp | Kind::Tls => {
-                        Endpoint::Tcp(someipx_platform::bind_domain_tcp(addr, interface, buffers)?)
+                        Endpoint::Tcp(someipx_platform::bind_domain_tcp(addr, interface, tuning)?)
                     }
                     Kind::Udp => {
-                        Endpoint::Udp(someipx_platform::bind_domain_udp(addr, interface, buffers)?)
+                        Endpoint::Udp(someipx_platform::bind_domain_udp(addr, interface, tuning)?)
                     }
                     Kind::StaticReceiver if multicast => {
-                        let socket =
-                            someipx_platform::bind_multicast_udp(addr, interface, buffers)?;
+                        let socket = someipx_platform::bind_multicast_udp(addr, interface, tuning)?;
                         let domain = config
                             .remote_services
                             .values()
@@ -544,17 +644,18 @@ fn prepare_endpoints(
                             addr,
                             discovery_groups.get(&addr).copied(),
                             someipx_platform::interface_index(interface)?,
+                            tuning.qos,
                         )
                         .map_err(transport_error)?,
                     ),
                     Kind::StaticReceiver => Endpoint::Udp(someipx_platform::bind_reusable_udp(
-                        addr, interface, buffers,
+                        addr, interface, tuning,
                     )?),
                     Kind::Dtls => {
                         #[cfg(unix)]
                         {
                             Endpoint::Udp(someipx_platform::bind_reusable_udp(
-                                addr, interface, buffers,
+                                addr, interface, tuning,
                             )?)
                         }
                         #[cfg(not(unix))]
@@ -608,7 +709,7 @@ fn prepare_endpoints(
             (addr, kind),
             Prepared {
                 endpoint,
-                buffers,
+                tuning,
                 epoch,
                 interface: domain.interface.clone(),
                 address: domain.address,
@@ -618,13 +719,13 @@ fn prepare_endpoints(
             },
         );
     }
-    let mut sockets = pool().lock().unwrap();
+    let mut sockets = pool().lock();
     let endpoints_changed = sockets.len() != next.len()
         || sockets
             .iter()
             .any(|(key, old)| next.get(key).is_none_or(|new| new.epoch != old.epoch));
     *sockets = next;
-    let mut current = profile_cache().lock().unwrap();
+    let mut current = profile_cache().lock();
     let changed = endpoints_changed
         || current.len() != profiles.len()
         || current.iter().any(|(name, old)| {
@@ -651,7 +752,7 @@ pub fn static_receiver(addr: SocketAddr) -> io::Result<UdpSocket> {
     udp_kind(addr, Kind::StaticReceiver)
 }
 pub fn discovery(addr: SocketAddr) -> io::Result<someipx_transport::datagram::DatagramSocket> {
-    let sockets = pool().lock().unwrap();
+    let sockets = pool().lock();
     match sockets
         .get(&(addr, Kind::Discovery))
         .filter(|entry| entry.current())
@@ -667,7 +768,6 @@ pub fn discovery(addr: SocketAddr) -> io::Result<someipx_transport::datagram::Da
 fn udp_kind(addr: SocketAddr, kind: Kind) -> io::Result<UdpSocket> {
     match pool()
         .lock()
-        .unwrap()
         .get(&(addr, kind))
         .filter(|entry| entry.current())
         .map(|entry| &entry.endpoint)
@@ -682,7 +782,6 @@ fn udp_kind(addr: SocketAddr, kind: Kind) -> io::Result<UdpSocket> {
 pub fn tcp(addr: SocketAddr, secure: bool) -> io::Result<TcpListener> {
     match pool()
         .lock()
-        .unwrap()
         .get(&(addr, if secure { Kind::Tls } else { Kind::Tcp }))
         .filter(|entry| entry.current())
         .map(|entry| &entry.endpoint)

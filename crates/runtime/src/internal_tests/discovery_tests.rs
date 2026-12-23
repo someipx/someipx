@@ -452,7 +452,10 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
     let multicast = someipx_platform::bind_reusable_udp(
         std::net::SocketAddr::from((group, 0)),
         interface,
-        someipx_config::SocketBuffers::default().udp(),
+        someipx_config::SocketTuning::new(
+            someipx_config::SocketBuffers::default().udp(),
+            someipx_config::SocketQos::default(),
+        ),
     )
     .unwrap();
     multicast

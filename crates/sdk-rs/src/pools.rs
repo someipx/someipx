@@ -14,10 +14,11 @@ use super::{
     Error, ErrorCode, MethodResult, Reply, ResourceCause, ResourceKind, err, io_error,
     resource_error,
 };
+use parking_lot::{Condvar, Mutex};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -28,6 +29,58 @@ pub(super) const DEFAULT_IO_WORKERS: usize = 1;
 pub(super) const DEFAULT_CONTROL_WORKERS: usize = 2;
 pub(super) const DEFAULT_SUBSCRIPTION_WORKERS: usize = 2;
 
+/// Role of an SDK-managed background worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum SdkThreadRole {
+    Io = 0,
+    Control = 1,
+    Business = 2,
+    Subscription = 3,
+}
+
+/// Metadata passed to a thread-start hook when an SDK worker starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadStartInfo<'a> {
+    pub role: SdkThreadRole,
+    pub index: usize,
+    pub name: &'a str,
+}
+
+/// Optional callback invoked once on each newly spawned SDK worker thread.
+pub type ThreadStartHook = Arc<dyn Fn(ThreadStartInfo<'_>) + Send + Sync + 'static>;
+
+static GLOBAL_THREAD_START_HOOK: Mutex<Option<ThreadStartHook>> = Mutex::new(None);
+
+/// Install or clear the process-wide fallback thread-start hook used by new
+/// `Application` instances when no per-`Config` hook is specified.
+pub fn set_thread_start_hook(hook: Option<ThreadStartHook>) {
+    *GLOBAL_THREAD_START_HOOK.lock() = hook;
+}
+
+fn invoke_thread_start_hook(
+    hook: Option<&ThreadStartHook>,
+    role: SdkThreadRole,
+    index: usize,
+    name: &str,
+) {
+    let owned = match hook {
+        Some(h) => Some(h.clone()),
+        None => GLOBAL_THREAD_START_HOOK.lock().clone(),
+    };
+    if let Some(h) = owned
+        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h(ThreadStartInfo { role, index, name });
+        }))
+        .is_err()
+    {
+        someipx_observability::application::warn(
+            "sdk.thread",
+            format_args!("reason=thread_start_hook_panic role={role:?} index={index}"),
+        );
+    }
+}
+
 pub(super) fn default_business_workers() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4))
 }
@@ -37,6 +90,7 @@ pub(super) struct WorkerCounts {
     pub io: usize,
     pub control: usize,
     pub business: usize,
+    pub subscription: usize,
 }
 
 impl Default for WorkerCounts {
@@ -45,16 +99,23 @@ impl Default for WorkerCounts {
             io: DEFAULT_IO_WORKERS,
             control: DEFAULT_CONTROL_WORKERS,
             business: default_business_workers(),
+            subscription: DEFAULT_SUBSCRIPTION_WORKERS,
         }
     }
 }
 
 impl WorkerCounts {
-    pub(super) fn validate(io: usize, control: usize, business: usize) -> Result<Self, Error> {
+    pub(super) fn validate(
+        io: usize,
+        control: usize,
+        business: usize,
+        subscription: usize,
+    ) -> Result<Self, Error> {
         for (name, count) in [
             ("io_workers", io),
             ("control_workers", control),
             ("business_workers", business),
+            ("subscription_workers", subscription),
         ] {
             if !(1..=16).contains(&count) {
                 return Err(err(
@@ -67,6 +128,7 @@ impl WorkerCounts {
             io,
             control,
             business,
+            subscription,
         })
     }
 }
@@ -85,7 +147,10 @@ pub(crate) struct IoPool {
 }
 
 impl IoPool {
-    pub(in crate::engine) fn new(count: usize) -> Result<Arc<Self>, Error> {
+    pub(in crate::engine) fn new(
+        count: usize,
+        hook: Option<ThreadStartHook>,
+    ) -> Result<Arc<Self>, Error> {
         let count = count.max(1);
         let mut handles = Vec::with_capacity(count);
         let mut workers = Vec::with_capacity(count);
@@ -96,9 +161,18 @@ impl IoPool {
                 .map_err(io_error)?;
             let handle = runtime.handle().clone();
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let thread_name = format!("someipx-sdk-io-{index}");
+            let thread_hook = hook.clone();
+            let name_for_hook = thread_name.clone();
             let join = std::thread::Builder::new()
-                .name(format!("someipx-sdk-io-{index}"))
+                .name(thread_name)
                 .spawn(move || {
+                    invoke_thread_start_hook(
+                        thread_hook.as_ref(),
+                        SdkThreadRole::Io,
+                        index,
+                        &name_for_hook,
+                    );
                     let _ = runtime.block_on(stop_rx);
                 })
                 .map_err(io_error)?;
@@ -130,7 +204,7 @@ impl IoPool {
 
     pub(super) fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
-        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        let workers = std::mem::take(&mut *self.workers.lock());
         let current = std::thread::current().id();
         let mut joins = Vec::with_capacity(workers.len());
         for mut w in workers {
@@ -174,7 +248,7 @@ pub(super) struct Job {
 }
 
 fn take_next_serial(serial: &SerialQueue, key: usize) -> Option<Job> {
-    let mut map = serial.lock().unwrap();
+    let mut map = serial.lock();
     let Entry::Occupied(mut entry) = map.entry(key) else {
         return None;
     };
@@ -190,6 +264,8 @@ pub(super) struct ThreadCallbacks {
     state: Mutex<ReadyState>,
     wake: Vec<Condvar>,
     kind: &'static str,
+    role: SdkThreadRole,
+    hook: Option<ThreadStartHook>,
 }
 
 struct ReadyState {
@@ -205,16 +281,28 @@ struct ReadyState {
 }
 
 impl ThreadCallbacks {
-    pub(super) fn new(kind: &'static str, workers: usize) -> Result<Arc<Self>, Error> {
-        let pool = Self::unstarted(kind, workers);
+    pub(super) fn new(
+        kind: &'static str,
+        role: SdkThreadRole,
+        workers: usize,
+        hook: Option<ThreadStartHook>,
+    ) -> Result<Arc<Self>, Error> {
+        let pool = Self::unstarted(kind, role, workers, hook);
         pool.start()?;
         Ok(pool)
     }
 
-    fn unstarted(kind: &'static str, workers: usize) -> Arc<Self> {
+    fn unstarted(
+        kind: &'static str,
+        role: SdkThreadRole,
+        workers: usize,
+        hook: Option<ThreadStartHook>,
+    ) -> Arc<Self> {
         let workers = workers.max(1);
         Arc::new(Self {
             kind,
+            role,
+            hook,
             state: Mutex::new(ReadyState {
                 threads: Vec::new(),
                 backlog: VecDeque::new(),
@@ -229,7 +317,7 @@ impl ThreadCallbacks {
     pub(super) fn start(self: &Arc<Self>) -> Result<(), Error> {
         // First use, admission and shutdown share a lock. No worker touches
         // the queue until every spawn succeeds, so a failed start is retryable.
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         if state.closed {
             return Err(super::disconnected());
         }
@@ -237,18 +325,23 @@ impl ThreadCallbacks {
             return Ok(());
         }
         let kind = self.kind;
+        let role = self.role;
         let workers = self.wake.len();
         let mut starters = Vec::with_capacity(workers);
         let mut spawned = Vec::with_capacity(workers);
         for index in 0..workers {
             let (start, wait) = std::sync::mpsc::channel();
             let worker_pool = self.clone();
+            let thread_name = format!("someipx-cb-{kind}-{index}");
+            let thread_hook = self.hook.clone();
+            let name_for_hook = thread_name.clone();
             let result = std::thread::Builder::new()
-                .name(format!("someipx-cb-{kind}-{index}"))
+                .name(thread_name)
                 .spawn(move || {
                     if wait.recv().is_err() {
                         return;
                     }
+                    invoke_thread_start_hook(thread_hook.as_ref(), role, index, &name_for_hook);
                     const MAX_SERIAL_BURST: usize = 16;
                     while let Some(mut job) = worker_pool.pop(index) {
                         let mut burst = 0usize;
@@ -314,17 +407,17 @@ impl ThreadCallbacks {
 
     #[cfg(test)]
     pub(in crate::engine) fn worker_count(&self) -> usize {
-        self.state.lock().unwrap().threads.len()
+        self.state.lock().threads.len()
     }
 
     // Re-queue an already-admitted serial continuation after MAX_SERIAL_BURST
     // even during shutdown so previously accepted terminal callbacks still drain.
     fn requeue_serial(&self, job: Job) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         self.push_locked(state, job);
     }
 
-    fn push_locked(&self, mut state: std::sync::MutexGuard<'_, ReadyState>, job: Job) {
+    fn push_locked(&self, mut state: parking_lot::MutexGuard<'_, ReadyState>, job: Job) {
         if let Some(index) = state.idle.pop() {
             state.assigned[index] = Some(job);
             drop(state);
@@ -335,7 +428,7 @@ impl ThreadCallbacks {
     }
 
     pub(super) fn pop(&self, index: usize) -> Option<Job> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         loop {
             if let Some(job) = state.backlog.pop_front() {
                 return Some(job);
@@ -344,9 +437,9 @@ impl ThreadCallbacks {
                 return None;
             }
             state.idle.push(index);
-            state = self.wake[index]
-                .wait_while(state, |s| s.assigned[index].is_none() && !s.closed)
-                .unwrap();
+            while state.assigned[index].is_none() && !state.closed {
+                self.wake[index].wait(&mut state);
+            }
             if let Some(job) = state.assigned[index].take() {
                 return Some(job);
             }
@@ -358,7 +451,7 @@ impl ThreadCallbacks {
 
     pub(super) fn request_shutdown(&self) {
         {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock();
             state.closed = true;
             // Workers waking on shutdown exit without removing themselves from
             // `idle`; clear it so `requeue_serial` always routes into `backlog`
@@ -374,8 +467,7 @@ impl ThreadCallbacks {
 
     pub(super) fn shutdown(&self) {
         self.request_shutdown();
-        let threads =
-            std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).threads);
+        let threads = std::mem::take(&mut self.state.lock().threads);
         let current = std::thread::current().id();
         for join in threads {
             if join.thread().id() != current {
@@ -623,7 +715,7 @@ impl Callbacks {
     }
 
     pub(super) fn serial_busy(&self, key: usize) -> bool {
-        self.serial.lock().unwrap().contains_key(&key)
+        self.serial.lock().contains_key(&key)
     }
 
     pub(super) fn enqueue(
@@ -641,11 +733,11 @@ impl Callbacks {
         };
         // Admit both the first job and continuations under the shutdown lock.
         // A rejected first job must never leave an orphaned serial queue.
-        let state = self.ready.state.lock().unwrap();
+        let state = self.ready.state.lock();
         if state.closed || state.threads.is_empty() {
             return false;
         }
-        let mut serial = self.serial.lock().unwrap();
+        let mut serial = self.serial.lock();
         match serial.entry(serial_key) {
             Entry::Occupied(mut entry) => {
                 entry.get_mut().push_back(job);
@@ -675,27 +767,42 @@ pub(super) struct SdkPools {
 }
 
 impl SdkPools {
-    pub(super) fn new(counts: WorkerCounts) -> Result<Arc<Self>, Error> {
-        let io = IoPool::new(counts.io)?;
-        let business_threads = match ThreadCallbacks::new("biz", counts.business) {
+    pub(super) fn new(
+        counts: WorkerCounts,
+        hook: Option<ThreadStartHook>,
+    ) -> Result<Arc<Self>, Error> {
+        let io = IoPool::new(counts.io, hook.clone())?;
+        let business_threads = match ThreadCallbacks::new(
+            "biz",
+            SdkThreadRole::Business,
+            counts.business,
+            hook.clone(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 io.shutdown();
                 return Err(e);
             }
         };
-        let control_threads = match ThreadCallbacks::new("ctl", counts.control) {
-            Ok(p) => p,
-            Err(e) => {
-                business_threads.shutdown();
-                io.shutdown();
-                return Err(e);
-            }
-        };
+        let control_threads =
+            match ThreadCallbacks::new("ctl", SdkThreadRole::Control, counts.control, hook.clone())
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    business_threads.shutdown();
+                    io.shutdown();
+                    return Err(e);
+                }
+            };
         // Keep user subscription callbacks isolated from discovery/results/diagnostics
         // so blocked subscription handlers can never delay service availability notices.
         // Start these workers on first subscription so non-subscribing apps pay zero threads.
-        let subscription_threads = ThreadCallbacks::unstarted("sub", DEFAULT_SUBSCRIPTION_WORKERS);
+        let subscription_threads = ThreadCallbacks::unstarted(
+            "sub",
+            SdkThreadRole::Subscription,
+            counts.subscription,
+            hook,
+        );
         Ok(Arc::new(Self {
             io,
             business: Callbacks::new(business_threads.clone()),
@@ -815,7 +922,7 @@ impl CallbackTracker {
                 self.0.fetch_sub(1, Ordering::Release);
             }
         }
-        let mut guard = self.wait_lock.lock().unwrap();
+        let mut guard = self.wait_lock.lock();
         self.waiters.fetch_add(1, Ordering::Relaxed);
         let _waiter = WaiterGuard(&self.waiters);
         // Pair with the SeqCst fence in CallbackGuard::drop so a decrement to
@@ -826,7 +933,7 @@ impl CallbackTracker {
             if remaining.is_zero() {
                 return Err(err(ErrorCode::Timeout, "service callbacks still pending"));
             }
-            guard = self.changed.wait_timeout(guard, remaining).unwrap().0;
+            self.changed.wait_for(&mut guard, remaining);
         }
         Ok(())
     }
@@ -838,7 +945,7 @@ impl Drop for CallbackGuard {
         if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
             std::sync::atomic::fence(Ordering::SeqCst);
             if self.0.waiters.load(Ordering::Relaxed) != 0 {
-                let _guard = self.0.wait_lock.lock().unwrap();
+                let _guard = self.0.wait_lock.lock();
                 self.0.changed.notify_all();
             }
         }
@@ -855,7 +962,7 @@ mod tests {
 
     #[test]
     fn default_pools_stay_compact_and_shutdown_joins_cleanly() {
-        let pools = SdkPools::new(WorkerCounts::default()).unwrap();
+        let pools = SdkPools::new(WorkerCounts::default(), None).unwrap();
         assert!((5..=7).contains(&pools.total_threads()));
         assert_eq!(pools.subscription_threads.worker_count(), 0);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -867,7 +974,7 @@ mod tests {
         assert!(pools.io.handle().is_err());
 
         // Repeated start/stop works without leaking threads or global state.
-        let custom = SdkPools::new(WorkerCounts::validate(1, 2, 2).unwrap()).unwrap();
+        let custom = SdkPools::new(WorkerCounts::validate(1, 2, 2, 1).unwrap(), None).unwrap();
         assert_eq!(custom.total_threads(), 5);
         let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
@@ -878,19 +985,39 @@ mod tests {
                 });
             }
         });
-        assert_eq!(
-            custom.subscription_threads.worker_count(),
-            DEFAULT_SUBSCRIPTION_WORKERS
-        );
-        assert_eq!(custom.total_threads(), 7);
+        assert_eq!(custom.subscription_threads.worker_count(), 1);
+        assert_eq!(custom.total_threads(), 6);
         custom.shutdown();
         assert!(custom.start_subscriptions().is_err());
         assert_eq!(custom.subscription_threads.worker_count(), 0);
     }
 
     #[test]
+    fn thread_start_hook_fires_once_for_each_role_and_index() {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = seen.clone();
+        let hook: ThreadStartHook = std::sync::Arc::new(move |info| {
+            seen_hook.lock().push((info.role, info.index));
+        });
+        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 1).unwrap(), Some(hook)).unwrap();
+        pools.start_subscriptions().unwrap();
+        pools.shutdown();
+        let mut got = seen.lock().clone();
+        got.sort_by_key(|(role, idx)| (*role as u32, *idx));
+        assert_eq!(
+            got,
+            vec![
+                (SdkThreadRole::Io, 0),
+                (SdkThreadRole::Control, 0),
+                (SdkThreadRole::Business, 0),
+                (SdkThreadRole::Subscription, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn shutdown_cannot_miss_a_concurrent_first_subscription() {
-        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1).unwrap()).unwrap();
+        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 2).unwrap(), None).unwrap();
         let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             let first = scope.spawn(|| {
@@ -909,7 +1036,7 @@ mod tests {
                     assert_eq!(pools.subscription_threads.worker_count(), 0);
                 }
             }
-            assert!(pools.subscription_threads.state.lock().unwrap().closed);
+            assert!(pools.subscription_threads.state.lock().closed);
         });
         assert!(pools.start_subscriptions().is_err());
         pools.shutdown();
@@ -918,7 +1045,7 @@ mod tests {
 
     #[test]
     fn shutdown_drains_admitted_serial_bursts_and_rejects_late_jobs() {
-        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1).unwrap()).unwrap();
+        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 1).unwrap(), None).unwrap();
         let lane = &pools.results;
         let (release, gate) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -934,7 +1061,7 @@ mod tests {
         }
         release.send(()).unwrap();
         pools.shutdown();
-        assert!(lane.serial.lock().unwrap().is_empty());
+        assert!(lane.serial.lock().is_empty());
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             (0..40).collect::<Vec<_>>()
@@ -943,7 +1070,7 @@ mod tests {
 
     #[test]
     fn shutdown_io_and_signal_callbacks_does_not_block_on_active_callback() {
-        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1).unwrap()).unwrap();
+        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 1).unwrap(), None).unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         pools

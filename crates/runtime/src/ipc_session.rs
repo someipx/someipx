@@ -1,12 +1,13 @@
 //! Authenticated dual-lane IPC sessions.
 use crate::{Configuration, State, execution::Admission};
+use parking_lot::Mutex;
 use someipx_ipc::*;
 use someipx_runtime::limits::*;
 use someipx_runtime::{RuntimeLaneReceiver, RuntimeReceiver, runtime_channel};
 use std::{
     collections::HashMap,
     sync::{
-        Mutex, OnceLock,
+        OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -36,7 +37,7 @@ struct BoundSession {
 }
 impl Drop for BoundSession {
     fn drop(&mut self) {
-        bindings().lock().unwrap().remove(&self.session);
+        bindings().lock().remove(&self.session);
         self.state
             .borrow_mut()
             .disconnect_with_reason(self.session.id, self.reason);
@@ -71,7 +72,7 @@ async fn bind_data(
         return;
     };
     let binding = {
-        let mut registry = bindings().lock().unwrap();
+        let mut registry = bindings().lock();
         if first.lane == Lane::Data
             && first.value.session == Some(session)
             && registry.get(&session).is_some_and(|b| {
@@ -338,6 +339,24 @@ async fn dual(
         let _ = tokio::time::timeout(IPC_CLOSE_TIMEOUT, cr.read(&mut byte)).await;
     }
 }
+#[derive(Clone, Debug)]
+pub(crate) struct AdminPolicy {
+    pub allowed_uids: std::collections::BTreeSet<u32>,
+    pub require_admin_socket: bool,
+}
+impl AdminPolicy {
+    #[cfg(test)]
+    pub(crate) fn for_current_user() -> Self {
+        let mut allowed_uids = std::collections::BTreeSet::new();
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        allowed_uids.insert(unsafe { libc::geteuid() });
+        Self {
+            allowed_uids,
+            require_admin_socket: false,
+        }
+    }
+}
+
 fn is_observer(frame: &Frame<Request>) -> bool {
     frame.lane == Lane::Control
         && frame.value.session.is_none()
@@ -348,6 +367,159 @@ fn is_observer(frame: &Frame<Request>) -> bool {
         )
 }
 
+fn is_admin(frame: &Frame<Request>) -> bool {
+    frame.lane == Lane::Control
+        && frame.value.session.is_none()
+        && frame.value.id != 0
+        && matches!(
+            frame.value.command,
+            Command::ReloadSecurity | Command::PauseDomain { .. } | Command::ResumeDomain { .. }
+        )
+}
+
+async fn reply_admin(
+    mut stream: UnixStream,
+    state: State,
+    config: Configuration,
+    admin_policy: AdminPolicy,
+    frame: Frame<Request>,
+    from_admin_socket: bool,
+    mut stop: watch::Receiver<bool>,
+) {
+    let id = frame.value.id;
+    let result = async {
+        if !from_admin_socket && admin_policy.require_admin_socket {
+            return Err(error(
+                ErrorCode::NotOwner,
+                "administrative command requires --admin-socket",
+            ));
+        }
+        let peer = someipx_ipc::local_auth::peer_identity(&stream).map_err(|_| {
+            error(
+                ErrorCode::NotOwner,
+                "failed to verify caller identity for administrative command",
+            )
+        })?;
+        if !admin_policy.allowed_uids.contains(&peer.uid) {
+            return Err(error(
+                ErrorCode::NotOwner,
+                "caller UID is not authorized for administrative commands",
+            ));
+        }
+        state
+            .borrow()
+            .authorize_admin(id, &frame.value.command, &peer)?;
+        match frame.value.command {
+            Command::ReloadSecurity => {
+                config
+                    .reload_security()
+                    .await
+                    .map(|_| Reply::Accepted)
+                    .map_err(|msg| error(ErrorCode::InvalidConfig, &msg))
+            }
+            Command::PauseDomain { domain } => {
+                if domain.is_empty() || domain.len() > 128 {
+                    return Err(error(ErrorCode::InvalidConfig, "invalid domain name"));
+                }
+                if !config.has_domain(&domain) {
+                    return Err(error(ErrorCode::Unavailable, "unknown domain"));
+                }
+                let mut active = {
+                    let mut runtime = state.borrow_mut();
+                    runtime.pause_domain(&domain);
+                    runtime.active_sd_domains()
+                };
+                // Wait until the domain's SD worker finishes StopOffer/StopSubscribe flush.
+                let wait = tokio::time::timeout(
+                    SD_CLOSE_TIMEOUT + std::time::Duration::from_secs(1),
+                    async {
+                        loop {
+                            if !active.borrow().contains(&domain) {
+                                return;
+                            }
+                            tokio::select! {
+                                _ = stop.changed() => return,
+                                changed = active.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+                if wait.is_err() {
+                    log::warn!(target: "runtime.admin", "domain={domain} pause timed out waiting for SD close flush");
+                }
+                Ok(Reply::Accepted)
+            }
+            Command::ResumeDomain { domain } => {
+                if domain.is_empty() || domain.len() > 128 {
+                    return Err(error(ErrorCode::InvalidConfig, "invalid domain name"));
+                }
+                if !config.has_domain(&domain) {
+                    return Err(error(ErrorCode::Unavailable, "unknown domain"));
+                }
+                let plans = {
+                    let mut runtime = state.borrow_mut();
+                    runtime.resume_domain(&domain);
+                    runtime.take_direct_attachments()
+                };
+                for plan in plans {
+                    let pair = plan.socket_pair();
+                    state.borrow_mut().finish_direct_attachment(plan, pair);
+                }
+                Ok(Reply::Accepted)
+            }
+            _ => Err(error(ErrorCode::NotOwner, "unsupported admin command")),
+        }
+    }
+    .await;
+    let _ = send(
+        &mut stream,
+        &ServerMessage::Result { id, result },
+        Lane::Control,
+    )
+    .await;
+}
+
+/// Serve a connection accepted on the dedicated `--admin-socket` listener.
+/// Accepts administrative commands and read-only observer queries; rejects app attaches.
+pub(crate) async fn serve_admin(
+    mut stream: UnixStream,
+    state: State,
+    config: Configuration,
+    admin_policy: AdminPolicy,
+    stop: watch::Receiver<bool>,
+) {
+    if let Ok(Ok(frame)) = tokio::time::timeout(
+        IPC_HANDSHAKE_TIMEOUT,
+        read_message_async::<Request>(&mut rights::ControlReader::plain(&stream), MAX_FRAME),
+    )
+    .await
+    {
+        if is_admin(&frame) {
+            reply_admin(stream, state, config, admin_policy, frame, true, stop).await;
+        } else if is_observer(&frame) {
+            reply_observer(stream, state, frame, stop).await;
+        } else if frame.value.id != 0 && frame.value.session.is_none() {
+            let _ = send(
+                &mut stream,
+                &ServerMessage::Result {
+                    id: frame.value.id,
+                    result: Err(error(
+                        ErrorCode::NotOwner,
+                        "application attach is not permitted on admin socket",
+                    )),
+                },
+                Lane::Control,
+            )
+            .await;
+        }
+    }
+}
+
 async fn reply_observer(
     mut stream: UnixStream,
     state: State,
@@ -355,6 +527,7 @@ async fn reply_observer(
     mut stop: watch::Receiver<bool>,
 ) {
     let id = frame.value.id;
+    let peer = someipx_ipc::local_auth::peer_identity(&stream).ok();
     if let Command::TraceRequests {
         service_id,
         method,
@@ -364,7 +537,7 @@ async fn reply_observer(
         let capture = {
             let runtime = state.borrow();
             runtime
-                .authorize_observer(id, &frame.value.command)
+                .authorize_observer(id, &frame.value.command, peer.as_ref())
                 .and_then(|()| runtime.request_trace.start(service_id, method, seconds))
         };
         let result = match capture {
@@ -393,7 +566,7 @@ async fn reply_observer(
     }
     let permit = state.borrow().try_acquire_observer_snapshot_permit();
     let result = if permit.is_some() {
-        let captured = state.borrow().capture_observer_snapshot(id);
+        let captured = state.borrow().capture_observer_snapshot(id, peer.as_ref());
         captured.map(|data| Reply::Snapshot {
             value: data.into_value(),
         })
@@ -412,11 +585,13 @@ async fn reply_observer(
     drop(permit);
 }
 
-/// Reserved handshakes can only query the daemon, never attach an application
-/// or bind a data stream. Reads and writes share the regular frame deadlines.
+/// Reserved handshakes allow read-only queries and authorized admin commands
+/// even when regular IPC slots are full, never attaching an application or data stream.
 pub(crate) async fn serve_reserved(
     mut stream: UnixStream,
     state: State,
+    config: Configuration,
+    admin_policy: AdminPolicy,
     stop: watch::Receiver<bool>,
 ) {
     if let Ok(Ok(frame)) = tokio::time::timeout(
@@ -427,6 +602,8 @@ pub(crate) async fn serve_reserved(
     {
         if is_observer(&frame) {
             reply_observer(stream, state, frame, stop).await;
+        } else if is_admin(&frame) {
+            reply_admin(stream, state, config, admin_policy, frame, false, stop).await;
         } else if frame.value.id != 0
             && frame.value.session.is_none()
             && matches!(frame.value.command, Command::Attach { .. })
@@ -464,6 +641,7 @@ pub(crate) async fn run(
     permit: Admission,
     state: State,
     config: Configuration,
+    admin_policy: AdminPolicy,
     allow_unconfigured: bool,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -480,6 +658,10 @@ pub(crate) async fn run(
     };
     if is_observer(&first) {
         reply_observer(stream, state, first, stop).await;
+        return;
+    }
+    if is_admin(&first) {
+        reply_admin(stream, state, config, admin_policy, first, false, stop).await;
         return;
     }
     let diagnostic = ipc_connection();
@@ -670,7 +852,7 @@ pub(crate) async fn run_prepared(
                         .borrow_mut()
                         .set_peer_identity(session.id, expected_peer.clone());
                     let (tx, joined) = oneshot::channel();
-                    bindings().lock().unwrap().insert(
+                    bindings().lock().insert(
                         session,
                         Binding {
                             session,

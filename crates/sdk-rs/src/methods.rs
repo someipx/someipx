@@ -200,7 +200,7 @@ impl Client {
 
     pub(super) fn method_pending(&self, id: u64) -> bool {
         matches!(
-            self.inner.submit.lock().unwrap().pending.get(&id),
+            self.inner.submit.lock().pending.get(&id),
             Some(Pending::Method(_))
         )
     }
@@ -214,7 +214,7 @@ impl Client {
         id: u64,
         conn: Weak<DirectConnection>,
     ) {
-        let mut state = self.inner.submit.lock().unwrap();
+        let mut state = self.inner.submit.lock();
         state.deadlines.insert((deadline, id), Some(conn));
         if state.armed.is_none_or(|end| deadline < end) {
             self.inner.earlier_deadline.notify_one();
@@ -222,22 +222,12 @@ impl Client {
     }
     #[cfg(unix)]
     pub(super) fn remove_direct_deadline(&self, deadline: Instant, id: u64) {
-        self.inner
-            .submit
-            .lock()
-            .unwrap()
-            .deadlines
-            .remove(&(deadline, id));
+        self.inner.submit.lock().deadlines.remove(&(deadline, id));
     }
     pub(super) async fn run_deadlines(self: Arc<Self>) {
         let mut stop = self.inner.stop.subscribe();
         while !*stop.borrow() {
-            let next = self
-                .inner
-                .submit
-                .lock()
-                .unwrap()
-                .next_deadline(Instant::now());
+            let next = self.inner.submit.lock().next_deadline(Instant::now());
             match next {
                 Timer::Direct(id, conn) => {
                     if let Some(conn) = conn.upgrade() {

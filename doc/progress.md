@@ -168,11 +168,12 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 - Windows 后端尚未实现，QNX 仅完成部分 Unix 代码复用。
 - 接口不可用通知耗时目前已在本机受控注入与 Linux 虚拟接口上验证，不含物理网卡断链及操作系统底层上报耗时，实车 200 ms 指标尚未在目标硬件验收。
 - 本机日志保留份数受配置上限控制，超限会被覆盖；UDP 远程日志不保证送达。
-- DTLS 当前仅支持客户端校验服务端，未实现无状态 Cookie 与双向认证（mTLS）。
+- Linux `SO_PRIORITY` 内核设置路径已实现，但在 macOS 主机上返回 `Unsupported`，尚未在 Linux 目标内核上实机验证。
+- TLS/DTLS 双向认证（mTLS）、OpenSSL 3 `OSSL_STORE` 私钥 URI 加载以及证书/CRL 在线热重载（`SIGHUP` 与 `someipxctl security reload`）已实现并在本机使用 `file:` URI 完成验证；物理 HSM / PKCS#11 硬件令牌与无状态 DTLS Cookie 尚未实机验证或实现。
 - 系统不设置单条业务消息的统一硬上限，实际可发送规模受限于当前可用的共享字节额度。
-- 当前代码生成器支持 `.sidl`、序列化 Profile 与可选例外覆盖，不支持直接导入 ARXML；不支持运行中配置热重载与生产级外部 IAM。
+- 当前代码生成器支持 `.sidl`、序列化 Profile 与可选例外覆盖，不支持直接导入 ARXML；不支持完整业务配置热重载与声明式独立进程 IAM 策略文件加载（当前提供进程内 `Authorizer` 与 `authorize_direct` 接口）。
 
-以下增强项不属于一期承诺，不计入上述完成率：配置热重载、逐字段来源解释器、生产 IAM、mTLS、DTLS Cookie、每服务细粒度指标、自动重启故障任务、ARXML 导入、多播 hop TTL 配置。
+以下增强项不属于一期承诺，不计入上述完成率：业务配置热重载、逐字段来源解释器、生产级声明式 IAM 策略表、DTLS Cookie、每服务细粒度指标、自动重启故障任务、ARXML 导入、多播 hop TTL 配置。
 
 ---
 

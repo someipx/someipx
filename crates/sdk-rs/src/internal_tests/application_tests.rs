@@ -142,7 +142,7 @@ fn saturated_business_workers_leave_data_io_and_control_running() {
         );
         return;
     }
-    let pools = SdkPools::new(WorkerCounts::validate(1, 2, 4).unwrap()).unwrap();
+    let pools = SdkPools::new(WorkerCounts::validate(1, 2, 4, 2).unwrap(), None).unwrap();
     let pool = pools.business.clone();
     let (running, started) = std::sync::mpsc::channel();
     let mut release = Vec::new();
@@ -195,7 +195,7 @@ fn saturated_business_workers_leave_data_io_and_control_running() {
 }
 #[test]
 fn callbacks_are_serial_per_handler_and_panic_releases_reservations() {
-    let pools = SdkPools::new(WorkerCounts::validate(1, 2, 4).unwrap()).unwrap();
+    let pools = SdkPools::new(WorkerCounts::validate(1, 2, 4, 2).unwrap(), None).unwrap();
     let pool = &pools.business;
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let first = gate.clone();
@@ -203,9 +203,9 @@ fn callbacks_are_serial_per_handler_and_panic_releases_reservations() {
     let marker = Arc::new(());
     let serial = Arc::as_ptr(&marker) as usize;
     pool.enqueue(serial, pool.reserve(256).unwrap(), move || {
-        let mut ready = first.0.lock().unwrap();
+        let mut ready = first.0.lock();
         while !*ready {
-            ready = first.1.wait(ready).unwrap();
+            first.1.wait(&mut ready);
         }
     });
     for order in 0..3 {
@@ -220,7 +220,7 @@ fn callbacks_are_serial_per_handler_and_panic_releases_reservations() {
     });
     other_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     assert!(rx.try_recv().is_err());
-    *gate.0.lock().unwrap() = true;
+    *gate.0.lock() = true;
     gate.1.notify_all();
     for order in 0..3 {
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), order);
@@ -260,4 +260,70 @@ fn callback_tracker_atomic_wait_never_misses_wakeup() {
     }
     assert_eq!(tracker.count.load(Ordering::Acquire), 0);
     assert_eq!(tracker.waiters.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn sdk_worker_counts_parse_all_toml_forms_and_validate_bounds() {
+    let base = "schema_version = 1\n";
+    let table = format!(
+        "{base}[sdk]\nio_workers = 1\ncontrol_workers = 1\nbusiness_workers = 1\nsubscription_workers = 1\n"
+    );
+    let parsed = Config::from_toml(&table).unwrap();
+    assert_eq!(parsed.workers.io, 1);
+    assert_eq!(parsed.workers.control, 1);
+    assert_eq!(parsed.workers.business, 1);
+    assert_eq!(parsed.workers.subscription, 1);
+
+    let inline = format!(
+        "{base}sdk = {{ io_workers = 2, control_workers = 3, business_workers = 4, subscription_workers = 5 }}\n"
+    );
+    let parsed = Config::from_toml(&inline).unwrap();
+    assert_eq!(
+        (
+            parsed.workers.io,
+            parsed.workers.control,
+            parsed.workers.business,
+            parsed.workers.subscription,
+        ),
+        (2, 3, 4, 5)
+    );
+
+    let dotted = format!(
+        "{base}sdk.io_workers = 16\nsdk.control_workers = 16\nsdk.business_workers = 16\nsdk.subscription_workers = 16\n"
+    );
+    let parsed = Config::from_toml(&dotted).unwrap();
+    assert_eq!(
+        (
+            parsed.workers.io,
+            parsed.workers.control,
+            parsed.workers.business,
+            parsed.workers.subscription,
+        ),
+        (16, 16, 16, 16)
+    );
+
+    for bad in [
+        format!("{base}[sdk]\nio_workers = 0\n"),
+        format!("{base}[sdk]\nio_workers = 17\n"),
+        format!("{base}[sdk]\ncontrol_workers = 0\n"),
+        format!("{base}[sdk]\nbusiness_workers = 17\n"),
+        format!("{base}[sdk]\nsubscription_workers = -1\n"),
+        format!("{base}[sdk]\nsubscription_workers = \"2\"\n"),
+        format!("{base}[sdk]\nunknown_option = 1\n"),
+    ] {
+        assert!(Config::from_toml(&bad).is_err(), "expected error for {bad}");
+    }
+
+    // Minimal (1, 1, 1, 1) pool executes all lanes including subscription callbacks and drains cleanly.
+    let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 1).unwrap(), None).unwrap();
+    assert_eq!(pools.io.worker_count(), 1);
+    assert_eq!(pools.discovery.worker_count(), 1);
+    assert_eq!(pools.business.worker_count(), 1);
+    pools.start_subscriptions().unwrap();
+    let sub = &pools.subscriptions;
+    assert_eq!(pools.subscription_threads.worker_count(), 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    sub.enqueue(0, sub.reserve(1).unwrap(), move || tx.send(()).unwrap());
+    rx.recv_timeout(WAIT).unwrap();
+    pools.shutdown();
 }

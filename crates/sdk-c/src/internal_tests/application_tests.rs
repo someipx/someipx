@@ -152,7 +152,7 @@ fn callback_drain_timeout_preserves_gate_for_retry() {
     let gate = Arc::new(Gate::default());
     let pending = gate.pending();
     assert!(!gate.close(Duration::from_millis(1)));
-    assert!(!gate.counts.lock().unwrap().closed);
+    assert!(!gate.counts.lock().closed);
     drop(pending);
     assert!(gate.close(Duration::from_millis(1)));
     assert!(gate.enter().is_none());
@@ -190,11 +190,11 @@ fn dropping_streaming_result_handler_releases_unrun_pending_guards() {
     let inflight = Arc::new(Mutex::new(Vec::<Pending>::new()));
     let weak = Arc::downgrade(&inflight);
     let handler: Box<dyn Fn() + Send> = Box::new(move || {
-        let _pending = inflight.lock().unwrap().pop();
+        let _pending = inflight.lock().pop();
     });
     let active = weak.upgrade().unwrap();
     {
-        let mut guards = active.lock().unwrap();
+        let mut guards = active.lock();
         guards.push(gate.pending());
         guards.push(gate.pending());
         guards.push(gate.pending());

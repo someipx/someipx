@@ -598,6 +598,7 @@ name = "someipx-sdk"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "parking_lot",
  "serde",
  "serde_json",
  "someipx-config",
@@ -612,6 +613,7 @@ dependencies = [
 name = "someipx-sdk-c"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "someipx-ipc",
  "someipx-observability",
  "someipx-sdk",
@@ -624,6 +626,7 @@ dependencies = [
  "getrandom",
  "libc",
  "socket2 0.6.0",
+ "someipx-config",
  "someipx-platform",
  "someipx-wire",
  "tokio",

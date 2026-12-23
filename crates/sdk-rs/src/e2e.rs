@@ -20,6 +20,7 @@
 //! - Immutable `Arc<E2eConfig>` avoids per-call deep clones of config and contracts.
 
 use super::{FieldAccessors, MethodResponse, Payload, ResponseKind, ServiceId};
+use parking_lot::Mutex;
 use someipx_config::{E2eConfig, E2eErrorPolicy, ServiceContract};
 use someipx_ipc::protocol::{message_type, return_code};
 use someipx_ipc::{ErrorCode, RequestOrigin};
@@ -27,7 +28,7 @@ use someipx_wire::e2e::{
     E2eStatus, MethodHeader, MethodKind, ProfileCheckStatus, Sequence, SmState, Stamp, StateMachine,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const MAX_SERVER_RX_STREAMS: usize = 4096;
 
@@ -45,6 +46,10 @@ impl TxCounterState {
     }
 
     fn next_session(&mut self) -> u16 {
+        // PRS_SOMEIP_00521 / PRS_SOMEIP_00932: active Session IDs run 0x0001..=0xFFFF
+        // and wrap from 0xFFFF back to 0x0001 (never 0). The daemon's outbound actor
+        // rotates the transport epoch when it observes a wrapped Ordinary Profile E2E
+        // session ID on a client stream.
         let current = if self.session_id == 0 {
             1
         } else {
@@ -809,14 +814,14 @@ pub(super) struct PreparedTx {
 }
 
 pub(super) struct TxStreamGuard<'a> {
-    state: std::sync::MutexGuard<'a, TxCounterState>,
+    state: parking_lot::MutexGuard<'a, TxCounterState>,
     client_id: Option<u16>,
 }
 
 impl PreparedTx {
     pub(super) fn lock(&self) -> TxStreamGuard<'_> {
         TxStreamGuard {
-            state: self.stream.state.lock().unwrap(),
+            state: self.stream.state.lock(),
             client_id: self.client_id,
         }
     }
@@ -934,13 +939,13 @@ pub(super) fn prepare_tx_stream(
                 "method E2E caller needs source_id",
             ));
         }
-        let stream = state.lock().unwrap().tx_stream(service, method);
+        let stream = state.lock().tx_stream(service, method);
         Ok(PreparedTx {
             stream,
             client_id: None,
         })
     } else {
-        let mut e2e = state.lock().unwrap();
+        let mut e2e = state.lock();
         let client_id = e2e.client_id_for(service, domain, is_direct)?;
         let stream = e2e.tx_stream(service, method);
         Ok(PreparedTx {
@@ -995,12 +1000,10 @@ pub(super) fn verify_reply(
     } else {
         let Some(p) = validate_ordinary_prefix(wire_prefix, service.major, msg_type) else {
             let profile = ProfileCheckStatus::Error;
-            let sm_state = state.lock().unwrap().step_reply_sm(
-                check.token_handle,
-                check.method,
-                &check.cfg,
-                profile,
-            );
+            let sm_state =
+                state
+                    .lock()
+                    .step_reply_sm(check.token_handle, check.method, &check.cfg, profile);
             return (
                 Payload::new(),
                 E2eStatus {
@@ -1038,7 +1041,6 @@ pub(super) fn verify_reply(
     let sm_state =
         state
             .lock()
-            .unwrap()
             .step_reply_sm(check.token_handle, check.method, &check.cfg, profile);
     (
         body,
@@ -1118,7 +1120,6 @@ pub(super) fn verify_request(
     let (profile, sm_state) =
         state
             .lock()
-            .unwrap()
             .check_server_rx(service, method, origin, cfg, stamp, source_hint);
     if cfg.on_error == E2eErrorPolicy::Reply && !profile.accepted() {
         if ff {
@@ -1173,8 +1174,8 @@ pub(super) fn prepare_notification(
                 "payload outside configured E2E length",
             )
         })?;
-    let tx = state.lock().unwrap().tx_stream(service, event);
-    let mut guard = tx.state.lock().unwrap();
+    let tx = state.lock().tx_stream(service, event);
+    let mut guard = tx.state.lock();
     let counter = guard.next_counter(&cfg.protection);
     let session_id = guard.next_session();
     let wire_prefix = make_prefix(
@@ -1211,7 +1212,7 @@ pub(super) fn prepare_field_notification(
     payload: Payload,
 ) -> Result<(u64, Option<[u8; 8]>, Payload), super::Error> {
     let (prefix, protected) = prepare_notification(state, service, cfg, event, payload)?;
-    let seq = state.lock().unwrap().next_field_seq();
+    let seq = state.lock().next_field_seq();
     Ok((seq, prefix, protected))
 }
 
@@ -1235,7 +1236,6 @@ pub(super) fn verify_notification(
         else {
             let status = state
                 .lock()
-                .unwrap()
                 .step_event_error(subscription_handle, event, cfg);
             return (Payload::new(), Some(status));
         };
@@ -1251,7 +1251,6 @@ pub(super) fn verify_notification(
         };
     let status = state
         .lock()
-        .unwrap()
         .step_event_rx(subscription_handle, event, cfg, stamp_res);
     (body, Some(status))
 }

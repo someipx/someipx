@@ -94,7 +94,7 @@ fn many_clients_share_one_reactor_and_slow_peer_never_blocks_submit() {
             while tasks.join_next().await.is_some() {}
         });
     });
-    let io = super::application::IoPool::new(2).unwrap();
+    let io = super::application::IoPool::new(2, None).unwrap();
     let connector = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

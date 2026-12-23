@@ -29,7 +29,9 @@ fn prepared_queue_clone_and_failed_group_reservation_release_all_descriptors() {
     assert!(DatagramSocket::bind(local, Some(group)).is_err());
     let source = DatagramSocket::bind(local, None).unwrap();
     drop(blocker);
-    let joined = source.with_group(Some(group)).unwrap();
+    let joined = source
+        .with_group(Some(group), someipx_config::SocketQos::default())
+        .unwrap();
     assert_eq!(joined.local_addr(), source.local_addr());
     drop(source);
     drop(joined);
@@ -51,6 +53,7 @@ fn dual_ipv6_sources_share_multicast_without_stealing_unicast_and_receive_fairly
         )),
         Some(group),
         index,
+        someipx_config::SocketQos::default(),
     )
     .unwrap();
     assert!(first.bound_to_interface(index).unwrap());
@@ -102,7 +105,10 @@ fn dual_ipv6_sources_share_multicast_without_stealing_unicast_and_receive_fairly
         assert!(matches!(receiver.try_recv(), Err(Error::Timeout)));
     }
     let changed = first
-        .with_group(Some("ff02::117".parse().unwrap()))
+        .with_group(
+            Some("ff02::117".parse().unwrap()),
+            someipx_config::SocketQos::default(),
+        )
         .unwrap();
     drop(first);
     sender
@@ -311,5 +317,55 @@ async fn linux_try_send_to_many_and_recv_batch_roundtrip() {
             someipx_wire::Message::decode_borrowed(slice, usize::MAX, Default::default()).unwrap();
         assert_eq!(decoded.session_id, idx as u16 + 10);
         assert_eq!(payload, &[0xAB; 64]);
+    }
+}
+
+#[test]
+fn datagram_socket_prepare_applies_qos_dscp_and_reports_so_priority_support() {
+    let iface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let index = someipx_platform::interface_index(iface).unwrap();
+    let dscp_qos = someipx_config::SocketQos {
+        dscp: Some(48), // CS6
+        so_priority: None,
+    };
+    for (local, group) in [
+        (
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            "239.255.43.94".parse::<IpAddr>().unwrap(),
+        ),
+        (
+            "[::1]:0".parse::<SocketAddr>().unwrap(),
+            "ff02::118".parse::<IpAddr>().unwrap(),
+        ),
+    ] {
+        let prepared = DatagramSocket::prepare(local, Some(group), index, dscp_qos).unwrap();
+        assert_eq!(
+            someipx_platform::socket_dscp(&prepared.socket, local).unwrap(),
+            48
+        );
+        if let Some(mcast) = &prepared.multicast {
+            assert_eq!(someipx_platform::socket_dscp(mcast, local).unwrap(), 48);
+        }
+    }
+    let prio_qos = someipx_config::SocketQos {
+        dscp: None,
+        so_priority: Some(6),
+    };
+    let res = DatagramSocket::prepare("127.0.0.1:0".parse().unwrap(), None, index, prio_qos);
+    #[cfg(target_os = "linux")]
+    {
+        let sock = res.unwrap();
+        assert_eq!(someipx_platform::socket_priority(&sock.socket).unwrap(), 6);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(matches!(
+            res,
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::Unsupported
+        ));
     }
 }

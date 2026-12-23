@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 [dependencies]
+someipx-config = { path = "../config" }
 someipx-platform = { path = "../platform" }
 someipx-wire = { path = "../wire" }
 libc = "0.2"

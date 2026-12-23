@@ -2192,6 +2192,7 @@ struct EndpointConfig {
     epoch: u64,
     interface: String,
     socket_buffers: someipx_config::SocketBuffers,
+    socket_qos: someipx_config::SocketQos,
     addr: SocketAddr,
     transport: Transport,
     budget: usize,
@@ -2224,6 +2225,7 @@ async fn endpoint_work(
         epoch,
         interface,
         socket_buffers,
+        socket_qos,
         addr,
         transport,
         budget,
@@ -2342,12 +2344,12 @@ async fn endpoint_work(
                             if t == Transport::Tls {
                                 connection.handshaking();
                                 if let Some(acceptor)=c.and_then(|c|c.tls_server) {
-                                    match someipx_platform::async_security::tls_accept(&acceptor,stream,socket_buffers.tcp(),Duration::from_millis(p.unwrap().handshake_timeout_ms)).await {
+                                    match someipx_platform::async_security::tls_accept(&acceptor,stream,someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos),Duration::from_millis(p.unwrap().handshake_timeout_ms)).await {
                                         Ok(tls)=>stream_connection(tls,peer,table,state,child_stop,t,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
                                         Err(error)=>connection.failed(error.kind()),
                                     }
                                 } else {connection.failed(io::ErrorKind::InvalidInput);}
-                            } else if let Err(error) = someipx_platform::configure_async_tcp_stream(&stream, socket_buffers.tcp()) {
+                            } else if let Err(error) = someipx_platform::configure_async_tcp_stream(&stream, someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos)) {
                                 connection.failed(error.kind());
                             } else {
                                 tcp_connection(stream, peer, table, state, child_stop, (tp_timeout_ms,receive_return_code,connection.clone(),binding)).await;
@@ -2386,7 +2388,11 @@ async fn endpoint_work(
                             if peers.borrow().len() >= 32 || !peers.borrow_mut().insert(peer) {
                                 continue;
                             }
-                            let raw = someipx_platform::bind_reusable_udp(addr, &interface, socket_buffers.udp())?;
+                            let raw = someipx_platform::bind_reusable_udp(
+                                addr,
+                                &interface,
+                                someipx_config::SocketTuning::new(socket_buffers.udp(), socket_qos),
+                            )?;
                             let (table, state, child_stop, context, peers, binding) = (
                                 table.clone(),
                                 state.clone(),
@@ -2441,6 +2447,7 @@ struct Worker {
     tp_timeout_ms: u64,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     epoch: u64,
+    security_generation: Option<u64>,
     table: Table,
     budget: usize,
     profile: Option<someipx_config::SecurityProfile>,
@@ -2460,6 +2467,7 @@ pub fn start(
         let mut used = BTreeMap::<(String, SocketAddr, Transport), u64>::new();
         let mut host_changes = crate::host::changes();
         let mut binding_changes = crate::endpoint_pool::binding_changes();
+        let mut pause_changes = state.borrow().domain_pause_changes();
         let mut fallback = tokio::time::interval(Duration::from_millis(500));
         fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut first = true;
@@ -2470,6 +2478,7 @@ pub fn start(
                     _ = config_changes.changed() => {},
                     _ = host_changes.changed() => {},
                     _ = binding_changes.changed() => {},
+                    _ = pause_changes.changed() => {},
                     _ = fallback.tick() => {},
                 }
             }
@@ -2490,7 +2499,7 @@ pub fn start(
                 let Some(d) = effective.domains.get(&s.domain) else {
                     continue;
                 };
-                if !crate::host::online(d) {
+                if !crate::host::online(d) || state.borrow().is_domain_paused(&d.name) {
                     continue;
                 }
                 for (t, port) in [
@@ -2562,8 +2571,14 @@ pub fn start(
                 ) else {
                     continue;
                 };
+                let security_generation = profile.as_ref().and_then(|p| {
+                    crate::endpoint_pool::security_profile(p)
+                        .ok()
+                        .map(|c| c.context_generation)
+                });
                 if let Some(w) = workers.get(&k)
                     && w.epoch == epoch
+                    && w.security_generation == security_generation
                     && w.tp_timeout_ms == tp_timeout_ms
                     && w.receive_return_code == receive_return_code
                     && w.budget == budget
@@ -2604,11 +2619,17 @@ pub fn start(
                         peer: None,
                         recoverable: true,
                     });
+                let domain = &effective.domains[&k.0];
+                let socket_qos = domain
+                    .qos
+                    .for_transport(&transport)
+                    .merge_override(table.borrow().first().map(|s| s.qos).unwrap_or_default());
                 let task = tokio::task::spawn_local(endpoint(
                     EndpointConfig {
                         epoch,
-                        interface: effective.domains[&k.0].interface.clone(),
-                        socket_buffers: effective.domains[&k.0].socket_buffers,
+                        interface: domain.interface.clone(),
+                        socket_buffers: domain.socket_buffers,
+                        socket_qos,
                         addr: k.1,
                         transport,
                         budget,
@@ -2628,6 +2649,7 @@ pub fn start(
                         tp_timeout_ms,
                         receive_return_code,
                         epoch,
+                        security_generation,
                         table,
                         budget,
                         profile,

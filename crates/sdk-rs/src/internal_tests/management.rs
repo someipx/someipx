@@ -153,7 +153,7 @@ fn rejected_field_release_keeps_registration_and_setter_for_retry() {
                 "controlled release rejection",
             ))
         } else {
-            state.lock().unwrap().execute(&request.command)
+            state.lock().execute(&request.command)
         };
         respond(peer, request.id, result);
     });
@@ -165,7 +165,7 @@ fn rejected_field_release_keeps_registration_and_setter_for_retry() {
             .code,
         ErrorCode::ResourceExhausted
     );
-    let book = mock.app.inner.book.lock().unwrap();
+    let book = mock.app.inner.book.lock();
     assert!(book.fields.contains_key(&(service(), field())));
     assert!(book.requests.contains_key(&(service(), 3)));
     drop(book);
@@ -176,7 +176,7 @@ fn rejected_field_release_keeps_registration_and_setter_for_retry() {
     mock.app.unregister_field(service(), field()).unwrap();
     register_field(&mock.app).unwrap();
     mock.app.unregister_field(service(), field()).unwrap();
-    assert!(registry.lock().unwrap().live.is_empty());
+    assert!(registry.lock().live.is_empty());
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn rejected_stop_offer_keeps_offer_and_failed_publication_for_retry() {
     let state = registry.clone();
     let mut rejected = false;
     let mock = Mock::start(Duration::from_millis(500), move |peer, request| {
-        let mut state = state.lock().unwrap();
+        let mut state = state.lock();
         let reject = matches!(&request.command, Command::Release {handle} if state.live.get(handle).is_some_and(|kind| kind.starts_with("event-")))
             && !rejected;
         let result = if reject {
@@ -209,26 +209,17 @@ fn rejected_stop_offer_keeps_offer_and_failed_publication_for_retry() {
         mock.app.stop_offer_service(service()).unwrap_err().code,
         ErrorCode::ResourceExhausted
     );
+    assert!(mock.app.inner.book.lock().offers.contains_key(&service()));
     assert!(
         mock.app
             .inner
             .book
             .lock()
-            .unwrap()
-            .offers
-            .contains_key(&service())
-    );
-    assert!(
-        mock.app
-            .inner
-            .book
-            .lock()
-            .unwrap()
             .publications
             .contains_key(&(service(), 32769))
     );
     mock.app.stop_offer_service(service()).unwrap();
-    assert!(registry.lock().unwrap().live.is_empty());
+    assert!(registry.lock().live.is_empty());
     mock.app.offer_service(service()).unwrap();
     mock.app.stop_offer_service(service()).unwrap();
 }
@@ -239,7 +230,7 @@ fn partial_any_handler_release_retries_only_remaining_methods() {
     let state = registry.clone();
     let mut rejected = false;
     let mock = Mock::start(Duration::from_millis(500), move |peer, request| {
-        let mut state = state.lock().unwrap();
+        let mut state = state.lock();
         let reject = matches!(&request.command, Command::Release {handle} if state.live.get(handle).is_some_and(|kind| kind == "method-4"))
             && !rejected;
         let result = if reject {
@@ -265,7 +256,7 @@ fn partial_any_handler_release_retries_only_remaining_methods() {
             .code,
         ErrorCode::ResourceExhausted
     );
-    let book = mock.app.inner.book.lock().unwrap();
+    let book = mock.app.inner.book.lock();
     assert!(
         book.request_handlers
             .contains_key(&(service(), Method::Any))
@@ -276,7 +267,7 @@ fn partial_any_handler_release_retries_only_remaining_methods() {
     mock.app
         .unregister_request_handler(service(), Method::Any)
         .unwrap();
-    let state = registry.lock().unwrap();
+    let state = registry.lock();
     assert!(state.live.is_empty());
     assert_eq!(
         state.releases.len(),
@@ -335,7 +326,7 @@ fn late_management_handles_are_reclaimed_after_all_creation_deadlines() {
                     "temporary cleanup pressure",
                 ))
             } else {
-                state.lock().unwrap().execute(&request.command)
+                state.lock().execute(&request.command)
             };
             if matches_creation(&request.command, creation) && !delayed {
                 delayed = true;
@@ -354,17 +345,17 @@ fn late_management_handles_are_reclaimed_after_all_creation_deadlines() {
         );
         resume.send(()).unwrap();
         let retained_offer = usize::from(matches!(creation, Creation::Event));
-        eventually(|| registry.lock().unwrap().next > retained_offer as u64);
-        eventually(|| registry.lock().unwrap().live.len() == retained_offer);
+        eventually(|| registry.lock().next > retained_offer as u64);
+        eventually(|| registry.lock().live.len() == retained_offer);
         assert!(mock.app.is_connected());
         create(&mock.app, creation).unwrap();
-        assert_eq!(registry.lock().unwrap().live.len(), retained_offer + 1);
+        assert_eq!(registry.lock().live.len(), retained_offer + 1);
         match creation {
             Creation::Field => mock.app.unregister_field(service(), field()).unwrap(),
             Creation::Method => mock.app.unregister_request_handler(service(), 1).unwrap(),
             Creation::Offer | Creation::Event => mock.app.stop_offer_service(service()).unwrap(),
         }
-        assert!(registry.lock().unwrap().live.is_empty());
+        assert!(registry.lock().live.is_empty());
     }
 }
 
@@ -374,7 +365,7 @@ fn late_old_offer_result_cannot_release_a_new_offer() {
     let state = registry.clone();
     let mut old = None;
     let mock = Mock::start(Duration::from_millis(80), move |peer, request| {
-        let result = state.lock().unwrap().execute(&request.command);
+        let result = state.lock().execute(&request.command);
         if matches!(request.command, Command::Provide { .. }) {
             if old.is_none() {
                 old = Some((request.id, result));
@@ -392,11 +383,11 @@ fn late_old_offer_result_cannot_release_a_new_offer() {
         ErrorCode::Timeout
     );
     mock.app.offer_service(service()).unwrap();
-    eventually(|| registry.lock().unwrap().live.len() == 1);
-    let handle = mock.app.inner.book.lock().unwrap().offers[&service()];
-    assert!(registry.lock().unwrap().live.contains_key(&handle));
+    eventually(|| registry.lock().live.len() == 1);
+    let handle = mock.app.inner.book.lock().offers[&service()];
+    assert!(registry.lock().live.contains_key(&handle));
     mock.app.stop_offer_service(service()).unwrap();
-    assert!(registry.lock().unwrap().live.is_empty());
+    assert!(registry.lock().live.is_empty());
 }
 
 #[test]
@@ -405,7 +396,7 @@ fn timed_out_release_can_finish_then_retry_confirms_already_released() {
     let state = registry.clone();
     let mut delayed = false;
     let mock = Mock::start(Duration::from_millis(40), move |peer, request| {
-        let result = state.lock().unwrap().execute(&request.command);
+        let result = state.lock().execute(&request.command);
         if matches!(request.command, Command::Release { .. }) && !delayed {
             delayed = true;
             std::thread::sleep(Duration::from_millis(120));
@@ -425,7 +416,6 @@ fn timed_out_release_can_finish_then_retry_confirms_already_released() {
             .inner
             .book
             .lock()
-            .unwrap()
             .fields
             .contains_key(&(service(), field()))
     );
@@ -456,12 +446,7 @@ fn manual_token(app: &Application) -> ServiceToken {
         alive: AtomicBool::new(true),
         daemon_released: AtomicBool::new(false),
     }));
-    app.inner
-        .book
-        .lock()
-        .unwrap()
-        .tokens
-        .insert(local_id, token.clone());
+    app.inner.book.lock().tokens.insert(local_id, token.clone());
     token
 }
 #[test]
@@ -474,7 +459,7 @@ fn rejected_service_release_closes_local_access_first_and_retries_daemon_handle(
             rejected = true;
             Err(err(ErrorCode::ResourceExhausted, "token release rejected"))
         } else {
-            state.lock().unwrap().execute(&request.command)
+            state.lock().execute(&request.command)
         };
         respond(peer, request.id, result);
     });
@@ -489,12 +474,12 @@ fn rejected_service_release_closes_local_access_first_and_retries_daemon_handle(
     // Local use stops immediately even if the daemon release is rejected; retrying
     // finishes releasing the daemon handle.
     assert!(!token.0.alive.load(Ordering::Acquire));
-    assert!(mock.app.inner.book.lock().unwrap().results.is_empty());
-    assert!(!registry.lock().unwrap().live.is_empty());
+    assert!(mock.app.inner.book.lock().results.is_empty());
+    assert!(!registry.lock().live.is_empty());
     mock.app.release_service(&token).unwrap();
     assert!(!token.0.alive.load(Ordering::Acquire));
-    assert!(mock.app.inner.book.lock().unwrap().results.is_empty());
-    assert!(registry.lock().unwrap().live.is_empty());
+    assert!(mock.app.inner.book.lock().results.is_empty());
+    assert!(registry.lock().live.is_empty());
     // Duplicate release after confirmation is a harmless no-op.
     mock.app.release_service(&token).unwrap();
 }
@@ -506,7 +491,7 @@ fn unrecoverable_orphan_cleanup_disconnects_only_its_application_and_notifies_su
         let result = if matches!(request.command, Command::Release { .. }) {
             Err(err(ErrorCode::Internal, "cleanup cannot complete"))
         } else {
-            state.lock().unwrap().execute(&request.command)
+            state.lock().execute(&request.command)
         };
         if matches!(request.command, Command::RegisterField { .. }) {
             std::thread::sleep(Duration::from_millis(120));
@@ -531,7 +516,7 @@ fn unrecoverable_orphan_cleanup_disconnects_only_its_application_and_notifies_su
         respond(
             peer,
             request.id,
-            other_state.lock().unwrap().execute(&request.command),
+            other_state.lock().execute(&request.command),
         )
     });
     assert_eq!(
@@ -566,7 +551,7 @@ fn late_failure_cannot_remove_a_replacement_watch() {
         respond(peer, request.id, Ok(reply));
     });
     let inner = &mock.app.inner;
-    let serial = || inner.book.lock().unwrap().watches[&service()].serial;
+    let serial = || inner.book.lock().watches[&service()].serial;
     let first = mock.app.watch_service(service().into(), |_| {}).unwrap();
     let retired = serial();
     mock.app.stop_watch_service(&first).unwrap();
@@ -619,7 +604,7 @@ fn overloaded_discovery_callback_releases_registry_before_disconnect() {
         .unwrap();
     let inner = mock.app.inner.clone();
     std::thread::spawn(move || {
-        let _registry = inner.discovery.lock().unwrap();
+        let _registry = inner.discovery.lock();
         inner.deliver_availability(
             Arc::new(|_| panic!("queue should reject this notice")),
             Arc::new(AtomicBool::new(true)),
@@ -639,11 +624,7 @@ fn overloaded_discovery_callback_releases_registry_before_disconnect() {
 fn gap_failure_uses_the_same_disconnect_path_and_retires_subscription_identity_once() {
     let state = Arc::new(Mutex::new(Registry::default()));
     let mock = Mock::start(Duration::from_millis(500), move |peer, request| {
-        respond(
-            peer,
-            request.id,
-            state.lock().unwrap().execute(&request.command),
-        )
+        respond(peer, request.id, state.lock().execute(&request.command))
     });
     let token = manual_token(&mock.app);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -663,7 +644,6 @@ fn gap_failure_uses_the_same_disconnect_path_and_retires_subscription_identity_o
             .inner
             .book
             .lock()
-            .unwrap()
             .event_subscriptions
             .get(&(token.0.local_id, 32769))
             .is_some_and(|handle| *handle != 0)
@@ -702,16 +682,8 @@ fn gap_failure_uses_the_same_disconnect_path_and_retires_subscription_identity_o
             break;
         }
     }
-    assert!(mock.app.inner.book.lock().unwrap().tokens.is_empty());
-    assert!(
-        mock.app
-            .inner
-            .book
-            .lock()
-            .unwrap()
-            .subscription_creations
-            .is_empty()
-    );
+    assert!(mock.app.inner.book.lock().tokens.is_empty());
+    assert!(mock.app.inner.book.lock().subscription_creations.is_empty());
     mock.app
         .inner
         .dispatch(&mock.app.inner.client().inner, Event::Gap { dropped: 8 });
@@ -728,7 +700,7 @@ fn subscription_wait_and_callbacks_agree_for_both_handle_ack_orders() {
         let (gate, proceed) = std::sync::mpsc::channel();
         let registry = Arc::new(Mutex::new(Registry::default()));
         let mock = Mock::start(TEST_WAIT, move |peer, request| {
-            let reply = registry.lock().unwrap().execute(&request.command);
+            let reply = registry.lock().execute(&request.command);
             if matches!(request.command, Command::SubscribeWithToken { .. }) {
                 let Ok(Reply::Handle { handle }) = reply else {
                     panic!("missing handle")
@@ -771,7 +743,6 @@ fn subscription_wait_and_callbacks_agree_for_both_handle_ack_orders() {
                     .inner
                     .book
                     .lock()
-                    .unwrap()
                     .subscriptions
                     .values()
                     .any(|(owner, state)| *owner == 0 && *state == SubscriptionState::Active)
@@ -831,11 +802,7 @@ fn subscription_workers_start_on_first_valid_subscription() {
 fn full_control_event_queue_cannot_hide_disconnect_or_repeat_subscription_failure() {
     let state = Arc::new(Mutex::new(Registry::default()));
     let mock = Mock::start(Duration::from_millis(500), move |peer, request| {
-        respond(
-            peer,
-            request.id,
-            state.lock().unwrap().execute(&request.command),
-        );
+        respond(peer, request.id, state.lock().execute(&request.command));
     });
     let token = manual_token(&mock.app);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -855,12 +822,11 @@ fn full_control_event_queue_cannot_hide_disconnect_or_repeat_subscription_failur
             .inner
             .book
             .lock()
-            .unwrap()
             .event_subscriptions
             .get(&(token.0.local_id, 32769))
             .is_some_and(|handle| *handle != 0)
     });
-    let book = mock.app.inner.book.lock().unwrap();
+    let book = mock.app.inner.book.lock();
     let client = mock.app.inner.client();
     let queue = &client.inner.control_events;
     let capacity = queue.tx.max_capacity();
@@ -907,7 +873,7 @@ fn full_control_event_queue_cannot_hide_disconnect_or_repeat_subscription_failur
 fn missing_creation_result_has_a_bounded_recovery_lifetime() {
     let state = Arc::new(Mutex::new(Registry::default()));
     let mock = Mock::start(Duration::from_millis(50), move |peer, request| {
-        let result = state.lock().unwrap().execute(&request.command);
+        let result = state.lock().execute(&request.command);
         if !matches!(request.command, Command::RegisterField { .. }) {
             respond(peer, request.id, result);
         }
@@ -924,7 +890,6 @@ fn missing_creation_result_has_a_bounded_recovery_lifetime() {
             .inner
             .submit
             .lock()
-            .unwrap()
             .pending
             .is_empty()
     );
@@ -956,11 +921,10 @@ fn missing_creation_result_has_a_bounded_recovery_lifetime() {
             .inner
             .submit
             .lock()
-            .unwrap()
             .pending
             .is_empty()
     );
-    let book = mock.app.inner.book.lock().unwrap();
+    let book = mock.app.inner.book.lock();
     assert!(book.subscription_creations.is_empty());
     assert!(book.tokens.is_empty());
 }
@@ -975,24 +939,21 @@ fn rejected_offer_release_keeps_the_original_offer_without_recreating_it() {
             rejected = true;
             Err(err(ErrorCode::ResourceExhausted, "offer release rejected"))
         } else {
-            state.lock().unwrap().execute(&request.command)
+            state.lock().execute(&request.command)
         };
         respond(peer, request.id, result);
     });
     mock.app.offer_service(service()).unwrap();
-    let offer = mock.app.inner.book.lock().unwrap().offers[&service()];
+    let offer = mock.app.inner.book.lock().offers[&service()];
     assert_eq!(
         mock.app.stop_offer_service(service()).unwrap_err().code,
         ErrorCode::ResourceExhausted
     );
     mock.app.offer_service(service()).unwrap();
-    assert_eq!(
-        mock.app.inner.book.lock().unwrap().offers[&service()],
-        offer
-    );
-    assert_eq!(registry.lock().unwrap().live.len(), 1);
+    assert_eq!(mock.app.inner.book.lock().offers[&service()], offer);
+    assert_eq!(registry.lock().live.len(), 1);
     mock.app.stop_offer_service(service()).unwrap();
-    assert!(registry.lock().unwrap().live.is_empty());
+    assert!(registry.lock().live.is_empty());
 }
 
 #[test]
@@ -1000,7 +961,7 @@ fn callback_entering_while_release_waits_keeps_its_context_until_retry() {
     struct CallbackGate(Arc<(Mutex<bool>, Condvar)>);
     impl Drop for CallbackGate {
         fn drop(&mut self) {
-            *self.0.0.lock().unwrap() = true;
+            *self.0.0.lock() = true;
             self.0.1.notify_all();
         }
     }
@@ -1032,17 +993,13 @@ fn callback_entering_while_release_waits_keeps_its_context_until_retry() {
                 }));
                 entered_rx.recv_timeout(TEST_WAIT).unwrap();
             }
-            respond(
-                peer,
-                request.id,
-                state.lock().unwrap().execute(&request.command),
-            );
+            respond(peer, request.id, state.lock().execute(&request.command));
         });
         let callback = move |request: ApplicationRequest| {
             entered_tx.send(()).unwrap();
-            let mut ready = callback_gate.0.lock().unwrap();
+            let mut ready = callback_gate.0.lock();
             while !*ready {
-                ready = callback_gate.1.wait(ready).unwrap();
+                callback_gate.1.wait(&mut ready);
             }
             MethodResponse::response(crate::ReturnCode::Ok, request.payload)
         };
@@ -1070,7 +1027,7 @@ fn callback_entering_while_release_waits_keeps_its_context_until_retry() {
         assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
         drop(gate);
         eventually(|| {
-            let book = mock.app.inner.book.lock().unwrap();
+            let book = mock.app.inner.book.lock();
             if is_field {
                 Arc::strong_count(&book.requests[&(service(), method)].1) == 1
             } else {
@@ -1083,7 +1040,7 @@ fn callback_entering_while_release_waits_keeps_its_context_until_retry() {
             mock.app.unregister_request_handler(service(), 1).unwrap();
         }
         mock.app.stop_offer_service(service()).unwrap();
-        assert!(registry.lock().unwrap().live.is_empty());
+        assert!(registry.lock().live.is_empty());
     }
 }
 #[test]
@@ -1273,7 +1230,7 @@ fn concurrent_async_and_blocking_shutdown_are_idempotent() {
 fn shutdown_timeout_after_closed_still_signals_workers_on_completion() {
     let mock = Mock::start(Duration::from_millis(500), |_, _| {});
     // Hold shutdown between claiming the close and sending the Close command.
-    let config = mock.app.inner.config.lock().unwrap();
+    let config = mock.app.inner.config.lock();
     let app = mock.app.clone();
     let waiter = std::thread::spawn(move || app.shutdown_blocking());
     eventually(|| mock.app.inner.closed.load(Ordering::Acquire));

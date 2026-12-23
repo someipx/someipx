@@ -1,16 +1,10 @@
 //! One process-wide interface observation source; actors retain its network generation.
+use parking_lot::{Mutex, RwLock};
 use someipx_config::{ConfigStore, Domain};
 use someipx_platform::InterfaceAddress;
 #[cfg(unix)]
 use someipx_runtime::limits::INTERFACE_POLL;
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    io,
-    net::IpAddr,
-    rc::Rc,
-    sync::{Mutex, OnceLock, RwLock},
-};
+use std::{cell::RefCell, collections::BTreeMap, io, net::IpAddr, rc::Rc, sync::OnceLock};
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Observation {
     index: u32,
@@ -109,7 +103,7 @@ pub(crate) fn changes() -> tokio::sync::watch::Receiver<u64> {
     changes_sender().subscribe()
 }
 fn publish_interfaces(interfaces: Vec<InterfaceAddress>) -> io::Result<NetworkSnapshot> {
-    let mut state = observations().write().unwrap();
+    let mut state = observations().write();
     let snapshot = state.observe(interfaces)?;
     // Notify while the observation lock still excludes readers: a sender
     // cannot observe a new binding without the corresponding wake being ready.
@@ -130,7 +124,7 @@ fn sampling() -> &'static Mutex<()> {
 /// Serialize enumeration, not configuration work. Publish only while holding a
 /// short snapshot lock, so reactors never wait for certificate loading or binds.
 pub(crate) fn sample_interfaces() -> io::Result<NetworkSnapshot> {
-    let _sample = sampling().lock().unwrap();
+    let _sample = sampling().lock();
     match someipx_platform::interfaces() {
         Ok(interfaces) => publish_interfaces(interfaces),
         Err(error) => {
@@ -140,12 +134,11 @@ pub(crate) fn sample_interfaces() -> io::Result<NetworkSnapshot> {
     }
 }
 pub(crate) fn interface_snapshot() -> NetworkSnapshot {
-    observations().read().unwrap().snapshot.clone()
+    observations().read().snapshot.clone()
 }
 pub(crate) fn network_generation(interface: &str, address: IpAddr) -> Option<u64> {
     observations()
         .read()
-        .unwrap()
         .snapshot
         .generation(interface, address)
 }
@@ -278,7 +271,7 @@ pub fn monitor(
 }
 #[cfg(test)]
 pub(crate) fn observe_for_test(interfaces: Vec<InterfaceAddress>) -> NetworkSnapshot {
-    let _sample = sampling().lock().unwrap();
+    let _sample = sampling().lock();
     publish_interfaces(interfaces).unwrap()
 }
 /// One receive interpretation per network domain, shared by all transports.

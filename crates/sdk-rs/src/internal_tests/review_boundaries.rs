@@ -35,7 +35,7 @@ fn fixture_workers(
     let build_cfg = || {
         let cfg = Config::from_toml(config.clone()).unwrap();
         match business_workers {
-            Some(workers) => cfg.with_worker_counts(1, 2, workers).unwrap(),
+            Some(workers) => cfg.with_worker_counts(1, 2, workers, 2).unwrap(),
             None => cfg,
         }
     };
@@ -550,7 +550,7 @@ fn queued_field_update_rejects_reoffer_and_reregistration() {
             "field-publisher",
             Config::from_toml(config.clone())
                 .unwrap()
-                .with_worker_counts(1, 2, workers)
+                .with_worker_counts(1, 2, workers, 2)
                 .unwrap(),
         )
         .unwrap();
@@ -559,7 +559,7 @@ fn queued_field_update_rejects_reoffer_and_reregistration() {
             "field-reader",
             Config::from_toml(config)
                 .unwrap()
-                .with_worker_counts(1, 2, workers)
+                .with_worker_counts(1, 2, workers, 2)
                 .unwrap(),
         )
         .unwrap();

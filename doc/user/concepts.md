@@ -109,3 +109,5 @@ someipx 对服务提供采用严格的**整体就绪判断**：
 
 > [!IMPORTANT] 最佳实践
 > 回调函数的执行应当尽量轻量。如果某个方法需要执行复杂的本地磁盘 I/O 或耗时计算，应当将计算任务移交到应用自己的业务线程池中处理，并通过延迟响应机制（如 Rust 的 `ResponseSender`）提交结果，避免长期占用 SDK 的回调调度线程。
+
+在嵌入式或上层框架（如 AUTOSAR AP `ara::sm` / `ara::exec` / `ara::log`）集成中，someipx 提供薄控制钩子而不内置上层状态机：通过 `someipxctl domain pause/resume` 按域启停 SD 与业务通信（不影响其他域），通过 `SIGHUP` 或 `someipxctl security reload` 在线轮换证书与 CRL，通过线程启动钩子设置调度优先级/亲和性，通过外部日志回调将脱敏日志交由上层统一托管。

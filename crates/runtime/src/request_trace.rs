@@ -1,10 +1,11 @@
 //! A bounded, one-observer capture keyed by daemon-issued request IDs.
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use someipx_ipc::{Error, ErrorCode, ReplyTiming, monotonic_ns};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -66,7 +67,7 @@ impl RequestTrace {
                 "expected service, method and 1..60 seconds",
             ));
         }
-        let mut slot = self.0.capture.lock().unwrap();
+        let mut slot = self.0.capture.lock();
         if slot.is_some() {
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -105,7 +106,7 @@ impl RequestTrace {
         local: bool,
     ) -> Option<u64> {
         let t = received?;
-        let mut slot = self.0.capture.lock().unwrap();
+        let mut slot = self.0.capture.lock();
         let c = slot.as_mut()?;
         if c.service != service || c.method != method {
             return None;
@@ -141,7 +142,7 @@ impl RequestTrace {
         if !self.0.enabled.load(Ordering::Acquire) {
             return;
         }
-        if let Some(c) = self.0.capture.lock().unwrap().as_mut()
+        if let Some(c) = self.0.capture.lock().as_mut()
             && let Some(row) = c.local_rows.get_mut(&id)
         {
             let t = monotonic_ns();
@@ -153,7 +154,7 @@ impl RequestTrace {
     }
 
     fn update(&self, id: u64, f: impl FnOnce(&mut [u64; 9], u64)) {
-        let mut slot = self.0.capture.lock().unwrap();
+        let mut slot = self.0.capture.lock();
         if let Some(c) = slot.as_mut()
             && let Some(row) = c.rows.get_mut(&id).or_else(|| c.local_rows.get_mut(&id))
         {
@@ -188,7 +189,7 @@ impl RequestTrace {
         self.update(id, |r, t| r[8] = t);
     }
     fn take_capture(&self) -> Capture {
-        let mut slot = self.0.capture.lock().unwrap();
+        let mut slot = self.0.capture.lock();
         self.0.enabled.store(false, Ordering::Release);
         slot.take().expect("only the owner ends the window")
     }
@@ -269,7 +270,7 @@ mod tests {
         t.begin(1, 1, 1, t.received()).unwrap();
         t.begin_local(1, 1, 2, t.received()).unwrap();
         {
-            let mut slot = t.0.capture.lock().unwrap();
+            let mut slot = t.0.capture.lock();
             let c = slot.as_mut().unwrap();
             c.rows
                 .insert(1, [1, 1001, 2001, 3001, 4001, 5001, 6001, 7001, 8001]);
@@ -315,7 +316,7 @@ mod tests {
             assert_eq!(t.begin(1, 1, id, t.received()), Some(id));
         }
         assert_eq!(t.begin(1, 1, 99999, t.received()), None);
-        let mut slot = t.0.capture.lock().unwrap();
+        let mut slot = t.0.capture.lock();
         let c = slot.as_mut().unwrap();
         // Synthetic monotonic times exercise exact stage boundaries, including a reversed SDK clock.
         c.rows

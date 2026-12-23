@@ -8,5 +8,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 someipx-observability = { path = "../observability" }
 someipx-sdk = {path="../sdk-rs"}
+parking_lot = "0.12"
 
 someipx-ipc = {path="../ipc", features=["bytes-interop"]}

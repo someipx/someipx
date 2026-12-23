@@ -266,7 +266,7 @@ mod configuration_cleanup_tests {
         let snapshot = || {
             state
                 .borrow()
-                .capture_observer_snapshot(1)
+                .capture_observer_snapshot(1, None)
                 .unwrap()
                 .into_value()
         };
@@ -363,9 +363,226 @@ mod configuration_cleanup_tests {
         drop(configuration);
         worker.join().unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn parse_socket_mode_validates_octal_bounds_and_owner_rw() {
+        for (input, expected) in [
+            ("0600", 0o600),
+            ("600", 0o600),
+            ("0660", 0o660),
+            ("660", 0o660),
+            ("0666", 0o666),
+            ("0770", 0o770),
+        ] {
+            assert_eq!(parse_socket_mode(input).unwrap(), expected, "{input}");
+        }
+        for bad in [
+            "", "0000", "0400", "0500", "0888", "01660", "4777", "abc", "-0600", "00600",
+        ] {
+            assert!(parse_socket_mode(bad).is_err(), "expected error for {bad}");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn resolve_socket_group_handles_numeric_named_and_missing_groups() {
+        assert_eq!(resolve_socket_group("0").unwrap(), 0);
+        assert_eq!(resolve_socket_group("42").unwrap(), 42);
+        assert!(resolve_socket_group("").is_err());
+        assert!(resolve_socket_group("bad\0name").is_err());
+        assert_eq!(
+            resolve_socket_group("someipx_nonexistent_group_xyz")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let egid = unsafe { libc::getegid() };
+        let mut group = unsafe { std::mem::zeroed::<libc::group>() };
+        let mut buf = vec![0u8; 4096];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrgid_r(
+                egid,
+                &mut group,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 && !result.is_null() && !group.gr_name.is_null() {
+            let name = unsafe { std::ffi::CStr::from_ptr(group.gr_name) }
+                .to_str()
+                .unwrap();
+            assert_eq!(resolve_socket_group(name).unwrap(), egid);
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn generate_boot_id_is_nonzero_and_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            let id = generate_boot_id().unwrap();
+            assert_ne!(id, 0);
+            assert!(seen.insert(id), "duplicate boot id {id}");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn daemon_thread_start_hook_fires_for_config_and_reactors() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                someipx_runtime::set_thread_start_hook(None);
+            }
+        }
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(
+            someipx_runtime::DaemonThreadRole,
+            usize,
+            String,
+        )>::new()));
+        let sink = seen.clone();
+        someipx_runtime::set_thread_start_hook(Some(std::sync::Arc::new(move |info| {
+            sink.lock()
+                .push((info.role, info.index, info.name.to_owned()));
+        })));
+        let _reset = Reset;
+        let state = State::new(someipx_runtime::Runtime::new(9));
+        let (configuration, config_worker) =
+            Configuration::new(someipx_config::ConfigStore::new(), state.clone()).unwrap();
+        let (stopping, shutdown) = tokio::sync::watch::channel(false);
+        let pool = execution::WorkerPool::start(
+            2,
+            state,
+            configuration.clone(),
+            ipc_session::AdminPolicy::for_current_user(),
+            true,
+            shutdown,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while seen.lock().len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = stopping.send(true);
+        pool.join().unwrap();
+        drop(configuration);
+        config_worker.join().unwrap();
+        let mut entries = seen.lock().clone();
+        entries.sort_by_key(|(role, index, _)| (*role as u8, *index));
+        entries.dedup();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    someipx_runtime::DaemonThreadRole::Reactor,
+                    0,
+                    "someipx-io-0".into()
+                ),
+                (
+                    someipx_runtime::DaemonThreadRole::Reactor,
+                    1,
+                    "someipx-io-1".into()
+                ),
+                (
+                    someipx_runtime::DaemonThreadRole::Configuration,
+                    0,
+                    "someipx-config".into()
+                ),
+            ]
+        );
+    }
 }
 #[cfg(unix)]
-use std::time::{SystemTime, UNIX_EPOCH};
+fn generate_boot_id() -> std::io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    loop {
+        getrandom::fill(&mut bytes)
+            .map_err(|e| std::io::Error::other(format!("boot id CSPRNG failed: {e}")))?;
+        let boot = u64::from_ne_bytes(bytes);
+        if boot != 0 {
+            return Ok(boot);
+        }
+    }
+}
+#[cfg(unix)]
+fn parse_socket_mode(value: &str) -> std::io::Result<u32> {
+    if value.is_empty() || value.len() > 4 || !value.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket mode must be 1..4 octal digits (0600..0777)",
+        ));
+    }
+    let mode = u32::from_str_radix(value, 8).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid socket mode")
+    })?;
+    if !(0o600..=0o777).contains(&mode) || (mode & 0o600) != 0o600 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket mode must be in 0600..0777 and preserve owner read/write",
+        ));
+    }
+    Ok(mode)
+}
+#[cfg(unix)]
+fn resolve_socket_group(value: &str) -> std::io::Result<libc::gid_t> {
+    if value.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket group must not be empty",
+        ));
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<libc::gid_t>().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid numeric socket group",
+            )
+        });
+    }
+    let name = std::ffi::CString::new(value).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid socket group name",
+        )
+    })?;
+    let initial = {
+        let hinted = unsafe { libc::sysconf(libc::_SC_GETGR_R_SIZE_MAX) };
+        if hinted > 0 {
+            (hinted as usize).clamp(1024, 65536)
+        } else {
+            1024
+        }
+    };
+    let mut buffer = vec![0u8; initial];
+    let mut group: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    loop {
+        // SAFETY: `getgrnam_r` is thread-safe and writes into `group` and `buffer`.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                name.as_ptr(),
+                &mut group,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("socket group not found: {value}"),
+                ));
+            }
+            return Ok(group.gr_gid);
+        }
+        if rc == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize((buffer.len() * 2).min(1024 * 1024), 0);
+            continue;
+        }
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+}
 #[cfg(any(unix, test))]
 pub(crate) type State = execution::SharedState;
 #[cfg(unix)]
@@ -376,6 +593,10 @@ enum ConfigCommand {
         source: String,
         text: Option<String>,
         reply: tokio::sync::oneshot::Sender<ConfigurationResult>,
+    },
+    ReloadSecurity {
+        reply:
+            tokio::sync::oneshot::Sender<Result<std::collections::BTreeMap<String, u64>, String>>,
     },
     Refresh,
 }
@@ -423,6 +644,11 @@ impl Configuration {
         let join = std::thread::Builder::new()
             .name("someipx-config".into())
             .spawn(move || {
+                someipx_runtime::invoke_thread_start_hook(
+                    someipx_runtime::DaemonThreadRole::Configuration,
+                    0,
+                    "someipx-config",
+                );
                 let _guard =
                     execution::CriticalThread::new(state.clone(), MAX_REACTORS, "configuration");
                 let mut store = initial;
@@ -431,39 +657,71 @@ impl Configuration {
                 let mut refresh_failed = false;
                 let mut endpoint_failures = Vec::new();
                 while let Some(command) = receiver.blocking_recv() {
-                    let ConfigCommand::Change { source, text, reply } = command else {
-                        let interfaces = host::interface_snapshot();
-                        if last_network_revision != Some(interfaces.revision) || retry {
-                            match endpoint_pool::refresh(store.effective(), &interfaces) {
-                                Ok(failures) => {
-                                    if failures != endpoint_failures {
-                                        if let Some((address, kind)) = failures.first() {
-                                            log::warn!("network endpoint preparation pending count={} first_endpoint={address} kind={kind:?}", failures.len());
-                                        } else {
-                                            log::info!("network endpoints prepared");
+                    let (source, text, reply) = match command {
+                        ConfigCommand::Change {
+                            source,
+                            text,
+                            reply,
+                        } => (source, text, reply),
+                        ConfigCommand::ReloadSecurity { reply } => {
+                            let res = endpoint_pool::reload_security(store.effective()).map_err(
+                                |error| {
+                                    // Avoid echoing raw private key paths/URIs in IPC replies.
+                                    log::warn!(
+                                        target: "runtime.config",
+                                        "security reload rejected reason={:?}",
+                                        error.kind()
+                                    );
+                                    format!("security reload failed: {:?}", error.kind())
+                                },
+                            );
+                            if let Ok(generations) = &res {
+                                log::info!(
+                                    target: "runtime.config",
+                                    "security reloaded profiles={:?}",
+                                    generations
+                                );
+                            }
+                            let _ = reply.send(res);
+                            continue;
+                        }
+                        ConfigCommand::Refresh => {
+                            let interfaces = host::interface_snapshot();
+                            if last_network_revision != Some(interfaces.revision) || retry {
+                                match endpoint_pool::refresh(store.effective(), &interfaces) {
+                                    Ok(failures) => {
+                                        if failures != endpoint_failures {
+                                            if let Some((address, kind)) = failures.first() {
+                                                log::warn!("network endpoint preparation pending count={} first_endpoint={address} kind={kind:?}", failures.len());
+                                            } else {
+                                                log::info!("network endpoints prepared");
+                                            }
+                                            endpoint_failures = failures;
                                         }
-                                        endpoint_failures = failures;
+                                        if refresh_failed {
+                                            log::info!("network endpoint preparation recovered");
+                                        }
+                                        refresh_failed = false;
+                                        retry = !endpoint_failures.is_empty();
+                                        retry_flag
+                                            .store(retry, std::sync::atomic::Ordering::Release);
+                                        last_network_revision = Some(interfaces.revision);
                                     }
-                                    if refresh_failed {
-                                        log::info!("network endpoint preparation recovered");
+                                    Err(error) => {
+                                        if !refresh_failed {
+                                            log::warn!(
+                                                "network endpoint preparation failed: {error}"
+                                            );
+                                        }
+                                        refresh_failed = true;
+                                        retry = true;
+                                        retry_flag.store(true, std::sync::atomic::Ordering::Release);
                                     }
-                                    refresh_failed = false;
-                                    retry = !endpoint_failures.is_empty();
-                                    retry_flag.store(retry, std::sync::atomic::Ordering::Release);
-                                    last_network_revision = Some(interfaces.revision);
-                                }
-                                Err(error) => {
-                                    if !refresh_failed {
-                                        log::warn!("network endpoint preparation failed: {error}");
-                                    }
-                                    refresh_failed = true;
-                                    retry = true;
-                                    retry_flag.store(true, std::sync::atomic::Ordering::Release);
                                 }
                             }
+                            pending.store(false, std::sync::atomic::Ordering::Release);
+                            continue;
                         }
-                        pending.store(false, std::sync::atomic::Ordering::Release);
-                        continue;
                     };
                     let attaching = text.is_some();
                     let mut effective_changed = false;
@@ -480,12 +738,28 @@ impl Configuration {
                                 let attached =
                                     someipx_config::AttachedDocument::parse(&source, &text)
                                         .map_err(report_config_error)?;
-                                let declaration = attached.document.clone();
+                                let mut declaration = attached.document.clone();
                                 effective_changed = attach_configuration(
                                     &mut store,
                                     source.clone().into(),
                                     vec![attached],
                                 )?;
+                                // When an application references preloaded domains without
+                                // declaring them inline, attach the resolved domain entries
+                                // so runtime E2E/Client-ID and discovery checks match deployment.
+                                let effective = store.effective();
+                                let mut needed: std::collections::BTreeSet<String> = declaration
+                                    .contracts()
+                                    .map(|s| s.domain.clone())
+                                    .collect();
+                                for existing in &declaration.domains {
+                                    needed.remove(&existing.name);
+                                }
+                                for name in needed {
+                                    if let Some(domain) = effective.domains.get(&name) {
+                                        declaration.domains.push(domain.clone());
+                                    }
+                                }
                                 Some(declaration)
                             }
                         } else {
@@ -546,6 +820,23 @@ impl Configuration {
         {
             self.refresh_pending.store(false, Release);
         }
+    }
+    pub(crate) fn has_domain(&self, domain: &str) -> bool {
+        self.snapshots
+            .borrow()
+            .effective()
+            .domains
+            .contains_key(domain)
+    }
+    pub(crate) async fn reload_security(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, u64>, String> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(ConfigCommand::ReloadSecurity { reply })
+            .await
+            .map_err(|_| "configuration worker stopped")?;
+        result.await.map_err(|_| "configuration worker stopped")?
     }
     pub(crate) async fn change(
         &self,
@@ -636,6 +927,91 @@ fn main() -> std::io::Result<()> {
     })
 }
 #[cfg(unix)]
+static SIGHUP_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(target_os = "nto")]
+    unsafe {
+        libc::__get_errno_ptr()
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn handle_sighup(_: libc::c_int) {
+    let fd = SIGHUP_WRITE_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        // Save and restore thread-local errno so interrupting a syscall never corrupts it.
+        let saved = unsafe { *errno_ptr() };
+        let byte = 1u8;
+        // Async-signal-safe non-blocking write to self-pipe.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+            *errno_ptr() = saved;
+        }
+    }
+}
+
+#[cfg(unix)]
+struct SighupPipe {
+    read: std::os::unix::net::UnixStream,
+    _write: std::os::unix::net::UnixStream,
+}
+
+#[cfg(unix)]
+impl SighupPipe {
+    fn install() -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let (read, write) = std::os::unix::net::UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        SIGHUP_WRITE_FD.store(write.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handle_sighup as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut()) != 0 {
+                SIGHUP_WRITE_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            read,
+            _write: write,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SighupPipe {
+    fn drop(&mut self) {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_DFL;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            let _ = libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut());
+        }
+        SIGHUP_WRITE_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
 fn run_daemon() -> std::io::Result<()> {
     let args: Vec<_> = std::env::args_os()
         .map(|argument| {
@@ -646,7 +1022,7 @@ fn run_daemon() -> std::io::Result<()> {
         .collect::<std::io::Result<_>>()?;
     if args.iter().any(|x| x == "--help") {
         println!(
-            "someipxd [--socket PATH] [--config FILE ...] [--log-level LEVEL] [--log-console | --log-file FILE | --log-udp IP:PORT] [--log-filter TARGET=LEVEL] [--allow-unconfigured] [--workers 1..16]\nSee doc/progress.md for implementation status."
+            "someipxd [--socket PATH] [--socket-mode MODE] [--socket-group GROUP] [--admin-socket PATH] [--admin-uid UID ...] [--lock-platform-config] [--config FILE ...] [--log-level LEVEL] [--log-console | --log-file FILE | --log-udp IP:PORT] [--log-filter TARGET=LEVEL] [--allow-unconfigured] [--workers 1..16]\nSee doc/progress.md for implementation status."
         );
         return Ok(());
     }
@@ -654,9 +1030,10 @@ fn run_daemon() -> std::io::Result<()> {
     let mut config_files = 0;
     while cursor < args.len() {
         match args[cursor].as_str() {
-            "--allow-unconfigured" | "--log-console" => cursor += 1,
-            "--socket" | "--config" | "--log-level" | "--log-file" | "--log-udp"
-            | "--log-filter" | "--workers" => {
+            "--allow-unconfigured" | "--log-console" | "--lock-platform-config" => cursor += 1,
+            "--socket" | "--socket-mode" | "--socket-group" | "--admin-socket" | "--admin-uid"
+            | "--config" | "--log-level" | "--log-file" | "--log-udp" | "--log-filter"
+            | "--workers" => {
                 if args.get(cursor + 1).is_none_or(|v| v.starts_with("--")) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -740,6 +1117,14 @@ fn run_daemon() -> std::io::Result<()> {
     };
     logging::install_global(logging::Logger::new(log_config, sink)?)?;
     let allow_unconfigured = args.iter().any(|a| a == "--allow-unconfigured");
+    let lock_platform_config = args.iter().any(|a| a == "--lock-platform-config");
+    let socket_mode = value("--socket-mode")
+        .map(parse_socket_mode)
+        .transpose()?
+        .unwrap_or(0o600);
+    let socket_group = value("--socket-group")
+        .map(resolve_socket_group)
+        .transpose()?;
     let worker_count = value("--workers")
         .map(str::parse::<usize>)
         .transpose()
@@ -761,6 +1146,27 @@ fn run_daemon() -> std::io::Result<()> {
         .find(|a| a[0] == "--socket")
         .map(|a| a[1].clone())
         .unwrap_or_else(|| "/tmp/someipxd.sock".into());
+    let admin_socket_arg = value("--admin-socket").map(str::to_owned);
+    if admin_socket_arg.as_deref() == Some(path.as_str()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--admin-socket must differ from --socket",
+        ));
+    }
+    let mut admin_uids = std::collections::BTreeSet::new();
+    for pair in args.windows(2).filter(|a| a[0] == "--admin-uid") {
+        let uid = pair[1].parse::<u32>().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid --admin-uid")
+        })?;
+        admin_uids.insert(uid);
+    }
+    if admin_uids.is_empty() {
+        admin_uids.insert(unsafe { libc::geteuid() });
+    }
+    let admin_policy = ipc_session::AdminPolicy {
+        allowed_uids: admin_uids,
+        require_admin_socket: admin_socket_arg.is_some(),
+    };
     let mut initial = someipx_config::ConfigStore::new();
     let mut load_startup = || -> std::io::Result<()> {
         let mut documents = Vec::new();
@@ -786,17 +1192,36 @@ fn run_daemon() -> std::io::Result<()> {
         Ok(())
     };
     load_startup()?;
+    if lock_platform_config {
+        initial.set_platform_config_locked(true);
+    }
     let listener = std::os::unix::net::UnixListener::bind(&path).inspect_err(|e| {
         log::error!(target:"runtime.lifecycle","stage=ipc_listen path={path:?} error={:?}",e.kind());
     })?;
     let socket_path = BoundSocketPath::capture(&path)?;
+    if let Some(gid) = socket_group {
+        let cpath = std::ffi::CString::new(path.as_str()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid socket path")
+        })?;
+        // SAFETY: `cpath` is NUL-terminated; `uid = u32::MAX` (-1) leaves owner unchanged.
+        if unsafe { libc::chown(cpath.as_ptr(), u32::MAX, gid) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(socket_mode))?;
     listener.set_nonblocking(true)?;
-    let boot = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
+    let (admin_listener, admin_socket_path) = if let Some(admin_path) = &admin_socket_arg {
+        let admin = std::os::unix::net::UnixListener::bind(admin_path)?;
+        let guard = BoundSocketPath::capture(admin_path)?;
+        std::fs::set_permissions(admin_path, std::fs::Permissions::from_mode(0o600))?;
+        admin.set_nonblocking(true)?;
+        (Some(admin), Some(guard))
+    } else {
+        (None, None)
+    };
+    let sighup_pipe = SighupPipe::install()?;
+    let boot = generate_boot_id()?;
     let runtime = someipx_runtime::Runtime::new(boot);
     let state = State::new(runtime);
     let ipc_listener =
@@ -823,7 +1248,8 @@ fn run_daemon() -> std::io::Result<()> {
     let mut pool = execution::WorkerPool::start(
         worker_count,
         state.clone(),
-        configuration,
+        configuration.clone(),
+        admin_policy.clone(),
         allow_unconfigured,
         shutdown.clone(),
     )?;
@@ -831,17 +1257,97 @@ fn run_daemon() -> std::io::Result<()> {
         .enable_all()
         .build()?;
     let result = reactor.block_on(async {
+        use tokio::io::AsyncReadExt;
         let listener = tokio::net::UnixListener::from_std(listener)?;
+        let admin_listener = admin_listener
+            .map(tokio::net::UnixListener::from_std)
+            .transpose()?;
+        let mut sighup_rx = tokio::net::UnixStream::from_std(sighup_pipe.read.try_clone()?)?;
+        let mut sighup_buf = [0u8; 64];
+        let mut sighup_open = true;
+        let mut reload_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut reload_queued = false;
         let mut observers = tokio::task::JoinSet::new();
         let mut stop = shutdown;
+        let spawn_reload = |cfg: Configuration| {
+            tokio::spawn(async move {
+                log::info!(target: "runtime.config", "SIGHUP received; reloading security profiles");
+                if let Err(error) = cfg.reload_security().await {
+                    log::warn!(target: "runtime.config", "SIGHUP security reload rejected: {error}");
+                }
+            })
+        };
         log::info!("someipxd async runtime ready: {path}; workers={worker_count} boot={boot}");
         loop {
             tokio::select! {
                 _ = stop.changed() => break,
                 _ = requested.changed() => break,
+                read = sighup_rx.read(&mut sighup_buf), if sighup_open => {
+                    match read {
+                        Ok(0) => {
+                            log::warn!(target: "runtime.config", "SIGHUP self-pipe closed; disabling SIGHUP reload");
+                            sighup_open = false;
+                            continue;
+                        }
+                        Err(error) => {
+                            log::warn!(target: "runtime.config", "SIGHUP self-pipe read failed: {error}; disabling SIGHUP reload");
+                            sighup_open = false;
+                            continue;
+                        }
+                        Ok(_) => {}
+                    }
+                    // Coalesce queued SIGHUP bytes and run reloads single-flight off the accept loop.
+                    while sighup_rx.try_read(&mut sighup_buf).is_ok_and(|n| n > 0) {}
+                    if reload_task.is_some() {
+                        reload_queued = true;
+                    } else {
+                        reload_task = Some(spawn_reload(configuration.clone()));
+                    }
+                }
+                done = async { reload_task.as_mut().unwrap().await }, if reload_task.is_some() => {
+                    if let Err(error) = done {
+                        log::warn!(target: "runtime.config", "SIGHUP reload task failed cancelled={}", error.is_cancelled());
+                    }
+                    if reload_queued {
+                        reload_queued = false;
+                        reload_task = Some(spawn_reload(configuration.clone()));
+                    } else {
+                        reload_task = None;
+                    }
+                }
                 Some(done) = observers.join_next(), if !observers.is_empty() => {
                     if let Err(error) = done {
                         log::warn!(target: "runtime.lifecycle", "observer task failed cancelled={}", error.is_cancelled());
+                    }
+                }
+                accepted = async {
+                    match &admin_listener {
+                        Some(l) => l.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            if observers.len() < OBSERVER_SLOTS {
+                                observers.spawn(ipc_session::serve_admin(
+                                    stream,
+                                    state.clone(),
+                                    configuration.clone(),
+                                    admin_policy.clone(),
+                                    stop.clone(),
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!(target: "runtime.lifecycle", "admin IPC accept failed: {error}");
+                            if is_accept_backoff_error(&error) {
+                                tokio::select! {
+                                    _ = stop.changed() => break,
+                                    _ = requested.changed() => break,
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                                }
+                            }
+                        }
                     }
                 }
                 accepted = listener.accept() => {
@@ -871,7 +1377,13 @@ fn run_daemon() -> std::io::Result<()> {
                     {
                         match tokio::net::UnixStream::from_std(stream) {
                             Ok(stream) => {
-                                observers.spawn(ipc_session::serve_reserved(stream, state.clone(), stop.clone()));
+                                observers.spawn(ipc_session::serve_reserved(
+                                    stream,
+                                    state.clone(),
+                                    configuration.clone(),
+                                    admin_policy.clone(),
+                                    stop.clone(),
+                                ));
                             }
                             Err(error) => {
                                 log::warn!(target: "runtime.lifecycle", "observer stream conversion failed: {error}");
@@ -881,16 +1393,27 @@ fn run_daemon() -> std::io::Result<()> {
                 }
             }
         }
+        if let Some(task) = reload_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        observers.shutdown().await;
         Ok::<(), std::io::Error>(())
     });
     state.borrow_mut().shutdown();
     let _ = stopping.send(true);
     let joined = pool.join();
+    drop(configuration);
     let config_joined = config_worker.join();
     log::info!("reactor lock metrics: {}", state.metrics());
+    drop(sighup_pipe);
     let removed = socket_path.remove();
+    let admin_removed = admin_socket_path.map_or(Ok(()), BoundSocketPath::remove);
     if let Err(error) = &removed {
         log::warn!("IPC socket path cleanup failed: {error}");
+    }
+    if let Err(error) = &admin_removed {
+        log::warn!("admin IPC socket path cleanup failed: {error}");
     }
     log::info!("daemon stopped resources_released=true");
     if !someipx_observability::flush(LOG_FLUSH_TIMEOUT) {
@@ -899,7 +1422,11 @@ fn run_daemon() -> std::io::Result<()> {
         // Network tasks, IPC cleanup and worker joins have already completed.
         std::process::exit(1);
     }
-    result.and(joined).and(config_joined).and(removed)
+    result
+        .and(joined)
+        .and(config_joined)
+        .and(removed)
+        .and(admin_removed)
 }
 #[cfg(not(unix))]
 fn main() {

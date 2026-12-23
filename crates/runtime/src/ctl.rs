@@ -3,12 +3,18 @@ fn run(path: &str, command: someipx_ipc::Command) -> Result<(), Box<dyn std::err
     use someipx_ipc::*;
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(path)?;
-    let seconds = match command {
-        Command::TraceRequests { seconds, .. } => u64::from(seconds),
-        _ => 0,
+    let (action, seconds) = match &command {
+        Command::TraceRequests { seconds, .. } => ("trace", u64::from(*seconds)),
+        Command::ReloadSecurity => ("security reload", 0),
+        Command::PauseDomain { .. } => ("domain pause", 0),
+        Command::ResumeDomain { .. } => ("domain resume", 0),
+        _ => ("status", 0),
     };
-    let action = if seconds == 0 { "status" } else { "trace" };
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(seconds + 5)))?;
+    let read_timeout = match &command {
+        Command::PauseDomain { .. } => std::time::Duration::from_secs(10),
+        _ => std::time::Duration::from_secs(seconds + 5),
+    };
+    stream.set_read_timeout(Some(read_timeout))?;
     write_frame(
         &mut stream,
         &Request {
@@ -23,6 +29,10 @@ fn run(path: &str, command: someipx_ipc::Command) -> Result<(), Box<dyn std::err
             id: 1,
             result: result @ Ok(Reply::Snapshot { .. }),
         } => println!("{}", serde_json::to_string_pretty(&result)?),
+        ServerMessage::Result {
+            id: 1,
+            result: Ok(Reply::Accepted),
+        } => println!("{}", serde_json::json!({"status": "ok"})),
         ServerMessage::Result {
             id: 1,
             result: Err(error),
@@ -59,6 +69,30 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
                 path = Some(value.clone());
             }
             "status" if command.is_none() => command = Some(Command::Snapshot),
+            "security" if command.is_none() => {
+                if args.get(cursor + 1).map(String::as_str) != Some("reload") {
+                    return Err("security requires subcommand: reload".into());
+                }
+                command = Some(Command::ReloadSecurity);
+                cursor += 1;
+            }
+            "domain" if command.is_none() => {
+                let sub = args
+                    .get(cursor + 1)
+                    .map(String::as_str)
+                    .ok_or("domain requires subcommand: pause | resume")?;
+                let domain = args
+                    .get(cursor + 2)
+                    .filter(|d| !d.is_empty() && d.len() <= 128 && !d.starts_with("--"))
+                    .ok_or("domain command requires a valid DOMAIN name")?
+                    .clone();
+                command = Some(match sub {
+                    "pause" => Command::PauseDomain { domain },
+                    "resume" => Command::ResumeDomain { domain },
+                    _ => return Err("domain requires subcommand: pause | resume".into()),
+                });
+                cursor += 2;
+            }
             "trace" if command.is_none() => {
                 let get = |i| {
                     args.get(cursor + i)
@@ -130,6 +164,11 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
             warnings.extend(domain.sd_port_warning());
             json!({"name": domain.name, "interface": domain.interface, "address": domain.address,
             "socket_buffers": domain.socket_buffers,
+            "qos": {
+                "discovery": domain.qos.discovery(),
+                "udp": domain.qos.udp(),
+                "tcp": domain.qos.tcp(),
+            },
             "discovery": domain.discovery.as_ref().map(|sd| json!({
                 "local_port": sd.bind_port(), "target": sd.target,
                 "find": sd.find, "subscription": sd.subscription
@@ -154,9 +193,14 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
                 Some(json!({"member":id,"protected_region":region,"protection":declaration,"client_sources":clients}))
             })
             .collect();
+        let domain_qos = &config.domains[&s.domain].qos;
         json!({
             "domain": s.domain, "service_id": s.service_id, "instance_id": s.instance_id,
             "e2e": protection,
+            "qos": {
+                "udp": domain_qos.udp().merge_override(s.qos),
+                "tcp": domain_qos.tcp().merge_override(s.qos),
+            },
             "major": s.major, "minor": s.minor, "groups": s.groups, "ttl_seconds": s.ttl_seconds
         })
     };
@@ -198,7 +242,29 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
         }
         value
     }).collect();
-    json!({"domains": domains, "services": providers, "remote_services": consumers, "warnings": warnings})
+    let security_profiles: Vec<_> = config
+        .security_profiles
+        .values()
+        .map(|p| {
+            let key_source = if p.private_key_file.is_some() {
+                "file"
+            } else if p.private_key_uri.is_some() {
+                "uri"
+            } else {
+                "none"
+            };
+            json!({
+                "name": p.name,
+                "require_client_auth": p.require_client_auth,
+                "allowed_client_names_count": p.allowed_client_names.len(),
+                "has_certificate": p.certificate_file.is_some(),
+                "private_key_source": key_source,
+                "openssl_providers": p.openssl_providers,
+                "handshake_timeout_ms": p.handshake_timeout_ms,
+            })
+        })
+        .collect();
+    json!({"domains": domains, "services": providers, "remote_services": consumers, "security_profiles": security_profiles, "warnings": warnings})
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args_os()
@@ -219,7 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((path, command)) => run(&path, command),
         None => {
             println!(
-                "someipxctl [--socket PATH] [status | trace SERVICE METHOD SECONDS]\nsomeipxctl config check FILE..."
+                "someipxctl [--socket PATH] [status | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN]\nsomeipxctl config check FILE..."
             );
             Ok(())
         }
@@ -307,6 +373,37 @@ mod tests {
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
+        assert!(matches!(
+            arguments(&["security".into(), "reload".into()])
+                .unwrap()
+                .unwrap()
+                .1,
+            someipx_ipc::Command::ReloadSecurity
+        ));
+        assert!(matches!(
+            arguments(&["domain".into(), "pause".into(), "dom_a".into()])
+                .unwrap()
+                .unwrap()
+                .1,
+            someipx_ipc::Command::PauseDomain { domain } if domain == "dom_a"
+        ));
+        assert!(matches!(
+            arguments(&["domain".into(), "resume".into(), "dom_a".into()])
+                .unwrap()
+                .unwrap()
+                .1,
+            someipx_ipc::Command::ResumeDomain { domain } if domain == "dom_a"
+        ));
+        for bad in [
+            vec!["security"],
+            vec!["security", "other"],
+            vec!["domain"],
+            vec!["domain", "pause"],
+            vec!["domain", "stop", "dom_a"],
+            vec!["domain", "pause", "--socket"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -340,5 +437,24 @@ mod tests {
             .unwrap();
         let clean_report = config_report(clean_store.effective());
         assert!(clean_report["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn config_report_includes_effective_qos() {
+        use someipx_config::{ConfigDocument, ConfigStore};
+        let text = "schema_version=1\n[[domains]]\nname='qos'\ninterface='lo0'\naddress='127.0.0.1'\n[domains.qos.discovery]\ndscp=48\n[domains.qos.transport]\ndscp=26\nso_priority=3\n[[services]]\ndomain='qos'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=31100\n[services.qos]\ndscp=46\n[[services.methods]]\nid=1\ntransport='udp'\n";
+        let mut store = ConfigStore::new();
+        store
+            .attach(
+                "check",
+                vec![ConfigDocument::parse("qos.toml", text).unwrap()],
+            )
+            .unwrap();
+        let report = config_report(store.effective());
+        assert_eq!(report["domains"][0]["qos"]["discovery"]["dscp"], 48);
+        assert_eq!(report["domains"][0]["qos"]["udp"]["dscp"], 26);
+        assert_eq!(report["domains"][0]["qos"]["udp"]["so_priority"], 3);
+        assert_eq!(report["services"][0]["qos"]["udp"]["dscp"], 46);
+        assert_eq!(report["services"][0]["qos"]["udp"]["so_priority"], 3);
     }
 }

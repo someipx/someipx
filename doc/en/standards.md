@@ -88,7 +88,7 @@ R24-11 E2E §6.7–6.14 and §6.16–6.19 define the 8 general profiles (`P04`, 
 
 **Wire coverage over SOME/IP.** Per `PRS_SOMEIP_00941` and `PRS_E2E_UC_00238`, general profiles protect `message[8..]` (Client ID, Session ID, Protocol Version, Interface Version, Message Type, Return Code, and full payload, excluding the CRC field itself per profile rules), with a default offset of 64 bits so the header immediately follows Return Code. `P04`, `P05`, `P06`, `P07`, `P11`, `P22` (listed in `PRS_E2E_UC_00239`) as well as `P08` and `P44` share this mapping. Per `PRS_E2E_USE_00741`, the four method-specific profiles protect payload bytes only, with offset `0` at the payload start.
 
-When a method uses a general profile, the server reuses the validated request counter to protect normal or error replies. Per §9.2, standard profiles use max counter jump on the server and `1` on the client; local TC8 configs use smaller server thresholds to verify delta-counter errors.
+When a method uses a general profile, the server reuses the validated request counter to protect normal or error replies. Per §9.2, standard profiles use max counter jump on the server and `1` on the client; local TC8 configs use smaller server thresholds to verify delta-counter errors. For outbound general-profile E2E method calls, the daemon tracks the highest Session ID sent per `(service_id, method_id, client_id)` within the current transport epoch; per `PRS_SOMEIP_00521` / `PRS_SOMEIP_00932`, wrapping `65535 -> 1` waits for in-flight calls to drain and rotates the ephemeral UDP port (quarantining the retired socket) or TCP/TLS/DTLS connection so late responses cannot alias the wrapped request.
 
 Single-frame mapping per E2E §6.20 (`00920`) counts both `OK` and `OKSomeLost` as successes; repeated, wrong-sequence, and no-data results are not CRC errors. Reception state machines compute per-state windows (`Init`, `Valid`, `Invalid`), extended invalidation, and shared NoData/Init counters per `01437`.
 
@@ -150,3 +150,7 @@ For robustness and bounded memory in automotive deployments, someipx makes the f
 
 ### 5. Strict Business Payload Decoding
 Strings default to BOM and null termination (see ETS_044 and ETS_047 above for UTF-16 length/limit rules); disable only when both peers explicitly agree. Dynamic arrays exceeding configured `max_elements` are rejected whole rather than truncated (`PRS_SOMEIP_00919`); both peers must agree on limits.
+
+### 6. Session Wrap and Transport Security Baseline
+- **Session ID wrap (`PRS_SOMEIP_00521`)**: Both unprotected and Ordinary Profile E2E outbound calls rotate the transport epoch when `session_id` wraps from `65535` to `1`, isolating late responses from the prior cycle.
+- **TLS 1.2+ / DTLS 1.2 and mTLS**: Clients verify server trust chain, validity, hostname/IP, and optional CRL; when `require_client_auth` is enabled, servers enforce the same chain, validity, CRL, and optional `allowed_client_names` checks on both TLS and DTLS, failing closed without plaintext downgrade.

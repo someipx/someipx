@@ -130,7 +130,7 @@ fn exhausted_response_data_queue_returns_terminal_resource_error_on_control_lane
             })
         }
     ));
-    assert!(!runtime.failed.lock().unwrap().contains(&app.id));
+    assert!(!runtime.failed.lock().contains(&app.id));
     let before = runtime.snapshot();
     assert!(before["metrics"].get("call_success").is_none());
     assert_eq!(before["metrics"]["operation_error"], 1);

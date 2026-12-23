@@ -178,7 +178,7 @@ impl Runtime {
         if !cfg!(unix) || self.stopping {
             return;
         }
-        if self.offline_domains.contains(&service.domain) {
+        if self.domain_effectively_offline(&service.domain) {
             return;
         }
         if !self.local_offers.contains_key(service) {
@@ -225,6 +225,16 @@ impl Runtime {
         else {
             return;
         };
+        let (Some(caller_identity), Some(provider_identity)) = (
+            caller_app.peer_identity.clone(),
+            provider_app.peer_identity.clone(),
+        ) else {
+            return;
+        };
+        let caller_name = caller_app.name.clone();
+        let caller_session = caller_app.session;
+        let provider_name = provider_app.name.clone();
+        let provider_session = provider_app.session;
         let token_resource = ControlResourceRef {
             session: caller_app.session,
             handle: token_handle,
@@ -293,6 +303,32 @@ impl Runtime {
                 } else {
                     Vec::new()
                 };
+                if let Some(policy) = &self.authorizer {
+                    let direct_member = match subscription {
+                        Some(sub) => crate::DirectMember::Event {
+                            id: member,
+                            subscription: sub,
+                        },
+                        None => crate::DirectMember::Method {
+                            id: member,
+                            fire_and_forget: !fire_and_forget.is_empty(),
+                        },
+                    };
+                    let ctx = crate::DirectGrantContext {
+                        caller_application: &caller_name,
+                        caller_session,
+                        caller_identity: &caller_identity,
+                        provider_application: &provider_name,
+                        provider_session,
+                        provider_identity: &provider_identity,
+                        service,
+                        minor,
+                        member: direct_member,
+                    };
+                    if policy.authorize_direct(&ctx).is_err() {
+                        continue;
+                    }
+                }
                 let key = self.direct.next_key(self.boot);
                 let generation = key.grant_id;
                 let channel = *planned_channel.get_or_insert(generation);
@@ -537,7 +573,7 @@ impl Runtime {
         &mut self,
         predicate: impl Fn(&GrantEntry) -> bool,
         reason: &str,
-    ) {
+    ) -> usize {
         let targets: Vec<(GrantKey, u64)> = self
             .direct
             .grants
@@ -545,9 +581,105 @@ impl Runtime {
             .filter(|g| predicate(g))
             .map(|g| (g.key, g.generation))
             .collect();
+        let count = targets.len();
         for (key, generation) in targets {
             self.abort_grant_internal(key, generation, None, reason);
         }
+        count
+    }
+
+    /// Revoke active local direct grants matching `predicate` and notify both peers.
+    pub fn revoke_direct_grants(
+        &mut self,
+        predicate: impl Fn(&crate::DirectGrantInfo<'_>) -> bool,
+        reason: &str,
+    ) -> usize {
+        let targets: Vec<(GrantKey, u64)> = self
+            .direct
+            .grants
+            .values()
+            .filter_map(|g| {
+                let caller = self.apps.get(&g.caller)?;
+                let provider = self.apps.get(&g.provider)?;
+                let info = crate::DirectGrantInfo {
+                    key: g.key,
+                    generation: g.generation,
+                    caller_session: caller.session,
+                    caller_application: &caller.name,
+                    caller_identity: caller.peer_identity.as_ref(),
+                    provider_session: provider.session,
+                    provider_application: &provider.name,
+                    provider_identity: provider.peer_identity.as_ref(),
+                    service: &g.service,
+                    methods: &g.methods,
+                    subscription: g.subscription,
+                };
+                predicate(&info).then_some((g.key, g.generation))
+            })
+            .collect();
+        let count = targets.len();
+        for (key, generation) in targets {
+            self.abort_grant_internal(key, generation, None, reason);
+        }
+        count
+    }
+
+    /// Re-evaluate all active local direct grants against the current `Authorizer`
+    /// and immediately revoke any that are no longer authorized.
+    pub fn revalidate_direct_grants(&mut self, reason: &str) -> usize {
+        let Some(policy) = self.authorizer.as_ref() else {
+            return 0;
+        };
+        let targets: Vec<(GrantKey, u64)> = self
+            .direct
+            .grants
+            .values()
+            .filter_map(|g| {
+                let (Some(caller), Some(provider)) =
+                    (self.apps.get(&g.caller), self.apps.get(&g.provider))
+                else {
+                    return Some((g.key, g.generation));
+                };
+                let (Some(caller_identity), Some(provider_identity)) = (
+                    caller.peer_identity.as_ref(),
+                    provider.peer_identity.as_ref(),
+                ) else {
+                    return Some((g.key, g.generation));
+                };
+                let minor = self.service_minor(&g.service).unwrap_or(0);
+                let allowed = g.methods.iter().all(|&id| {
+                    let member = match g.subscription {
+                        Some(subscription) => crate::DirectMember::Event { id, subscription },
+                        None => crate::DirectMember::Method {
+                            id,
+                            fire_and_forget: matches!(
+                                self.method_mode(g.provider, &g.service, id),
+                                Ok(true)
+                            ),
+                        },
+                    };
+                    policy
+                        .authorize_direct(&crate::DirectGrantContext {
+                            caller_application: &caller.name,
+                            caller_session: caller.session,
+                            caller_identity,
+                            provider_application: &provider.name,
+                            provider_session: provider.session,
+                            provider_identity,
+                            service: &g.service,
+                            minor,
+                            member,
+                        })
+                        .is_ok()
+                });
+                (!allowed).then_some((g.key, g.generation))
+            })
+            .collect();
+        let count = targets.len();
+        for (key, generation) in targets {
+            self.abort_grant_internal(key, generation, None, reason);
+        }
+        count
     }
 
     pub(crate) fn handle_direct_disconnect(&mut self, app: u64, reason: TerminationReason) {
@@ -568,16 +700,8 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn revoke_all_direct_grants(&mut self, reason: &str) {
-        let targets: Vec<(GrantKey, u64)> = self
-            .direct
-            .grants
-            .values()
-            .map(|g| (g.key, g.generation))
-            .collect();
-        for (key, generation) in targets {
-            self.abort_grant_internal(key, generation, None, reason);
-        }
+    pub fn revoke_all_direct_grants(&mut self, reason: &str) -> usize {
+        self.revoke_grants_matching(|_| true, reason)
     }
 }
 #[cfg(all(test, unix))]

@@ -371,11 +371,11 @@ fn refresh_retires_a_socket_with_the_wrong_kernel_interface_before_rebinding() {
         None
     );
     let store = configured_tcp(address);
-    pool().lock().unwrap().insert(
+    pool().lock().insert(
         (address, Kind::Tcp),
         Prepared {
             endpoint: Endpoint::Tcp(old.try_clone().unwrap()),
-            buffers: SocketBuffers::default().tcp(),
+            tuning: SocketTuning::new(SocketBuffers::default().tcp(), SocketQos::default()),
             interface: "lo0".into(),
             address: address.ip(),
             network_generation: crate::host::network_generation("lo0", address.ip()).unwrap(),
@@ -439,7 +439,7 @@ fn prepared_business_discovery_and_static_multicast_sockets_have_real_interface_
         )
         .unwrap();
     prepare(store.effective()).unwrap();
-    let current = pool().lock().unwrap();
+    let current = pool().lock();
     assert_eq!(current.len(), 4);
     for ((address, _), endpoint) in current.iter() {
         assert!(endpoint.matches_interface(*address, "lo0"));
@@ -474,7 +474,7 @@ fn discovery_group_replacement_is_transactional_and_retires_only_old_membership(
     let a = config("239.255.114.2");
     prepare(a.effective()).unwrap();
     let old = discovery(address).unwrap();
-    let epoch = pool().lock().unwrap()[&(address, Kind::Discovery)].epoch;
+    let epoch = pool().lock()[&(address, Kind::Discovery)].epoch;
     let blocker = UdpSocket::bind(SocketAddr::new(
         "239.255.114.3".parse().unwrap(),
         address.port(),
@@ -486,14 +486,14 @@ fn discovery_group_replacement_is_transactional_and_retires_only_old_membership(
         "second descriptor failure must reject preparation"
     );
     assert_eq!(
-        Some(pool().lock().unwrap()[&(address, Kind::Discovery)].epoch),
+        Some(pool().lock()[&(address, Kind::Discovery)].epoch),
         Some(epoch)
     );
     assert_eq!(discovery(address).unwrap().group(), old.group());
     drop(blocker);
     prepare(b.effective()).unwrap();
     assert_ne!(
-        Some(pool().lock().unwrap()[&(address, Kind::Discovery)].epoch),
+        Some(pool().lock()[&(address, Kind::Discovery)].epoch),
         Some(epoch)
     );
     let new = discovery(address).unwrap();
@@ -620,6 +620,7 @@ fn link_local_domain_cannot_bind_another_interfaces_address() {
         "d".into(),
         someipx_config::Domain {
             socket_buffers: Default::default(),
+            qos: Default::default(),
             protocol: Default::default(),
             name: "d".into(),
             interface: "someipx-no-such-interface".into(),
@@ -677,5 +678,100 @@ fn rebind_epoch_preserves_a_connection_queued_before_worker_start() {
     drop(accepted);
     drop(client);
     drop(listener);
+    prepare(&EffectiveConfig::default()).unwrap();
+}
+
+#[test]
+fn reload_security_bumps_generation_and_rolls_back_atomically_on_corrupted_file() {
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        x509::{X509, X509NameBuilder, extension::BasicConstraints},
+    };
+    fn make_cert(cn: &str) -> (Vec<u8>, Vec<u8>) {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut subject = X509NameBuilder::new().unwrap();
+        subject.append_entry_by_text("CN", cn).unwrap();
+        let subject = subject.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        cert.set_subject_name(&subject).unwrap();
+        cert.set_issuer_name(&subject).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        (
+            cert.build().to_pem().unwrap(),
+            key.private_key_to_pem_pkcs8().unwrap(),
+        )
+    }
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _pool = TEST_POOL.blocking_lock();
+    let dir = Dir(std::env::temp_dir().join(format!(
+        "sx-reload-sec-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let (cert, key) = make_cert("reload-test");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    std::fs::write(&cert_path, &cert).unwrap();
+    std::fs::write(&key_path, &key).unwrap();
+    let profile: someipx_config::SecurityProfile = serde_json::from_value(serde_json::json!({
+        "name": "reload-prof",
+        "trust_file": cert_path,
+        "certificate_file": cert_path,
+        "private_key_file": key_path,
+        "require_client_auth": true,
+        "allowed_client_names": ["client.local"],
+    }))
+    .unwrap();
+    let mut config = EffectiveConfig::default();
+    config
+        .security_profiles
+        .insert(profile.name.clone(), profile.clone());
+    prepare(&config).unwrap();
+    let first = security_profile(&profile).unwrap();
+    assert!(first.current());
+
+    // Valid reload bumps context_generation and invalidates old handle.
+    let mut watch = binding_changes();
+    let gens = reload_security(&config).unwrap();
+    let second = security_profile(&profile).unwrap();
+    assert_eq!(gens["reload-prof"], second.context_generation);
+    assert_ne!(second.context_generation, first.context_generation);
+    assert!(!first.current());
+    assert!(second.current());
+    assert!(watch.has_changed().unwrap());
+    watch.borrow_and_update();
+
+    // Corrupting the cert file causes atomic rollback: cache & generation stay untouched.
+    std::fs::write(&cert_path, b"corrupted pem").unwrap();
+    assert!(reload_security(&config).is_err());
+    assert!(second.current());
+    assert_eq!(
+        security_profile(&profile).unwrap().context_generation,
+        second.context_generation
+    );
+    assert!(!watch.has_changed().unwrap());
     prepare(&EffectiveConfig::default()).unwrap();
 }

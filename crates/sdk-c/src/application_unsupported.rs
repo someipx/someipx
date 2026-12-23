@@ -493,3 +493,24 @@ pub unsafe extern "C" fn sx_app_unregister_method_result_handler(
 
     SX_UNSUPPORTED
 }
+
+/// # Safety
+/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
+#[cfg_attr(not(unix), unsafe(no_mangle))]
+pub unsafe extern "C" fn sx_set_thread_start_hook(
+    handler: Option<ThreadStartHandler>,
+    user: *mut c_void,
+) -> i32 {
+    let _ = (handler, user);
+
+    SX_UNSUPPORTED
+}
+
+/// # Safety
+/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
+#[cfg_attr(not(unix), unsafe(no_mangle))]
+pub unsafe extern "C" fn sx_set_log_handler(handler: Option<LogHandler>, user: *mut c_void) -> i32 {
+    let _ = (handler, user);
+
+    SX_UNSUPPORTED
+}

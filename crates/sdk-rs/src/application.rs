@@ -4,6 +4,7 @@ use super::{
     Client, Command, Error, ErrorCode, Event, Payload, Reply, ServiceKey, SubscriptionState,
     disconnected, io_error, resource_error,
 };
+use parking_lot::{Condvar, Mutex, RwLock};
 use someipx_config::{ConfigDocument, ServiceContract};
 use someipx_ipc::protocol::message_type;
 use someipx_ipc::protocol::return_code;
@@ -15,7 +16,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -28,10 +29,67 @@ pub use config::{Config, ConfigBuilder};
 #[path = "pools.rs"]
 mod pools;
 pub(super) use pools::*;
+pub use pools::{SdkThreadRole, ThreadStartHook, ThreadStartInfo, set_thread_start_hook};
 
 #[path = "types.rs"]
 mod types;
 pub use types::*;
+
+/// Severity level delivered to an external SDK log handler.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogLevel {
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+
+/// Sanitized log metadata record delivered to an external SDK log handler.
+#[derive(Debug, Clone, Copy)]
+pub struct LogRecord<'a> {
+    pub level: LogLevel,
+    pub target: &'a str,
+    pub thread_id: Option<u64>,
+    pub thread_name: Option<&'a str>,
+    pub message: &'a str,
+    pub truncated: bool,
+}
+
+/// Register a process-wide external log callback before any SDK configuration
+/// parsing or daemon connection. When installed, no rotating file sink thread
+/// (`someipx-log-sink`) is started and no local log file is created.
+pub fn set_log_handler(
+    handler: impl Fn(&LogRecord<'_>) + Send + Sync + 'static,
+) -> Result<(), Error> {
+    let adapter: someipx_observability::application::ExternalLogHandler = Arc::new(
+        move |record: &someipx_observability::application::ExternalLogRecord<'_>| {
+            let level = match record.level {
+                someipx_observability::Level::Error => LogLevel::Error,
+                someipx_observability::Level::Warn => LogLevel::Warn,
+                someipx_observability::Level::Info => LogLevel::Info,
+                someipx_observability::Level::Debug => LogLevel::Debug,
+                someipx_observability::Level::Trace => LogLevel::Trace,
+            };
+            handler(&LogRecord {
+                level,
+                target: record.target,
+                thread_id: record.thread_id,
+                thread_name: record.thread_name,
+                message: record.message,
+                truncated: record.truncated,
+            });
+        },
+    );
+    someipx_observability::application::set_external_handler(adapter).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            err(ErrorCode::Conflict, "log handler already initialized")
+        } else {
+            err(ErrorCode::InvalidConfig, &e.to_string())
+        }
+    })
+}
 
 #[path = "e2e.rs"]
 mod e2e;
@@ -164,7 +222,7 @@ pub(super) struct Inner {
     endpoint: PathBuf,
     name: String,
     config: Mutex<Option<String>>,
-    client: std::sync::RwLock<Arc<Client>>,
+    client: RwLock<Arc<Client>>,
     last_session: Mutex<Session>,
     // Control connection state for lock-free readers. Every change goes through
     // `control_transition`, together with the client swap and the direct
@@ -193,7 +251,7 @@ pub(super) struct Inner {
 }
 impl Inner {
     pub(super) fn client(&self) -> Arc<Client> {
-        self.client.read().unwrap().clone()
+        self.client.read().clone()
     }
     fn control(&self) -> ControlState {
         match self.control.load(Ordering::Acquire) {
@@ -211,13 +269,12 @@ impl Inner {
         self.control.store(state as u8, Ordering::Release);
     }
     fn begin_reconnect(&self, client: Arc<Client>) {
-        let transition = self.control_transition.lock().unwrap();
+        let transition = self.control_transition.lock();
         self.set_control(&transition, ControlState::Reconciling);
         self.e2e
             .lock()
-            .unwrap()
             .set_client_ids(client.local_client_id(), client.e2e_client_ids().clone());
-        *self.client.write().unwrap() = client.clone();
+        *self.client.write() = client.clone();
         // Provide may cause DirectAttach before the restore reply is delivered.
         self.direct.bind_app(client);
     }
@@ -230,7 +287,7 @@ impl Inner {
         let session = client.session();
         let name = client.app_name().to_owned();
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let pools = SdkPools::new(WorkerCounts::default()).unwrap();
+        let pools = SdkPools::new(WorkerCounts::default(), None).unwrap();
         let direct = Arc::new(direct::DirectManager::new(
             name.clone(),
             session,
@@ -240,7 +297,6 @@ impl Inner {
         let e2e_configs = e2e::build_config_map(&interfaces);
         let e2e = Mutex::new(e2e::E2eState::default());
         e2e.lock()
-            .unwrap()
             .set_client_ids(client.local_client_id(), client.e2e_client_ids().clone());
         let inner = Arc::new(Self {
             discovery: Mutex::new(Default::default()),
@@ -248,7 +304,7 @@ impl Inner {
             endpoint: PathBuf::new(),
             name,
             config: Mutex::new(None),
-            client: std::sync::RwLock::new(client.clone()),
+            client: RwLock::new(client.clone()),
             last_session: Mutex::new(session),
             control: AtomicU8::new(ControlState::Online as u8),
             control_transition: Mutex::new(ControlTransition::default()),
@@ -290,7 +346,7 @@ impl Application {
         let name = name.into();
         let timeout = config.control_timeout;
         let workers = config.workers;
-        let pools = SdkPools::new(workers)?;
+        let pools = SdkPools::new(workers, config.thread_start_hook.clone())?;
         let connect_pools = pools.clone();
         let handle = pools.io.handle()?;
         let result = handle
@@ -337,7 +393,7 @@ impl Application {
         let path = endpoint.as_ref().to_owned();
         let name = name.into();
         let timeout = config.control_timeout;
-        let pools = SdkPools::new(config.workers)?;
+        let pools = SdkPools::new(config.workers, config.thread_start_hook.clone())?;
         let connect_pools = pools.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         pools.io.handle()?.spawn(async move {
@@ -505,7 +561,7 @@ impl Application {
         let e2e_configs = e2e::build_config_map(&interfaces);
         let e2e = Mutex::new(e2e::E2eState::default());
         {
-            let mut state = e2e.lock().unwrap();
+            let mut state = e2e.lock();
             state.set_client_ids(client.local_client_id(), client.e2e_client_ids().clone());
             state.set_remote_services(remote_services);
         }
@@ -515,7 +571,7 @@ impl Application {
             endpoint,
             name,
             config: Mutex::new(Some(config)),
-            client: std::sync::RwLock::new(client.clone()),
+            client: RwLock::new(client.clone()),
             last_session: Mutex::new(session),
             control: AtomicU8::new(ControlState::Online as u8),
             control_transition: Mutex::new(ControlTransition::default()),
@@ -740,7 +796,7 @@ impl Application {
         if !self.is_connected() {
             return Err(err(ErrorCode::Disconnected, "application is closed"));
         }
-        self.inner.book.lock().unwrap().data_loss = Some(Arc::new(handler));
+        self.inner.book.lock().data_loss = Some(Arc::new(handler));
         Ok(())
     }
     /// Stop communication and fail in-flight requests. Idempotent. `shutdown` does
@@ -774,7 +830,7 @@ impl Application {
         let client = self.inner.client();
         let result = {
             self.inner.shutdown_tx.send_replace(true);
-            self.inner.config.lock().unwrap().take();
+            self.inner.config.lock().take();
             if self.inner.control_offline() {
                 Ok(())
             } else {
@@ -848,13 +904,13 @@ impl Application {
         self.inner.close_discovery(None);
         self.inner.direct.shutdown_all();
         self.inner.client().inner.fail();
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         for token in book.tokens.values() {
             token.0.alive.store(false, Ordering::Release);
         }
         *book = Book::default();
         drop(book);
-        self.inner.loss_reservation.lock().unwrap().take();
+        self.inner.loss_reservation.lock().take();
         self.inner.changed.notify_all();
     }
     /// Register an exact method or a catch-all over configured ordinary methods.
@@ -901,7 +957,7 @@ impl Application {
         if !self.is_connected() {
             return Err(err(ErrorCode::Disconnected, "daemon control offline"));
         }
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         let (service, interface) = self.interface(service)?;
         let service_key = key(service, interface);
         let methods: Vec<_> = interface
@@ -922,7 +978,7 @@ impl Application {
         if matches!(selector, Method::Exact(_)) && methods.is_empty() {
             return Err(err(ErrorCode::InvalidConfig, "method not declared"));
         }
-        let book = self.inner.book.lock().unwrap();
+        let book = self.inner.book.lock();
         if book.request_handlers.contains_key(&(service, selector)) {
             return Err(err(
                 ErrorCode::Conflict,
@@ -953,7 +1009,7 @@ impl Application {
                 }
             }
         }
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         book.request_handlers
             .insert((service, selector), handler.clone());
         for (method, handle) in acquired {
@@ -978,13 +1034,13 @@ impl Application {
         service: ServiceId,
         method: impl Into<Method>,
     ) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         let (service, _) = self.interface(service)?;
         let selector = method.into();
         if let Method::Exact(method) = selector {
             validate_method_id(method)?;
         }
-        let book = self.inner.book.lock().unwrap();
+        let book = self.inner.book.lock();
         let handler = book
             .request_handlers
             .get(&(service, selector))
@@ -1022,7 +1078,7 @@ impl Application {
         drop(book);
         let release_methods: Vec<u16> = release.iter().map(|(m, _)| *m).collect();
         if !release_methods.is_empty() {
-            let mut e2e = self.inner.e2e.lock().unwrap();
+            let mut e2e = self.inner.e2e.lock();
             for &m in &release_methods {
                 e2e.release_server_member(service, m);
             }
@@ -1038,22 +1094,17 @@ impl Application {
             if online {
                 match self.release_handle(handle) {
                     Ok(()) => {
-                        let mut book = self.inner.book.lock().unwrap();
+                        let mut book = self.inner.book.lock();
                         book.requests.remove(&(service, method));
                     }
                     Err(error) if result.is_ok() => result = Err(error),
                     Err(_) => {}
                 }
             } else {
-                self.inner
-                    .book
-                    .lock()
-                    .unwrap()
-                    .requests
-                    .remove(&(service, method));
+                self.inner.book.lock().requests.remove(&(service, method));
             }
         }
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         result?;
         // IPC acknowledgement and business callbacks use separate lanes. A new
         // callback may have arrived while Release was waiting; retain the selector
@@ -1080,11 +1131,11 @@ impl Application {
         Ok(())
     }
     pub fn offer_service(&self, service: ServiceId) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         let (service, interface) = self.interface(service)?;
         let service_key = key(service, interface);
         let pending_generation = {
-            let mut book = self.inner.book.lock().unwrap();
+            let mut book = self.inner.book.lock();
             if book.offers.contains_key(&service) {
                 book.open_local_offer(service);
                 return Ok(());
@@ -1102,12 +1153,11 @@ impl Application {
                 self.inner
                     .book
                     .lock()
-                    .unwrap()
                     .cancel_pending_offer(service, pending_generation);
                 return Err(error);
             }
         };
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         book.offers.insert(service, handle);
         book.open_local_offer(service);
         drop(book);
@@ -1118,10 +1168,10 @@ impl Application {
         Ok(())
     }
     pub fn stop_offer_service(&self, service: ServiceId) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         let (service, _) = self.interface(service)?;
         let (offer, handles) = {
-            let mut book = self.inner.book.lock().unwrap();
+            let mut book = self.inner.book.lock();
             let is_offered =
                 book.local_offers.contains_key(&service) || book.offers.contains_key(&service);
             if !is_offered {
@@ -1139,14 +1189,10 @@ impl Application {
             (offer, handles)
         };
         self.inner.direct.revoke_provider_service(service);
-        self.inner
-            .e2e
-            .lock()
-            .unwrap()
-            .release_server_service(service);
+        self.inner.e2e.lock().release_server_service(service);
         let online = self.is_connected();
         if !online {
-            let mut book = self.inner.book.lock().unwrap();
+            let mut book = self.inner.book.lock();
             book.offers.remove(&service);
             book.publications.retain(|(s, _), _| *s != service);
             drop(book);
@@ -1160,12 +1206,12 @@ impl Application {
         // daemon offer and remaining publication handles so stopping can be retried.
         for (key, handle) in handles {
             self.release_handle(handle)?;
-            self.inner.book.lock().unwrap().publications.remove(&key);
+            self.inner.book.lock().publications.remove(&key);
         }
         if let Some(offer) = offer {
             self.release_handle(offer)?;
         }
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         book.offers.remove(&service);
         drop(book);
         self.inner.client().inner.info(
@@ -1182,7 +1228,7 @@ impl Application {
         static WATCH_IDS: AtomicU64 = AtomicU64::new(1);
         let serial = WATCH_IDS.fetch_add(1, Ordering::Relaxed);
         {
-            let mut book = self.inner.book.lock().unwrap();
+            let mut book = self.inner.book.lock();
             if book.watches.contains_key(&service) {
                 return Err(err(
                     ErrorCode::Conflict,
@@ -1214,7 +1260,7 @@ impl Application {
         }) {
             Ok(op) => op,
             Err(e) => {
-                self.inner.book.lock().unwrap().watches.remove(&service);
+                self.inner.book.lock().watches.remove(&service);
                 return Err(e);
             }
         };
@@ -1259,7 +1305,6 @@ impl Application {
             .inner
             .book
             .lock()
-            .unwrap()
             .watches
             .remove(&service)
             .ok_or_else(|| {
@@ -1279,7 +1324,7 @@ impl Application {
     }
 
     pub fn release_service(&self, token: &ServiceToken) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         if token.0.owner != self.inner.identity {
             return Err(err(ErrorCode::NotOwner, "token owner"));
         }
@@ -1350,7 +1395,7 @@ impl Application {
                 "method/accessor not declared",
             ));
         }
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         if !token.0.alive.load(Ordering::Acquire) {
             return Err(err(ErrorCode::StaleHandle, "service token was released"));
         }
@@ -1371,7 +1416,7 @@ impl Application {
     ) -> Result<(), Error> {
         validate_method_id(method)?;
         self.token(token)?;
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         let handler = book
             .results
             .get(&(token.0.local_id, method))
@@ -1397,7 +1442,7 @@ impl Application {
             let handler: ResultHandler = if let Some(on_result) = on_result {
                 let completion = Mutex::new(Some(on_result));
                 Arc::new(move |result| {
-                    let callback = completion.lock().unwrap().take();
+                    let callback = completion.lock().take();
                     if let Some(callback) = callback {
                         callback(result);
                     }
@@ -1406,7 +1451,6 @@ impl Application {
                 self.inner
                     .book
                     .lock()
-                    .unwrap()
                     .results
                     .get(&(token.0.local_id, method))
                     .cloned()
@@ -1512,7 +1556,7 @@ impl Application {
             .ok_or_else(|| err(ErrorCode::InvalidMessage, "deadline too large"))?;
         let timeout_ms = u64::try_from(timeout.as_millis())
             .map_err(|_| err(ErrorCode::InvalidMessage, "deadline too large"))?;
-        let _book = self.inner.book.lock().unwrap();
+        let _book = self.inner.book.lock();
         if !token.0.alive.load(Ordering::Acquire) {
             return Err(err(ErrorCode::StaleHandle, "service token was released"));
         }
@@ -1547,13 +1591,7 @@ impl Application {
         let timeout_check = reply_check.clone();
         let timeout_inner = self.inner.clone();
         let on_timeout = timeout_check.map(|check| -> Box<dyn FnOnce() -> E2eStatus + Send> {
-            Box::new(move || {
-                timeout_inner
-                    .e2e
-                    .lock()
-                    .unwrap()
-                    .record_reply_timeout(&check)
-            })
+            Box::new(move || timeout_inner.e2e.lock().record_reply_timeout(&check))
         });
         let verify_inner = self.inner.clone();
         let client = self.inner.client();
@@ -1715,7 +1753,7 @@ impl Application {
         self.inner.pools.start_subscriptions()?;
         let state_handler: SubscriptionHandler = Arc::new(on_state);
         let creation_work = {
-            let mut book = self.inner.book.lock().unwrap();
+            let mut book = self.inner.book.lock();
             if !token.0.alive.load(Ordering::Acquire) {
                 return Err(err(ErrorCode::StaleHandle, "service token was released"));
             }
@@ -1741,7 +1779,7 @@ impl Application {
         }) {
             Ok(op) => op,
             Err(e) => {
-                let mut book = self.inner.book.lock().unwrap();
+                let mut book = self.inner.book.lock();
                 book.events.remove(&(owner, event));
                 book.subscription_handlers.remove(&(owner, event));
                 book.event_subscriptions.remove(&(owner, event));
@@ -1764,7 +1802,7 @@ impl Application {
             };
             match result {
                 Ok(Reply::Handle { handle }) => {
-                    let mut book = inner.book.lock().unwrap();
+                    let mut book = inner.book.lock();
                     if !token.0.alive.load(Ordering::Acquire)
                         || book.event_subscriptions.get(&(owner, event)) != Some(&0)
                         || book.subscription_creations.get(&(owner, event)) != Some(&creation)
@@ -1791,7 +1829,7 @@ impl Application {
                         Err(error) => error,
                         _ => err(ErrorCode::InvalidMessage, "expected subscription handle"),
                     };
-                    let mut book = inner.book.lock().unwrap();
+                    let mut book = inner.book.lock();
                     if book.subscription_creations.get(&(owner, event)) != Some(&creation) {
                         return;
                     }
@@ -1826,7 +1864,7 @@ impl Application {
     }
 
     fn remove_subscription(&self, token: &ServiceToken, event: u16, handle: u64) {
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
 
         book.event_subscriptions.remove(&(token.0.local_id, event));
         book.subscription_creations
@@ -1846,20 +1884,19 @@ impl Application {
             book.retired_subscriptions.pop_front();
         }
         drop(book);
-        self.inner.e2e.lock().unwrap().release_subscription(handle);
+        self.inner.e2e.lock().release_subscription(handle);
         if handle != 0 {
             cleanup_handle(&self.inner.client(), handle);
         }
     }
     pub fn unsubscribe(&self, token: &ServiceToken, event: u16) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         validate_event_id(event)?;
         self.token(token)?;
         let handle = self
             .inner
             .book
             .lock()
-            .unwrap()
             .event_subscriptions
             .get(&(token.0.local_id, event))
             .copied()
@@ -1908,9 +1945,9 @@ impl Application {
         expected: u64,
         pre_protected: Option<(Option<[u8; 8]>, Payload)>,
     ) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         let (service, interface) = self.interface(service)?;
-        let book = self.inner.book.lock().unwrap();
+        let book = self.inner.book.lock();
         if book.offers.get(&service) != Some(&expected) {
             return Err(err(
                 ErrorCode::StaleHandle,
@@ -1929,7 +1966,6 @@ impl Application {
             self.inner
                 .book
                 .lock()
-                .unwrap()
                 .publications
                 .insert((service, event), handle);
             handle
@@ -1997,7 +2033,7 @@ impl Application {
     ) -> Result<(), Error> {
         accessors.validate()?;
         let setter = setter.map(|setter| setter.0);
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         let (service, interface) = self.interface(service)?;
         let field_id = self.inner.field_index(service, accessors)?;
         if accessors.setter.is_some() != setter.is_some() {
@@ -2006,7 +2042,7 @@ impl Application {
                 "configured setter requires a handler",
             ));
         }
-        let book = self.inner.book.lock().unwrap();
+        let book = self.inner.book.lock();
         if book.fields.contains_key(&(service, accessors)) {
             return Err(err(ErrorCode::Conflict, "field already registered"));
         }
@@ -2027,10 +2063,9 @@ impl Application {
             self.inner
                 .e2e
                 .lock()
-                .unwrap()
                 .cache_field_value(service, accessors, business);
         }
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         book.fields.insert((service, accessors), handle);
         book.local_fields.insert((service, accessors));
         if let Some(getter) = accessors.getter {
@@ -2049,10 +2084,10 @@ impl Application {
         accessors: FieldAccessors,
     ) -> Result<(), Error> {
         accessors.validate()?;
-        let _administration = self.inner.administration.lock().unwrap();
+        let _administration = self.inner.administration.lock();
         let (service, _) = self.interface(service)?;
         let (handle, has_local) = {
-            let book = self.inner.book.lock().unwrap();
+            let book = self.inner.book.lock();
             let handle = book.fields.get(&(service, accessors)).copied();
             let has_local = book.local_fields.contains(&(service, accessors));
             if handle.is_none() && !has_local {
@@ -2070,17 +2105,13 @@ impl Application {
         };
         if has_local {
             self.inner.direct.revoke_provider_service(service);
-            self.inner
-                .e2e
-                .lock()
-                .unwrap()
-                .release_server_service(service);
+            self.inner.e2e.lock().release_server_service(service);
         }
         let online = self.is_connected();
         if online && let Some(handle) = handle {
             self.release_handle(handle)?;
         }
-        let mut book = self.inner.book.lock().unwrap();
+        let mut book = self.inner.book.lock();
         if let Some(method) = accessors.setter
             && book
                 .requests
@@ -2099,11 +2130,7 @@ impl Application {
             book.field_setters.remove(&(service, method));
         }
         drop(book);
-        self.inner
-            .e2e
-            .lock()
-            .unwrap()
-            .remove_field_value(service, accessors);
+        self.inner.e2e.lock().remove_field_value(service, accessors);
         Ok(())
     }
 }
@@ -2261,7 +2288,7 @@ impl Inner {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let transition = self.control_transition.lock().unwrap();
+        let transition = self.control_transition.lock();
         if !Arc::ptr_eq(&self.client(), failed_client) {
             return;
         }
@@ -2291,7 +2318,7 @@ impl Inner {
             format_args!("state=control_offline error={:?}", error.code),
         );
         let (subscriptions, tokens) = {
-            let book = self.book.lock().unwrap();
+            let book = self.book.lock();
             let subscriptions: Vec<_> = book
                 .subscription_handlers
                 .iter()
@@ -2313,7 +2340,6 @@ impl Inner {
         let watchers: Vec<_> = self
             .book
             .lock()
-            .unwrap()
             .watches
             .iter()
             .map(|(service, w)| (*service, w.serial))
@@ -2323,7 +2349,7 @@ impl Inner {
         }
         // Clear daemon-boot-specific control handles (retain local registrations).
         {
-            let mut book = self.book.lock().unwrap();
+            let mut book = self.book.lock();
             book.offers.clear();
             book.publications.clear();
             book.fields.clear();
@@ -2333,7 +2359,7 @@ impl Inner {
         }
         // Previous daemon local session IDs are invalid after disconnect and may
         // be reused by new local callers after daemon restart.
-        self.e2e.lock().unwrap().release_local_server_rx();
+        self.e2e.lock().release_local_server_rx();
         failed_client.inner.fail();
         for (handler, work) in subscriptions {
             self.deliver_subscription(handler, SubscriptionStatus::Failed(error.clone()), work);
@@ -2348,7 +2374,7 @@ impl Inner {
             return;
         };
         {
-            let mut transition = self.control_transition.lock().unwrap();
+            let mut transition = self.control_transition.lock();
             if transition.reconnecting {
                 return;
             }
@@ -2363,7 +2389,7 @@ impl Inner {
             if !ended.committed
                 && let Some(inner) = weak.upgrade()
             {
-                inner.control_transition.lock().unwrap().reconnecting = false;
+                inner.control_transition.lock().reconnecting = false;
             }
         });
     }
@@ -2391,7 +2417,7 @@ impl Inner {
             if inner.closed.load(Ordering::Acquire) {
                 return stopped;
             }
-            let Some(config) = inner.config.lock().unwrap().clone() else {
+            let Some(config) = inner.config.lock().clone() else {
                 return stopped;
             };
             let endpoint = inner.endpoint.clone();
@@ -2424,7 +2450,7 @@ impl Inner {
             }
             let new_client = Arc::new(new_client);
             let new_session = new_client.session();
-            let previous_session = *inner.last_session.lock().unwrap();
+            let previous_session = *inner.last_session.lock();
             inner.begin_reconnect(new_client.clone());
             if Application::attach_client_loop(&inner, new_client.clone()).is_err() {
                 inner.abandon_reconnect(&new_client, "attach failed");
@@ -2434,7 +2460,7 @@ impl Inner {
             // Re-register against the new daemon. A concurrent stop invalidates
             // the snapshot, so discard this session rather than publish stale handles.
             let (methods, fields, offers) = {
-                let book = inner.book.lock().unwrap();
+                let book = inner.book.lock();
                 let methods = book
                     .requests
                     .keys()
@@ -2462,11 +2488,7 @@ impl Inner {
                 let mut field_handles = Vec::with_capacity(fields.len());
                 for &(service, accessors) in &fields {
                     let field_id = inner.field_index(service, accessors)?;
-                    let cached = inner
-                        .e2e
-                        .lock()
-                        .unwrap()
-                        .get_field_value(service, accessors);
+                    let cached = inner.e2e.lock().get_field_value(service, accessors);
                     let (initial, initial_wire_prefix) =
                         inner.prepare_field_initial(service, accessors, cached.as_ref())?;
                     let cmd = Command::RegisterField {
@@ -2486,7 +2508,7 @@ impl Inner {
                 // Refresh setter handles before Provide so an immediate incoming
                 // setter invocation on the new session cannot capture a stale handle.
                 {
-                    let mut book = inner.book.lock().unwrap();
+                    let mut book = inner.book.lock();
                     for &((service, accessors), handle) in &field_handles {
                         if let Some(method) = accessors.setter
                             && let Some(entry) = book.field_setters.get_mut(&(service, method))
@@ -2515,12 +2537,12 @@ impl Inner {
                 continue;
             };
             let committed = {
-                let mut transition = inner.control_transition.lock().unwrap();
+                let mut transition = inner.control_transition.lock();
                 let current = !inner.closed.load(Ordering::Acquire)
                     && Arc::ptr_eq(&inner.client(), &new_client)
                     && inner.control() == ControlState::Reconciling
                     && !new_client.is_closed();
-                let mut book = inner.book.lock().unwrap();
+                let mut book = inner.book.lock();
                 let field_setter_count = field_handles
                     .iter()
                     .filter(|((_, accessors), _)| accessors.setter.is_some())
@@ -2555,7 +2577,7 @@ impl Inner {
                     }
                     book.offers = offered;
                     drop(book);
-                    *inner.last_session.lock().unwrap() = new_session;
+                    *inner.last_session.lock() = new_session;
                     inner.set_control(&transition, ControlState::Online);
                     transition.reconnecting = false;
                 }
@@ -2584,12 +2606,12 @@ impl Inner {
     /// online session may keep.
     fn abandon_reconnect(&self, client: &Arc<Client>, reason: &'static str) {
         {
-            let transition = self.control_transition.lock().unwrap();
+            let transition = self.control_transition.lock();
             if Arc::ptr_eq(&self.client(), client) && self.control() == ControlState::Reconciling {
                 self.set_control(&transition, ControlState::Offline);
                 self.direct
                     .on_control_disconnect(&err(ErrorCode::Disconnected, reason));
-                let mut book = self.book.lock().unwrap();
+                let mut book = self.book.lock();
                 for (_, handle, _) in book.field_setters.values_mut() {
                     *handle = 0;
                 }
@@ -2608,7 +2630,7 @@ impl Inner {
     fn forget_token(&self, token: &ServiceToken) {
         // Admission and invalidation share Book's lock. Callback work belongs to
         // the token, independently of whether its registration still exists.
-        let mut book = self.book.lock().unwrap();
+        let mut book = self.book.lock();
         token.0.alive.store(false, Ordering::Release);
         let owner = token.0.local_id;
         book.tokens.remove(&owner);
@@ -2634,7 +2656,7 @@ impl Inner {
             book.retired_subscriptions.pop_front();
         }
         drop(book);
-        let mut e2e = self.e2e.lock().unwrap();
+        let mut e2e = self.e2e.lock();
         e2e.release_token(token.0.handle);
         for handle in children {
             e2e.release_subscription(handle);
@@ -2724,7 +2746,7 @@ impl Inner {
     // lock. Otherwise a late registration reply can enqueue PendingAck after Active.
     fn queue_subscription_status(
         self: &Arc<Self>,
-        mut book: std::sync::MutexGuard<'_, Book>,
+        mut book: parking_lot::MutexGuard<'_, Book>,
         handle: u64,
         state: SubscriptionState,
     ) {
@@ -2760,7 +2782,7 @@ impl Inner {
                         move || {
                             let _work = work;
                             let valid = weak.upgrade().is_some_and(|inner| {
-                                let book = inner.book.lock().unwrap();
+                                let book = inner.book.lock();
                                 book.event_subscriptions.iter().any(|(key, h)| {
                                     *h == handle
                                         && book
@@ -2794,7 +2816,7 @@ impl Inner {
     ) {
         match result {
             Ok(Reply::Handle { handle }) => {
-                let mut book = self.book.lock().unwrap();
+                let mut book = self.book.lock();
                 if let Some(watch) = book
                     .watches
                     .get_mut(&service)
@@ -2821,7 +2843,7 @@ impl Inner {
     }
     fn fail_watch(self: &Arc<Self>, service: ServiceId, serial: u64, error: Error) {
         let watch = {
-            let mut book = self.book.lock().unwrap();
+            let mut book = self.book.lock();
             if book
                 .watches
                 .get(&service)
@@ -2866,7 +2888,6 @@ impl Inner {
             let tokens: Vec<_> = self
                 .book
                 .lock()
-                .unwrap()
                 .tokens
                 .values()
                 .filter(|t| {
@@ -2880,7 +2901,7 @@ impl Inner {
         }
 
         let notice = {
-            let mut book = self.book.lock().unwrap();
+            let mut book = self.book.lock();
             let Some(watch) = book
                 .watches
                 .get_mut(&service_id)
@@ -2941,8 +2962,8 @@ impl Inner {
             format_args!("action=disconnect dropped={dropped} {reason}"),
         );
         let app = self.clone();
-        let handler = self.book.lock().unwrap().data_loss.clone();
-        let reservation = self.loss_reservation.lock().unwrap().take();
+        let handler = self.book.lock().data_loss.clone();
+        let reservation = self.loss_reservation.lock().take();
         let diagnostics = self.pools.diagnostics.clone();
         Some(move || {
             app.direct.shutdown_all();
@@ -2993,13 +3014,7 @@ impl Inner {
             Event::InspectCallback { token } => {
                 use handlers::ActiveCallback;
                 use someipx_ipc::CallbackState;
-                let active = self
-                    .book
-                    .lock()
-                    .unwrap()
-                    .active_callbacks
-                    .get(&token)
-                    .copied();
+                let active = self.book.lock().active_callbacks.get(&token).copied();
                 let (state, worker_tid) = match active {
                     Some(ActiveCallback::Queued) => (CallbackState::Queued, None),
                     Some(ActiveCallback::Running(tid)) => (CallbackState::Running, tid),
@@ -3031,7 +3046,7 @@ impl Inner {
                     "sdk.subscription",
                     format_args!("handle={handle} state={state:?}"),
                 );
-                let mut book = self.book.lock().unwrap();
+                let mut book = self.book.lock();
                 if state == SubscriptionState::Closed {
                     book.early_notifications.remove(&handle);
                     book.retired_subscriptions.push_back(handle);
@@ -3061,7 +3076,7 @@ impl Inner {
                 // bounded business lane even when the callback could reply inline.
                 let service_id = self.ident(&service);
                 let (getter_accessors, setter_info) = {
-                    let book = self.book.lock().unwrap();
+                    let book = self.book.lock();
                     (
                         book.field_getters.get(&(service_id, method)).copied(),
                         book.field_setters.get(&(service_id, method)).copied(),
@@ -3131,11 +3146,7 @@ impl Inner {
                                 Payload::new(),
                             )
                         }
-                    } else if let Some(val) = self
-                        .e2e
-                        .lock()
-                        .unwrap()
-                        .get_field_value(service_id, accessors)
+                    } else if let Some(val) = self.e2e.lock().get_field_value(service_id, accessors)
                     {
                         let resp = MethodResponse::response(ReturnCode::Ok, val);
                         if let Some(rp) = &reply_protection {
@@ -3192,7 +3203,7 @@ impl Inner {
                     rp.field = Some((**info).clone());
                 }
                 let pool = &self.pools.business;
-                let mut book = self.book.lock().unwrap();
+                let mut book = self.book.lock();
                 let handler = book
                     .requests
                     .get(&(service_id, method))
@@ -3268,7 +3279,7 @@ impl Inner {
                             // The daemon has already failed the call; the late error
                             // reply is only a local cleanup and cannot complete it twice.
                             let admitted = owner.upgrade().is_some_and(|inner| {
-                                inner.book.lock().unwrap().request_still_admitted(
+                                inner.book.lock().request_still_admitted(
                                     service_id,
                                     method,
                                     offer_generation,
@@ -3348,7 +3359,7 @@ impl Inner {
                 wire_prefix,
             } => {
                 let handler = {
-                    let mut book = self.book.lock().unwrap();
+                    let mut book = self.book.lock();
                     if subscription.is_some_and(|h| book.retired_subscriptions.contains(&h)) {
                         return;
                     }
@@ -3417,7 +3428,7 @@ impl Inner {
                             move || {
                                 let _work = work;
                                 let valid = weak.upgrade().is_some_and(|inner| {
-                                    let book = inner.book.lock().unwrap();
+                                    let book = inner.book.lock();
                                     subscription
                                         .and_then(|h| {
                                             book.subscriptions.get(&h).map(|(owner, _)| (h, *owner))

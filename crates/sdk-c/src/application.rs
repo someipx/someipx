@@ -1,5 +1,6 @@
 //! Typed business C API. Callback inputs are borrowed only for the callback.
 use super::{abi::*, input};
+use parking_lot::{Condvar, Mutex};
 use someipx_ipc::protocol::return_code;
 use someipx_sdk::{
     Application, ApplicationRequest, Config, DomainId, Error, EventNotification, FieldAccessors,
@@ -12,7 +13,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     ptr, slice,
-    sync::{Arc, Condvar, Mutex, Weak},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 thread_local! {static IN_CALLBACK:Cell<bool>=const{Cell::new(false)};}
@@ -42,14 +43,14 @@ impl Pending {
 }
 impl Drop for Pending {
     fn drop(&mut self) {
-        let mut c = self.0.counts.lock().unwrap();
+        let mut c = self.0.counts.lock();
         c.pending = c.pending.saturating_sub(1);
         self.0.changed.notify_all();
     }
 }
 impl Gate {
     fn enter(&self) -> Option<Callback<'_>> {
-        let mut c = self.counts.lock().unwrap();
+        let mut c = self.counts.lock();
         if c.closed {
             return None;
         }
@@ -57,7 +58,7 @@ impl Gate {
         Some(Callback(self, IN_CALLBACK.replace(true)))
     }
     fn pending(self: &Arc<Self>) -> Pending {
-        let mut c = self.counts.lock().unwrap();
+        let mut c = self.counts.lock();
         c.pending += 1;
         Pending(self.clone())
     }
@@ -65,13 +66,12 @@ impl Gate {
         let Some(end) = Instant::now().checked_add(timeout) else {
             return false;
         };
-        let mut c = self.counts.lock().unwrap();
+        let mut c = self.counts.lock();
         while c.pending != 0 || c.active != 0 {
             let Some(remaining) = end.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let (next, result) = self.changed.wait_timeout(c, remaining).unwrap();
-            c = next;
+            let result = self.changed.wait_for(&mut c, remaining);
             if result.timed_out() && (c.pending != 0 || c.active != 0) {
                 return false;
             }
@@ -83,7 +83,7 @@ impl Gate {
 impl Drop for Callback<'_> {
     fn drop(&mut self) {
         IN_CALLBACK.set(self.1);
-        let mut c = self.0.counts.lock().unwrap();
+        let mut c = self.0.counts.lock();
         c.active -= 1;
         self.0.changed.notify_all();
     }
@@ -105,7 +105,6 @@ impl<T> TokenRegistry<T> {
         }
         self.entries
             .lock()
-            .unwrap()
             .get(&(raw as usize))
             .cloned()
             .ok_or(SX_INVALID_ARGUMENT)
@@ -113,7 +112,7 @@ impl<T> TokenRegistry<T> {
     fn insert(&self, value: T) -> *mut T {
         let entry = Arc::new(value);
         let raw = Arc::as_ptr(&entry) as *mut T;
-        self.entries.lock().unwrap().insert(raw as usize, entry);
+        self.entries.lock().insert(raw as usize, entry);
         raw
     }
     fn insert_bounded(
@@ -122,7 +121,7 @@ impl<T> TokenRegistry<T> {
         counted: impl Fn(&T) -> bool,
         value: T,
     ) -> Result<*mut T, T> {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock();
         if entries.values().filter(|entry| counted(entry)).count() >= limit {
             return Err(value);
         }
@@ -135,7 +134,7 @@ impl<T> TokenRegistry<T> {
         if raw.is_null() {
             return None;
         }
-        self.entries.lock().unwrap().remove(&(raw as usize))
+        self.entries.lock().remove(&(raw as usize))
     }
     fn take_if(
         &self,
@@ -146,14 +145,14 @@ impl<T> TokenRegistry<T> {
             return Err(SX_INVALID_ARGUMENT);
         }
         let key = raw as usize;
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock();
         let entry = entries.get(&key).ok_or(SX_INVALID_ARGUMENT)?;
         check(entry)?;
         let removed = entries.remove(&key).unwrap();
         Ok((key, removed))
     }
     fn restore(&self, key: usize, entry: Arc<T>) {
-        self.entries.lock().unwrap().insert(key, entry);
+        self.entries.lock().insert(key, entry);
     }
 }
 struct InputStaging {
@@ -832,11 +831,10 @@ unsafe fn submit_call_with(
         let inflight = entry
             .streaming_pending
             .lock()
-            .unwrap()
             .get(&method)
             .and_then(Weak::upgrade);
         if let Some(inflight) = inflight {
-            inflight.lock().unwrap().push(a.gate.pending());
+            inflight.lock().push(a.gate.pending());
             match a.app.call_with(
                 &entry.token,
                 method,
@@ -847,7 +845,7 @@ unsafe fn submit_call_with(
             ) {
                 Ok(id) => id,
                 Err(error) => {
-                    inflight.lock().unwrap().pop();
+                    inflight.lock().pop();
                     return Err(status(error));
                 }
             }
@@ -920,7 +918,7 @@ pub unsafe extern "C" fn sx_app_unsubscribe(
         let a = unsafe { app(p) }?;
         let entry = token(a, t)?;
         a.app.unsubscribe(&entry.token, event).map_err(status)?;
-        entry.subscriptions.lock().unwrap().remove(&event);
+        entry.subscriptions.lock().remove(&event);
         Ok(())
     })
 }
@@ -1155,7 +1153,7 @@ pub unsafe extern "C" fn sx_app_watch_service(
                 }
             })
             .map_err(status)?;
-        a.watches.lock().unwrap().insert(id, watch);
+        a.watches.lock().insert(id, watch);
         unsafe { *out = id };
         Ok(())
     })
@@ -1168,7 +1166,7 @@ pub unsafe extern "C" fn sx_app_stop_watch_service(p: *mut SxApp, id: u64) -> i3
     ffi("sx_app_stop_watch_service", || {
         blocking()?;
         let a = unsafe { app(p) }?;
-        let mut watches = a.watches.lock().unwrap();
+        let mut watches = a.watches.lock();
         let watch = watches.get(&id).ok_or(SX_STALE_HANDLE)?;
         a.app.stop_watch_service(watch).map_err(status)?;
         watches.remove(&id);
@@ -1228,7 +1226,7 @@ pub unsafe extern "C" fn sx_app_subscribe(
         let state_gate = a.gate.clone();
         let user = user as usize;
         let entry = token(a, t)?;
-        let mut subscriptions = entry.subscriptions.lock().unwrap();
+        let mut subscriptions = entry.subscriptions.lock();
         let subscription = a
             .app
             .subscribe(
@@ -1407,7 +1405,6 @@ pub unsafe extern "C" fn sx_app_subscribe_wait_active(
         let subscription = entry
             .subscriptions
             .lock()
-            .unwrap()
             .get(&event)
             .cloned()
             .ok_or(SX_STALE_HANDLE)?;
@@ -1435,10 +1432,10 @@ pub unsafe extern "C" fn sx_app_register_method_result_handler(
         let user = user as usize;
         let inflight = Arc::new(Mutex::new(Vec::<Pending>::new()));
         let callback_inflight = inflight.clone();
-        let mut streaming = entry.streaming_pending.lock().unwrap();
+        let mut streaming = entry.streaming_pending.lock();
         a.app
             .register_method_result_handler(&entry.token, method, move |result| {
-                let _pending = callback_inflight.lock().unwrap().pop();
+                let _pending = callback_inflight.lock().pop();
                 deliver_result(&gate, handler, user, result);
             })
             .map_err(status)?;
@@ -1458,13 +1455,83 @@ pub unsafe extern "C" fn sx_app_unregister_method_result_handler(
         blocking()?;
         let a = unsafe { app(p) }?;
         let entry = token(a, t)?;
-        let mut streaming = entry.streaming_pending.lock().unwrap();
+        let mut streaming = entry.streaming_pending.lock();
         a.app
             .unregister_method_result_handler(&entry.token, method)
             .map_err(status)?;
         streaming.remove(&method);
         Ok(())
     })
+}
+
+/// # Safety
+/// If `handler` is non-NULL, it and `user` must remain valid and thread-safe for
+/// the lifetime of any SDK worker thread started while installed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sx_set_thread_start_hook(
+    handler: Option<ThreadStartHandler>,
+    user: *mut c_void,
+) -> i32 {
+    ffi("sx_set_thread_start_hook", || {
+        blocking()?;
+        let hook = handler.map(|cb| {
+            let user_addr = user as usize;
+            let f: someipx_sdk::ThreadStartHook = Arc::new(move |info| {
+                let raw = SxThreadStartInfo {
+                    role: info.role as u32,
+                    index: info.index,
+                    name: info.name.as_ptr(),
+                    name_len: info.name.len(),
+                };
+                unsafe { cb(user_addr as *mut c_void, &raw) };
+            });
+            f
+        });
+        someipx_sdk::set_thread_start_hook(hook);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `handler` and `user` must remain valid and thread-safe for the remainder of
+/// the process. Must be called before any `sx_app_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sx_set_log_handler(handler: Option<LogHandler>, user: *mut c_void) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        blocking()?;
+        let Some(cb) = handler else {
+            return Err(SX_INVALID_ARGUMENT);
+        };
+        let user_addr = user as usize;
+        someipx_sdk::set_log_handler(move |record| {
+            struct InCallbackGuard(bool);
+            impl Drop for InCallbackGuard {
+                fn drop(&mut self) {
+                    IN_CALLBACK.set(self.0);
+                }
+            }
+            let _in_callback = InCallbackGuard(IN_CALLBACK.replace(true));
+            let (thread_name, thread_name_len) = match record.thread_name {
+                Some(name) => (name.as_ptr(), name.len()),
+                None => (ptr::null(), 0),
+            };
+            let raw = SxLogRecord {
+                level: record.level as u32,
+                has_thread_id: u8::from(record.thread_id.is_some()),
+                thread_id: record.thread_id.unwrap_or(0),
+                truncated: u8::from(record.truncated),
+                target: record.target.as_ptr(),
+                target_len: record.target.len(),
+                thread_name,
+                thread_name_len,
+                message: record.message.as_ptr(),
+                message_len: record.message.len(),
+            };
+            unsafe { cb(user_addr as *mut c_void, &raw) };
+        })
+        .map_err(status)
+    }));
+    result.map_or(SX_INTERNAL, |r| r.err().unwrap_or(0))
 }
 
 #[cfg(test)]

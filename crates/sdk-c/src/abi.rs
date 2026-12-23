@@ -110,6 +110,32 @@ pub struct SxMethodPathStatus {
     pub reason: u32,
 }
 
+#[repr(C)]
+pub struct SxThreadStartInfo {
+    pub role: u32,
+    pub index: usize,
+    pub name: *const u8,
+    pub name_len: usize,
+}
+
+#[repr(C)]
+pub struct SxLogRecord {
+    pub level: u32,
+    pub has_thread_id: u8,
+    pub thread_id: u64,
+    pub truncated: u8,
+    pub target: *const u8,
+    pub target_len: usize,
+    pub thread_name: *const u8,
+    pub thread_name_len: usize,
+    pub message: *const u8,
+    pub message_len: usize,
+}
+
+pub type ThreadStartHandler = unsafe extern "C" fn(*mut c_void, *const SxThreadStartInfo);
+
+pub type LogHandler = unsafe extern "C" fn(*mut c_void, *const SxLogRecord);
+
 pub type CompletionHandler = unsafe extern "C" fn(*mut c_void, i32);
 
 pub type RequestHandler = unsafe extern "C" fn(*mut c_void, *const SxAppRequest, *mut SxResponse);

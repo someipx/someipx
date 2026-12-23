@@ -75,6 +75,11 @@ fn borrowed_definitions_survive_only_their_active_dependents() {
         crl_file: None,
         certificate_file: None,
         private_key_file: None,
+        private_key_uri: None,
+        openssl_providers: Vec::new(),
+        openssl_property_query: None,
+        require_client_auth: false,
+        allowed_client_names: Vec::new(),
         server_name: Some("localhost".into()),
         handshake_timeout_ms: 1000,
     });
@@ -1469,4 +1474,186 @@ fn parsed_source_byte_length_enforces_store_byte_budget_without_reserializing() 
     // Detaching reclaims the tracked bytes.
     store.detach("owner-0").unwrap();
     assert_eq!(store.total_bytes, 15 * MAX_DOCUMENT_BYTES);
+}
+
+#[test]
+fn platform_config_lock_rejects_app_domains_and_profiles_before_validation() {
+    let mut store = ConfigStore::new();
+    store.set_platform_config_locked(true);
+    let mut deployment = doc("deployment.toml", 3000);
+    deployment.services.clear();
+    deployment.security_profiles.push(SecurityProfile {
+        name: "preloaded-tls".into(),
+        trust_file: "/nonexistent/ca.pem".into(),
+        crl_file: None,
+        server_name: None,
+        certificate_file: None,
+        private_key_file: None,
+        private_key_uri: None,
+        openssl_providers: Vec::new(),
+        openssl_property_query: None,
+        require_client_auth: false,
+        allowed_client_names: Vec::new(),
+        handshake_timeout_ms: 5000,
+    });
+    // Deployment owner may still load domains and security_profiles while locked.
+    store
+        .attach(ConfigOwner::Deployment, vec![deployment])
+        .unwrap();
+
+    let mut with_domain = doc("app-domain.toml", 3001);
+    let mut validate_called = false;
+    let err = store
+        .attach_validated("app1", vec![with_domain.clone()], |_| {
+            validate_called = true;
+            Ok::<(), ()>(())
+        })
+        .unwrap_err();
+    assert!(
+        !validate_called,
+        "domain rejection must happen before validate"
+    );
+    assert!(matches!(err, ConfigAttachError::Config(e) if e.field == "domains"));
+    assert!(!store.owners.contains_key("app1"));
+
+    with_domain.domains.clear();
+    with_domain.security_profiles.push(SecurityProfile {
+        name: "rogue".into(),
+        trust_file: "/etc/shadow".into(),
+        crl_file: None,
+        server_name: None,
+        certificate_file: None,
+        private_key_file: None,
+        private_key_uri: None,
+        openssl_providers: Vec::new(),
+        openssl_property_query: None,
+        require_client_auth: false,
+        allowed_client_names: Vec::new(),
+        handshake_timeout_ms: 5000,
+    });
+    let err = store
+        .attach_validated("app2", vec![with_domain], |_| {
+            validate_called = true;
+            Ok::<(), ()>(())
+        })
+        .unwrap_err();
+    assert!(
+        !validate_called,
+        "security_profiles rejection must happen before validate"
+    );
+    assert!(matches!(err, ConfigAttachError::Config(e) if e.field == "security_profiles"));
+    assert!(!store.owners.contains_key("app2"));
+
+    // Two independent applications referencing only preloaded domain and security profile succeed.
+    let app_a = ConfigDocument::parse(
+        "app-a.toml",
+        "schema_version = 1\n[[services]]\ndomain = 'd'\nservice_id = 10\ninstance_id = 1\nmajor = 1\nudp_port = 30100\n[[services.methods]]\nid = 1\ntransport = 'udp'\n",
+    )
+    .unwrap();
+    let app_b = ConfigDocument::parse(
+        "app-b.toml",
+        "schema_version = 1\n[[remote_services]]\ndomain = 'd'\nservice_id = 10\ninstance_id = 1\nmajor = 1\nsecurity = 'preloaded-tls'\naddress = '127.0.0.1'\ntcp_port = 30101\n[[remote_services.methods]]\nid = 1\ntransport = 'tls'\n",
+    )
+    .unwrap();
+    store.attach("app-a", vec![app_a]).unwrap();
+    store.attach("app-b", vec![app_b]).unwrap();
+    assert_eq!(store.effective().services.len(), 1);
+    assert_eq!(store.effective().remote_services.len(), 1);
+}
+
+#[test]
+fn qos_validates_bounds_inherits_defaults_and_rejects_shared_port_conflicts() {
+    let valid = ConfigDocument::parse(
+        "qos.toml",
+        "schema_version = 1\n[[domains]]\nname = 'd'\ninterface = 'lo'\naddress = '127.0.0.1'\n[domains.qos.discovery]\ndscp = 48\nso_priority = 6\n[domains.qos.transport]\ndscp = 26\nso_priority = 3\n[domains.qos.udp]\ndscp = 34\n[[services]]\ndomain = 'd'\nservice_id = 1\ninstance_id = 1\nmajor = 1\nudp_port = 31001\ntcp_port = 31002\n[[services.methods]]\nid = 1\ntransport = 'udp'\n[[services.methods]]\nid = 2\ntransport = 'tcp'\n[[services]]\ndomain = 'd'\nservice_id = 2\ninstance_id = 1\nmajor = 1\nudp_port = 31003\n[services.qos]\ndscp = 46\n[[services.methods]]\nid = 1\ntransport = 'udp'\n",
+    )
+    .unwrap();
+    let mut store = ConfigStore::new();
+    store.attach("qos", vec![valid]).unwrap();
+    let domain = &store.effective().domains["d"];
+    assert_eq!(domain.qos.discovery().dscp, Some(48));
+    assert_eq!(domain.qos.discovery().so_priority, Some(6));
+    assert_eq!(domain.qos.udp().dscp, Some(34));
+    assert_eq!(domain.qos.udp().so_priority, Some(3));
+    assert_eq!(domain.qos.tcp().dscp, Some(26));
+    assert_eq!(domain.qos.tcp().so_priority, Some(3));
+
+    for bad in [
+        "schema_version = 1\n[[domains]]\nname = 'd'\ninterface = 'lo'\naddress = '127.0.0.1'\n[domains.qos.udp]\ndscp = 64\n",
+        "schema_version = 1\n[[domains]]\nname = 'd'\ninterface = 'lo'\naddress = '127.0.0.1'\n[domains.qos.discovery]\nso_priority = 2147483648\n",
+        "schema_version = 1\n[[domains]]\nname = 'd'\ninterface = 'lo'\naddress = '127.0.0.1'\n[domains.qos.udp]\nunknown = 1\n",
+    ] {
+        let mut s = ConfigStore::new();
+        assert!(
+            ConfigDocument::parse("bad.toml", bad)
+                .and_then(|d| s.attach("bad", vec![d]).map(|_| ()))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+
+    let conflict = ConfigDocument::parse(
+        "conflict.toml",
+        "schema_version = 1\n[[domains]]\nname = 'd'\ninterface = 'lo'\naddress = '127.0.0.1'\n[[services]]\ndomain = 'd'\nservice_id = 1\ninstance_id = 1\nmajor = 1\nudp_port = 31010\n[services.qos]\ndscp = 10\n[[services.methods]]\nid = 1\ntransport = 'udp'\n[[services]]\ndomain = 'd'\nservice_id = 2\ninstance_id = 1\nmajor = 1\nudp_port = 31010\n[services.qos]\ndscp = 20\n[[services.methods]]\nid = 1\ntransport = 'udp'\n",
+    )
+    .unwrap();
+    let mut s = ConfigStore::new();
+    let err = s.attach("conflict", vec![conflict]).unwrap_err();
+    assert!(err.reason.contains("QoS"), "{err}");
+}
+
+#[test]
+fn security_profile_validates_mtls_and_store_uri_options() {
+    let valid = ConfigDocument::parse(
+        "sec.toml",
+        r#"
+schema_version = 1
+[[security_profiles]]
+name = "hsm"
+trust_file = "/tmp/ca.pem"
+certificate_file = "/tmp/client.pem"
+private_key_uri = "pkcs11:token=ecu;object=someip"
+openssl_providers = ["default", "pkcs11", "default"]
+openssl_property_query = "?provider=pkcs11"
+require_client_auth = true
+allowed_client_names = ["b.ecu.local", "a.ecu.local", "b.ecu.local"]
+"#,
+    )
+    .unwrap();
+    let mut store = ConfigStore::new();
+    store.attach("sec", vec![valid]).unwrap();
+    let profile = &store.effective().security_profiles["hsm"];
+    assert_eq!(profile.openssl_providers, vec!["default", "pkcs11"]);
+    assert_eq!(
+        profile.allowed_client_names,
+        vec!["a.ecu.local", "b.ecu.local"]
+    );
+    assert!(profile.require_client_auth);
+
+    for bad in [
+        // Both private_key_file and private_key_uri.
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\ncertificate_file='c'\nprivate_key_file='k'\nprivate_key_uri='file:k'\n",
+        // URI without certificate_file.
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\nprivate_key_uri='file:k'\n",
+        // Invalid URI scheme/format.
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\ncertificate_file='c'\nprivate_key_uri='not-a-uri'\n",
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\ncertificate_file='c'\nprivate_key_uri=':missing-scheme'\n",
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\ncertificate_file='c'\nprivate_key_uri='file:'\n",
+        // allowed_client_names without require_client_auth.
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\nallowed_client_names=['peer.local']\n",
+        // require_client_auth without server certificate/key identity.
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\nrequire_client_auth=true\n",
+        // Bad provider name (whitespace).
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\nopenssl_providers=['bad name']\n",
+        // Empty property query.
+        "schema_version = 1\n[[security_profiles]]\nname='s'\ntrust_file='ca'\nopenssl_property_query=''\n",
+    ] {
+        let mut s = ConfigStore::new();
+        assert!(
+            ConfigDocument::parse("bad.toml", bad)
+                .and_then(|d| s.attach("bad", vec![d]).map(|_| ()))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
 }

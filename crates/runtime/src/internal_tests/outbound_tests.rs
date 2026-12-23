@@ -6,6 +6,7 @@ fn definition(port: u16) -> Definition {
     let doc = someipx_config::ConfigDocument::parse("test", &text).unwrap();
     Definition {
         socket_buffers: doc.domains[0].socket_buffers,
+        socket_qos: doc.domains[0].qos.udp(),
         network_interface: if cfg!(target_os = "macos") {
             "lo0"
         } else {
@@ -43,6 +44,7 @@ fn client(definition: Definition, next: u32) -> Outbound {
         .unwrap(),
         &someipx_config::Domain {
             socket_buffers: definition.socket_buffers,
+            qos: Default::default(),
             protocol: Default::default(),
             name: "d".into(),
             interface: if cfg!(target_os = "macos") {
@@ -154,6 +156,7 @@ async fn narrow_client_prefix_supports_repeated_tcp_recovery_beyond_its_capacity
             definition.interface.udp_port = None;
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
+                qos: Default::default(),
                 protocol: Default::default(),
                 name: definition.interface.domain.clone(),
                 interface: if cfg!(target_os = "macos") {
@@ -252,6 +255,7 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
             );
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
+                qos: Default::default(),
                 protocol: Default::default(),
                 name: def.interface.domain.clone(),
                 interface: if cfg!(target_os = "macos") {
@@ -409,7 +413,7 @@ async fn fixed_udp_ids_survive_wrap_and_owner_recreation_without_late_results() 
         crate::endpoint_pool::prepare(store.effective()).unwrap();
         let domain=&document.domains[0]; let route=crate::remote::Route::from_config(&document.remote_services[0]).unwrap();
         let outbound=Outbound::new(route.clone(),domain, None);
-        let def=Definition { socket_buffers: domain.socket_buffers, network_interface:domain.interface.clone(), network_generation:crate::host::generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
+        let def=Definition { socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), network_interface:domain.interface.clone(), network_generation:crate::host::generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
         let association=new_association(def,65535).unwrap();
         association.shared.members.borrow_mut().push(Rc::downgrade(&outbound.inner.service));
         ASSOCIATIONS.with(|registry|registry.borrow_mut().push(Rc::downgrade(&association)));
@@ -550,7 +554,8 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                         &key,
                     )
                     .unwrap();
-                    let acceptor = someipx_platform::security::tls_acceptor(&identity).unwrap();
+                    let acceptor =
+                        someipx_platform::security::tls_acceptor(&identity, None).unwrap();
                     connections.spawn_local(async move {
                         let mut tls = someipx_platform::async_security::tls_accept(
                             &acceptor,
@@ -607,6 +612,7 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
             );
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
+                qos: Default::default(),
                 protocol: Default::default(),
                 name: "d".into(),
                 interface: definition.network_interface.clone(),
@@ -764,7 +770,7 @@ async fn a_new_network_generation_cannot_acquire_a_still_live_old_association() 
         let socket=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target=socket.local_addr().unwrap();let mut definition=definition(target.port());
         definition.interface.events.push(serde_json::from_value(serde_json::json!({"id":32769,"transport":"udp","groups":[1]})).unwrap());
-        let domain=someipx_config::Domain{socket_buffers: Default::default(), protocol:Default::default(),name:"d".into(),interface:definition.network_interface.clone(),address:target.ip(),client_id_prefix:Default::default(),discovery:None,tp_reassembly_timeout_ms:40};
+        let domain=someipx_config::Domain{socket_buffers: Default::default(), qos: Default::default(), protocol:Default::default(),name:"d".into(),interface:definition.network_interface.clone(),address:target.ip(),client_id_prefix:Default::default(),discovery:None,tp_reassembly_timeout_ms:40};
         let route=crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig{static_subscription: None, contract:definition.interface,address: Some(target.ip())}).unwrap();
         let old=Outbound::new(route.clone(),&domain, None);
         let old_notifications=Notifications::connect(&domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap();
@@ -805,7 +811,7 @@ async fn one_physical_reader_serves_methods_and_notifications_in_both_orders_and
                 let mut def = definition(address.port());
                 def.interface.events.push(serde_json::from_value(serde_json::json!({"id":32769,"transport":if tcp {"tcp"} else {"udp"},"groups":[1]})).unwrap());
                 if tcp { def.interface.tcp_port = Some(address.port()); def.interface.udp_port = None; def.interface.methods[0].transport = Transport::Tcp; }
-                let domain = someipx_config::Domain { socket_buffers: Default::default(), protocol: Default::default(), name:"d".into(), interface:if cfg!(target_os="macos") {"lo0"} else {"lo"}.into(), address:address.ip(),  client_id_prefix:Default::default(), discovery:None, tp_reassembly_timeout_ms:40 };
+                let domain = someipx_config::Domain { socket_buffers: Default::default(), qos: Default::default(), protocol: Default::default(), name:"d".into(), interface:if cfg!(target_os="macos") {"lo0"} else {"lo"}.into(), address:address.ip(),  client_id_prefix:Default::default(), discovery:None, tp_reassembly_timeout_ms:40 };
                 let route = crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig { static_subscription: None, contract:def.interface.clone(), address: Some(address.ip()) }).unwrap();
                 let transport = if tcp { Transport::Tcp } else { Transport::Udp };
                 let outbound = Outbound::new(route.clone(), &domain, None);
@@ -1162,7 +1168,12 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
             .unwrap();
             assert!(matches!(sent_event, Some(Event::Sent(k)) if k == key));
             assert!(sent.get().is_some());
-            handle_event(early, &def, &mut pending, &mut connection);
+            let mut ids = RequestIds {
+                next: 1,
+                ordinary_e2e_highest: HashMap::new(),
+                retired: VecDeque::new(),
+            };
+            handle_event(early, &def, &mut pending, &mut connection, &mut ids);
             assert!(pending.contains_key(&key));
             assert!(matches!(
                 reply.try_recv(),
@@ -1178,13 +1189,13 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
             .unwrap();
             // The writer's Sent event is still unprocessed. Its queue ordering
             // must not cause a valid response to be rejected.
-            handle_event(complete, &def, &mut pending, &mut connection);
+            handle_event(complete, &def, &mut pending, &mut connection, &mut ids);
             assert_eq!(
                 reply.await.unwrap().unwrap().unwrap().payload.as_ref(),
                 b"complete"
             );
             assert!(pending.is_empty());
-            handle_event(sent_event, &def, &mut pending, &mut connection);
+            handle_event(sent_event, &def, &mut pending, &mut connection, &mut ids);
         })
         .await;
 }
@@ -1431,6 +1442,7 @@ async fn ending_failed_actor_abandons_only_its_connection_intent() {
             definition.interface.methods[0].transport = Transport::Tcp;
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
+                qos: Default::default(),
                 protocol: Default::default(),
                 name: "d".into(),
                 interface: if cfg!(target_os = "macos") {
@@ -2041,6 +2053,11 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
         ),
     ]);
     let mut connection = None;
+    let mut ids = RequestIds {
+        next: 1,
+        ordinary_e2e_highest: HashMap::new(),
+        retired: VecDeque::new(),
+    };
 
     // Completing the FF send for method 2 must not touch the pending RR call on method 1.
     handle_event(
@@ -2048,6 +2065,7 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
         &def,
         &mut pending,
         &mut connection,
+        &mut ids,
     );
     assert!(ff_rx.await.unwrap().unwrap().is_none());
     assert!(pending.contains_key(&rr_key));
@@ -2070,12 +2088,14 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
         &def,
         &mut pending,
         &mut connection,
+        &mut ids,
     );
     handle_event(
         Some(Event::Message(wrong_method, after)),
         &def,
         &mut pending,
         &mut connection,
+        &mut ids,
     );
     assert!(pending.contains_key(&rr_key));
     assert!(matches!(
@@ -2094,10 +2114,257 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
         &def,
         &mut pending,
         &mut connection,
+        &mut ids,
     );
     assert!(pending.is_empty());
     assert_eq!(
         rr_rx.await.unwrap().unwrap().unwrap().payload.as_ref(),
         b"matched"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_e2e_udp_session_wrap_rotates_socket_and_isolates_late_responses() {
+    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
+    crate::host::sample_interfaces().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let interface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let (route, domain) =
+                remote_outbound_config(interface, port, 0x3100, &[(1, false, true)]);
+            let outbound = Outbound::new(route, &domain, None);
+            let client_id = 0x0061;
+            let mut buf = [0u8; 256];
+
+            // Session 1 completes on ephemeral source port p1.
+            let p_1 = ordinary_prefix(client_id, 1, message_type::REQUEST);
+            let call1 = tokio::task::spawn_local({
+                let o = outbound.clone();
+                async move {
+                    o.call(
+                        None,
+                        1,
+                        b"first".to_vec(),
+                        Some(p_1),
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                }
+            });
+            let (n, src1) = peer.recv_from(&mut buf).await.unwrap();
+            let req1 = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+            assert_eq!(req1.session_id, 1);
+            let reply1 = Message {
+                message_type: message_type::RESPONSE,
+                return_code: return_code::OK,
+                payload: b"ok1".to_vec().into(),
+                ..req1
+            };
+            peer.send_to(&reply1.encode().unwrap(), src1).await.unwrap();
+            assert_eq!(
+                call1.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"ok1"
+            );
+
+            // Session 65535 stays in-flight while wrapped session 1 is submitted;
+            // wrapped call must wait until 65535 finishes, then rotate to a new port.
+            let p_max = ordinary_prefix(client_id, u16::MAX, message_type::REQUEST);
+            let call_max = tokio::task::spawn_local({
+                let o = outbound.clone();
+                async move {
+                    o.call(
+                        None,
+                        1,
+                        b"max".to_vec(),
+                        Some(p_max),
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                }
+            });
+            let (n, src_max) = peer.recv_from(&mut buf).await.unwrap();
+            let req_max = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+            assert_eq!(req_max.session_id, u16::MAX);
+            assert_eq!(src_max, src1);
+
+            let call_wrap = tokio::task::spawn_local({
+                let o = outbound.clone();
+                async move {
+                    o.call(
+                        None,
+                        1,
+                        b"wrap".to_vec(),
+                        Some(p_1),
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                }
+            });
+            // Wrapped call must not share the old socket while 65535 is still pending.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), peer.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
+
+            // Complete session 65535 on src1.
+            let reply_max = Message {
+                message_type: message_type::RESPONSE,
+                return_code: return_code::OK,
+                payload: b"okmax".to_vec().into(),
+                ..req_max
+            };
+            peer.send_to(&reply_max.encode().unwrap(), src1)
+                .await
+                .unwrap();
+            assert_eq!(
+                call_max.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"okmax"
+            );
+
+            // Wrapped session 1 must arrive on a distinct ephemeral source port src2.
+            let (n, src2) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let req_wrap = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+            assert_eq!(req_wrap.session_id, 1);
+            assert_ne!(
+                src2, src1,
+                "PRS_SOMEIP_00521 requires a new transport epoch on wrap"
+            );
+
+            // A late reply aimed at retired src1 must not complete the wrapped call on src2.
+            let stale = Message {
+                message_type: message_type::RESPONSE,
+                return_code: return_code::OK,
+                payload: b"stale".to_vec().into(),
+                ..req_wrap.clone()
+            };
+            peer.send_to(&stale.encode().unwrap(), src1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(!call_wrap.is_finished());
+
+            let fresh = Message {
+                message_type: message_type::RESPONSE,
+                return_code: return_code::OK,
+                payload: b"fresh".to_vec().into(),
+                ..req_wrap
+            };
+            peer.send_to(&fresh.encode().unwrap(), src2).await.unwrap();
+            assert_eq!(
+                call_wrap.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"fresh"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_e2e_tcp_session_wrap_rotates_connection() {
+    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
+    crate::host::sample_interfaces().unwrap();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let interface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let text = format!(
+                "schema_version=1\n[[domains]]\nname='d'\ninterface='{interface}'\naddress='127.0.0.1'\n[[remote_services]]\ndomain='d'\nservice_id=0x3101\ninstance_id=1\nmajor=1\naddress='127.0.0.1'\ntcp_port={port}\n[[remote_services.methods]]\nid=1\ntransport='tcp'\n[remote_services.methods.e2e]\nprofile='p04'\ndata_id=1\noffset=64\nmax_delta_counter=1\n"
+            );
+            let doc = someipx_config::ConfigDocument::parse("tcp-e2e.toml", &text).unwrap();
+            let route = crate::remote::Route::from_config(&doc.remote_services[0]).unwrap();
+            let outbound = Outbound::new(route, &doc.domains[0], None);
+            let client_id = 0x0062;
+            let p_max = ordinary_prefix(client_id, u16::MAX, message_type::REQUEST);
+            let p_wrap = ordinary_prefix(client_id, 1, message_type::REQUEST);
+
+            let server = tokio::task::spawn_local(async move {
+                let (mut s1, peer1) = listener.accept().await.unwrap();
+                let mut hdr = [0u8; 16];
+                s1.read_exact(&mut hdr).await.unwrap();
+                let len1 = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize - 8;
+                let mut body1 = vec![0u8; len1];
+                s1.read_exact(&mut body1).await.unwrap();
+                let mut wire1 = hdr.to_vec();
+                wire1.extend_from_slice(&body1);
+                let req1 = Message::decode(&wire1, usize::MAX, Default::default()).unwrap();
+                assert_eq!(req1.session_id, u16::MAX);
+                let reply1 = Message {
+                    message_type: message_type::RESPONSE,
+                    return_code: return_code::OK,
+                    payload: b"tcp-max".to_vec().into(),
+                    ..req1
+                };
+                s1.write_all(&reply1.encode().unwrap()).await.unwrap();
+
+                let (mut s2, peer2) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_ne!(
+                    peer2, peer1,
+                    "PRS_SOMEIP_00521 requires a new TCP connection on Ordinary E2E wrap"
+                );
+                s2.read_exact(&mut hdr).await.unwrap();
+                let len2 = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize - 8;
+                let mut body2 = vec![0u8; len2];
+                s2.read_exact(&mut body2).await.unwrap();
+                let mut wire2 = hdr.to_vec();
+                wire2.extend_from_slice(&body2);
+                let req2 = Message::decode(&wire2, usize::MAX, Default::default()).unwrap();
+                assert_eq!(req2.session_id, 1);
+                let reply2 = Message {
+                    message_type: message_type::RESPONSE,
+                    return_code: return_code::OK,
+                    payload: b"tcp-wrap".to_vec().into(),
+                    ..req2
+                };
+                s2.write_all(&reply2.encode().unwrap()).await.unwrap();
+            });
+
+            let r1 = outbound
+                .call(
+                    None,
+                    1,
+                    b"a".to_vec(),
+                    Some(p_max),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r1.payload.as_ref(), b"tcp-max");
+
+            let r2 = outbound
+                .call(
+                    None,
+                    1,
+                    b"b".to_vec(),
+                    Some(p_wrap),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r2.payload.as_ref(), b"tcp-wrap");
+            server.await.unwrap();
+        })
+        .await;
 }

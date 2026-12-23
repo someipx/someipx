@@ -36,7 +36,11 @@ fn local_deadline(d: Duration) -> LocalDeadline {
 }
 
 fn test_pools() -> Arc<super::super::SdkPools> {
-    super::super::SdkPools::new(super::super::WorkerCounts::validate(1, 1, 1).unwrap()).unwrap()
+    super::super::SdkPools::new(
+        super::super::WorkerCounts::validate(1, 1, 1, 1).unwrap(),
+        None,
+    )
+    .unwrap()
 }
 
 fn make_pair_on_reactor(
@@ -209,7 +213,7 @@ fn early_reply_is_ignored_without_consuming_waiter_even_when_delayed() {
     );
     let op_id = DIRECT_OP_BIT | 77;
     let (tx, rx) = mpsc::channel();
-    conn.submit.lock().unwrap().insert_call(
+    conn.submit.lock().insert_call(
         op_id,
         PendingDirectCall {
             key: test_grant_key(10),
@@ -227,13 +231,7 @@ fn early_reply_is_ignored_without_consuming_waiter_even_when_delayed() {
     assert!(matches!(early_mark, ClaimedReply::Early));
     // Even if full write finishes before the early reply is processed, the
     // receive-time mark ensures the early reply is ignored without consuming waiter.
-    conn.submit
-        .lock()
-        .unwrap()
-        .pending
-        .get_mut(&op_id)
-        .unwrap()
-        .sent = true;
+    conn.submit.lock().pending.get_mut(&op_id).unwrap().sent = true;
     conn.handle_reply(
         5,
         op_id,
@@ -248,7 +246,7 @@ fn early_reply_is_ignored_without_consuming_waiter_even_when_delayed() {
         early_mark,
     );
     assert!(rx.try_recv().is_err(), "early reply must not complete call");
-    assert!(conn.submit.lock().unwrap().pending.contains_key(&op_id));
+    assert!(conn.submit.lock().pending.contains_key(&op_id));
 
     let (ack_tx, ack_rx) = mpsc::channel();
     manager.pools.io.handle().unwrap().spawn(async move {
@@ -321,7 +319,7 @@ fn idle_write_completes_sync_and_fast_normal_reply_succeeds() {
     let (tx, rx) = mpsc::channel();
     let op_id = conn
         .submit_request(
-            conn.submit.lock().unwrap(),
+            conn.submit.lock(),
             test_grant_key(11),
             1,
             1,
@@ -334,7 +332,7 @@ fn idle_write_completes_sync_and_fast_normal_reply_succeeds() {
             DirectDeliver::TestHook(Box::new(move |id, res| tx.send((id, res)).unwrap())),
         )
         .unwrap();
-    assert!(conn.submit.lock().unwrap().pending[&op_id].sent);
+    assert!(conn.submit.lock().pending[&op_id].sent);
     let (req_tx, req_rx) = mpsc::channel();
     manager.pools.io.handle().unwrap().spawn(async move {
         let req = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
@@ -412,7 +410,7 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
     let (tx1, rx1) = mpsc::channel();
     let op1 = conn
         .submit_request(
-            conn.submit.lock().unwrap(),
+            conn.submit.lock(),
             test_grant_key(12),
             1,
             1,
@@ -428,7 +426,7 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
     let (tx2, rx2) = mpsc::channel();
     let op2 = conn
         .submit_request(
-            conn.submit.lock().unwrap(),
+            conn.submit.lock(),
             test_grant_key(12),
             1,
             1,
@@ -473,8 +471,8 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
         assert!(Instant::now() < end, "writer did not finish draining");
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(conn.submit.lock().unwrap().pending[&op1].sent);
-    assert!(conn.submit.lock().unwrap().pending[&op2].sent);
+    assert!(conn.submit.lock().pending[&op1].sent);
+    assert!(conn.submit.lock().pending[&op2].sent);
     let c1 = conn.claim_reply_waiter(1, op1);
     conn.handle_reply(
         1,
@@ -509,7 +507,7 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
 
 #[test]
 fn zero_byte_queued_expired_request_is_dropped_without_writing() {
-    let io = super::super::IoPool::new(1).unwrap();
+    let io = super::super::IoPool::new(1, None).unwrap();
     let _enter = io.handle().unwrap().enter();
     let (a, peer) = tokio::net::UnixStream::pair().unwrap();
     let manager = Arc::new(DirectManager::new(
@@ -553,7 +551,7 @@ fn zero_byte_queued_expired_request_is_dropped_without_writing() {
         .clone()
         .try_acquire_many_owned(head_len as u32)
         .unwrap();
-    conn.submit.lock().unwrap().insert_call(
+    conn.submit.lock().insert_call(
         op_id,
         PendingDirectCall {
             key: test_grant_key(19),
@@ -626,16 +624,15 @@ fn cancel_before_request_duplicate_and_expired_requests_prevent_execution() {
         hits_clone.fetch_add(1, Ordering::Relaxed);
         sd_clone
             .lock()
-            .unwrap()
             .push((req.context.deadline_unix_ms, req.context.deadline_local));
         resp.submit(MethodResponse::response(ReturnCode::Ok, req.payload));
     });
     {
-        let mut book = app.book.lock().unwrap();
+        let mut book = app.book.lock();
         book.open_local_offer(test_service());
         book.requests.insert((test_service(), 1), (1, handler));
     }
-    conn.provider.lock().unwrap().slots.insert(
+    conn.provider.lock().slots.insert(
         2,
         ProviderSlot::new(
             test_grant_key(20),
@@ -709,7 +706,7 @@ fn cancel_before_request_duplicate_and_expired_requests_prevent_execution() {
     }
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(hits.load(Ordering::Acquire), 1);
-    let recorded = seen_deadlines.lock().unwrap();
+    let recorded = seen_deadlines.lock();
     assert!(recorded[0].0 > 0, "deadline_unix_ms must be populated");
     assert_eq!(recorded[0].1, Some(valid_ld));
 }
@@ -755,7 +752,7 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
 
     let op_id = DIRECT_OP_BIT | 500;
     let (tx, rx) = mpsc::channel();
-    conn.submit.lock().unwrap().insert_call(
+    conn.submit.lock().insert_call(
         op_id,
         PendingDirectCall {
             key: test_grant_key(30),
@@ -833,7 +830,7 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
     let tracker = Arc::new(CallbackTracker::default());
     let (tx1, rx1) = tokio::sync::oneshot::channel();
     let op1 = DIRECT_OP_BIT | 601;
-    conn.submit.lock().unwrap().insert_call(
+    conn.submit.lock().insert_call(
         op1,
         PendingDirectCall {
             key: test_grant_key(61),
@@ -890,7 +887,7 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
     let res2 = pool.reserve(256).unwrap();
     let (tx2, rx2) = tokio::sync::oneshot::channel();
     let op2 = DIRECT_OP_BIT | 602;
-    conn.submit.lock().unwrap().insert_call(
+    conn.submit.lock().insert_call(
         op2,
         PendingDirectCall {
             key: test_grant_key(61),
@@ -964,7 +961,7 @@ fn provider_receive_rejection_sets_flag_and_service_revoke_isolates_independent_
     );
     let key1 = test_grant_key(71);
     let key2 = test_grant_key(72);
-    conn.provider.lock().unwrap().slots.insert(
+    conn.provider.lock().slots.insert(
         1,
         ProviderSlot::new(key1, test_service(), &[1].into_iter().collect(), true),
     );
@@ -974,7 +971,7 @@ fn provider_receive_rejection_sets_flag_and_service_revoke_isolates_independent_
         conn.peer_session,
         "caller-2",
     );
-    other.provider.lock().unwrap().slots.insert(
+    other.provider.lock().slots.insert(
         1,
         ProviderSlot::new(key2, test_service_2(), &[1].into_iter().collect(), true),
     );
@@ -982,7 +979,7 @@ fn provider_receive_rejection_sets_flag_and_service_revoke_isolates_independent_
         (key1, test_service(), &conn),
         (key2, test_service_2(), &other),
     ] {
-        manager.state.lock().unwrap().grants.insert(
+        manager.state.lock().grants.insert(
             (k, 1),
             GrantRecord {
                 subscription: None,
@@ -1021,19 +1018,14 @@ fn provider_receive_rejection_sets_flag_and_service_revoke_isolates_independent_
     assert!(conn.is_closed_for_test());
     assert!(!other.is_closed_for_test());
     assert_eq!(manager.grant_count(), 1);
-    assert!(
-        manager
-            .state
-            .lock()
-            .unwrap()
-            .grants
-            .contains_key(&(key2, 1))
-    );
+    assert!(manager.state.lock().grants.contains_key(&(key2, 1)));
 }
 
 #[test]
 fn callback_slot_and_byte_rejections() {
-    let ready = super::super::ThreadCallbacks::new("test", 1).unwrap();
+    let ready =
+        super::super::ThreadCallbacks::new("test", super::super::SdkThreadRole::Business, 1, None)
+            .unwrap();
     let pool = super::super::Callbacks::new(ready);
     let held = pool
         .incoming_slots
@@ -1096,19 +1088,16 @@ fn expired_request_in_serial_queue_never_invokes_handler() {
     let handler: RequestHandler = Arc::new(move |req, resp| {
         if hits_clone.fetch_add(1, Ordering::Relaxed) == 0 {
             entered_tx.send(()).unwrap();
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(2));
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(2));
         }
         resp.submit(MethodResponse::response(ReturnCode::Ok, req.payload));
     });
     {
-        let mut book = app.book.lock().unwrap();
+        let mut book = app.book.lock();
         book.open_local_offer(test_service());
         book.requests.insert((test_service(), 1), (1, handler));
     }
-    conn.provider.lock().unwrap().slots.insert(
+    conn.provider.lock().slots.insert(
         1,
         ProviderSlot::new(
             test_grant_key(88),
@@ -1233,7 +1222,7 @@ fn direct_request_expired_before_write_sends_zero_bytes() {
     assert_eq!(expired.is_expired(), Some(true));
     let deliver = DirectDeliver::TestHook(Box::new(|_, _| panic!("must not deliver")));
     let result = conn.submit_request(
-        conn.submit.lock().unwrap(),
+        conn.submit.lock(),
         test_grant_key(921),
         1,
         1,
@@ -1246,7 +1235,7 @@ fn direct_request_expired_before_write_sends_zero_bytes() {
         deliver,
     );
     assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
-    assert!(conn.submit.lock().unwrap().pending.is_empty());
+    assert!(conn.submit.lock().pending.is_empty());
 
     let (rx_tx, rx_rx) = mpsc::channel();
     manager.pools.io.handle().unwrap().spawn(async move {
@@ -1390,23 +1379,17 @@ fn closed_route_returns_unsent_work_and_removes_route_before_reentry() {
             MethodCompletion::Awaited(tx),
         )
     };
-    conn.submit
-        .lock()
-        .unwrap()
-        .slots
-        .get_mut(&1)
-        .unwrap()
-        .active = false;
+    conn.submit.lock().slots.get_mut(&1).unwrap().active = false;
     assert!(matches!(attempt(),Err(DirectMiss::Err(e)) if e.code==ErrorCode::StaleHandle));
-    let slot = conn.submit.lock().unwrap().slots.remove(&1).unwrap();
+    let slot = conn.submit.lock().slots.remove(&1).unwrap();
     assert!(matches!(attempt(),Err(DirectMiss::NoRoute(p,_)) if p.as_slice()==b"unsent"));
-    conn.submit.lock().unwrap().slots.insert(1, slot);
+    conn.submit.lock().slots.insert(1, slot);
     conn.closed.store(true, Ordering::Release);
     assert!(matches!(attempt(),Err(DirectMiss::NoRoute(p,_)) if p.as_slice()==b"unsent"));
     conn.closed.store(false, Ordering::Release);
     let (tx, rx) = mpsc::channel();
     let reentry = manager.clone();
-    conn.submit.lock().unwrap().insert_call(
+    conn.submit.lock().insert_call(
         DIRECT_OP_BIT | 122,
         PendingDirectCall {
             key,
@@ -1520,7 +1503,7 @@ fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_ali
     assert!(app.inner.direct.route_status(42, 1));
     assert!(app.inner.direct.route_status(42, 2));
     let (conn1, conn2) = {
-        let routes = app.inner.direct.routes.read().unwrap();
+        let routes = app.inner.direct.routes.read();
         (routes[&(42, 1)].conn.clone(), routes[&(42, 2)].conn.clone())
     };
     assert!(Arc::ptr_eq(&conn1, &conn2));
@@ -1529,7 +1512,7 @@ fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_ali
     let (tx1, rx1) = mpsc::channel();
     let (tx2, rx2) = mpsc::channel();
     {
-        let mut submit = conn1.submit.lock().unwrap();
+        let mut submit = conn1.submit.lock();
         submit.insert_call(
             DIRECT_OP_BIT | 10,
             PendingDirectCall {
@@ -1687,9 +1670,7 @@ fn rejected_incremental_grant_records_generation_on_shared_socket() {
             endpoint: Some(Arc::new(socket.into())),
         },
     );
-    let conn = app.inner.direct.routes.read().unwrap()[&(42, 1)]
-        .conn
-        .clone();
+    let conn = app.inner.direct.routes.read()[&(42, 1)].conn.clone();
     let stale_session = Session {
         boot: 9,
         id: 9,
@@ -1698,7 +1679,7 @@ fn rejected_incremental_grant_records_generation_on_shared_socket() {
     app.inner
         .direct
         .attach(&app.inner, make_grant(99, 2, stale_session), None);
-    assert!(conn.submit.lock().unwrap().detached.contains(99));
+    assert!(conn.submit.lock().detached.contains(99));
     assert!(!conn.is_closed_for_test());
     drop(peer);
     drop(app);

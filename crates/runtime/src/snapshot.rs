@@ -87,6 +87,8 @@ pub struct SnapshotData {
     pending: Vec<PendingSnapshot>,
     offline_domains: Vec<String>,
     total_offline_domains: usize,
+    paused_domains: Vec<String>,
+    total_paused_domains: usize,
 }
 
 impl SnapshotData {
@@ -165,6 +167,11 @@ impl SnapshotData {
             .into_iter()
             .map(|domain| text(&domain))
             .collect();
+        let paused: Vec<_> = self
+            .paused_domains
+            .into_iter()
+            .map(|domain| text(&domain))
+            .collect();
         let diagnostics = Arc::unwrap_or_clone(self.diagnostics);
         serde_json::json!({
             "boot": self.boot,
@@ -207,6 +214,7 @@ impl SnapshotData {
                 "subscriptions": subscriptions,
                 "pending": pending,
                 "offline_domains": offline,
+                "paused_domains": paused,
             },
             "truncated": {
                 "applications": self.application_count.saturating_sub(limit),
@@ -215,6 +223,7 @@ impl SnapshotData {
                 "subscriptions": self.total_subscriptions.saturating_sub(limit),
                 "pending": self.pending_count.saturating_sub(limit),
                 "offline_domains": self.total_offline_domains.saturating_sub(limit),
+                "paused_domains": self.total_paused_domains.saturating_sub(limit),
             },
         })
     }
@@ -232,7 +241,7 @@ impl Runtime {
                 "status busy",
             ));
         };
-        let captured = self.capture_observer_snapshot(operation)?;
+        let captured = self.capture_observer_snapshot(operation, None)?;
         Ok(someipx_ipc::Reply::Snapshot {
             value: captured.into_value(),
         })
@@ -242,14 +251,16 @@ impl Runtime {
     pub fn capture_observer_snapshot(
         &self,
         operation: u64,
+        peer_identity: Option<&someipx_ipc::local_auth::PeerIdentity>,
     ) -> Result<SnapshotData, someipx_ipc::Error> {
-        self.authorize_observer(operation, &someipx_ipc::Command::Snapshot)?;
+        self.authorize_observer(operation, &someipx_ipc::Command::Snapshot, peer_identity)?;
         Ok(self.capture_snapshot())
     }
     pub fn authorize_observer(
         &self,
         operation: u64,
         command: &someipx_ipc::Command,
+        peer_identity: Option<&someipx_ipc::local_auth::PeerIdentity>,
     ) -> Result<(), someipx_ipc::Error> {
         if let Some(policy) = &self.authorizer {
             let session = someipx_ipc::Session {
@@ -267,6 +278,38 @@ impl Runtime {
                     application: "diagnostics",
                     session,
                     operation_id: operation,
+                    peer_identity,
+                    request: &request,
+                },
+            )?;
+        }
+        Ok(())
+    }
+    /// Authorize a privileged administrative command (`ReloadSecurity`,
+    /// `PauseDomain`, `ResumeDomain`) after kernel UID and socket-channel checks.
+    pub fn authorize_admin(
+        &self,
+        operation: u64,
+        command: &someipx_ipc::Command,
+        peer_identity: &someipx_ipc::local_auth::PeerIdentity,
+    ) -> Result<(), someipx_ipc::Error> {
+        if let Some(policy) = &self.authorizer {
+            let session = someipx_ipc::Session {
+                boot: self.boot,
+                id: 0,
+                generation: 0,
+            };
+            let request = someipx_ipc::RequestContext {
+                daemon_boot: self.boot,
+                ..Default::default()
+            };
+            policy.authorize(
+                command,
+                &crate::AuthorizationContext {
+                    application: "admin",
+                    session,
+                    operation_id: operation,
+                    peer_identity: Some(peer_identity),
                     request: &request,
                 },
             )?;
@@ -343,7 +386,7 @@ impl Runtime {
                 let healthy = self.connections.healthy(&service);
                 let providers = self.provider_counts.get(&service).copied().unwrap_or(0);
                 let uses = self.use_counts.get(&service).copied().unwrap_or(0);
-                let domain_online = !self.offline_domains.contains(&service.domain);
+                let domain_online = !self.domain_effectively_offline(&service.domain);
                 ServiceSnapshot {
                     service,
                     discovered,
@@ -364,7 +407,7 @@ impl Runtime {
             .map(|(handle, owner, service, events)| {
                 let state = if self.local_available(service) {
                     SubscriptionState::Active
-                } else if self.offline_domains.contains(&service.domain)
+                } else if self.domain_effectively_offline(&service.domain)
                     || self.discovery.get(service) == Some(&false)
                 {
                     SubscriptionState::WaitingService
@@ -415,16 +458,14 @@ impl Runtime {
         offline.sort();
         let total_offline_domains = offline.len();
         let offline_domains: Vec<_> = offline.into_iter().take(limit).cloned().collect();
+        let mut paused: Vec<_> = self.paused_domains.iter().collect();
+        paused.sort();
+        let total_paused_domains = paused.len();
+        let paused_domains: Vec<_> = paused.into_iter().take(limit).cloned().collect();
 
         let core_ready = !self.stopping && self.health.ready();
         let direct_summary = self.direct.summary();
-        let recent_failures: Vec<_> = self
-            .recent_failures
-            .lock()
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect();
+        let recent_failures: Vec<_> = self.recent_failures.lock().iter().cloned().collect();
         SnapshotData {
             boot: self.boot,
             application_count,
@@ -445,7 +486,7 @@ impl Runtime {
             recent_failures,
             metrics: self.metrics.snapshot(),
             diagnostics: Arc::clone(&self.diagnostics_projected),
-            network_publication_queue: self.network_publications.lock().unwrap().items,
+            network_publication_queue: self.network_publications.lock().items,
             applications,
             network_sessions,
             services,
@@ -455,6 +496,8 @@ impl Runtime {
             pending,
             offline_domains,
             total_offline_domains,
+            paused_domains,
+            total_paused_domains,
         }
     }
     pub(super) fn snapshot(&self) -> serde_json::Value {

@@ -131,7 +131,7 @@ impl PendingDirectCall {
         let mut timeout = err(ErrorCode::Timeout, message);
         if let Some(boxed) = &self.e2e_check {
             let (inner, _, check) = boxed.as_ref();
-            timeout.e2e = Some(inner.e2e.lock().unwrap().record_reply_timeout(check));
+            timeout.e2e = Some(inner.e2e.lock().record_reply_timeout(check));
         }
         timeout
     }
@@ -186,7 +186,7 @@ impl AckCompletion {
 
     pub(super) fn finish(&self, result: Result<(), Error>) {
         let waker = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock();
             if s.result.is_some() {
                 return;
             }
@@ -223,7 +223,7 @@ impl DirectReplyAck {
                 "reply acknowledgement deadline elapsed; delivery may have occurred",
             )
         })?;
-        let mut s = self.completion.state.lock().unwrap();
+        let mut s = self.completion.state.lock();
         loop {
             if let Some(result) = s.result.take() {
                 self.done = true;
@@ -236,12 +236,7 @@ impl DirectReplyAck {
                     "reply acknowledgement deadline elapsed; delivery may have occurred",
                 ));
             }
-            s = self
-                .completion
-                .changed
-                .wait_timeout(s, remaining)
-                .unwrap()
-                .0;
+            self.completion.changed.wait_for(&mut s, remaining);
         }
     }
 }
@@ -251,7 +246,7 @@ impl Future for DirectReplyAck {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let ready = {
-            let mut s = self.completion.state.lock().unwrap();
+            let mut s = self.completion.state.lock();
             if let Some(result) = s.result.take() {
                 Some(result)
             } else {
@@ -280,7 +275,7 @@ impl Drop for DirectReplyAck {
 
 impl DirectConnection {
     fn remove_pending_ack(&self, op_id: u64) {
-        self.submit.lock().unwrap().remove_ack(op_id);
+        self.submit.lock().remove_ack(op_id);
     }
 
     /// Single-lock receive-time check & pop of a sent waiter at `Reply` header
@@ -289,7 +284,7 @@ impl DirectConnection {
     /// acquires `self.submit` a second time.
     #[inline]
     pub(super) fn claim_reply_waiter(&self, generation: u64, op_id: u64) -> ClaimedReply {
-        let mut submit = self.submit.lock().unwrap();
+        let mut submit = self.submit.lock();
         let Some(call) = submit.pending.get(&op_id) else {
             return ClaimedReply::Missing;
         };
@@ -312,7 +307,7 @@ impl DirectConnection {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_request(
         self: &Arc<Self>,
-        mut submit: std::sync::MutexGuard<'_, DirectSubmit>,
+        mut submit: parking_lot::MutexGuard<'_, DirectSubmit>,
         key: GrantKey,
         generation: u64,
         method: u16,
@@ -414,7 +409,7 @@ impl DirectConnection {
     }
 
     pub(super) fn cancel_call(self: &Arc<Self>, op_id: u64) -> Result<(), Error> {
-        let removed = self.submit.lock().unwrap().remove_call(op_id);
+        let removed = self.submit.lock().remove_call(op_id);
         let Some(call) = removed else {
             return Err(err(ErrorCode::StaleHandle, "request is not pending"));
         };
@@ -653,7 +648,7 @@ impl DirectConnection {
 
     pub(super) fn handle_reply_ack(&self, generation: u64, op_id: u64, status: ReplyAckStatus) {
         let ack = {
-            let mut submit = self.submit.lock().unwrap();
+            let mut submit = self.submit.lock();
             let matches = submit
                 .pending_acks
                 .get(&op_id)
@@ -731,7 +726,7 @@ impl DirectReplyTarget {
             &mut head_buf,
         )
         .map_err(io_error)?;
-        let mut submit = self.conn.submit.lock().unwrap();
+        let mut submit = self.conn.submit.lock();
         let res = self.conn.send_with_submit_locked(
             &mut submit,
             DirectHead(head_buf, head_len),
@@ -774,7 +769,7 @@ impl DirectReplyTarget {
         )
         .map_err(io_error)?;
         let completion = Arc::new(AckCompletion::new());
-        let mut submit = self.conn.submit.lock().unwrap();
+        let mut submit = self.conn.submit.lock();
         if submit.closed || self.conn.closed.load(Ordering::Acquire) {
             return Err(DirectConnection::disconnected_err());
         }
@@ -876,7 +871,6 @@ impl DirectManager {
         let Some(route) = self
             .routes
             .read()
-            .unwrap()
             .get(&(token_handle, method))
             .filter(|r| r.conn.owner_boot == session.boot && r.conn.owner_session == session.id)
             .cloned()
@@ -941,7 +935,7 @@ impl DirectManager {
             // routes return without advancing TX state, and keep CRC outside
             // `conn.submit`.
             {
-                let submit = route.conn.submit.lock().unwrap();
+                let submit = route.conn.submit.lock();
                 let slot = submit.slots.get(&route.generation);
                 if submit.closed || route.conn.closed.load(Ordering::Acquire) || slot.is_none() {
                     drop(submit);
@@ -970,7 +964,7 @@ impl DirectManager {
         let has_e2e = e2e_cfg.is_some();
         // Retain ownership until the route is validated under the same lock as
         // admission. After this point no write error or overload can be replayed.
-        let submit = route.conn.submit.lock().unwrap();
+        let submit = route.conn.submit.lock();
         let slot = submit.slots.get(&route.generation);
         if submit.closed || route.conn.closed.load(Ordering::Acquire) || slot.is_none() {
             drop(submit);
@@ -1053,7 +1047,7 @@ impl DirectManager {
 
     pub(in crate::engine::application) fn cancel(&self, request_id: u64) -> Result<(), Error> {
         let conns: Vec<Arc<DirectConnection>> = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock();
             state
                 .grants
                 .values()
@@ -1076,7 +1070,7 @@ impl DirectConnection {
     #[allow(clippy::too_many_arguments)]
     fn send_one_way(
         self: &Arc<Self>,
-        mut submit: std::sync::MutexGuard<'_, DirectSubmit>,
+        mut submit: parking_lot::MutexGuard<'_, DirectSubmit>,
         generation: u64,
         member: u16,
         wire_prefix: Option<[u8; 8]>,
@@ -1132,7 +1126,7 @@ impl DirectManager {
         timeout: Duration,
     ) -> Result<(Vec<u64>, Option<Error>), Error> {
         let routes: Vec<_> = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock();
             if !state.daemon_online {
                 return Err(DirectConnection::disconnected_err());
             }
@@ -1159,7 +1153,7 @@ impl DirectManager {
         let mut failure = None;
         for (handle, generation, conn) in routes {
             match conn.send_one_way(
-                conn.submit.lock().unwrap(),
+                conn.submit.lock(),
                 generation,
                 event,
                 wire_prefix,

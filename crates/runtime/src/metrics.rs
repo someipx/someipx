@@ -51,13 +51,13 @@ impl RuntimeMetrics {
                 self.subscription_failures.fetch_add(1, Relaxed);
             }
             other => {
-                *self.other.lock().unwrap().entry(other.into()).or_default() += 1;
+                *self.other.lock().entry(other.into()).or_default() += 1;
             }
         }
     }
     pub(super) fn snapshot(&self) -> std::collections::BTreeMap<String, u64> {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut out = self.other.lock().unwrap().clone();
+        let mut out = self.other.lock().clone();
         for (name, counter) in [
             ("call_success", &self.call_success),
             ("call_error", &self.call_error),

@@ -371,6 +371,8 @@ pub fn start(
         let mut workers = BTreeMap::<ConfigKey, Worker>::new();
         let mut control_changes = state.borrow().control_changes();
         let mut host_changes = crate::host::changes();
+        let mut binding_changes = crate::endpoint_pool::binding_changes();
+        let mut pause_changes = state.borrow().domain_pause_changes();
         let mut fallback = tokio::time::interval(std::time::Duration::from_millis(500));
         fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -410,6 +412,7 @@ pub fn start(
                 .collect();
             remotes.retain(|key, _| {
                 used.contains_key(key)
+                    && !state.borrow().is_domain_paused(&key.domain)
                     && effective
                         .domains
                         .get(&key.domain)
@@ -523,6 +526,8 @@ pub fn start(
                 _ = config_changes.changed() => {},
                 _ = control_changes.changed() => {},
                 _ = host_changes.changed() => {},
+                _ = binding_changes.changed() => {},
+                _ = pause_changes.changed() => {},
                 _ = routes_changes.changed() => {},
                 _ = fallback.tick() => {},
             }

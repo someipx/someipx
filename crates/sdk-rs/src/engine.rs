@@ -79,10 +79,11 @@ use someipx_observability::{
 };
 #[path = "local_transport.rs"]
 mod local_transport;
+use parking_lot::{Condvar, Mutex};
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Condvar, Mutex},
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -133,7 +134,7 @@ impl Completion {
     }
     fn finish(&self, result: Result<Reply, Error>) {
         let wake = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock();
             if s.result.is_some() {
                 return;
             }
@@ -154,7 +155,7 @@ pub struct Operation {
 impl Future for Operation {
     type Output = Result<Reply, Error>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.completion.state.lock().unwrap();
+        let mut state = self.completion.state.lock();
         if let Some(result) = state.result.take() {
             Poll::Ready(result)
         } else {
@@ -166,7 +167,7 @@ impl Future for Operation {
 impl Operation {
     pub fn wait(self, deadline: Duration) -> Result<Reply, Error> {
         let end = Instant::now().checked_add(deadline).ok_or_else(timeout)?;
-        let mut s = self.completion.state.lock().unwrap();
+        let mut s = self.completion.state.lock();
         loop {
             if let Some(result) = s.result.take() {
                 return result;
@@ -175,12 +176,7 @@ impl Operation {
             if remaining.is_zero() {
                 return Err(timeout());
             }
-            s = self
-                .completion
-                .changed
-                .wait_timeout(s, remaining)
-                .unwrap()
-                .0;
+            self.completion.changed.wait_for(&mut s, remaining);
         }
     }
     #[cfg(all(test, unix))]
@@ -382,7 +378,7 @@ impl Inner {
             return;
         }
         let _ = self.stop.send(true);
-        let pending = self.submit.lock().unwrap().disconnect();
+        let pending = self.submit.lock().disconnect();
         for (id, c) in pending {
             c.finish(id, Err(disconnected()));
         }
@@ -402,7 +398,7 @@ impl Drop for Inner {
 impl Drop for Operation {
     fn drop(&mut self) {
         if let Some(i) = self.owner.upgrade() {
-            i.submit.lock().unwrap().remove(self.id);
+            i.submit.lock().remove(self.id);
         }
     }
 }
@@ -637,7 +633,7 @@ fn start_lane(
                         );
                     }
                     // Waking a Future or delivering a callback must never hold the submission lock.
-                    let completion = inner.submit.lock().unwrap().remove(id);
+                    let completion = inner.submit.lock().remove(id);
                     let result = result.map_err(Error::from);
                     if let Some(c) = completion {
                         c.finish(id, result);
@@ -746,7 +742,7 @@ impl Client {
         let path = path.as_ref().to_owned();
         let name = name.into();
         let config = config.into();
-        let io = application::IoPool::new(1)?;
+        let io = application::IoPool::new(1, None)?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let connect_io = io.clone();
         io.connection_handle()?.spawn(async move {
@@ -1086,7 +1082,7 @@ impl Client {
             (&self.inner.data, &self.inner.data_budget)
         };
         let mut frame = encode_frame(&request, lane, usize::MAX).map_err(io_error)?;
-        let mut state = self.inner.submit.lock().unwrap();
+        let mut state = self.inner.submit.lock();
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(disconnected());
         }

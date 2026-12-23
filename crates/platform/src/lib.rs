@@ -2,7 +2,7 @@
 //! interface enumeration, route-change notifications, thread CPU time, and OpenSSL
 //! TLS/DTLS backends.
 pub mod interface_events;
-use someipx_config::SocketBufferSizes;
+use someipx_config::{SocketBufferSizes, SocketQos, SocketTuning};
 use std::{
     io,
     net::{IpAddr, SocketAddr, TcpListener, UdpSocket},
@@ -215,13 +215,158 @@ fn configure_socket_buffers(
     Ok(())
 }
 
+/// Apply configured DSCP (`IP_TOS` / `IPV6_TCLASS`) and Linux `SO_PRIORITY`.
+/// Returns `ErrorKind::Unsupported` on non-Linux hosts when `so_priority` is set
+/// so unsupported QoS settings are never silently ignored.
+pub fn configure_socket_qos(
+    socket: &impl std::os::fd::AsFd,
+    local: SocketAddr,
+    qos: SocketQos,
+) -> io::Result<()> {
+    qos.validate()
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_fd().as_raw_fd();
+        if let Some(dscp) = qos.dscp {
+            let value: libc::c_int = i32::from(dscp) << 2;
+            let (level, option, name) = if local.is_ipv4() {
+                (libc::IPPROTO_IP, libc::IP_TOS, "IP_TOS")
+            } else {
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, "IPV6_TCLASS")
+            };
+            // SAFETY: `value` is a valid `c_int` living through `setsockopt`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    option,
+                    std::ptr::addr_of!(value).cast(),
+                    std::mem::size_of_val(&value) as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{name} (dscp={dscp}): {err}"),
+                ));
+            }
+        }
+        if let Some(priority) = qos.so_priority {
+            #[cfg(target_os = "linux")]
+            {
+                let value = priority as libc::c_int;
+                // SAFETY: `value` is a valid `c_int` living through `setsockopt`.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_PRIORITY,
+                        std::ptr::addr_of!(value).cast(),
+                        std::mem::size_of_val(&value) as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("SO_PRIORITY ({priority}): {err}"),
+                    ));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = priority;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "SO_PRIORITY is only supported on Linux",
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, local);
+        if qos.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "socket QoS configuration is not implemented on this platform",
+            ))
+        }
+    }
+}
+
+/// Read the kernel-effective DSCP value (`(tos_or_tclass >> 2) & 0x3f`).
+#[cfg(unix)]
+pub fn socket_dscp(socket: &impl std::os::fd::AsFd, local: SocketAddr) -> io::Result<u8> {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_fd().as_raw_fd();
+    let (level, option) = if local.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_TOS)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
+    };
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+    // SAFETY: `value` and `len` are valid and writable for `getsockopt`.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            option,
+            std::ptr::addr_of_mut!(value).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(((value >> 2) & 0x3f) as u8)
+}
+
+/// Read the kernel-effective Linux `SO_PRIORITY` value.
+#[cfg(target_os = "linux")]
+pub fn socket_priority(socket: &impl std::os::fd::AsFd) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+    // SAFETY: `value` and `len` are valid and writable for `getsockopt`.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_fd().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            std::ptr::addr_of_mut!(value).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value as u32)
+}
+
+fn configure_socket_tuning(
+    socket: &socket2::Socket,
+    local: SocketAddr,
+    tuning: SocketTuning,
+) -> io::Result<()> {
+    configure_socket_buffers(socket, tuning.buffers)?;
+    configure_socket_qos(socket, local, tuning.qos)
+}
+
 /// Create a domain's unicast UDP endpoint bound to the configured interface on
 /// macOS (`IP_BOUND_IF`/`IPV6_BOUND_IF`) and Linux (`SO_BINDTODEVICE`,
 /// falling back gracefully on pre-5.7 unprivileged kernels).
 pub fn bind_domain_udp(
     address: SocketAddr,
     interface: &str,
-    buffers: SocketBufferSizes,
+    tuning: SocketTuning,
 ) -> io::Result<UdpSocket> {
     let socket = socket2::Socket::new(
         if address.is_ipv4() {
@@ -232,7 +377,7 @@ pub fn bind_domain_udp(
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-    configure_socket_buffers(&socket, buffers)?;
+    configure_socket_tuning(&socket, address, tuning)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, address, interface)?;
     #[cfg(target_os = "linux")]
@@ -246,7 +391,7 @@ pub fn bind_domain_udp(
 pub fn bind_domain_tcp(
     address: SocketAddr,
     interface: &str,
-    buffers: SocketBufferSizes,
+    tuning: SocketTuning,
 ) -> io::Result<TcpListener> {
     let socket = socket2::Socket::new(
         if address.is_ipv4() {
@@ -258,7 +403,7 @@ pub fn bind_domain_tcp(
         Some(socket2::Protocol::TCP),
     )?;
     // Apply before listen so TCP window negotiation can use the requested size.
-    configure_socket_buffers(&socket, buffers)?;
+    configure_socket_tuning(&socket, address, tuning)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, address, interface)?;
     #[cfg(target_os = "linux")]
@@ -275,14 +420,14 @@ pub fn bind_domain_tcp(
 pub fn bind_async_tcp_client(
     local: SocketAddr,
     interface: &str,
-    buffers: SocketBufferSizes,
+    tuning: SocketTuning,
 ) -> io::Result<tokio::net::TcpSocket> {
     let socket = if local.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
-    configure_socket_buffers(&socket2::SockRef::from(&socket), buffers)?;
+    configure_socket_tuning(&socket2::SockRef::from(&socket), local, tuning)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, local, interface)?;
     #[cfg(target_os = "linux")]
@@ -294,14 +439,18 @@ pub fn bind_async_tcp_client(
 }
 pub fn configure_async_tcp_stream(
     stream: &tokio::net::TcpStream,
-    buffers: SocketBufferSizes,
+    tuning: SocketTuning,
 ) -> io::Result<()> {
     // macOS can resize both queues during the TCP handshake, even if the
     // client and listener requested explicit sizes before connect/listen.
     #[cfg(target_os = "macos")]
-    configure_socket_buffers(&socket2::SockRef::from(stream), buffers)?;
+    configure_socket_buffers(&socket2::SockRef::from(stream), tuning.buffers)?;
     #[cfg(not(target_os = "macos"))]
-    let _ = buffers;
+    let _ = tuning.buffers;
+    if !tuning.qos.is_empty() {
+        let local = stream.local_addr()?;
+        configure_socket_qos(stream, local, tuning.qos)?;
+    }
     // R24-11 FO §4.2.1.2 recommends disabling Nagle on both sides.
     stream.set_nodelay(true)
 }
@@ -385,10 +534,24 @@ mod tests {
             .unwrap();
         let local = "127.0.0.1:0".parse().unwrap();
         for socket in [
-            bind_domain_udp(local, interface, buffers.udp()).unwrap(),
-            bind_reusable_udp(local, interface, buffers.udp()).unwrap(),
-            bind_multicast_udp("239.254.114.1:0".parse().unwrap(), interface, buffers.udp())
-                .unwrap(),
+            bind_domain_udp(
+                local,
+                interface,
+                SocketTuning::new(buffers.udp(), SocketQos::default()),
+            )
+            .unwrap(),
+            bind_reusable_udp(
+                local,
+                interface,
+                SocketTuning::new(buffers.udp(), SocketQos::default()),
+            )
+            .unwrap(),
+            bind_multicast_udp(
+                "239.254.114.1:0".parse().unwrap(),
+                interface,
+                SocketTuning::new(buffers.udp(), SocketQos::default()),
+            )
+            .unwrap(),
         ] {
             assert_eq!(
                 buffer_sizes(&socket2::SockRef::from(&socket)),
@@ -425,8 +588,9 @@ mod tests {
             if let Some(bytes) = buffers.send {
                 reference.set_send_buffer_size(bytes as usize).unwrap();
             }
-            let listener = bind_domain_tcp(local, interface, buffers).unwrap();
-            let client = bind_async_tcp_client(local, interface, buffers).unwrap();
+            let tuning = SocketTuning::new(buffers, SocketQos::default());
+            let listener = bind_domain_tcp(local, interface, tuning).unwrap();
+            let client = bind_async_tcp_client(local, interface, tuning).unwrap();
             for socket in [
                 socket2::SockRef::from(&listener),
                 socket2::SockRef::from(&client),
@@ -440,8 +604,8 @@ mod tests {
                 .await
                 .unwrap();
             let (accepted, _) = listener.accept().await.unwrap();
-            configure_async_tcp_stream(&client, buffers).unwrap();
-            configure_async_tcp_stream(&accepted, buffers).unwrap();
+            configure_async_tcp_stream(&client, tuning).unwrap();
+            configure_async_tcp_stream(&accepted, tuning).unwrap();
             for socket in [
                 socket2::SockRef::from(&client),
                 socket2::SockRef::from(&accepted),
@@ -471,9 +635,17 @@ mod tests {
         for reusable in [false, true] {
             let address = "127.0.0.1:0".parse().unwrap();
             let receiver = if reusable {
-                bind_reusable_udp(address, interface, buffers.udp())
+                bind_reusable_udp(
+                    address,
+                    interface,
+                    SocketTuning::new(buffers.udp(), SocketQos::default()),
+                )
             } else {
-                bind_domain_udp(address, interface, buffers.udp())
+                bind_domain_udp(
+                    address,
+                    interface,
+                    SocketTuning::new(buffers.udp(), SocketQos::default()),
+                )
             }
             .unwrap();
             let reference = socket2::Socket::new(
@@ -532,14 +704,27 @@ mod tests {
     async fn macos_domain_sockets_bind_before_connect_and_accepted_sockets_inherit() {
         for local in ["127.0.0.1:0", "[::1]:0"] {
             let local: SocketAddr = local.parse().unwrap();
-            let udp = bind_domain_udp(local, "lo0", someipx_config::SocketBuffers::default().udp())
-                .unwrap();
+            let udp = bind_domain_udp(
+                local,
+                "lo0",
+                SocketTuning::new(
+                    someipx_config::SocketBuffers::default().udp(),
+                    SocketQos::default(),
+                ),
+            )
+            .unwrap();
             assert_bound(&udp, local);
             udp.connect(udp.local_addr().unwrap()).unwrap();
             assert_bound(&udp, local);
-            let listener =
-                bind_domain_tcp(local, "lo0", someipx_config::SocketBuffers::default().tcp())
-                    .unwrap();
+            let listener = bind_domain_tcp(
+                local,
+                "lo0",
+                SocketTuning::new(
+                    someipx_config::SocketBuffers::default().tcp(),
+                    SocketQos::default(),
+                ),
+            )
+            .unwrap();
             assert_bound(&listener, local);
             listener.set_nonblocking(true).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
@@ -559,9 +744,15 @@ mod tests {
             assert_bound(&client, local);
             let (accepted, _) = listener.accept().await.unwrap();
             assert_bound(&accepted, local);
-            let reusable =
-                bind_reusable_udp(local, "lo0", someipx_config::SocketBuffers::default().udp())
-                    .unwrap();
+            let reusable = bind_reusable_udp(
+                local,
+                "lo0",
+                SocketTuning::new(
+                    someipx_config::SocketBuffers::default().udp(),
+                    SocketQos::default(),
+                ),
+            )
+            .unwrap();
             assert_bound(&reusable, local);
             let group = SocketAddr::new(
                 if local.is_ipv4() {
@@ -571,9 +762,15 @@ mod tests {
                 },
                 0,
             );
-            let multicast =
-                bind_multicast_udp(group, "lo0", someipx_config::SocketBuffers::default().udp())
-                    .unwrap();
+            let multicast = bind_multicast_udp(
+                group,
+                "lo0",
+                SocketTuning::new(
+                    someipx_config::SocketBuffers::default().udp(),
+                    SocketQos::default(),
+                ),
+            )
+            .unwrap();
             join_multicast_group(
                 &multicast,
                 group.ip(),
@@ -658,7 +855,7 @@ mod tests {
         assert!(interfaces().unwrap().iter().any(|i| i.interface == "lo0"
             && i.address == local.ip()
             && i.index == interface_index("lo0").unwrap()));
-        let buffers = SocketBuffers::default().udp();
+        let buffers = SocketTuning::new(SocketBuffers::default().udp(), SocketQos::default());
         let receiver = bind_domain_udp(local, "lo0", buffers).unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(1)))
@@ -675,7 +872,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_multicast_receive_socket_disables_multicast_all() {
-        let buffers = SocketBuffers::default().udp();
+        let buffers = SocketTuning::new(SocketBuffers::default().udp(), SocketQos::default());
         let v4 = bind_multicast_udp("239.254.114.1:0".parse().unwrap(), "lo", buffers).unwrap();
         assert!(
             !socket2::SockRef::from(&v4).multicast_all_v4().unwrap(),
@@ -722,6 +919,87 @@ mod tests {
                 .any(|i| i.address.is_loopback())
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn qos_dscp_applies_to_ipv4_ipv6_udp_tcp_and_reports_so_priority_support() {
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let dscp = 46u8; // EF
+        let qos = SocketQos {
+            dscp: Some(dscp),
+            so_priority: None,
+        };
+        let udp_tuning = SocketTuning::new(SocketBuffers::default().udp(), qos);
+        let tcp_tuning = SocketTuning::new(SocketBuffers::default().tcp(), qos);
+        for local_str in ["127.0.0.1:0", "[::1]:0"] {
+            let local: SocketAddr = local_str.parse().unwrap();
+            let udp = bind_domain_udp(local, interface, udp_tuning).unwrap();
+            assert_eq!(socket_dscp(&udp, local).unwrap(), dscp, "{local}");
+            let group: SocketAddr = if local.is_ipv4() {
+                "239.254.114.2:0"
+            } else {
+                "[ff02::114]:0"
+            }
+            .parse()
+            .unwrap();
+            if let Ok(mcast) = bind_multicast_udp(group, interface, udp_tuning) {
+                assert_eq!(socket_dscp(&mcast, group).unwrap(), dscp, "{group}");
+            }
+            let listener = bind_domain_tcp(local, interface, tcp_tuning).unwrap();
+            assert_eq!(socket_dscp(&listener, local).unwrap(), dscp, "{local}");
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let client_sock = bind_async_tcp_client(local, interface, tcp_tuning).unwrap();
+            assert_eq!(socket_dscp(&client_sock, local).unwrap(), dscp, "{local}");
+            let client = client_sock
+                .connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            configure_async_tcp_stream(&client, tcp_tuning).unwrap();
+            configure_async_tcp_stream(&accepted, tcp_tuning).unwrap();
+            assert_eq!(socket_dscp(&client, local).unwrap(), dscp, "{local}");
+            assert_eq!(socket_dscp(&accepted, local).unwrap(), dscp, "{local}");
+        }
+        let bad_qos = SocketQos {
+            dscp: Some(64),
+            so_priority: None,
+        };
+        let sock = bind_domain_udp(
+            "127.0.0.1:0".parse().unwrap(),
+            interface,
+            SocketTuning::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            configure_socket_qos(&sock, "127.0.0.1:0".parse().unwrap(), bad_qos)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let prio_qos = SocketQos {
+            dscp: None,
+            so_priority: Some(5),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            configure_socket_qos(&sock, "127.0.0.1:0".parse().unwrap(), prio_qos).unwrap();
+            assert_eq!(socket_priority(&sock).unwrap(), 5);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                configure_socket_qos(&sock, "127.0.0.1:0".parse().unwrap(), prio_qos)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
 }
 
 /// TLS server acceptor construction (TLS 1.2+ with Mozilla Intermediate ciphers).
@@ -735,6 +1013,7 @@ pub mod security {
     }
     pub fn tls_acceptor(
         identity: &super::security_material::IdentityMaterial,
+        client_auth: Option<super::security_material::ServerAuthPolicy<'_>>,
     ) -> io::Result<SslAcceptor> {
         let mut acceptor =
             SslAcceptor::mozilla_intermediate(SslMethod::tls_server()).map_err(error)?;
@@ -742,6 +1021,9 @@ pub mod security {
             .set_min_proto_version(Some(SslVersion::TLS1_2))
             .map_err(error)?;
         super::security_material::install_identity(&mut acceptor, identity)?;
+        if let Some(policy) = client_auth {
+            super::security_material::install_server_client_auth(&mut acceptor, &policy)?;
+        }
         Ok(acceptor.build())
     }
 }
@@ -759,6 +1041,7 @@ mod tls_tests {
             extension::{BasicConstraints, SubjectAlternativeName},
         },
     };
+    use someipx_config::{SocketQos, SocketTuning};
     use std::time::Duration;
     #[cfg(target_os = "macos")]
     fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Private>) {
@@ -786,21 +1069,26 @@ mod tls_tests {
                 use super::tests::buffer_sizes;
                 for text in ["127.0.0.1:0", "[::1]:0"] {
                     let local = text.parse().unwrap();
-                    let listener = super::bind_domain_tcp(local, "lo0", buffers.tcp()).unwrap();
+                    let listener = super::bind_domain_tcp(
+                        local,
+                        "lo0",
+                        SocketTuning::new(buffers.tcp(), SocketQos::default()),
+                    )
+                    .unwrap();
                     let (_, tcp_send) = buffer_sizes(&socket2::SockRef::from(&listener));
                     super::tests::assert_bound(&listener, local);
                     listener.set_nonblocking(true).unwrap();
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     let target = listener.local_addr().unwrap();
-                    let acceptor = super::security::tls_acceptor(&identity).unwrap();
-                    let context = super::async_security::client_context(&trust).unwrap();
+                    let acceptor = super::security::tls_acceptor(&identity, None).unwrap();
+                    let context = super::async_security::client_context(&trust, None).unwrap();
                     let server = async {
                         let (stream, _) = listener.accept().await.unwrap();
                         super::tests::assert_bound(&stream, local);
                         let mut tls = super::async_security::tls_accept(
                             &acceptor,
                             stream,
-                            buffers.tcp(),
+                            SocketTuning::new(buffers.tcp(), SocketQos::default()),
                             Duration::from_secs(2),
                         )
                         .await
@@ -822,7 +1110,7 @@ mod tls_tests {
                         let mut tls = super::async_security::tls_connect_bound_with_context(
                             local,
                             "lo0",
-                            buffers.tcp(),
+                            SocketTuning::new(buffers.tcp(), SocketQos::default()),
                             target,
                             "localhost",
                             &context,
@@ -843,14 +1131,20 @@ mod tls_tests {
                         assert_eq!(byte, [7]);
                     };
                     tokio::join!(server, client);
-                    let socket = super::bind_reusable_udp(local, "lo0", buffers.udp()).unwrap();
+                    let socket = super::bind_reusable_udp(
+                        local,
+                        "lo0",
+                        SocketTuning::new(buffers.udp(), SocketQos::default()),
+                    )
+                    .unwrap();
                     let udp_buffers = buffer_sizes(&socket2::SockRef::from(&socket));
                     super::tests::assert_bound(&socket, local);
                     socket.set_nonblocking(true).unwrap();
                     let target = socket.local_addr().unwrap();
                     let listener = tokio::net::UdpSocket::from_std(socket).unwrap();
-                    let server_context = super::async_dtls::server_context(&identity).unwrap();
-                    let client_context = super::async_dtls::client_context(&trust).unwrap();
+                    let server_context =
+                        super::async_dtls::server_context(&identity, None).unwrap();
+                    let client_context = super::async_dtls::client_context(&trust, None).unwrap();
                     let server = async {
                         let mut peek = [0; 2048];
                         let (_, peer) = listener.peek_from(&mut peek).await.unwrap();
@@ -873,7 +1167,12 @@ mod tls_tests {
                         dtls.send(&bytes, Duration::from_secs(2)).await.unwrap();
                     };
                     let client = async {
-                        let socket = super::bind_domain_udp(local, "lo0", buffers.udp()).unwrap();
+                        let socket = super::bind_domain_udp(
+                            local,
+                            "lo0",
+                            SocketTuning::new(buffers.udp(), SocketQos::default()),
+                        )
+                        .unwrap();
                         let fd = socket.as_raw_fd();
                         let dtls = super::async_dtls::Session::connect_with_context(
                             socket,
@@ -944,9 +1243,14 @@ mod tls_tests {
             .build()
             .unwrap()
             .block_on(async {
-                let acceptor = tls_acceptor(&identity).unwrap();
-                let client_ctx = super::async_security::client_context(&trust).unwrap();
-                let listener = super::bind_domain_tcp(local, interface, buffers.tcp()).unwrap();
+                let acceptor = tls_acceptor(&identity, None).unwrap();
+                let client_ctx = super::async_security::client_context(&trust, None).unwrap();
+                let listener = super::bind_domain_tcp(
+                    local,
+                    interface,
+                    SocketTuning::new(buffers.tcp(), SocketQos::default()),
+                )
+                .unwrap();
                 listener.set_nonblocking(true).unwrap();
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let addr = listener.local_addr().unwrap();
@@ -955,7 +1259,7 @@ mod tls_tests {
                     let mut tls = super::async_security::tls_accept(
                         &acceptor,
                         stream,
-                        buffers.tcp(),
+                        SocketTuning::new(buffers.tcp(), SocketQos::default()),
                         Duration::from_secs(2),
                     )
                     .await
@@ -969,7 +1273,7 @@ mod tls_tests {
                     let mut tls = super::async_security::tls_connect_bound_with_context(
                         local,
                         interface,
-                        buffers.tcp(),
+                        SocketTuning::new(buffers.tcp(), SocketQos::default()),
                         addr,
                         "localhost",
                         &client_ctx,
@@ -990,7 +1294,7 @@ mod tls_tests {
                         super::async_security::tls_accept(
                             &acceptor,
                             stream,
-                            buffers.tcp(),
+                            SocketTuning::new(buffers.tcp(), SocketQos::default()),
                             Duration::from_secs(2),
                         )
                         .await
@@ -1002,7 +1306,7 @@ mod tls_tests {
                         super::async_security::tls_connect_bound_with_context(
                             local,
                             interface,
-                            buffers.tcp(),
+                            SocketTuning::new(buffers.tcp(), SocketQos::default()),
                             addr,
                             "wrong-host.invalid",
                             &client_ctx,
@@ -1016,12 +1320,17 @@ mod tls_tests {
 
                 #[cfg(unix)]
                 {
-                    let raw = super::bind_reusable_udp(local, interface, buffers.udp()).unwrap();
+                    let raw = super::bind_reusable_udp(
+                        local,
+                        interface,
+                        SocketTuning::new(buffers.udp(), SocketQos::default()),
+                    )
+                    .unwrap();
                     raw.set_nonblocking(true).unwrap();
                     let target = raw.local_addr().unwrap();
                     let listener = tokio::net::UdpSocket::from_std(raw).unwrap();
-                    let server_ctx = super::async_dtls::server_context(&identity).unwrap();
-                    let client_ctx = super::async_dtls::client_context(&trust).unwrap();
+                    let server_ctx = super::async_dtls::server_context(&identity, None).unwrap();
+                    let client_ctx = super::async_dtls::client_context(&trust, None).unwrap();
                     let dtls_server = async {
                         let mut first = [0; 2048];
                         let (_, peer) = listener.peek_from(&mut first).await.unwrap();
@@ -1044,7 +1353,12 @@ mod tls_tests {
                             .unwrap();
                     };
                     let dtls_client = async {
-                        let udp = super::bind_domain_udp(local, interface, buffers.udp()).unwrap();
+                        let udp = super::bind_domain_udp(
+                            local,
+                            interface,
+                            SocketTuning::new(buffers.udp(), SocketQos::default()),
+                        )
+                        .unwrap();
                         let association = super::async_dtls::Session::connect_with_context(
                             udp,
                             target,
@@ -1069,6 +1383,386 @@ mod tls_tests {
                 }
             });
     }
+
+    #[test]
+    fn mtls_tls_and_dtls_enforce_client_cert_ca_expiry_crl_and_allowed_names() {
+        use openssl::{
+            asn1::Asn1Time,
+            bn::BigNum,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{
+                X509, X509NameBuilder,
+                extension::{BasicConstraints, SubjectAlternativeName},
+            },
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn make_ca(cn: &str) -> (X509, PKey<openssl::pkey::Private>) {
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+            let mut cert = X509::builder().unwrap();
+            cert.set_version(2).unwrap();
+            cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+                .unwrap();
+            cert.set_subject_name(&name).unwrap();
+            cert.set_issuer_name(&name).unwrap();
+            cert.set_pubkey(&key).unwrap();
+            cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            cert.set_not_after(&Asn1Time::days_from_now(30).unwrap())
+                .unwrap();
+            cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                .unwrap();
+            cert.sign(&key, MessageDigest::sha256()).unwrap();
+            (cert.build(), key)
+        }
+
+        fn sign_leaf(
+            ca: &X509,
+            ca_key: &PKey<openssl::pkey::Private>,
+            cn: &str,
+            serial: u32,
+            dns_san: Option<&str>,
+            ip_san: Option<&str>,
+            expired: bool,
+        ) -> (X509, PKey<openssl::pkey::Private>) {
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+            let mut cert = X509::builder().unwrap();
+            cert.set_version(2).unwrap();
+            cert.set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
+                .unwrap();
+            cert.set_subject_name(&name).unwrap();
+            cert.set_issuer_name(ca.subject_name()).unwrap();
+            cert.set_pubkey(&key).unwrap();
+            if expired {
+                let before = Asn1Time::from_unix(1_577_836_800).unwrap(); // 2020-01-01
+                let after = Asn1Time::from_unix(1_577_923_200).unwrap(); // 2020-01-02
+                cert.set_not_before(&before).unwrap();
+                cert.set_not_after(&after).unwrap();
+            } else {
+                cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                    .unwrap();
+                cert.set_not_after(&Asn1Time::days_from_now(10).unwrap())
+                    .unwrap();
+            }
+            if dns_san.is_some() || ip_san.is_some() {
+                let mut san = SubjectAlternativeName::new();
+                if let Some(dns) = dns_san {
+                    san.dns(dns);
+                }
+                if let Some(ip) = ip_san {
+                    san.ip(ip);
+                }
+                let ext = san.build(&cert.x509v3_context(Some(ca), None)).unwrap();
+                cert.append_extension(ext).unwrap();
+            }
+            cert.sign(ca_key, MessageDigest::sha256()).unwrap();
+            (cert.build(), key)
+        }
+
+        // Build CRL revoking serial 12 via openssl CLI (OpenSSL 3/4 safe).
+        let (ca, ca_key) = make_ca("mtls-ca");
+        let (rogue_ca, rogue_ca_key) = make_ca("rogue-ca");
+        let (server_cert, server_key) = sign_leaf(
+            &ca,
+            &ca_key,
+            "localhost",
+            10,
+            Some("localhost"),
+            None,
+            false,
+        );
+        let (client_ok, client_ok_key) = sign_leaf(
+            &ca,
+            &ca_key,
+            "client-ok.local",
+            11,
+            Some("client-ok.local"),
+            None,
+            false,
+        );
+        let (client_ip, client_ip_key) = sign_leaf(
+            &ca,
+            &ca_key,
+            "client-ip",
+            13,
+            None,
+            Some("127.0.0.1"),
+            false,
+        );
+        let (client_revoked, client_revoked_key) = sign_leaf(
+            &ca,
+            &ca_key,
+            "client-ok.local",
+            12,
+            Some("client-ok.local"),
+            None,
+            false,
+        );
+        let (client_wrong_name, client_wrong_name_key) = sign_leaf(
+            &ca,
+            &ca_key,
+            "client-other.local",
+            14,
+            Some("client-other.local"),
+            None,
+            false,
+        );
+        let (client_expired, client_expired_key) = sign_leaf(
+            &ca,
+            &ca_key,
+            "client-ok.local",
+            15,
+            Some("client-ok.local"),
+            None,
+            true,
+        );
+        let (client_rogue, client_rogue_key) = sign_leaf(
+            &rogue_ca,
+            &rogue_ca_key,
+            "client-ok.local",
+            16,
+            Some("client-ok.local"),
+            None,
+            false,
+        );
+
+        let crl_pem = {
+            let dir = std::env::temp_dir().join(format!(
+                "sx-mtls-crl-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let ca_path = dir.join("ca.pem");
+            let ca_key_path = dir.join("ca.key");
+            let rev_path = dir.join("revoked.pem");
+            let crl_path = dir.join("crl.pem");
+            let db_path = dir.join("index.txt");
+            let serial_path = dir.join("crlnumber");
+            let cnf_path = dir.join("openssl.cnf");
+            std::fs::write(&ca_path, ca.to_pem().unwrap()).unwrap();
+            std::fs::write(&ca_key_path, ca_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+            std::fs::write(&rev_path, client_revoked.to_pem().unwrap()).unwrap();
+            std::fs::write(&db_path, b"").unwrap();
+            std::fs::write(&serial_path, b"01\n").unwrap();
+            std::fs::write(
+                &cnf_path,
+                format!(
+                    "[ca]\ndefault_ca = CA_default\n[CA_default]\ndatabase = {}\ncrlnumber = {}\ndefault_md = sha256\ndefault_crl_days = 10\ncertificate = {}\nprivate_key = {}\n",
+                    db_path.display(),
+                    serial_path.display(),
+                    ca_path.display(),
+                    ca_key_path.display(),
+                ),
+            )
+            .unwrap();
+            let openssl = if cfg!(target_os = "macos")
+                && std::path::Path::new("/opt/homebrew/opt/openssl@4/bin/openssl").exists()
+            {
+                "/opt/homebrew/opt/openssl@4/bin/openssl"
+            } else if cfg!(target_os = "macos")
+                && std::path::Path::new("/opt/homebrew/opt/openssl@3/bin/openssl").exists()
+            {
+                "/opt/homebrew/opt/openssl@3/bin/openssl"
+            } else {
+                "openssl"
+            };
+            let status = std::process::Command::new(openssl)
+                .args(["ca", "-config"])
+                .arg(&cnf_path)
+                .args(["-revoke"])
+                .arg(&rev_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "openssl ca -revoke failed");
+            let status = std::process::Command::new(openssl)
+                .args(["ca", "-config"])
+                .arg(&cnf_path)
+                .args(["-gencrl", "-out"])
+                .arg(&crl_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "openssl ca -gencrl failed");
+            let bytes = std::fs::read(&crl_path).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            bytes
+        };
+
+        let ca_pem = ca.to_pem().unwrap();
+        let server_trust =
+            super::security_material::TrustMaterial::from_pem(&ca_pem, Some(&crl_pem)).unwrap();
+        let client_trust =
+            super::security_material::TrustMaterial::from_pem(&ca_pem, None).unwrap();
+        let server_id = super::security_material::IdentityMaterial::from_pem(
+            &server_cert.to_pem().unwrap(),
+            &server_key.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
+        let mk_id = |c: &X509, k: &PKey<openssl::pkey::Private>| {
+            super::security_material::IdentityMaterial::from_pem(
+                &c.to_pem().unwrap(),
+                &k.private_key_to_pem_pkcs8().unwrap(),
+            )
+            .unwrap()
+        };
+        let allowed = vec!["client-ok.local".to_owned(), "127.0.0.1".to_owned()];
+        let policy = super::security_material::ServerAuthPolicy {
+            trust: &server_trust,
+            allowed_client_names: &allowed,
+        };
+        let tls_acceptor = tls_acceptor(&server_id, Some(policy)).unwrap();
+        let dtls_server_ctx = super::async_dtls::server_context(
+            &server_id,
+            Some(super::security_material::ServerAuthPolicy {
+                trust: &server_trust,
+                allowed_client_names: &allowed,
+            }),
+        )
+        .unwrap();
+
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let buffers = someipx_config::SocketBuffers::default();
+        let tcp_tuning = SocketTuning::new(buffers.tcp(), SocketQos::default());
+        let udp_tuning = SocketTuning::new(buffers.udp(), SocketQos::default());
+
+        let cases = [
+            ("valid_dns", Some(mk_id(&client_ok, &client_ok_key)), true),
+            ("valid_ip", Some(mk_id(&client_ip, &client_ip_key)), true),
+            ("missing_client_cert", None, false),
+            (
+                "untrusted_ca",
+                Some(mk_id(&client_rogue, &client_rogue_key)),
+                false,
+            ),
+            (
+                "expired_cert",
+                Some(mk_id(&client_expired, &client_expired_key)),
+                false,
+            ),
+            (
+                "crl_revoked",
+                Some(mk_id(&client_revoked, &client_revoked_key)),
+                false,
+            ),
+            (
+                "wrong_allowed_name",
+                Some(mk_id(&client_wrong_name, &client_wrong_name_key)),
+                false,
+            ),
+        ];
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = super::bind_domain_tcp(local, interface, tcp_tuning).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let tls_addr = listener.local_addr().unwrap();
+
+                for (label, client_id, expect_ok) in &cases {
+                    let client_ctx =
+                        super::async_security::client_context(&client_trust, client_id.as_ref())
+                            .unwrap();
+                    let srv = async {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        super::async_security::tls_accept(
+                            &tls_acceptor,
+                            stream,
+                            tcp_tuning,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    };
+                    let cli = async {
+                        super::async_security::tls_connect_bound_with_context(
+                            local,
+                            interface,
+                            tcp_tuning,
+                            tls_addr,
+                            "localhost",
+                            &client_ctx,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    };
+                    let (sr, cr) = tokio::join!(srv, cli);
+                    if *expect_ok {
+                        let (mut s, mut c) = (sr.expect(label), cr.expect(label));
+                        c.write_all(b"hi").await.unwrap();
+                        let mut buf = [0u8; 2];
+                        s.read_exact(&mut buf).await.unwrap();
+                        assert_eq!(&buf, b"hi", "tls {label}");
+                    } else {
+                        assert!(sr.is_err(), "tls server should reject {label}");
+                    }
+
+                    #[cfg(unix)]
+                    {
+                        let raw = super::bind_reusable_udp(local, interface, udp_tuning).unwrap();
+                        raw.set_nonblocking(true).unwrap();
+                        let dtls_addr = raw.local_addr().unwrap();
+                        let dlistener = tokio::net::UdpSocket::from_std(raw).unwrap();
+                        let dtls_cli_ctx =
+                            super::async_dtls::client_context(&client_trust, client_id.as_ref())
+                                .unwrap();
+                        let dsrv = async {
+                            let mut peek = [0u8; 2048];
+                            let (_, peer) = dlistener.peek_from(&mut peek).await.unwrap();
+                            super::async_dtls::Session::accept_with_context(
+                                dlistener.into_std().unwrap(),
+                                peer,
+                                &dtls_server_ctx,
+                                Duration::from_secs(2),
+                                1400,
+                            )
+                            .await
+                        };
+                        let dcli = async {
+                            let udp = super::bind_domain_udp(local, interface, udp_tuning).unwrap();
+                            super::async_dtls::Session::connect_with_context(
+                                udp,
+                                dtls_addr,
+                                "localhost",
+                                &dtls_cli_ctx,
+                                Duration::from_secs(2),
+                                1400,
+                            )
+                            .await
+                        };
+                        let (dsr, dcr) = tokio::join!(dsrv, dcli);
+                        if *expect_ok {
+                            let (s, c) = (dsr.expect(label), dcr.expect(label));
+                            c.send(b"ok", Duration::from_secs(2)).await.unwrap();
+                            assert_eq!(
+                                s.receive(Duration::from_secs(2)).await.unwrap(),
+                                b"ok",
+                                "dtls {label}"
+                            );
+                        } else {
+                            assert!(dsr.is_err(), "dtls server should reject {label}");
+                        }
+                    }
+                }
+            });
+    }
 }
 /// Bind a UDP socket with address reuse enabled before binding.
 /// When binding a multicast destination on Linux, `IP_MULTICAST_ALL` (and
@@ -1077,7 +1771,7 @@ mod tls_tests {
 pub fn bind_reusable_udp(
     address: SocketAddr,
     interface: &str,
-    buffers: SocketBufferSizes,
+    tuning: SocketTuning,
 ) -> io::Result<UdpSocket> {
     let socket = socket2::Socket::new(
         if address.is_ipv4() {
@@ -1088,7 +1782,7 @@ pub fn bind_reusable_udp(
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-    configure_socket_buffers(&socket, buffers)?;
+    configure_socket_tuning(&socket, address, tuning)?;
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
@@ -1114,7 +1808,7 @@ pub fn bind_reusable_udp(
 pub fn bind_multicast_udp(
     local: SocketAddr,
     interface: &str,
-    buffers: SocketBufferSizes,
+    tuning: SocketTuning,
 ) -> io::Result<UdpSocket> {
     if !local.ip().is_multicast() {
         return Err(io::Error::new(
@@ -1122,7 +1816,7 @@ pub fn bind_multicast_udp(
             "multicast destination required",
         ));
     }
-    bind_reusable_udp(local, interface, buffers)
+    bind_reusable_udp(local, interface, tuning)
 }
 
 /// Join a group using the local interface address, for either IP family.

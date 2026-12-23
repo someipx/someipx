@@ -6,7 +6,7 @@ fn saturated_business_workers_leave_control_results_and_loss_runnable() {
         assert!(std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "engine::application::isolation_tests::saturated_business_workers_leave_control_results_and_loss_runnable"]).env(CHILD, "1").status().unwrap().success());
         return;
     }
-    let pools = SdkPools::new(WorkerCounts::validate(1, 2, 4).unwrap()).unwrap();
+    let pools = SdkPools::new(WorkerCounts::validate(1, 2, 4, 2).unwrap(), None).unwrap();
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let business = &pools.business;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -15,9 +15,9 @@ fn saturated_business_workers_leave_control_results_and_loss_runnable() {
         let tx = tx.clone();
         business.enqueue(serial, business.reserve_incoming(256).unwrap(), move || {
             tx.send(()).unwrap();
-            let mut open = gate.0.lock().unwrap();
+            let mut open = gate.0.lock();
             while !*open {
-                open = gate.1.wait(open).unwrap();
+                gate.1.wait(&mut open);
             }
         });
     }
@@ -43,7 +43,7 @@ fn saturated_business_workers_leave_control_results_and_loss_runnable() {
     let results: Vec<_> = (0..4)
         .map(|_| rx.recv_timeout(Duration::from_secs(1)))
         .collect();
-    *gate.0.lock().unwrap() = true;
+    *gate.0.lock() = true;
     gate.1.notify_all();
     assert!(results.iter().all(Result::is_ok));
     pools.shutdown();

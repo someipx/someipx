@@ -1,9 +1,10 @@
 //! Fixed reactor workers. Domain-local actors never migrate between reactors.
+use parking_lot::Mutex;
 use someipx_runtime::{Runtime, health::TaskState, limits::*};
 use std::{
     ops::{Deref, DerefMut},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -223,6 +224,7 @@ impl WorkerPool {
         count: usize,
         state: SharedState,
         configuration: crate::Configuration,
+        admin_policy: crate::ipc_session::AdminPolicy,
         allow_unconfigured: bool,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> std::io::Result<Self> {
@@ -256,14 +258,22 @@ impl WorkerPool {
             let (sender, inbox) = tokio::sync::mpsc::channel::<Incoming>(WORKER_INBOX_ITEMS);
             let state = state.clone();
             let configuration = configuration.clone();
+            let admin_policy = admin_policy.clone();
             let stop = stop.clone();
             let reactor = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .max_blocking_threads(1)
                 .build()?;
+            let thread_name = format!("someipx-io-{index}");
+            let name_for_hook = thread_name.clone();
             let join = std::thread::Builder::new()
-                .name(format!("someipx-io-{index}"))
+                .name(thread_name)
                 .spawn(move || {
+                    someipx_runtime::invoke_thread_start_hook(
+                        someipx_runtime::DaemonThreadRole::Reactor,
+                        index,
+                        &name_for_hook,
+                    );
                     let _guard = CriticalThread::new(state.clone(), index, "reactor");
                     let owner = std::thread::current().id();
                     let task = reactor.spawn(CurrentThreadLocal {
@@ -276,6 +286,7 @@ impl WorkerPool {
                                     count,
                                     state,
                                     configuration,
+                                    admin_policy,
                                     allow_unconfigured,
                                     stop,
                                     inbox,
@@ -293,7 +304,7 @@ impl WorkerPool {
             joins.push(join);
         }
         let admitted = Arc::new(tokio::sync::Semaphore::new(MAX_IPC_CONNECTIONS));
-        *routers().lock().unwrap() = Some(Routers {
+        *routers().lock() = Some(Routers {
             senders: senders.clone(),
         });
         publish_runtime_diagnostics(&state, count);
@@ -335,7 +346,7 @@ impl WorkerPool {
     }
     pub fn join(self) -> std::io::Result<()> {
         // Release routing senders as well as listener admission during teardown.
-        *routers().lock().unwrap() = None;
+        *routers().lock() = None;
         let mut failed = false;
         for (index, join) in self.joins.into_iter().enumerate() {
             if join.join().is_err() {
@@ -373,17 +384,19 @@ pub(crate) fn publish_runtime_diagnostics(state: &SharedState, workers: usize) {
         "interface_monitor": crate::host::monitor_name(),
         "execution_workers": workers,
         "runtime_lock": state.metrics(),
-        "reactor_work": reports().lock().unwrap().clone(),
+        "reactor_work": reports().lock().clone(),
     });
     state.borrow_mut().update_diagnostics(value);
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn run_worker(
     index: usize,
     count: usize,
     state: SharedState,
     configuration: crate::Configuration,
+    admin_policy: crate::ipc_session::AdminPolicy,
     allow_unconfigured: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut inbox: tokio::sync::mpsc::Receiver<Incoming>,
@@ -486,12 +499,13 @@ async fn run_worker(
             Some(incoming) = inbox.recv() => {
                 let state = state.clone();
                 let configuration = configuration.clone();
+                let admin_policy = admin_policy.clone();
                 let stop = stop.clone();
                 sessions.spawn_local(async move {
                     match incoming {
                         Incoming::Raw(stream, permit) => {
                             if let Ok(stream) = tokio::net::UnixStream::from_std(stream) {
-                                crate::ipc_session::run(stream,permit,state,configuration,allow_unconfigured,stop).await;
+                                crate::ipc_session::run(stream,permit,state,configuration,admin_policy,allow_unconfigured,stop).await;
                             }
                         }
                         Incoming::Prepared(prepared) => {
@@ -593,7 +607,7 @@ fn report_worker(index: usize) {
             })
             .collect::<std::collections::BTreeMap<_, _>>()
     });
-    reports().lock().unwrap().insert(
+    reports().lock().insert(
         index,
         serde_json::json!({"thread":format!("{:?}",std::thread::current().id()),"domains":domains,"logical_sessions_started":LOGICAL_SESSIONS.with(std::cell::Cell::get),"thread_cpu_ns":someipx_platform::thread_cpu_time().ok().map(|time|time.as_nanos() as u64)}),
     );
@@ -616,7 +630,6 @@ pub fn current_worker() -> usize {
 pub fn session_worker(domain: Option<&str>) -> usize {
     let workers = routers()
         .lock()
-        .unwrap()
         .as_ref()
         .map_or(1, |pool| pool.senders.len());
     domain.map_or(0, |name| someipx_config::domain_worker(name, workers))
@@ -626,7 +639,7 @@ pub fn handoff(
     prepared: crate::ipc_session::PreparedSession,
     target: usize,
 ) -> Result<(), Box<crate::ipc_session::PreparedSession>> {
-    let pool = routers().lock().unwrap();
+    let pool = routers().lock();
     let Some(pool) = pool.as_ref() else {
         return Err(Box::new(prepared));
     };

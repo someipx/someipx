@@ -454,6 +454,13 @@ pub enum Command {
         generation: u64,
         reason: Error,
     },
+    ReloadSecurity,
+    PauseDomain {
+        domain: String,
+    },
+    ResumeDomain {
+        domain: String,
+    },
     Snapshot,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

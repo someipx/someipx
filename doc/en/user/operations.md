@@ -26,7 +26,12 @@ On Linux, change `interface = "lo0"` to `"lo"` in the example config or use the 
 
 | Flag | Description | Default / Limits |
 | --- | --- | --- |
-| `--socket PATH` | Unix socket path for SDK and CLI connections | `/tmp/someipxd.sock`, mode `0600` |
+| `--socket PATH` | Unix socket path for SDK and CLI connections (place in a restricted directory such as `0750`/`0700`) | `/tmp/someipxd.sock`, mode `0600` |
+| `--socket-mode MODE` | Octal permissions for the Unix socket (`0600..0777`, preserving owner rw) | `0600` |
+| `--socket-group GROUP` | Unix group (numeric GID or name) for the socket to allow cross-UID access | Unchanged |
+| `--admin-socket PATH` | Optional dedicated admin Unix socket (fixed `0600` for `root` or same-UID admin processes); when set, admin writes are rejected on `--socket`; delegate to non-root different-UID processes via `--socket` + `--admin-uid` | Disabled; must differ from `--socket` |
+| `--admin-uid UID` | Allowed caller UID for `security reload` and `domain pause/resume` (repeatable) | Daemon effective UID only |
+| `--lock-platform-config` | Lock platform-level config: `domains` and `security_profiles` may only come from startup `--config`; apps may still submit `services`/`remote_services` referencing preloaded names | Off by default |
 | `--config FILE` | TOML config file to load (repeatable; merged atomically) | Repeatable; any validation failure rejects the whole load |
 | `--workers N` | Network I/O and protocol worker thread count | `min(CPU cores, 4)`, range 1–16 |
 | `--allow-unconfigured` | Allow applications without pre-declared config (local dev/debug only) | Off by default; unconfigured apps may only run diagnostics |
@@ -55,6 +60,8 @@ When the control connection drops, the SDK closes direct channels and fails in-f
   4. Flushes rotating log buffers;
   5. Removes the Unix socket file and exits with code `0`.
 - **Crash recovery**: If a power loss or `SIGKILL` leaves a stale socket file behind, verify no old instance is running (`ps aux | grep someipxd`) before removing the stale socket and restarting.
+- **Online certificate/CRL rotation**: After updating certificate or CRL files, send `SIGHUP` to `someipxd` or run `someipxctl --socket <admin-or-ipc-path> security reload`. On success, `context_generation` increments and existing active TLS/DTLS connections are reset and rebuilt under the new context; only on failure does reload roll back atomically without disrupting existing contexts or in-flight connections.
+- **Per-domain pause/resume**: Use `someipxctl --socket <admin-or-ipc-path> domain pause <DOMAIN>` and `domain resume <DOMAIN>` for upper-layer state management integration. Pausing waits until the domain's SD worker flushes `StopOffer` and `StopSubscribe` without disturbing sibling domains. When `--admin-socket` is configured, these write commands are accepted only on `--admin-socket` and enforced against `--admin-uid`. Place `--socket` and `--admin-socket` inside a controlled-permission directory (such as `0750` or `0700`) so the bind-to-chmod window is never exposed to untrusted local users.
 
 ---
 

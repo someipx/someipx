@@ -11,11 +11,11 @@ pub mod request_trace;
 mod snapshot;
 use file_diagnostics::DispatchProgress;
 use limits::*;
+use parking_lot::Mutex;
 use someipx_ipc::*;
 use someipx_observability::resource::{RejectionTracker, ResourceKind, ResourceReason};
 use std::{
     collections::HashMap,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 mod channel;
@@ -219,7 +219,7 @@ impl ClientIdPool {
         quarantine: Option<Duration>,
     ) -> std::io::Result<ClientIdLease> {
         let now = self.now();
-        let value = self.inner.lock().unwrap().allocate_at(prefix, now)?;
+        let value = self.inner.lock().allocate_at(prefix, now)?;
         Ok(ClientIdLease {
             value,
             quarantine,
@@ -229,10 +229,7 @@ impl ClientIdPool {
     }
     fn release(&self, id: u16, quarantine_until: Option<Instant>) {
         let now = self.now();
-        self.inner
-            .lock()
-            .unwrap()
-            .release_at(id, quarantine_until, now);
+        self.inner.lock().release_at(id, quarantine_until, now);
     }
 }
 static CLIENT_IDS: std::sync::LazyLock<std::sync::Arc<ClientIdPool>> =
@@ -257,7 +254,7 @@ impl ClientIdLease {
     /// extends past the latest response window plus the datagram lifetime margin.
     pub fn observe_deadline(&self, deadline: Instant) {
         if self.quarantine.is_some() {
-            let mut guard = self.min_release_at.lock().unwrap();
+            let mut guard = self.min_release_at.lock();
             if guard.is_none_or(|existing| deadline > existing) {
                 *guard = Some(deadline);
             }
@@ -272,7 +269,6 @@ impl Drop for ClientIdLease {
             let from_deadline = self
                 .min_release_at
                 .lock()
-                .unwrap()
                 .and_then(|deadline| deadline.checked_add(delay));
             from_deadline.map_or(base, |extended| base.max(extended))
         });
@@ -409,6 +405,45 @@ struct App {
     config: Option<someipx_config::ConfigDocument>,
     rejections: RejectionTracker,
 }
+/// Role of a daemon-managed background thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DaemonThreadRole {
+    Reactor,
+    Configuration,
+}
+
+/// Metadata passed to the daemon thread-start hook when a worker thread starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonThreadStartInfo<'a> {
+    pub role: DaemonThreadRole,
+    pub index: usize,
+    pub name: &'a str,
+}
+
+/// Optional callback invoked once on each newly spawned daemon worker thread.
+pub type DaemonThreadStartHook =
+    std::sync::Arc<dyn Fn(DaemonThreadStartInfo<'_>) + Send + Sync + 'static>;
+
+static DAEMON_THREAD_START_HOOK: Mutex<Option<DaemonThreadStartHook>> = Mutex::new(None);
+
+/// Install or clear the optional daemon thread-start hook.
+pub fn set_thread_start_hook(hook: Option<DaemonThreadStartHook>) {
+    *DAEMON_THREAD_START_HOOK.lock() = hook;
+}
+
+/// Invoke the installed daemon thread-start hook, isolating panics from worker startup.
+pub fn invoke_thread_start_hook(role: DaemonThreadRole, index: usize, name: &str) {
+    let hook = DAEMON_THREAD_START_HOOK.lock().clone();
+    if let Some(hook) = hook
+        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook(DaemonThreadStartInfo { role, index, name });
+        }))
+        .is_err()
+    {
+        log::warn!(target: "runtime.lifecycle", "reason=thread_start_hook_panic role={role:?} index={index}");
+    }
+}
+
 /// Trusted operation details supplied by the daemon, never by an IPC payload.
 /// Application names and network addresses are policy inputs, not authenticated
 /// identities. Token-scoped commands and their resolved commands share this context.
@@ -416,9 +451,44 @@ pub struct AuthorizationContext<'a> {
     pub application: &'a str,
     pub session: Session,
     pub operation_id: u64,
+    /// Kernel-verified local IPC peer identity, when available.
+    pub peer_identity: Option<&'a someipx_ipc::local_auth::PeerIdentity>,
     /// The exact context delivered to the method handler. Non-call operations
     /// have no business deadline and report deadline_unix_ms = 0.
     pub request: &'a RequestContext,
+}
+/// Member eligible for local direct (`socketpair`) bypass authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectMember {
+    Method { id: u16, fire_and_forget: bool },
+    Event { id: u16, subscription: u64 },
+}
+/// Trusted peer and member context supplied when deciding whether to issue a
+/// local direct (`socketpair`) grant.
+pub struct DirectGrantContext<'a> {
+    pub caller_application: &'a str,
+    pub caller_session: Session,
+    pub caller_identity: &'a someipx_ipc::local_auth::PeerIdentity,
+    pub provider_application: &'a str,
+    pub provider_session: Session,
+    pub provider_identity: &'a someipx_ipc::local_auth::PeerIdentity,
+    pub service: &'a ServiceKey,
+    pub minor: u32,
+    pub member: DirectMember,
+}
+/// Snapshot of an active direct grant passed to revocation predicates.
+pub struct DirectGrantInfo<'a> {
+    pub key: GrantKey,
+    pub generation: u64,
+    pub caller_session: Session,
+    pub caller_application: &'a str,
+    pub caller_identity: Option<&'a someipx_ipc::local_auth::PeerIdentity>,
+    pub provider_session: Session,
+    pub provider_application: &'a str,
+    pub provider_identity: Option<&'a someipx_ipc::local_auth::PeerIdentity>,
+    pub service: &'a ServiceKey,
+    pub methods: &'a [u16],
+    pub subscription: Option<u64>,
 }
 /// An embedding policy may deny any command, including internal/dev sessions.
 /// Called synchronously while runtime state is held. Implementations must return
@@ -426,6 +496,15 @@ pub struct AuthorizationContext<'a> {
 pub trait Authorizer: Send + Sync {
     fn authorize(&self, command: &Command, context: &AuthorizationContext<'_>)
     -> Result<(), Error>;
+    /// Authorize issuing a local direct (`socketpair`) grant for one member.
+    /// Defaults to fail-closed (denies direct bypass so traffic stays on the
+    /// centralized daemon path where `authorize` runs per operation).
+    fn authorize_direct(&self, _context: &DirectGrantContext<'_>) -> Result<(), Error> {
+        Err(Error::new(
+            ErrorCode::NotOwner,
+            "direct channel denied by default authorizer policy",
+        ))
+    }
 }
 struct OperationContext {
     dispatch: std::cell::Cell<DispatchProgress>,
@@ -450,6 +529,9 @@ pub struct Runtime {
     found: std::collections::BTreeMap<ServiceKey, u32>,
     discovery: HashMap<ServiceKey, bool>,
     offline_domains: std::collections::HashSet<String>,
+    paused_domains: std::collections::HashSet<String>,
+    domain_pause_tx: tokio::sync::watch::Sender<u64>,
+    active_sd_domains_tx: tokio::sync::watch::Sender<std::collections::BTreeSet<String>>,
     authorizer: Option<Box<dyn Authorizer>>,
     direct: direct::DirectCoordinator,
     centralized_calls_forwarded: u64,
@@ -602,6 +684,7 @@ impl Runtime {
     }
     pub fn set_authorizer(&mut self, authorizer: Box<dyn Authorizer>) {
         self.authorizer = Some(authorizer);
+        self.revalidate_direct_grants("authorizer updated");
     }
     pub fn set_peer_identity(&mut self, app: u64, identity: someipx_ipc::local_auth::PeerIdentity) {
         if let Some(application) = self.apps.get_mut(&app) {
@@ -934,6 +1017,7 @@ impl Runtime {
                     application: &application.name,
                     session: application.session,
                     operation_id: operation,
+                    peer_identity: application.peer_identity.as_ref(),
                     request: &context.request,
                 },
             )?;
@@ -969,10 +1053,9 @@ impl Runtime {
             Command::Find {
                 domain, service_id, ..
             } => {
-                if !doc.domains.iter().any(|d| &d.name == domain)
-                    || !doc
-                        .contracts()
-                        .any(|s| &s.domain == domain && s.service_id == *service_id)
+                if !doc
+                    .contracts()
+                    .any(|s| &s.domain == domain && s.service_id == *service_id)
                 {
                     return Err(denied());
                 }
@@ -1370,7 +1453,7 @@ impl Runtime {
         }
         if previous == Some(true)
             && !discovered
-            && !self.offline_domains.contains(&service.domain)
+            && !self.domain_effectively_offline(&service.domain)
             && !self.local_available(&service)
         {
             let epoch = self.id();
@@ -1414,7 +1497,7 @@ impl Runtime {
                 Event::Service {
                     service: service.clone(),
                     minor: self.service_minor(service),
-                    discovered: discovered && !self.offline_domains.contains(&service.domain),
+                    discovered: discovered && !self.domain_effectively_offline(&service.domain),
                     transport_ready: self.ready(service),
                 },
             );
@@ -1474,7 +1557,7 @@ impl Runtime {
         self.local_offers.contains_key(s)
     }
     fn ready(&self, s: &ServiceKey) -> bool {
-        !self.offline_domains.contains(&s.domain)
+        !self.domain_effectively_offline(&s.domain)
             && (self.local_available(s)
                 || (self.connections.healthy(s)
                     && self.discovery.get(s) != Some(&false)
@@ -1483,7 +1566,7 @@ impl Runtime {
     pub fn set_transport_ready(&mut self, service: ServiceKey, ready: bool) {
         let effective_ready = ready
             && self.discovery.get(&service) != Some(&false)
-            && !self.offline_domains.contains(&service.domain);
+            && !self.domain_effectively_offline(&service.domain);
         if self.transport_ready.get(&service) == Some(&effective_ready) {
             return;
         }
@@ -1525,20 +1608,10 @@ impl Runtime {
             .filter(|service| service.domain == domain)
             .collect()
     }
-    pub fn set_domain_online(&mut self, domain: &str, online: bool) {
-        self.connections.domain_state(domain, online);
-        if self.offline_domains.contains(domain) == online {
-            log::info!(target: "runtime.domain", "domain={domain} online={online}");
-        }
-        if online {
-            if self.offline_domains.remove(domain) {
-                for service in self.domain_services(domain) {
-                    self.emit_service_state(&service, self.available(&service));
-                }
-                self.notify_control();
-            }
-            return;
-        }
+    pub(crate) fn domain_effectively_offline(&self, domain: &str) -> bool {
+        self.offline_domains.contains(domain) || self.paused_domains.contains(domain)
+    }
+    fn deactivate_domain(&mut self, domain: &str, reason: &str, error_message: &str) {
         self.notify_control();
         self.suspended_services.extend(
             self.live_services
@@ -1546,9 +1619,15 @@ impl Runtime {
                 .filter(|service| service.domain == domain)
                 .cloned(),
         );
-        self.offline_domains.insert(domain.into()); // Reconnect establishes readiness separately.
-        self.revoke_grants_matching(|g| g.service.domain == domain, "domain offline");
-        let handles:Vec<_>=self.resources.iter().filter(|(_,r)|matches!(&r.resource,Resource::Subscribe(s,_) if s.domain==domain && !self.local_available(s))).map(|(h,_)|*h).collect();
+        self.revoke_grants_matching(|g| g.service.domain == domain, reason);
+        let handles: Vec<_> = self
+            .resources
+            .iter()
+            .filter(|(_, r)| {
+                matches!(&r.resource, Resource::Subscribe(s, _) if s.domain == domain && !self.local_available(s))
+            })
+            .map(|(h, _)| *h)
+            .collect();
         for h in handles {
             self.network_active.remove(&h);
             self.subscription_states
@@ -1563,15 +1642,24 @@ impl Runtime {
         for key in keys {
             self.set_transport_ready(key, false);
         }
-        let tokens:Vec<_>=self.calls.iter().filter(|(_,p)|self.apps.get(&p.handler).is_some_and(|a|a.role == AppRole::RemoteProxy) && self.resources.get(&p.handler_handle).is_some_and(|r|matches!(&r.resource,Resource::Method(s,_)|Resource::Field{service:s,..} if s.domain==domain))).map(|(t,_)|*t).collect();
+        let tokens: Vec<_> = self
+            .calls
+            .iter()
+            .filter(|(_, p)| {
+                self.apps
+                    .get(&p.handler)
+                    .is_some_and(|a| a.role == AppRole::RemoteProxy)
+                    && self.resources.get(&p.handler_handle).is_some_and(|r| {
+                        matches!(&r.resource, Resource::Method(s, _) | Resource::Field { service: s, .. } if s.domain == domain)
+                    })
+            })
+            .map(|(t, _)| *t)
+            .collect();
         for token in tokens {
             if let Some(p) = self.remove_call(token) {
                 self.finish_call(
                     &p,
-                    Err(Self::err(
-                        ErrorCode::Unavailable,
-                        "network domain offline; remote execution may have occurred",
-                    )),
+                    Err(Self::err(ErrorCode::Unavailable, error_message)),
                     "lifecycle",
                 );
             }
@@ -1580,6 +1668,86 @@ impl Runtime {
             self.emit_service_state(&service, false);
         }
         self.refresh_service_interests();
+    }
+    pub fn set_domain_online(&mut self, domain: &str, online: bool) {
+        let effective_online = online && !self.paused_domains.contains(domain);
+        self.connections.domain_state(domain, effective_online);
+        if self.offline_domains.contains(domain) == online {
+            log::info!(target: "runtime.domain", "domain={domain} online={online} paused={}", self.paused_domains.contains(domain));
+        }
+        if online {
+            if self.offline_domains.remove(domain) && !self.paused_domains.contains(domain) {
+                for service in self.domain_services(domain) {
+                    self.emit_service_state(&service, self.available(&service));
+                }
+                self.notify_control();
+            }
+            return;
+        }
+        self.offline_domains.insert(domain.into()); // Reconnect establishes readiness separately.
+        self.deactivate_domain(
+            domain,
+            "domain offline",
+            "network domain offline; remote execution may have occurred",
+        );
+    }
+    /// Administratively pause all SD and business traffic for a single domain
+    /// without altering other domains or physical interface state.
+    pub fn pause_domain(&mut self, domain: &str) -> bool {
+        if !self.paused_domains.insert(domain.to_owned()) {
+            return false;
+        }
+        log::info!(target: "runtime.domain", "domain={domain} paused=true");
+        self.connections.domain_state(domain, false);
+        self.deactivate_domain(
+            domain,
+            "domain paused",
+            "network domain paused; remote execution may have occurred",
+        );
+        self.domain_pause_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+        true
+    }
+    /// Resume a previously paused domain. If the physical interface is still
+    /// offline, services remain unavailable until the host reports it online.
+    pub fn resume_domain(&mut self, domain: &str) -> bool {
+        if !self.paused_domains.remove(domain) {
+            return false;
+        }
+        log::info!(target: "runtime.domain", "domain={domain} paused=false offline={}", self.offline_domains.contains(domain));
+        self.domain_pause_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+        if !self.offline_domains.contains(domain) {
+            self.connections.domain_state(domain, true);
+            for service in self.domain_services(domain) {
+                self.emit_service_state(&service, self.available(&service));
+                if self.local_available(&service) {
+                    self.maybe_propose_direct_for_service(&service);
+                }
+            }
+        }
+        self.notify_control();
+        true
+    }
+    pub fn is_domain_paused(&self, domain: &str) -> bool {
+        self.paused_domains.contains(domain)
+    }
+    pub fn domain_pause_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.domain_pause_tx.subscribe()
+    }
+    pub fn set_sd_domain_active(&mut self, domain: &str, active: bool) {
+        self.active_sd_domains_tx.send_modify(|set| {
+            if active {
+                set.insert(domain.to_owned());
+            } else {
+                set.remove(domain);
+            }
+        });
+    }
+    pub fn active_sd_domains(
+        &self,
+    ) -> tokio::sync::watch::Receiver<std::collections::BTreeSet<String>> {
+        self.active_sd_domains_tx.subscribe()
     }
     /// Forget a domain removed from the effective deployment, not a temporary
     /// interface outage. The host adapter owns this configuration-removal signal.
@@ -1592,6 +1760,11 @@ impl Runtime {
             self.end_access(handle, ErrorCode::Unavailable, "network domain removed");
         }
         self.offline_domains.remove(domain);
+        if self.paused_domains.remove(domain) {
+            self.domain_pause_tx
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+        self.set_sd_domain_active(domain, false);
         self.connections.forget_domain(domain);
         self.discovery.retain(|service, _| service.domain != domain);
         self.transport_ready
@@ -1753,7 +1926,7 @@ impl Runtime {
         wake
     }
     pub fn take_network_publications(&self, domain: &str, limit: usize) -> Vec<NetworkPublication> {
-        let mut queue = self.network_publications.lock().unwrap();
+        let mut queue = self.network_publications.lock();
         let mut taken = Vec::new();
         // Domain-local FIFO pops do not rescan/move other domains or the
         // remaining backlog. Lifecycle changes eagerly reclaim invalid work;
@@ -1847,8 +2020,8 @@ impl Runtime {
             );
             self.disconnect(id);
         }
-        self.network_publications.lock().unwrap().clear();
-        self.failed.lock().unwrap().clear();
+        self.network_publications.lock().clear();
+        self.failed.lock().clear();
     }
     /// Internal transport completion, never a remote business response.
     pub fn complete_send(&mut self, token: u64, outcome: Result<(), Error>) {
@@ -1910,6 +2083,9 @@ impl Runtime {
             found: std::collections::BTreeMap::new(),
             discovery: HashMap::new(),
             offline_domains: std::collections::HashSet::new(),
+            paused_domains: std::collections::HashSet::new(),
+            domain_pause_tx: tokio::sync::watch::channel(0).0,
+            active_sd_domains_tx: tokio::sync::watch::channel(std::collections::BTreeSet::new()).0,
             authorizer: None,
             direct: direct::DirectCoordinator::new(),
             centralized_calls_forwarded: 0,
@@ -2202,7 +2378,7 @@ impl Runtime {
         let event = serde_json::json!({"unix_millis":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             "boot":self.boot,"kind":kind,"details":details});
         log::warn!(target:"runtime.failure","{event}");
-        let mut history = self.recent_failures.lock().unwrap();
+        let mut history = self.recent_failures.lock();
         if history.len() == 64 {
             history.pop_front();
         }
@@ -2327,7 +2503,7 @@ impl Runtime {
         if !self.apps.contains_key(&app) {
             return false;
         }
-        let mut failed = self.failed.lock().unwrap();
+        let mut failed = self.failed.lock();
         if !failed.contains(&app) {
             failed.push(app);
             return true;
@@ -2411,7 +2587,7 @@ impl Runtime {
                 "service incarnation changed; find again",
             ));
         }
-        if self.offline_domains.contains(&service.domain) || !self.available(service) {
+        if self.domain_effectively_offline(&service.domain) || !self.available(service) {
             return Err(Self::err(
                 ErrorCode::Unavailable,
                 "service temporarily unavailable",
@@ -2521,7 +2697,6 @@ impl Runtime {
         });
         self.network_publications
             .lock()
-            .unwrap()
             .retain(|publication| self.publication_current(publication));
         self.suspended_services.retain(|service| {
             self.resources
@@ -2541,7 +2716,7 @@ impl Runtime {
                 let epoch = self.id();
                 self.service_epochs.insert(service.clone(), epoch);
             }
-            if !self.offline_domains.contains(&service.domain) {
+            if !self.domain_effectively_offline(&service.domain) {
                 self.suspended_services.remove(service);
             }
         }
@@ -3029,7 +3204,7 @@ impl Runtime {
         Ok(session)
     }
     fn notify_service(&mut self, s: &ServiceKey) {
-        let up = self.available(s) && !self.offline_domains.contains(&s.domain);
+        let up = self.available(s) && !self.domain_effectively_offline(&s.domain);
         log::info!(
             "service state service={} instance={} major={} available={up} transport_ready={} domain={:?} boot={}",
             s.service_id,
@@ -3155,7 +3330,7 @@ impl Runtime {
             return;
         }
         {
-            let mut q = self.network_publications.lock().unwrap();
+            let mut q = self.network_publications.lock();
             if !q.push(NetworkPublication {
                 service: s.clone(),
                 event,
@@ -3367,7 +3542,7 @@ impl Runtime {
     }
     fn expire_at(&mut self, now: Instant) {
         let failed = {
-            let mut guard = self.failed.lock().unwrap();
+            let mut guard = self.failed.lock();
             if guard.is_empty() {
                 Vec::new()
             } else {
@@ -3608,6 +3783,9 @@ impl Runtime {
             Command::DirectAttachAck { .. } => ("runtime.direct", "direct_attach_ack"),
             Command::DirectDetach { .. } => ("runtime.direct", "direct_detach"),
             Command::Snapshot | Command::TraceRequests { .. } => ("runtime.diagnostics", "observe"),
+            Command::ReloadSecurity
+            | Command::PauseDomain { .. }
+            | Command::ResumeDomain { .. } => ("runtime.admin", "admin"),
         };
         log::debug!(target: target, "app={app} operation={} kind={operation} received", req.id);
         let is_call = matches!(
@@ -3971,7 +4149,7 @@ impl Runtime {
             Command::AcquireService { service, minor } => {
                 if self.service_minor(&service) != Some(minor)
                     || !self.available(&service)
-                    || self.offline_domains.contains(&service.domain)
+                    || self.domain_effectively_offline(&service.domain)
                 {
                     return Err(Self::err(ErrorCode::Unavailable, "service unavailable"));
                 }
@@ -4094,7 +4272,7 @@ impl Runtime {
                         service: service.clone(),
                         minor: self.service_minor(&service),
                         discovered: self.available(&service)
-                            && !self.offline_domains.contains(&service.domain),
+                            && !self.domain_effectively_offline(&service.domain),
                         transport_ready: self.ready(&service),
                     },
                 );
@@ -4241,10 +4419,12 @@ impl Runtime {
                             "provider released",
                         );
                     }
-                    Resource::Subscribe(..) => self.revoke_grants_matching(
-                        |g| g.subscription == Some(handle),
-                        "subscription released",
-                    ),
+                    Resource::Subscribe(..) => {
+                        self.revoke_grants_matching(
+                            |g| g.subscription == Some(handle),
+                            "subscription released",
+                        );
+                    }
                     Resource::Event(s, m) | Resource::Method(s, m) => {
                         let s = s.clone();
                         let m = *m;
@@ -4615,7 +4795,7 @@ impl Runtime {
                 context
                     .dispatch
                     .set(DispatchProgress::selected(handler, handler_handle));
-                if (self.offline_domains.contains(&service.domain)
+                if (self.domain_effectively_offline(&service.domain)
                     || self.discovery.get(&service) == Some(&false))
                     && self
                         .apps
@@ -4893,6 +5073,14 @@ impl Runtime {
             } => {
                 self.handle_direct_detach(app, key, generation, reason)?;
                 Reply::Accepted
+            }
+            Command::ReloadSecurity
+            | Command::PauseDomain { .. }
+            | Command::ResumeDomain { .. } => {
+                return Err(Self::err(
+                    ErrorCode::NotOwner,
+                    "administrative command requires privileged control channel",
+                ));
             }
             Command::Snapshot => {
                 let Some(_permit) = self.try_acquire_app_snapshot_permit() else {

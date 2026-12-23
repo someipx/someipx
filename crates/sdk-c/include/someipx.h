@@ -154,6 +154,42 @@ int32_t sx_app_unsubscribe(sx_app *,sx_service_token *,uint16_t event);
 /* Callback-safe: query, call/post/cancel, subscribe, watch, retain/local release,
  * publish, response builders. Other lifecycle/management/wait operations return
  * SX_CALLBACK_FORBIDDEN in callbacks. Deferred release is also callback-safe. */
+
+/* Process-level hooks for embedded upper frameworks (e.g. ara::exec / ara::log). */
+typedef enum {
+ SX_THREAD_IO=0, SX_THREAD_CONTROL=1, SX_THREAD_BUSINESS=2, SX_THREAD_SUBSCRIPTION=3
+} sx_thread_role;
+typedef struct {
+ sx_thread_role role;
+ size_t index;
+ const uint8_t *name;
+ size_t name_len;
+} sx_thread_start_info;
+typedef void (*sx_thread_start_handler)(void *user,const sx_thread_start_info *info);
+/* Install or clear (handler == NULL) the hook invoked once on each newly
+ * spawned SDK worker thread. Not callable from a callback. */
+int32_t sx_set_thread_start_hook(sx_thread_start_handler handler,void *user);
+
+typedef enum {
+ SX_LOG_ERROR=1, SX_LOG_WARN=2, SX_LOG_INFO=3, SX_LOG_DEBUG=4, SX_LOG_TRACE=5
+} sx_log_level;
+typedef struct {
+ sx_log_level level;
+ uint8_t has_thread_id;
+ uint64_t thread_id;
+ uint8_t truncated;
+ const uint8_t *target;
+ size_t target_len;
+ const uint8_t *thread_name;
+ size_t thread_name_len;
+ const uint8_t *message;
+ size_t message_len;
+} sx_log_record;
+typedef void (*sx_log_handler)(void *user,const sx_log_record *record);
+/* Register a process-wide external log callback BEFORE any sx_app_connect call.
+ * Skips creating local rotating log files and spawning the log sink thread.
+ * Returns SX_CONFLICT if the log destination was already initialized. */
+int32_t sx_set_log_handler(sx_log_handler handler,void *user);
 #ifdef __cplusplus
 }
 #endif

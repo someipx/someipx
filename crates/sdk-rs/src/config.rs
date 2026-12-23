@@ -1,9 +1,9 @@
 //! Application configuration parsing and validation.
 
-use super::{Error, ErrorCode, WAIT, WorkerCounts, err};
+use super::{Error, ErrorCode, ThreadStartHook, ThreadStartInfo, WAIT, WorkerCounts, err};
 use someipx_config::ConfigDocument;
 use someipx_observability::application as app_log;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 /// Remove only SDK syntax, retaining every original byte offset for daemon errors.
 pub(super) fn without_sdk_preserving_offsets(text: &str) -> Result<String, Error> {
@@ -84,11 +84,22 @@ pub(super) fn without_sdk_preserving_offsets(text: &str) -> Result<String, Error
 
 /// Application configuration source. Accepts TOML text/files or a typed builder.
 /// Validated eagerly so `connect` never fails late on a parse error.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub(super) text: String,
     pub(super) control_timeout: Duration,
     pub(super) workers: WorkerCounts,
+    pub(super) thread_start_hook: Option<ThreadStartHook>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("control_timeout", &self.control_timeout)
+            .field("workers", &self.workers)
+            .field("has_thread_start_hook", &self.thread_start_hook.is_some())
+            .finish()
+    }
 }
 
 impl Config {
@@ -133,15 +144,25 @@ impl Config {
             )
         })?;
         let mut control_timeout = WAIT;
+        let mut workers = WorkerCounts::default();
         let text = if let Some(sdk) = value.as_table().and_then(|table| table.get("sdk")) {
             let table = sdk
                 .as_table()
                 .ok_or_else(|| err(ErrorCode::InvalidConfig, "sdk must be a table"))?;
-            if table.keys().any(|key| key != "control_timeout_ms") {
-                return Err(err(
-                    ErrorCode::InvalidConfig,
-                    "unknown SDK configuration option",
-                ));
+            for key in table.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "control_timeout_ms"
+                        | "io_workers"
+                        | "control_workers"
+                        | "business_workers"
+                        | "subscription_workers"
+                ) {
+                    return Err(err(
+                        ErrorCode::InvalidConfig,
+                        "unknown SDK configuration option",
+                    ));
+                }
             }
             if let Some(ms) = table.get("control_timeout_ms") {
                 let ms = ms.as_integer().filter(|ms| *ms > 0).ok_or_else(|| {
@@ -152,6 +173,30 @@ impl Config {
                 })?;
                 control_timeout = Duration::from_millis(ms as u64);
             }
+            let parse_worker = |key: &str, default: usize| -> Result<usize, Error> {
+                match table.get(key) {
+                    None => Ok(default),
+                    Some(v) => {
+                        let n = v
+                            .as_integer()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|n| (1..=16).contains(n))
+                            .ok_or_else(|| {
+                                err(
+                                    ErrorCode::InvalidConfig,
+                                    &format!("{key} must be an integer within 1..=16"),
+                                )
+                            })?;
+                        Ok(n)
+                    }
+                }
+            };
+            workers = WorkerCounts::validate(
+                parse_worker("io_workers", workers.io)?,
+                parse_worker("control_workers", workers.control)?,
+                parse_worker("business_workers", workers.business)?,
+                parse_worker("subscription_workers", workers.subscription)?,
+            )?;
             without_sdk_preserving_offsets(&text)?
         } else {
             text
@@ -161,7 +206,8 @@ impl Config {
         Ok(Self {
             text,
             control_timeout,
-            workers: WorkerCounts::default(),
+            workers,
+            thread_start_hook: None,
         })
     }
 
@@ -207,15 +253,30 @@ impl Config {
     }
     /// Configure instance-level thread pool sizes (each within 1..=16).
     /// Defaults to 1 I/O + 2 Control + 2–4 Business threads (5–7 total).
-    /// The first subscription starts 2 dedicated status callback threads.
+    /// The first subscription starts `subscription_workers` (default 2) status callback threads.
     pub fn with_worker_counts(
         mut self,
         io_workers: usize,
         control_workers: usize,
         business_workers: usize,
+        subscription_workers: usize,
     ) -> Result<Self, Error> {
-        self.workers = WorkerCounts::validate(io_workers, control_workers, business_workers)?;
+        self.workers = WorkerCounts::validate(
+            io_workers,
+            control_workers,
+            business_workers,
+            subscription_workers,
+        )?;
         Ok(self)
+    }
+    /// Register an optional hook invoked once on each SDK worker thread at startup
+    /// (for scheduling priority, CPU affinity, or thread monitoring).
+    pub fn with_thread_start_hook(
+        mut self,
+        hook: impl Fn(ThreadStartInfo<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.thread_start_hook = Some(Arc::new(hook));
+        self
     }
     pub(super) fn into_text(self) -> String {
         self.text

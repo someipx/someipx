@@ -748,3 +748,344 @@ fn direct_attach_holds_fds_until_ack_or_expiry() {
             .is_none()
     );
 }
+
+#[test]
+fn default_authorizer_denies_direct_grants_and_receives_peer_identity() {
+    use std::sync::{Arc, Mutex};
+    struct AllowCommands(Arc<Mutex<Vec<Option<someipx_ipc::local_auth::PeerIdentity>>>>);
+    impl crate::Authorizer for AllowCommands {
+        fn authorize(
+            &self,
+            _: &Command,
+            context: &crate::AuthorizationContext<'_>,
+        ) -> Result<(), Error> {
+            self.0.lock().unwrap().push(context.peer_identity.cloned());
+            Ok(())
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut r = Runtime::new(101);
+    r.set_authorizer(Box::new(AllowCommands(seen.clone())));
+    let (ptx, mut prx) = crate::runtime_channel(32);
+    let (ctx, mut crx) = crate::runtime_channel(32);
+    let provider = r
+        .attach_configured("provider".into(), ptx, &rr_config("local"))
+        .unwrap();
+    let caller = r
+        .attach_configured("caller".into(), ctx, &consumer_config("local"))
+        .unwrap();
+    let provider_peer = test_peer();
+    let caller_peer = test_peer();
+    r.set_peer_identity(provider.id, provider_peer.clone());
+    r.set_peer_identity(caller.id, caller_peer.clone());
+    let service = sample_service();
+    for (id, method) in [(1, 1), (2, 2)] {
+        r.execute(
+            provider.id,
+            id,
+            Command::RegisterMethod {
+                service: service.clone(),
+                method,
+            },
+        )
+        .unwrap();
+    }
+    r.execute(
+        provider.id,
+        3,
+        Command::RegisterEvent {
+            service: service.clone(),
+            event: 0x8001,
+        },
+    )
+    .unwrap();
+    r.execute(
+        provider.id,
+        4,
+        Command::Provide {
+            service: service.clone(),
+        },
+    )
+    .unwrap();
+    let Reply::Handle { handle: token } = r
+        .execute(
+            caller.id,
+            1,
+            Command::AcquireService {
+                service: service.clone(),
+                minor: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("token");
+    };
+    r.execute(
+        caller.id,
+        2,
+        Command::SubscribeWithToken {
+            handle: token,
+            events: vec![0x8001],
+        },
+    )
+    .unwrap();
+    assert!(r.direct.grants.is_empty());
+    assert!(r.take_direct_attachments().is_empty());
+    assert!(
+        !drain_events(&mut prx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectAttach { .. }))
+    );
+    assert!(
+        !drain_events(&mut crx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectAttach { .. }))
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_ref() == Some(&caller_peer)),
+        "Authorizer::authorize must receive kernel-verified caller PeerIdentity"
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_ref() == Some(&provider_peer)),
+        "Authorizer::authorize must receive kernel-verified provider PeerIdentity"
+    );
+}
+
+#[test]
+fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Selective {
+        caller_uid: u32,
+        service: ServiceKey,
+        allow_method_1: Arc<AtomicBool>,
+    }
+    impl crate::Authorizer for Selective {
+        fn authorize(&self, _: &Command, _: &crate::AuthorizationContext<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+        fn authorize_direct(&self, ctx: &crate::DirectGrantContext<'_>) -> Result<(), Error> {
+            if ctx.caller_identity.uid != self.caller_uid || ctx.service != &self.service {
+                return Err(Error::new(ErrorCode::NotOwner, "peer/service denied"));
+            }
+            match ctx.member {
+                crate::DirectMember::Method { id: 1, .. }
+                    if self.allow_method_1.load(Ordering::SeqCst) =>
+                {
+                    Ok(())
+                }
+                _ => Err(Error::new(ErrorCode::NotOwner, "member denied")),
+            }
+        }
+    }
+    let service = sample_service();
+    let provider_peer = test_peer();
+    let caller_peer = test_peer();
+    let allow_m1 = Arc::new(AtomicBool::new(true));
+    let mut r = Runtime::new(102);
+    r.set_authorizer(Box::new(Selective {
+        caller_uid: caller_peer.uid,
+        service: service.clone(),
+        allow_method_1: allow_m1.clone(),
+    }));
+    let (ptx, mut prx) = crate::runtime_channel(32);
+    let (ctx, mut crx) = crate::runtime_channel(32);
+    let provider = r
+        .attach_configured("provider".into(), ptx, &rr_config("local"))
+        .unwrap();
+    let caller = r
+        .attach_configured("caller".into(), ctx, &consumer_config("local"))
+        .unwrap();
+    r.set_peer_identity(provider.id, provider_peer);
+    r.set_peer_identity(caller.id, caller_peer.clone());
+    for (id, method) in [(1, 1), (2, 2)] {
+        r.execute(
+            provider.id,
+            id,
+            Command::RegisterMethod {
+                service: service.clone(),
+                method,
+            },
+        )
+        .unwrap();
+    }
+    r.execute(
+        provider.id,
+        3,
+        Command::RegisterEvent {
+            service: service.clone(),
+            event: 0x8001,
+        },
+    )
+    .unwrap();
+    r.execute(
+        provider.id,
+        4,
+        Command::Provide {
+            service: service.clone(),
+        },
+    )
+    .unwrap();
+    let Reply::Handle { handle: token } = r
+        .execute(
+            caller.id,
+            1,
+            Command::AcquireService {
+                service: service.clone(),
+                minor: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("token");
+    };
+    r.execute(
+        caller.id,
+        2,
+        Command::SubscribeWithToken {
+            handle: token,
+            events: vec![0x8001],
+        },
+    )
+    .unwrap();
+    assert_eq!(r.direct.grants.len(), 1);
+    let grant = r.direct.grants.values().next().unwrap().clone();
+    assert_eq!(grant.methods, vec![1]);
+    assert!(grant.subscription.is_none());
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
+
+    // Revoking via policy revalidation notifies both peers immediately.
+    allow_m1.store(false, Ordering::SeqCst);
+    assert_eq!(r.revalidate_direct_grants("policy tightened"), 1);
+    assert!(r.direct.grants.is_empty());
+    assert!(
+        drain_events(&mut prx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectDetach { key, .. } if *key == grant.key))
+    );
+    assert!(
+        drain_events(&mut crx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectDetach { key, .. } if *key == grant.key))
+    );
+
+    // Re-allow, establish again, then revoke selectively via revoke_direct_grants.
+    allow_m1.store(true, Ordering::SeqCst);
+    r.maybe_propose_direct_for_service(&service);
+    assert_eq!(r.direct.grants.len(), 1);
+    let grant2_key = r.direct.grants.values().next().unwrap().key;
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
+    let revoked = r.revoke_direct_grants(
+        |info| {
+            info.caller_identity == Some(&caller_peer)
+                && info.service == &service
+                && info.methods == [1]
+        },
+        "external IAM revoke",
+    );
+    assert_eq!(revoked, 1);
+    assert!(r.direct.grants.is_empty());
+    assert!(
+        drain_events(&mut prx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectDetach { key, .. } if *key == grant2_key))
+    );
+    assert!(
+        drain_events(&mut crx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectDetach { key, .. } if *key == grant2_key))
+    );
+}
+
+#[test]
+fn set_authorizer_revokes_previously_unrestricted_direct_grants() {
+    struct DenyDirect;
+    impl crate::Authorizer for DenyDirect {
+        fn authorize(&self, _: &Command, _: &crate::AuthorizationContext<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let (mut r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
+    assert_eq!(r.direct.grants.len(), 2);
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
+    r.set_authorizer(Box::new(DenyDirect));
+    assert!(r.direct.grants.is_empty());
+    assert_eq!(
+        drain_events(&mut prx)
+            .iter()
+            .filter(|e| matches!(e, Event::DirectDetach { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        drain_events(&mut crx)
+            .iter()
+            .filter(|e| matches!(e, Event::DirectDetach { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
+    let (mut r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
+    let service = sample_service();
+    assert_eq!(r.direct.grants.len(), 2);
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
+
+    assert!(r.pause_domain(&service.domain));
+    assert!(r.direct.grants.is_empty());
+    assert!(r.take_direct_attachments().is_empty());
+    assert_eq!(
+        drain_events(&mut prx)
+            .iter()
+            .filter(|e| matches!(e, Event::DirectDetach { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        drain_events(&mut crx)
+            .iter()
+            .filter(|e| matches!(e, Event::DirectDetach { .. }))
+            .count(),
+        2
+    );
+
+    assert!(r.resume_domain(&service.domain));
+    let plans = r.take_direct_attachments();
+    assert_eq!(plans.len(), 2);
+    for plan in plans {
+        let pair = plan.socket_pair();
+        r.finish_direct_attachment(plan, pair);
+    }
+    assert!(r.take_direct_attachments().is_empty());
+    assert_eq!(r.direct.grants.len(), 2);
+    assert_eq!(
+        drain_events(&mut prx)
+            .iter()
+            .filter(|e| matches!(e, Event::DirectAttach { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        drain_events(&mut crx)
+            .iter()
+            .filter(|e| matches!(e, Event::DirectAttach { .. }))
+            .count(),
+        2
+    );
+}

@@ -503,6 +503,27 @@ fn every_variant_roundtrip_and_truncation() {
             reason: Error::new(ErrorCode::NotOwner, "peer mismatch"),
         },
     });
+    for (id, command) in [
+        (89, Command::ReloadSecurity),
+        (
+            90,
+            Command::PauseDomain {
+                domain: "dom_a".into(),
+            },
+        ),
+        (
+            91,
+            Command::ResumeDomain {
+                domain: "dom_a".into(),
+            },
+        ),
+    ] {
+        check(Request {
+            id,
+            session: None,
+            command,
+        });
+    }
     for event in [
         Event::DirectAttach {
             grant: Box::new(grant),

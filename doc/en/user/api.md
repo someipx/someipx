@@ -373,6 +373,13 @@ int main(int argc, char **argv) {
 3. **No blocking re-entry (`SX_CALLBACK_FORBIDDEN`)**: Inside any SDK callback call stack, blocking APIs such as `sx_app_deinit`, `sx_app_resolve_service`, and `sx_app_subscribe_wait_active` are forbidden and return `SX_CALLBACK_FORBIDDEN` to prevent deadlocks.
 4. **Per-instance input staging budget**: Submitting requests, replies, deferred replies, events, or field updates copies caller bytes into an internal staging buffer before returning. Each `sx_app` instance owns an isolated 8 MiB budget so multiple instances in one process never starve one another; exceeding the budget returns `SX_RESOURCE_EXHAUSTED` until in-flight buffers drain.
 
+### Embedding Hooks (Rust and C)
+
+Upper frameworks (such as AUTOSAR AP `ara::exec` / `ara::log`) can register process-level hooks before connecting:
+- **Thread-start hook**: Use `Config::with_thread_start_hook` in Rust (`someipx_runtime::set_thread_start_hook` for the daemon) or `sx_set_thread_start_hook(handler, user)` in C. Invoked once on each spawned worker thread (`io`/`ctl`/`biz`/`sub`) with role, index, and name; combine with `[sdk]` worker counts or 4-argument `Config::with_worker_counts(io, control, business, subscription)` to run lightweight single-thread-per-pool deployments.
+- **External log callback**: Use `someipx_sdk::set_log_handler` (`someipx_observability::application::set_external_handler`) in Rust or `sx_set_log_handler(handler, user)` in C before the first connect (duplicate registration returns `Conflict` / `SX_CONFLICT`). Bypasses local rotating file creation and the `someipx-log-sink` thread while preserving payload sanitization and length bounds.
+- **Authorization policy**: Embedded daemons implement `Authorizer::authorize` and fail-closed `Authorizer::authorize_direct`, both receiving kernel `PeerIdentity`.
+
 ## Generating Rust and C99 Codecs from One `.sidl` Schema
 <a id="generating-rust-and-c99-codecs-from-one-sidl-schema"></a>
 

@@ -268,17 +268,27 @@ fn context(method: SslMethod) -> io::Result<openssl::ssl::SslContextBuilder> {
     crate::security_material::apply_cipher_policy(&mut c)?;
     Ok(c)
 }
-pub fn client_context(trust: &crate::security_material::TrustMaterial) -> io::Result<Context> {
+pub fn client_context(
+    trust: &crate::security_material::TrustMaterial,
+    identity: Option<&crate::security_material::IdentityMaterial>,
+) -> io::Result<Context> {
     let mut c = context(SslMethod::dtls_client())?;
     crate::security_material::install_trust(&mut c, trust)?;
+    if let Some(identity) = identity {
+        crate::security_material::install_identity(&mut c, identity)?;
+    }
     c.set_verify(SslVerifyMode::PEER);
     Ok(c.build())
 }
 pub fn server_context(
     identity: &crate::security_material::IdentityMaterial,
+    client_auth: Option<crate::security_material::ServerAuthPolicy<'_>>,
 ) -> io::Result<Context> {
     let mut c = context(SslMethod::dtls_server())?;
     crate::security_material::install_identity(&mut c, identity)?;
+    if let Some(policy) = client_auth {
+        crate::security_material::install_server_client_auth(&mut c, &policy)?;
+    }
     Ok(c.build())
 }
 

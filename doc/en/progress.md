@@ -168,11 +168,12 @@ Detailed validation procedures and scopes live in [Local Regression](validation/
 - Windows daemon local IPC is unimplemented; QNX has only partial Unix code reuse.
 - Interface-loss latency is verified on controlled injection and Linux virtual interfaces (excluding physical link-down/OS delay); the 200 ms target awaits physical ECU verification.
 - Local log retention rotates by file count (oldest overwritten); remote UDP logging is best-effort.
-- DTLS currently supports server authentication only (no stateless cookies or mTLS).
+- Linux `SO_PRIORITY` socket marking is implemented but returns `Unsupported` on macOS and has not yet been verified on a Linux kernel.
+- TLS/DTLS mutual authentication (mTLS), OpenSSL 3 `OSSL_STORE` private-key URI loading, and atomic online certificate/CRL reload (`SIGHUP` and `someipxctl security reload`) are implemented and verified locally with `file:` URIs; physical HSM / PKCS#11 hardware tokens have not been tested, and stateless DTLS cookies are not implemented.
 - No uniform hard ceiling on single message size; practical limits depend on available shared byte budgets.
-- `someipx-gen` supports `.sidl`, `profiles.toml`, and overrides (no direct ARXML import); live config hot-reload and production external IAM are not included.
+- `someipx-gen` supports `.sidl`, `profiles.toml`, and overrides (no direct ARXML import); full business config hot-reload and declarative out-of-process IAM policy files are not included (in-process `Authorizer` with `authorize_direct` is provided).
 
-Out-of-scope enhancements excluded from the completion count above: config hot-reload, per-field source explainer, production IAM, mTLS, DTLS cookies, per-service granular metrics, automatic task respawn, ARXML import, and multicast hop TTL config.
+Out-of-scope enhancements excluded from the completion count above: business config hot-reload, per-field source explainer, declarative production IAM policy tables, DTLS cookies, per-service granular metrics, automatic task respawn, ARXML import, and multicast hop TTL config.
 
 ---
 

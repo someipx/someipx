@@ -3350,7 +3350,7 @@ fn io_workers_gt_one_distributes_lanes_and_direct_connections() {
         [[services.methods]]\nid = 1\ntransport = 'tcp'\n"
     ))
     .unwrap()
-    .with_worker_counts(4, 2, 2)
+    .with_worker_counts(4, 2, 2, 2)
     .unwrap();
     let cons_cfg = Config::from_toml(format!(
         "schema_version = 1\n\

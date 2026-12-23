@@ -1,12 +1,13 @@
 //! Bounded live socket/association diagnostics. Never retains payloads, credentials or error text.
 use crate::limits::DIAGNOSTIC_OBJECTS;
+use parking_lot::Mutex;
 use serde::Serialize;
 use someipx_ipc::ServiceKey;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Instant,
 };
 const TRACKED: usize = 4096;
@@ -225,7 +226,7 @@ struct Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut b = self.monitor.0.lock().unwrap();
+        let mut b = self.monitor.0.lock();
         if let Some(id) = self.id {
             if let Some(mut e) = b.entries.remove(&id) {
                 b.entry_bytes = b.entry_bytes.saturating_sub(e.weight);
@@ -260,7 +261,7 @@ impl Drop for Lease {
 }
 impl Monitor {
     pub fn register(&self, identity: Identity) -> Connection {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock();
         let weight = identity.weight();
         let id = if b.entries.len() < TRACKED
             && b.next < u64::MAX
@@ -298,11 +299,11 @@ impl Monitor {
     }
     /// Called on explicit withdrawal of the last local use, not on a failed attempt.
     pub fn forget_service(&self, service: &ServiceKey) {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock();
         b.forget_member(service, |_| true);
     }
     pub fn forget_outbound(&self, service: &ServiceKey, transport: &str, peer: Option<SocketAddr>) {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock();
         b.forget_member(service, |f| {
             f.role == "outbound" && f.transport == transport && f.peer == peer
         });
@@ -313,7 +314,7 @@ impl Monitor {
         transport: &str,
         method_peers: &BTreeSet<SocketAddr>,
     ) {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock();
         b.forget_member(service, |f| {
             f.role == "outbound"
                 && f.transport == transport
@@ -321,17 +322,17 @@ impl Monitor {
         });
     }
     pub fn forget_multicast(&self, service: &ServiceKey) {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock();
         b.forget_member(service, |f| f.role == "event_multicast");
     }
     pub fn healthy(&self, service: &ServiceKey) -> bool {
-        let b = self.0.lock().unwrap();
+        let b = self.0.lock();
         !b.faults.values().any(|f| {
             f.domain == service.domain && (f.services.is_empty() || f.services.contains(service))
         })
     }
     pub fn forget_domain(&self, domain: &str) {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock();
         let before = b.faults.len();
         b.faults.retain(|_, f| f.domain != domain);
         b.fault_bytes = b.faults.values().map(|f| f.weight).sum();
@@ -345,7 +346,7 @@ impl Monitor {
         }
     }
     pub fn domain_state(&self, domain: &str, online: bool) {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock();
         if b.domains.len() >= TRACKED && !b.domains.contains_key(domain) {
             b.metrics.omitted_faults = b.metrics.omitted_faults.saturating_add(1);
             return;
@@ -364,7 +365,7 @@ impl Monitor {
         }
     }
     pub fn snapshot(&self) -> serde_json::Value {
-        let b = self.0.lock().unwrap();
+        let b = self.0.lock();
         let mut budget = crate::limits::DIAGNOSTIC_BYTES / 2;
         let active = bounded(b.entries.iter().map(|(id, e)| e.snapshot(*id)), &mut budget);
         let faults:Vec<_>=b.faults.values().take(DIAGNOSTIC_OBJECTS).map(|f|serde_json::json!({"domain":f.domain,"connection_id":f.connection_id,"role":f.role,"transport":f.transport,"local":f.local,"peer":f.peer,"error_kind":f.error,"services":f.services.iter().take(64).collect::<Vec<_>>(),"services_truncated":f.services.len().saturating_sub(64),"unresolved_ms":f.since.elapsed().as_millis()})).collect();
@@ -380,13 +381,13 @@ impl Connection {
     /// Read the receiver's actual reservations at snapshot time, including
     /// completed payloads still owned by a downstream consumer.
     pub fn observe_datagram_budget(&self, budget: &someipx_wire::ByteBudget) {
-        let mut book = self.0.monitor.0.lock().unwrap();
+        let mut book = self.0.monitor.0.lock();
         if let Some(entry) = self.0.id.and_then(|id| book.entries.get_mut(&id)) {
             entry.datagram_budget = Some(budget.clone());
         }
     }
     pub fn decode_failure(&self, error: &someipx_wire::Error) {
-        let book = self.0.monitor.0.lock().unwrap();
+        let book = self.0.monitor.0.lock();
         let identity = self
             .0
             .id
@@ -401,7 +402,7 @@ impl Connection {
         failure: someipx_wire::tp::ReassemblyFailure,
     ) {
         use someipx_wire::tp::ReassemblyFailure;
-        let mut book = self.0.monitor.0.lock().unwrap();
+        let mut book = self.0.monitor.0.lock();
         let mut superseded_by = None;
         let reason = match failure {
             ReassemblyFailure::InactivityTimeout => {
@@ -435,14 +436,14 @@ impl Connection {
     }
 
     pub fn session(&self, session: u64, role: &'static str) {
-        let mut b = self.0.monitor.0.lock().unwrap();
+        let mut b = self.0.monitor.0.lock();
         if let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) {
             e.session = Some(session);
             e.identity.role = role;
         }
     }
     pub fn abandon(&self) {
-        let mut b = self.0.monitor.0.lock().unwrap();
+        let mut b = self.0.monitor.0.lock();
         let Some(key) = self
             .0
             .id
@@ -461,7 +462,7 @@ impl Connection {
     }
     pub fn scope_from(&self, other: &Self) {
         let services = {
-            let b = other.0.monitor.0.lock().unwrap();
+            let b = other.0.monitor.0.lock();
             other
                 .0
                 .id
@@ -476,14 +477,14 @@ impl Connection {
         self.change(State::Handshaking);
     }
     fn change(&self, state: State) {
-        let mut b = self.0.monitor.0.lock().unwrap();
+        let mut b = self.0.monitor.0.lock();
         if let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) {
             e.state = state;
             e.since = Instant::now();
         }
     }
     pub fn services(&self, services: Vec<ServiceKey>) {
-        let mut b = self.0.monitor.0.lock().unwrap();
+        let mut b = self.0.monitor.0.lock();
         let Some(id) = self.0.id else { return };
         let Some(e) = b.entries.get(&id) else { return };
         let old = e.weight;
@@ -510,7 +511,7 @@ impl Connection {
         e.weight = weight;
     }
     pub fn ready(&self, local: Option<SocketAddr>, peer: Option<SocketAddr>) {
-        let mut b = self.0.monitor.0.lock().unwrap();
+        let mut b = self.0.monitor.0.lock();
         let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) else {
             return;
         };
@@ -537,7 +538,7 @@ impl Connection {
         }
     }
     pub fn failed(&self, kind: io::ErrorKind) {
-        let mut b = self.0.monitor.0.lock().unwrap();
+        let mut b = self.0.monitor.0.lock();
         let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) else {
             return;
         };
@@ -599,7 +600,7 @@ impl Connection {
         }
     }
     pub fn queue(&self, items: usize, bytes: Option<usize>) {
-        let mut b = self.0.monitor.0.lock().unwrap();
+        let mut b = self.0.monitor.0.lock();
         if let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) {
             e.queue_items = Some(items);
             e.queue_bytes = bytes;

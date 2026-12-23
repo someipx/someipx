@@ -137,6 +137,7 @@ keep_files = 3                    # Total rotated files to keep (including activ
 | `tp_reassembly_timeout_ms` | integer | `1000` | Timeout (ms) while waiting for subsequent UDP TP segments |
 | `discovery` | table | Optional | SOME/IP-SD settings; omit for purely static communication |
 | `socket_buffers` | table | Optional | Requested OS send/receive socket buffer sizes for business sockets |
+| `qos` | table | Optional | Default domain-level DSCP and Linux `SO_PRIORITY` QoS markings |
 
 #### `[domains.socket_buffers]` Business Socket Buffers
 
@@ -157,6 +158,25 @@ udp_receive_bytes = 2097152
 Each field accepts `1..=2147483647` bytes and applies per socket. Actual sizes are determined by the OS; if the OS rejects `setsockopt`, the endpoint/connection fails to establish. Restart `someipxd` after changing buffer settings. This table does not affect SD sockets, local IPC, or SOME/IP segmentation boundaries.
 
 Check effective requested values with [`someipxctl config check`](cli.md#offline-configuration-validation-before-deployment) (`null` means OS-managed). If multiple files declare the same domain name, their buffer settings must match.
+
+#### `[domains.qos]` and Service-Level QoS
+
+Configure `dscp` (`0..=63`, mapped to IPv4 `IP_TOS` / IPv6 `IPV6_TCLASS` as `dscp << 2`) and `so_priority` (`0..=2147483647`, mapped to Linux `SO_PRIORITY` for 802.1Q VLAN PCP egress) separately for SD and business transports. Setting `so_priority` on non-Linux hosts returns `Unsupported` rather than silently ignoring the option.
+
+```toml
+[domains.qos.discovery]
+dscp = 48
+so_priority = 6
+
+[domains.qos.transport]
+dscp = 26
+so_priority = 3
+
+[domains.qos.udp]
+dscp = 34 # overrides transport.dscp, inherits so_priority = 3
+```
+
+Services may declare `[services.qos]` or `[remote_services.qos]` to override the domain defaults for that transport. Provided services sharing a port within the same domain must agree on their effective QoS; outbound client associations isolate sockets with distinct QoS markings.
 
 #### `[domains.discovery]` Service Discovery & Subscriber Addresses
 
@@ -305,15 +325,33 @@ Defines credentials for TLS (over TCP) and DTLS (over UDP):
 ```toml
 [[security_profiles]]
 name = "profile_ecu_sec"
-trust_file = "/etc/someipx/certs/ca.pem"          # Trusted CA bundle
-server_name = "gateway.ecu.internal"             # Expected peer identity hostname/IP
-crl_file = "/etc/someipx/certs/issuer.crl"       # Optional: PEM CRL from issuing CA
-certificate_file = "/etc/someipx/certs/node.crt" # Server certificate chain
-private_key_file = "/etc/someipx/certs/node.key" # Unencrypted local private key
-handshake_timeout_ms = 5000                      # Handshake timeout (ms)
+trust_file = "/etc/someipx/certs/ca.pem"               # Trusted CA bundle
+server_name = "gateway.ecu.internal"                  # Expected peer identity hostname/IP
+crl_file = "/etc/someipx/certs/issuer.crl"            # Optional: PEM CRL from issuing CA
+certificate_file = "/etc/someipx/certs/node.crt"      # Certificate chain (server or mTLS client)
+private_key_file = "/etc/someipx/certs/node.key"      # Unencrypted PEM key (mutually exclusive with private_key_uri)
+# private_key_uri = "pkcs11:token=ecu;object=someip"  # Optional: OpenSSL 3 OSSL_STORE URI
+# openssl_providers = ["pkcs11"]                      # Optional: extra OpenSSL 3 providers (max 16)
+# openssl_property_query = "?provider=pkcs11"         # Optional: OSSL_STORE property query
+require_client_auth = true                            # Optional: enforce mTLS on TLS and DTLS servers
+allowed_client_names = ["client-a.ecu.internal"]      # Optional: allowed client SAN/host/IP names (requires require_client_auth)
+handshake_timeout_ms = 5000                           # Handshake timeout (ms)
 ```
 
-Consumers always verify certificate chain, validity dates, and hostname/IP identity. When `crl_file` is set, the server leaf certificate is also checked against the single PEM CRL; unreadable/malformed CRLs fail config load, and expired/mismatched/revoked CRL checks fail the handshake. Without `crl_file`, no revocation check or online lookup is performed. Overwriting files in place does not reload already-loaded trust material—rotate by pointing to new file paths or restarting `someipxd`.
+Consumers always verify certificate chain, validity dates, and hostname/IP identity. Setting `require_client_auth = true` requires server identity (`certificate_file` plus `private_key_file` or `private_key_uri`), and servers enforce the same chain, validity, optional CRL, and `allowed_client_names` checks for clients on both TLS and DTLS. `private_key_uri` loads private keys non-interactively (`UI_null()`) via OpenSSL 3 `OSSL_STORE` (for provider-managed or PKCS#11 HSM keys) and is mutually exclusive with `private_key_file`; `file:` URIs enforce the same regular-file check (rejecting FIFOs, devices, directories, and non-local authorities) and 4 MiB size limit as `private_key_file`. When `crl_file` is set, unreadable or malformed CRLs fail load or roll back reload. Rotate certificates, CAs, or CRLs online via `SIGHUP` or [`someipxctl security reload`](cli.md): a successful reload bumps `context_generation` and resets existing secure connections so they rebuild under the new context; only a failed reload rolls back without disturbing existing contexts or in-flight connections.
+
+### 5. SDK Thread Pool Sizing: `[sdk]`
+
+Applications can tune per-instance worker pool sizes (each `1..=16`) in the `[sdk]` TOML table consistently across Rust and C SDKs:
+
+```toml
+[sdk]
+control_timeout_ms = 2000
+io_workers = 1
+control_workers = 1
+business_workers = 1
+subscription_workers = 1
+```
 
 > [!CAUTION] Security Constraints
 > - Certificate and key files must be regular files (FIFOs and device files are rejected); recommended mode is `0600`.

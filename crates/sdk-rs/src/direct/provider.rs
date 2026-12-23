@@ -72,7 +72,7 @@ impl ProviderState {
 
 impl DirectConnection {
     pub(super) fn handle_cancel(&self, generation: u64, op_id: u64) {
-        let mut provider = self.provider.lock().unwrap();
+        let mut provider = self.provider.lock();
         if let Some(entry) = provider.slots.get_mut(&generation) {
             entry.cancelled.record(op_id);
         }
@@ -101,7 +101,7 @@ impl DirectConnection {
 
         // Lock order: provider -> book (never reverse!).
         let (grant_key, service, gate, method_entry, handler_opt, reject_code) = {
-            let mut provider = self.provider.lock().unwrap();
+            let mut provider = self.provider.lock();
             let Some(entry) = provider.slots.get_mut(&generation) else {
                 drop(provider);
                 self.send_provider_error(
@@ -151,7 +151,7 @@ impl DirectConnection {
                     Some(return_code::NOT_READY),
                 )
             } else {
-                let book = app.book.lock().unwrap();
+                let book = app.book.lock();
                 if let Some(offer_generation) = book.admitted_offer_generation(service) {
                     let handler = book
                         .requests
@@ -374,7 +374,7 @@ impl DirectConnection {
                 // Final admission under the shared provider -> book guard right
                 // before invoking user code, then release internal locks first.
                 let final_check = {
-                    let provider = conn.provider.lock().unwrap();
+                    let provider = conn.provider.lock();
                     if conn.closed.load(Ordering::Acquire) || provider.closed {
                         Err(Some(return_code::NOT_READY))
                     } else if let Some(entry) = provider.slots.get(&generation) {
@@ -392,7 +392,7 @@ impl DirectConnection {
                         {
                             Err(None)
                         } else {
-                            let book = app.book.lock().unwrap();
+                            let book = app.book.lock();
                             if book.request_still_admitted(
                                 service,
                                 method,
@@ -481,7 +481,7 @@ impl DirectConnection {
             payload.len(),
             &mut head_buf,
         ) {
-            let mut submit = self.submit.lock().unwrap();
+            let mut submit = self.submit.lock();
             let result = self.send_with_submit_locked(
                 &mut submit,
                 DirectHead(head_buf, len),

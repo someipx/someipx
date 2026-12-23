@@ -82,6 +82,7 @@ struct Inner {
     client_id_prefix: ClientIdPrefix,
     local: SocketAddr,
     socket_buffers: someipx_config::SocketBuffers,
+    domain_qos: someipx_config::DomainQos,
     tp_timeout_ms: u64,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     budget: usize,
@@ -143,6 +144,7 @@ impl Outbound {
                 network_generation: crate::host::generation(domain),
                 client_id_prefix: domain.client_id_prefix,
                 socket_buffers: domain.socket_buffers,
+                domain_qos: domain.qos,
                 tp_timeout_ms: domain.tp_reassembly_timeout_ms,
                 receive_return_code: crate::host::receive_return_code(domain),
                 budget: someipx_config::UDP_DATAGRAM_BUDGET,
@@ -226,6 +228,11 @@ impl Outbound {
         } else {
             let definition = Definition {
                 socket_buffers: self.inner.socket_buffers,
+                socket_qos: self
+                    .inner
+                    .domain_qos
+                    .for_transport(&transport)
+                    .merge_override(self.inner.service.qos),
                 network_interface: self.inner.network_interface.clone(),
                 network_generation,
                 network_address: self.inner.local.ip(),
@@ -431,6 +438,7 @@ fn same_physical(a: &Definition, b: &Definition) -> bool {
         && a.target == b.target
         && a.transport == b.transport
         && a.socket_buffers == b.socket_buffers
+        && a.socket_qos == b.socket_qos
         && a.security
             .as_ref()
             .map(|context| context.context_generation)
@@ -612,6 +620,10 @@ impl Notifications {
         };
         let definition = Definition {
             socket_buffers: domain.socket_buffers,
+            socket_qos: domain
+                .qos
+                .for_transport(&transport)
+                .merge_override(route.interface.qos),
             network_interface: domain.interface.clone(),
             network_generation: crate::host::generation(domain).ok_or_else(|| {
                 failure(
@@ -765,6 +777,7 @@ fn known_tp(members: &RefCell<Vec<Weak<ServiceContract>>>, message: &Message) ->
 #[derive(Clone)]
 struct Definition {
     socket_buffers: someipx_config::SocketBuffers,
+    socket_qos: someipx_config::SocketQos,
     network_interface: String,
     network_generation: u64,
     network_address: std::net::IpAddr,
@@ -1790,7 +1803,7 @@ async fn connect_work(
                 let raw = someipx_platform::bind_domain_udp(
                     d.local,
                     &d.network_interface,
-                    d.socket_buffers.udp(),
+                    someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos),
                 )?;
                 raw.set_nonblocking(true)?;
                 tokio::net::UdpSocket::from_std(raw)?
@@ -1810,12 +1823,15 @@ async fn connect_work(
             let socket = someipx_platform::bind_async_tcp_client(
                 d.local,
                 &d.network_interface,
-                d.socket_buffers.tcp(),
+                someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos),
             )?;
             let socket = tokio::time::timeout_at(deadline, socket.connect(target))
                 .await
                 .map_err(|_| failure(io::ErrorKind::TimedOut, "TCP connect deadline"))??;
-            someipx_platform::configure_async_tcp_stream(&socket, d.socket_buffers.tcp())?;
+            someipx_platform::configure_async_tcp_stream(
+                &socket,
+                someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos),
+            )?;
             let local = socket.local_addr()?;
             Ok(plain_tcp(
                 socket,
@@ -1839,7 +1855,7 @@ async fn connect_work(
             let socket = someipx_platform::async_security::tls_connect_bound_with_context(
                 d.local,
                 &d.network_interface,
-                d.socket_buffers.tcp(),
+                someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos),
                 target,
                 &name,
                 &context.tls_client,
@@ -1873,7 +1889,7 @@ async fn connect_work(
                 let raw = someipx_platform::bind_domain_udp(
                     d.local,
                     &d.network_interface,
-                    d.socket_buffers.udp(),
+                    someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos),
                 )?;
                 let session = someipx_platform::async_dtls::Session::connect_with_context(
                     raw,
@@ -1903,14 +1919,99 @@ async fn connect_work(
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct OrdinaryE2eStreamKey {
+    service_id: u16,
+    method_id: u16,
+    client_id: u16,
+}
+
+const ORDINARY_E2E_MAX_STREAMS: usize = 4096;
+
 struct RequestIds {
     next: u32,
+    ordinary_e2e_highest: HashMap<OrdinaryE2eStreamKey, u16>,
     retired: VecDeque<(
         Instant,
         Rc<tokio::net::UdpSocket>,
         someipx_runtime::connections::Connection,
     )>,
 }
+
+fn ordinary_e2e_key(call: &Call) -> io::Result<Option<(OrdinaryE2eStreamKey, u16)>> {
+    match (call.ordinary_e2e, call.wire_prefix) {
+        (true, Some(prefix)) => {
+            let client_id = u16::from_be_bytes([prefix[0], prefix[1]]);
+            let session_id = u16::from_be_bytes([prefix[2], prefix[3]]);
+            // PRS_SOMEIP_00521 / PRS_SOMEIP_00932: active session IDs start at 1.
+            if session_id == 0 {
+                return Err(failure(
+                    io::ErrorKind::InvalidInput,
+                    "Ordinary Profile E2E session_id must be nonzero",
+                ));
+            }
+            Ok(Some((
+                OrdinaryE2eStreamKey {
+                    service_id: call.service_id,
+                    method_id: call.method,
+                    client_id,
+                },
+                session_id,
+            )))
+        }
+        (true, None) => Err(failure(
+            io::ErrorKind::InvalidInput,
+            "Ordinary Profile E2E call requires wire_prefix",
+        )),
+        (false, Some(_)) => Err(failure(
+            io::ErrorKind::InvalidInput,
+            "wire_prefix is only allowed for Ordinary Profile E2E calls",
+        )),
+        (false, None) => Ok(None),
+    }
+}
+
+fn ordinary_needs_rotation(ids: &RequestIds, key: OrdinaryE2eStreamKey, session_id: u16) -> bool {
+    ids.ordinary_e2e_highest
+        .get(&key)
+        .is_some_and(|&last| session_id <= last)
+        || (ids.ordinary_e2e_highest.len() >= ORDINARY_E2E_MAX_STREAMS
+            && !ids.ordinary_e2e_highest.contains_key(&key))
+}
+
+// PRS_SOMEIP_00521: Before reusing a Session ID (either daemon-allocated `*next > 65535`
+// or SDK-allocated Ordinary Profile E2E wrapping `65535 -> 1`), rotate the transport
+// epoch (new ephemeral UDP source port or new TCP/TLS/DTLS connection) and quarantine the
+// retired UDP socket so late responses cannot alias the wrapped request.
+fn rotate_transport_epoch(
+    definition: &Definition,
+    connection: &mut Option<Connection>,
+    ids: &mut RequestIds,
+) -> io::Result<()> {
+    if ids.retired.len() >= UDP_RETIRED_SOCKETS {
+        return Err(failure(
+            io::ErrorKind::WouldBlock,
+            "retired transport quota",
+        ));
+    }
+    if let Some(mut old) = connection.take() {
+        if let Some(udp) = old.udp.take()
+            && definition.local.port() == 0
+        {
+            old.diagnostic.retired();
+            ids.retired.push_back((
+                Instant::now() + UDP_RETIRED_LIFETIME,
+                udp,
+                old.diagnostic.clone(),
+            ));
+        }
+        drop(old);
+    }
+    ids.next = 1;
+    ids.ordinary_e2e_highest.clear();
+    Ok(())
+}
+
 async fn actor_at(
     definition: Definition,
     mut requests: mpsc::Receiver<Call>,
@@ -1922,9 +2023,11 @@ async fn actor_at(
     let mut connection: Option<Connection> = None;
     let mut notifications: VecDeque<(mpsc::Sender<Message>, Rc<tokio::sync::Notify>, Message)> =
         VecDeque::new();
+    let mut deferred_call: Option<Call> = None;
 
     let mut ids = RequestIds {
         next,
+        ordinary_e2e_highest: HashMap::new(),
         retired: VecDeque::new(),
     };
     let binding_invalidated =
@@ -2000,6 +2103,39 @@ async fn actor_at(
         } else if pending.is_empty() {
             earliest_deadline = None;
         }
+        if pending.is_empty()
+            && let Some(call) = deferred_call.take()
+        {
+            let call_deadline = call.deadline;
+            submit(
+                call,
+                &definition,
+                &mut pending,
+                &mut connection,
+                &mut ids,
+                &shared,
+            )
+            .await;
+            if !pending.is_empty() {
+                earliest_deadline =
+                    Some(earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)));
+            }
+        }
+        if let Some(call) = deferred_call.as_ref()
+            && (call.result.is_closed() || call.deadline <= *now.get_or_insert_with(Instant::now))
+        {
+            let call = deferred_call.take().unwrap();
+            if !call.result.is_closed() {
+                let _ = call.result.send(Err(failure(
+                    io::ErrorKind::TimedOut,
+                    "queued request expired waiting for transport epoch rotation",
+                )));
+            }
+        }
+        if let Some(call) = deferred_call.as_ref() {
+            earliest_deadline =
+                Some(earliest_deadline.map_or(call.deadline, |d| d.min(call.deadline)));
+        }
         let desired_target = earliest_deadline
             .unwrap_or_else(|| *now.get_or_insert_with(Instant::now) + IDLE_CONNECTION_TIMEOUT);
         let needs_reset = match sleep_target {
@@ -2050,7 +2186,13 @@ async fn actor_at(
                     }
                 } else {
                     let failed = matches!(&event, None | Some(Event::Failed(_)));
-                    handle_event(event, &definition, &mut pending, &mut connection);
+                    handle_event(
+                        event,
+                        &definition,
+                        &mut pending,
+                        &mut connection,
+                        &mut ids,
+                    );
                     if failed {
                         earliest_deadline = None;
                         notifications.clear();
@@ -2059,15 +2201,47 @@ async fn actor_at(
                     }
                 }
             },
-            call = requests.recv(), if (ids.next <= 65535 || pending.is_empty()) && pending.len() < OUTBOUND_PENDING_CALLS => {
+            call = requests.recv(), if deferred_call.is_none() && (ids.next <= 65535 || pending.is_empty()) && pending.len() < OUTBOUND_PENDING_CALLS => {
                 let Some(call) = call else { break; };
                 let call_deadline = call.deadline;
-                submit(call, &definition, &mut pending, &mut connection, &mut ids, &shared).await;
-                if !pending.is_empty() {
-                    earliest_deadline = Some(earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)));
+                match ordinary_e2e_key(&call) {
+                    Ok(Some((stream_key, session_id)))
+                        if pending.contains_key(&PendingKey {
+                            service_id: stream_key.service_id,
+                            method_id: stream_key.method_id,
+                            client_id: stream_key.client_id,
+                            session_id,
+                        }) =>
+                    {
+                        let _ = call.result.send(Err(failure(
+                            io::ErrorKind::WouldBlock,
+                            "request (service_id, method_id, client_id, session_id) already pending",
+                        )));
+                    }
+                    Ok(Some((stream_key, session_id)))
+                        if ordinary_needs_rotation(&ids, stream_key, session_id)
+                            && !pending.is_empty() =>
+                    {
+                        deferred_call = Some(call);
+                        earliest_deadline = Some(
+                            earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)),
+                        );
+                    }
+                    _ => {
+                        submit(call, &definition, &mut pending, &mut connection, &mut ids, &shared).await;
+                        if !pending.is_empty() {
+                            earliest_deadline = Some(earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)));
+                        }
+                    }
                 }
             }
         }
+    }
+    if let Some(call) = deferred_call {
+        let _ = call.result.send(Err(failure(
+            io::ErrorKind::ConnectionAborted,
+            "outbound owner closed",
+        )));
     }
     drop(connection);
     let k = &definition.interface.key();
@@ -2122,6 +2296,7 @@ fn handle_event(
     definition: &Definition,
     pending: &mut HashMap<PendingKey, PendingRequest>,
     connection: &mut Option<Connection>,
+    ids: &mut RequestIds,
 ) {
     match event {
         Some(Event::Sent(id)) => {
@@ -2192,6 +2367,7 @@ fn handle_event(
                 c.diagnostic.failed(error.kind());
             }
             *connection = None;
+            ids.ordinary_e2e_highest.clear();
         }
     }
 }
@@ -2203,7 +2379,6 @@ async fn submit(
     ids: &mut RequestIds,
     shared: &Shared,
 ) {
-    let RequestIds { next, retired } = ids;
     if !definition.binding_current() {
         let _ = call.result.send(Err(failure(
             io::ErrorKind::NotConnected,
@@ -2222,29 +2397,22 @@ async fn submit(
         )));
         return;
     }
-    // PRS_SOMEIP_00521: Session ID wraps to 1; change transport epoch before reuse.
-    if *next > 65535 {
-        if retired.len() >= UDP_RETIRED_SOCKETS {
-            let _ = call.result.send(Err(failure(
-                io::ErrorKind::WouldBlock,
-                "retired transport quota",
-            )));
+    // Validate Ordinary Profile E2E header ownership before rotating or connecting.
+    let ordinary_key = match ordinary_e2e_key(&call) {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = call.result.send(Err(e));
             return;
         }
-        if let Some(mut old) = connection.take() {
-            if let Some(udp) = old.udp.take()
-                && definition.local.port() == 0
-            {
-                old.diagnostic.retired();
-                retired.push_back((
-                    Instant::now() + UDP_RETIRED_LIFETIME,
-                    udp,
-                    old.diagnostic.clone(),
-                ));
-            }
-            drop(old);
+    };
+    let need_rotate = ids.next > 65535
+        || ordinary_key.is_some_and(|(sk, sid)| ordinary_needs_rotation(ids, sk, sid));
+    if need_rotate {
+        // PRS_SOMEIP_00521: Session ID wrapped; change transport epoch before reuse.
+        if let Err(e) = rotate_transport_epoch(definition, connection, ids) {
+            let _ = call.result.send(Err(e));
+            return;
         }
-        *next = 1;
     }
     if connection.is_none() {
         let result = tokio::select! {
@@ -2272,27 +2440,9 @@ async fn submit(
     // so the wire header matches the bytes covered by the SDK's E2E CRC. Use the calling
     // service's own contract (not `definition.interface`, which belongs to whichever service
     // opened the shared Association first) and never fall back to daemon-allocated IDs.
-    let (client_id, session_id, advance_next) = match (call.ordinary_e2e, call.wire_prefix) {
-        (true, Some(prefix)) => (
-            u16::from_be_bytes([prefix[0], prefix[1]]),
-            u16::from_be_bytes([prefix[2], prefix[3]]),
-            false,
-        ),
-        (true, None) => {
-            let _ = call.result.send(Err(failure(
-                io::ErrorKind::InvalidInput,
-                "Ordinary Profile E2E call requires wire_prefix",
-            )));
-            return;
-        }
-        (false, Some(_)) => {
-            let _ = call.result.send(Err(failure(
-                io::ErrorKind::InvalidInput,
-                "wire_prefix is only allowed for Ordinary Profile E2E calls",
-            )));
-            return;
-        }
-        (false, None) => (shared.client_id.get(), *next as u16, true),
+    let (client_id, session_id, advance_next) = match ordinary_key {
+        Some((sk, sid)) => (sk.client_id, sid, false),
+        None => (shared.client_id.get(), ids.next as u16, true),
     };
     let id = PendingKey {
         service_id: call.service_id,
@@ -2336,7 +2486,9 @@ async fn submit(
         }
     });
     if advance_next {
-        *next += 1;
+        ids.next += 1;
+    } else if let Some((sk, sid)) = ordinary_key {
+        ids.ordinary_e2e_highest.insert(sk, sid);
     }
     let header = Message {
         payload: Default::default(),
@@ -2402,6 +2554,7 @@ async fn submit(
                 }
                 let _ = call.result.send(Err(err));
                 *connection = None;
+                ids.ordinary_e2e_highest.clear();
                 return;
             }
             Err(e) => {
@@ -2419,6 +2572,7 @@ async fn submit(
                 }
                 let _ = call.result.send(Err(e));
                 *connection = None;
+                ids.ordinary_e2e_highest.clear();
                 return;
             }
         }
@@ -2482,6 +2636,7 @@ async fn submit(
                 }
                 let _ = call.result.send(Err(err));
                 *connection = None;
+                ids.ordinary_e2e_highest.clear();
                 return;
             }
             Ok(n) => {
@@ -2503,6 +2658,7 @@ async fn submit(
                 }
                 let _ = call.result.send(Err(e));
                 *connection = None;
+                ids.ordinary_e2e_highest.clear();
                 return;
             }
         }

@@ -3447,12 +3447,7 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
     );
     // Keep an old record outside the queue to verify the final consumption
     // check too, not just eager removal at withdrawal.
-    let old = runtime
-        .network_publications
-        .lock()
-        .unwrap()
-        .pop("local")
-        .unwrap();
+    let old = runtime.network_publications.lock().pop("local").unwrap();
     public_reply(
         &mut runtime,
         provider,
@@ -3468,7 +3463,7 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
         Command::Provide { service: service() },
         &replies,
     );
-    runtime.network_publications.lock().unwrap().push(old);
+    runtime.network_publications.lock().push(old);
     assert!(
         runtime
             .take_network_publications("local", usize::MAX)
@@ -3990,7 +3985,7 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
         },
         &replies,
     );
-    assert_eq!(runtime.network_publications.lock().unwrap().items, 1);
+    assert_eq!(runtime.network_publications.lock().items, 1);
     public_reply(
         &mut runtime,
         provider,
@@ -3998,7 +3993,7 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
         Command::Release { handle: first },
         &replies,
     );
-    assert!(runtime.network_publications.lock().unwrap().items == 0);
+    assert!(runtime.network_publications.lock().items == 0);
     assert_eq!(runtime.apps[&provider.id].retained_payloads.used(), 0);
     let second = handle(Some(public_reply(
         &mut runtime,
@@ -4066,7 +4061,7 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
             ..
         }
     ));
-    assert_eq!(runtime.network_publications.lock().unwrap().items, 1);
+    assert_eq!(runtime.network_publications.lock().items, 1);
     public_reply(
         &mut runtime,
         provider,
@@ -5800,4 +5795,155 @@ fn take_network_publications_drains_in_bounded_batches_and_notifies_backlog() {
         r.take_network_publications("local", NETWORK_PUBLICATION_BATCH)
             .is_empty()
     );
+}
+
+#[test]
+fn domain_pause_and_resume_isolate_sibling_domains_and_survive_interface_flaps() {
+    let mut r = Runtime::new(1);
+    let (ptx, _prx) = runtime_channel(16);
+    let (ctx, _crx) = runtime_channel(16);
+    let provider = r.attach("provider".into(), ptx).unwrap();
+    let consumer = r.attach("consumer".into(), ctx).unwrap();
+    let svc_a = ServiceKey {
+        domain: "dom_a".into(),
+        service_id: 0x2001,
+        instance_id: 1,
+        major: 1,
+    };
+    let svc_b = ServiceKey {
+        domain: "dom_b".into(),
+        service_id: 0x2002,
+        instance_id: 1,
+        major: 1,
+    };
+    for (op, svc) in [(1, &svc_a), (2, &svc_b)] {
+        invoke(
+            &mut r,
+            provider,
+            op * 10,
+            Command::RegisterMethod {
+                service: svc.clone(),
+                method: 1,
+            },
+        );
+        invoke(
+            &mut r,
+            provider,
+            op * 10 + 1,
+            Command::Provide {
+                service: svc.clone(),
+            },
+        );
+        invoke(
+            &mut r,
+            consumer,
+            op * 10,
+            Command::Use {
+                service: svc.clone(),
+            },
+        );
+    }
+    assert!(r.ready(&svc_a));
+    assert!(r.ready(&svc_b));
+
+    let mut pause_rx = r.domain_pause_changes();
+    assert!(r.pause_domain("dom_a"));
+    assert!(!r.pause_domain("dom_a")); // idempotent
+    assert!(pause_rx.has_changed().unwrap());
+    pause_rx.borrow_and_update();
+
+    assert!(r.is_domain_paused("dom_a"));
+    assert!(!r.is_domain_paused("dom_b"));
+    assert!(!r.ready(&svc_a));
+    assert!(r.ready(&svc_b));
+
+    let snap = r.snapshot();
+    assert_eq!(
+        snap["objects"]["paused_domains"],
+        serde_json::json!(["dom_a"])
+    );
+
+    // Interface flap while paused must NOT prematurely restore dom_a.
+    r.set_domain_online("dom_a", false);
+    r.set_domain_online("dom_a", true);
+    assert!(r.is_domain_paused("dom_a"));
+    assert!(!r.ready(&svc_a));
+    assert!(r.ready(&svc_b));
+
+    // Resuming while physically offline keeps dom_a unavailable until online arrives.
+    r.set_domain_online("dom_a", false);
+    assert!(r.resume_domain("dom_a"));
+    assert!(!r.is_domain_paused("dom_a"));
+    assert!(!r.ready(&svc_a));
+    r.set_domain_online("dom_a", true);
+    assert!(r.ready(&svc_a));
+    assert!(r.ready(&svc_b));
+}
+
+#[test]
+fn attached_app_session_cannot_run_admin_commands_and_authorize_admin_passes_peer_identity() {
+    struct DenyAdmin(std::sync::Arc<parking_lot::Mutex<Option<u32>>>);
+    impl Authorizer for DenyAdmin {
+        fn authorize(
+            &self,
+            command: &Command,
+            context: &AuthorizationContext<'_>,
+        ) -> Result<(), Error> {
+            if matches!(
+                command,
+                Command::PauseDomain { .. } | Command::ReloadSecurity
+            ) {
+                *self.0.lock() = context.peer_identity.map(|p| p.uid);
+                return Err(Error::new(ErrorCode::NotOwner, "policy denied admin"));
+            }
+            Ok(())
+        }
+    }
+    let seen_uid = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let mut r = Runtime::new(1);
+    r.set_authorizer(Box::new(DenyAdmin(seen_uid.clone())));
+    let (tx, mut rx) = runtime_channel(8);
+    let app = r.attach("app".into(), tx).unwrap();
+    for (id, cmd) in [
+        (1, Command::ReloadSecurity),
+        (
+            2,
+            Command::PauseDomain {
+                domain: "local".into(),
+            },
+        ),
+        (
+            3,
+            Command::ResumeDomain {
+                domain: "local".into(),
+            },
+        ),
+    ] {
+        invoke(&mut r, app, id, cmd);
+        let ServerMessage::Result {
+            result: Err(err), ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected NotOwner for admin command {id}");
+        };
+        assert_eq!(err.code, ErrorCode::NotOwner);
+    }
+
+    let peer = someipx_ipc::local_auth::PeerIdentity {
+        uid: 4242,
+        gid: 4242,
+        pid: Some(99),
+        instance_token: None,
+    };
+    let err = r
+        .authorize_admin(
+            7,
+            &Command::PauseDomain {
+                domain: "dom_a".into(),
+            },
+            &peer,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotOwner);
+    assert_eq!(*seen_uid.lock(), Some(4242));
 }

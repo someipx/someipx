@@ -193,7 +193,10 @@ impl DatagramReceiver {
         let socket = someipx_platform::bind_multicast_udp(
             group,
             &domain.interface,
-            domain.socket_buffers.udp(),
+            someipx_config::SocketTuning::new(
+                domain.socket_buffers.udp(),
+                domain.qos.udp().merge_override(remote.interface.qos),
+            ),
         )?;
         someipx_platform::join_multicast_group(
             &socket,

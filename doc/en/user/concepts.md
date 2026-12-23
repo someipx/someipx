@@ -109,3 +109,5 @@ This isolation ensures that **even under heavy event bursts, critical discovery 
 
 > [!IMPORTANT] Best Practice
 > Keep callbacks lightweight. If a method needs slow disk I/O or heavy computation, hand the work off to your own worker pool and reply asynchronously using deferred responses (such as Rust's `ResponseSender`) instead of blocking SDK callback threads.
+
+When embedded beneath an upper framework (such as AUTOSAR AP `ara::sm` / `ara::exec` / `ara::log`), `someipx` exposes thin integration hooks without absorbing upper-platform state machines: per-domain `someipxctl domain pause/resume` (isolating sibling domains), atomic certificate/CRL reload via `SIGHUP` or `someipxctl security reload`, thread-start hooks for scheduling/affinity, and an external log callback for upper-layer log routing.

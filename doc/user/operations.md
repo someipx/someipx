@@ -26,7 +26,12 @@ Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速�
 
 | 参数 | 说明 | 默认值 / 限制 |
 | --- | --- | --- |
-| `--socket PATH` | SDK 和诊断工具连接守护进程的 Unix 套接字 | 默认 `/tmp/someipxd.sock`，权限为 0600 |
+| `--socket PATH` | SDK 和诊断工具连接守护进程的 Unix 套接字（建议置于受控权限目录，如 `0750`/`0700`） | 默认 `/tmp/someipxd.sock`，权限为 0600 |
+| `--socket-mode MODE` | Unix 套接字八进制权限位（须保留属主读写，范围 `0600..0777`） | 默认 `0600` |
+| `--socket-group GROUP` | Unix 套接字属组（数字 GID 或系统组名），用于异 UID 进程接入 | 默认不修改 |
+| `--admin-socket PATH` | 可选专用管理控制 Unix 套接字（固定 `0600`，面向 `root` 或同 UID 管理进程）；指定后拒绝在业务套接字执行管理写命令；委派非 root 异 UID 请复用主 `--socket` 与 `--admin-uid` | 默认不启用；须与 `--socket` 不同 |
+| `--admin-uid UID` | 允许执行 `security reload` 与 `domain pause/resume` 的内核 UID（可重复） | 默认仅允许守护进程自身有效 UID |
+| `--lock-platform-config` | 锁定平台级配置：`domains` 与 `security_profiles` 仅允许由启动 `--config` 加载，应用仍可独立提交 `services`/`remote_services` 引用预加载名称 | 默认关闭 |
 | `--config FILE` | 加载的 TOML 配置文件路径（可重复传入多个文件整体合并） | 可重复；任一配置校验失败则全部不生效 |
 | `--workers N` | 网络收发与协议处理工作线程数 | 默认 `min(可用CPU核心数, 4)`，范围 1～16 |
 | `--allow-unconfigured` | 允许应用在未配置声明的情况下接入（仅供本地开发调试使用） | 默认关闭；未配置的应用默认仅允许状态诊断 |
@@ -54,6 +59,8 @@ macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。�
   4. 刷新并同步日志写入缓冲区；
   5. 清理本地 UNIX Socket 文件并正常退出（退出码 0）。
 - **异常恢复**：如果系统断电或进程被强行 kill（`SIGKILL`）导致遗留了旧的 socket 文件，在重新启动前，请先使用 `ps aux | grep someipxd` 确认旧实例确实已退出，然后清理残留的 socket 文件再行启动。
+- **在线证书/CRL 轮换**：替换证书或吊销列表文件后，向 `someipxd` 发送 `SIGHUP` 或执行 `someipxctl --socket <管理或业务路径> security reload`。重载成功会递增上下文代次，现有安全连接会重置并按新上下文重建；仅在任一文件校验失败回滚时，保持旧上下文与在途连接不受影响。
+- **域级通信启停**：通过 `someipxctl --socket <管理或业务路径> domain pause <DOMAIN>` / `domain resume <DOMAIN>` 按域暂停与恢复 SD 及业务流量，供上层状态管理调用。暂停操作等待该域发出 `StopOffer` 与 `StopSubscribe` 后返回，不影响其他网络域；若设置了 `--admin-socket`，此类管理写操作仅能在 `--admin-socket` 上执行，且须满足 `--admin-uid` 校验。部署时建议将 `--socket` 与 `--admin-socket` 置于受控权限目录（如 `0750` 或 `0700`），避免 bind 到权限调整之间暴露给非授权本地用户。
 
 ---
 

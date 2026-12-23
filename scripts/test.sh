@@ -95,6 +95,7 @@ python3 scripts/run-integration.py \
     tests/integration/lifecycle_health.py \
     tests/integration/certificate_matrix.py \
     tests/integration/cli_acceptance.py \
+    tests/integration/platform_config_lock.py \
     tests/integration/loopback_business.py \
     tests/integration/sd_identity.py \
     tests/integration/e2e.py \
@@ -121,6 +122,8 @@ python3 scripts/run-integration.py \
     tests/integration/log_storage_failure.py \
     tests/integration/config_check.py \
     tests/integration/network_generation.py \
+    tests/integration/security_production.py \
+    tests/integration/domain_control.py \
     tests/integration/tcp_lifecycle.py \
   --serial \
     tests/integration/multicast_fairness.py \

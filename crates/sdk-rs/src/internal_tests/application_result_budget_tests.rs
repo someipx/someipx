@@ -1,6 +1,6 @@
 use super::*;
 fn test_pool(slots: usize, bytes: &Arc<tokio::sync::Semaphore>) -> Arc<Callbacks> {
-    let ready = ThreadCallbacks::new("test", 1).unwrap();
+    let ready = ThreadCallbacks::new("test", SdkThreadRole::Business, 1, None).unwrap();
     let pool = Callbacks::new_with_limits(ready, slots, 1);
     let mut owned = Arc::try_unwrap(pool).ok().unwrap();
     owned.incoming_bytes = bytes.clone();

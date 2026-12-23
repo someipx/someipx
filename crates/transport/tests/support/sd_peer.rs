@@ -61,7 +61,9 @@ impl Peer {
         control.set_nonblocking(true).unwrap();
         multicast.set_nonblocking(true).unwrap();
         let engine = DiscoveryEngine::with_datagram(
-            prepared.with_group(Some(group.into())).unwrap(),
+            prepared
+                .with_group(Some(group.into()), someipx_config::SocketQos::default())
+                .unwrap(),
             SocketAddr::from((group, port)),
             max,
         )

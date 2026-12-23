@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 someipx-wire = { path = "../wire" }
 someipx-observability = { path = "../observability" }
+parking_lot = "0.12"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 someipx-ipc = { path = "../ipc" }
 

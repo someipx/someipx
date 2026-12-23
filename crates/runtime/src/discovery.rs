@@ -260,6 +260,7 @@ pub fn start(
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
         let mut host_changes = crate::host::changes();
+        let mut pause_changes = state.borrow().domain_pause_changes();
         let mut workers: BTreeMap<
             String,
             (
@@ -276,6 +277,7 @@ pub fn start(
                 .filter(|(name, (old, generation, _, task))| {
                     domains.get(*name) != Some(old)
                         || crate::host::generation(old) != Some(*generation)
+                        || state.borrow().is_domain_paused(name)
                         || task.is_finished()
                 })
                 .map(|(name, _)| name.clone())
@@ -290,7 +292,7 @@ pub fn start(
                 }
             }
             for (name, domain) in domains {
-                if workers.contains_key(&name) {
+                if workers.contains_key(&name) || state.borrow().is_domain_paused(&name) {
                     continue;
                 }
                 let Some(network_generation) = crate::host::generation(&domain) else {
@@ -298,12 +300,32 @@ pub fn start(
                 };
                 let (stop, worker_stop) = tokio::sync::watch::channel(false);
                 let worker_domain = domain.clone();
+                let state_for_guard = state.clone();
+                let domain_name = name.clone();
+                state_for_guard
+                    .borrow_mut()
+                    .set_sd_domain_active(&domain_name, true);
                 let state = state.clone();
                 let configs = configs.clone();
                 let routes = routes.clone();
                 let routes_changes = routes_changes.clone();
                 let worker_config_changes = config_changes.clone();
                 let join = tokio::task::spawn_local(async move {
+                    struct ActiveSdGuard {
+                        state: crate::execution::SharedState,
+                        domain: String,
+                    }
+                    impl Drop for ActiveSdGuard {
+                        fn drop(&mut self) {
+                            self.state
+                                .borrow_mut()
+                                .set_sd_domain_active(&self.domain, false);
+                        }
+                    }
+                    let _active = ActiveSdGuard {
+                        state: state_for_guard,
+                        domain: domain_name,
+                    };
                     run(
                         worker_domain,
                         network_generation,
@@ -322,6 +344,7 @@ pub fn start(
                 _ = shutdown.changed() => break,
                 _ = config_changes.changed() => {},
                 _ = host_changes.changed() => {},
+                _ = pause_changes.changed() => {},
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {},
             }
         }

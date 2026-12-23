@@ -372,6 +372,13 @@ int main(int argc, char **argv) {
 3. **禁止递归重入（`SX_CALLBACK_FORBIDDEN`）**：在任何 SDK 回调函数的执行栈中，禁止调用诸如 `sx_app_deinit`、`sx_app_resolve_service`、`sx_app_subscribe_wait_active` 等同步等待接口，以避免线程死锁。
 4. **按应用实例隔离的输入暂存上限**：调用请求、回复、延迟回复、事件发布或字段更新等 C 接口时，SDK 会先把调用方传入的字节缓冲区拷贝到内部暂存区，再返回给调用方。每个 `sx_app` 实例独立拥有 8 MiB 输入暂存上限，同一进程内的多个 `sx_app` 实例互不挤占；单个应用实例在途数据超过该上限时返回 `SX_RESOURCE_EXHAUSTED`，待数据发送完成或释放后自动归还可用空间。
 
+### 嵌入式钩子接口（Rust 与 C）
+
+上层平台（如 AUTOSAR AP `ara::exec` / `ara::log`）可在连接前注册进程级钩子：
+- **线程启动钩子**：Rust 使用 `Config::with_thread_start_hook`（守护进程使用 `someipx_runtime::set_thread_start_hook`），C 使用 `sx_set_thread_start_hook(handler, user)`，在每个新建工作线程（`io`/`ctl`/`biz`/`sub`）启动时触发一次，传入角色、序号与线程名；配合 `[sdk]` 四类线程数或 `Config::with_worker_counts(io, control, business, subscription)` 可缩减至轻量档位（最小各 1 线程）。
+- **外部日志回调**：Rust 使用 `someipx_sdk::set_log_handler`（`someipx_observability::application::set_external_handler`），C 使用 `sx_set_log_handler(handler, user)`；须在首次 `connect` / `sx_app_connect` 之前调用（重复注册返回 `Conflict` / `SX_CONFLICT`），注册后跳过创建本地轮转日志文件与 `someipx-log-sink` 线程，并保持脱敏与长度上限契约。
+- **权限策略回调**：嵌入式守护进程通过 `Authorizer::authorize` 与 `Authorizer::authorize_direct`（均接收内核 `PeerIdentity`）执行集中路径与本机直连准入控制。
+
 ## 用同一份 `.sidl` 定义生成 Rust 与 C99 编解码器
 
 如果提供端用 Rust、消费端用 C，两端应共用同一份[类型定义](../../examples/idl/vehicle.sidl)，并绑定到同一套[序列化配置](../../examples/idl/profiles.toml)（极少数特殊字段或位域规则另由[例外覆盖](../../examples/idl/vehicle.override.toml)补充）。`.sidl` 描述字段顺序、类型、`optional` 与 TLV 字段编号；`profiles.toml` 描述字节序、对齐、字符串编码和长度字段宽度，与 daemon 的网络配置相互独立。

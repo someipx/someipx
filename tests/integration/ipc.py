@@ -62,7 +62,7 @@ class Encoder:
         self.number('Q', value['issuer_boot']); self.number('Q', value['grant_id'])
     def command(self, command):
         name,fields=(command,{}) if isinstance(command,str) else next(iter(command.items()))
-        tags={'Attach':1,'Close':2,'Find':3,'Provide':4,'Use':5,'Release':6,'RegisterMethod':7,'RegisterEvent':8,'RegisterField':9,'Subscribe':10,'Publish':11,'UpdateField':12,'Call':13,'Reply':14,'Cancel':15,'Snapshot':16,'BindData':18,'AcquireService':19,'CallWithToken':20,'SubscribeWithToken':21,'RequireServiceTokens':22,'TraceRequests':23,'CallbackObservation':24,'DirectDetach':27}
+        tags={'Attach':1,'Close':2,'Find':3,'Provide':4,'Use':5,'Release':6,'RegisterMethod':7,'RegisterEvent':8,'RegisterField':9,'Subscribe':10,'Publish':11,'UpdateField':12,'Call':13,'Reply':14,'Cancel':15,'Snapshot':16,'BindData':18,'AcquireService':19,'CallWithToken':20,'SubscribeWithToken':21,'RequireServiceTokens':22,'TraceRequests':23,'CallbackObservation':24,'DirectDetach':27,'ReloadSecurity':30,'PauseDomain':31,'ResumeDomain':32}
         wire_prefix=fields.get('initial_wire_prefix' if name=='RegisterField' else 'wire_prefix')
         tag=tags[name] | (WIRE_PREFIX_FLAG if wire_prefix is not None else 0)
         self.number('B',tag)
@@ -106,6 +106,8 @@ class Encoder:
         elif name=='Cancel': self.number('Q',fields['operation']); self.number('B',fields.get('deadline_elapsed',False))
         elif name=='DirectDetach':
             self.grant_key(fields['key']); self.number('Q',fields['generation']); self.error(fields['reason'])
+        elif name in ('PauseDomain','ResumeDomain'):
+            self.string(fields['domain'])
         if wire_prefix is not None:
             raw=bytes(wire_prefix); assert len(raw)==8; self.meta.extend(raw)
         return int(name in ['Publish','UpdateField','Call','CallWithToken'] or (name=='Reply' and bool(self.payload)) or name=='BindData' or (name=='RegisterField' and fields.get('initial') is not None))

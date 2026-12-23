@@ -40,7 +40,7 @@ impl Publish {
         results: &Arc<Callbacks>,
         result: Result<(), Error>,
     ) {
-        let mut state = completion.lock().unwrap();
+        let mut state = completion.lock();
         state.result = Some(result);
         let waker = state.waker.take();
         drop(state);
@@ -50,7 +50,7 @@ impl Publish {
         }
     }
     fn deliver(completion: &Arc<Mutex<PublishState>>, results: &Arc<Callbacks>) {
-        let mut state = completion.lock().unwrap();
+        let mut state = completion.lock();
         if state.result.is_none() || state.callback.is_none() {
             return;
         }
@@ -66,7 +66,7 @@ impl Publish {
     }
     /// Select callback completion instead of awaiting. Capacity was reserved at submission.
     pub fn on_complete(self, callback: impl FnOnce(Result<(), Error>) + Send + 'static) {
-        self.completion.lock().unwrap().callback = Some(Box::new(callback));
+        self.completion.lock().callback = Some(Box::new(callback));
         Self::deliver(&self.completion, &self.results);
     }
     pub fn wait_blocking(self, timeout: Duration) -> Result<(), Error> {
@@ -85,7 +85,7 @@ impl Publish {
 impl Future for Publish {
     type Output = Result<(), Error>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.completion.lock().unwrap();
+        let mut state = self.completion.lock();
         if let Some(result) = state.result.take() {
             state.reservation.take();
             Poll::Ready(result)
@@ -227,7 +227,7 @@ impl Application {
         let (service, _) = self.interface(service)?;
         // Hold administration from reading the offer through the direct send.
         // A queued publication has priority, even between worker executions.
-        let administration = self.inner.administration.try_lock().ok().filter(|_| {
+        let administration = self.inner.administration.try_lock().filter(|_| {
             !self
                 .inner
                 .pools
@@ -235,7 +235,7 @@ impl Application {
                 .serial_busy(Arc::as_ptr(&self.inner) as usize)
         });
         let (offer, handle) = {
-            let book = self.inner.book.lock().unwrap();
+            let book = self.inner.book.lock();
             let offer = *book
                 .offers
                 .get(&service)
@@ -306,7 +306,7 @@ impl Application {
     ) -> Result<Publish, Error> {
         accessors.validate()?;
         let (service, _) = self.interface(service)?;
-        let book = self.inner.book.lock().unwrap();
+        let book = self.inner.book.lock();
         let handle = *book
             .fields
             .get(&(service, accessors))
@@ -315,8 +315,8 @@ impl Application {
         drop(book);
         let publish = self.reserve_publication()?;
         self.queue_publication(publish, payload.len(), move |app| {
-            let _administration = app.inner.administration.lock().unwrap();
-            let book = app.inner.book.lock().unwrap();
+            let _administration = app.inner.administration.lock();
+            let book = app.inner.book.lock();
             if book.offers.get(&service).copied() != offer
                 || book.fields.get(&(service, accessors)) != Some(&handle)
             {
@@ -327,7 +327,7 @@ impl Application {
             let (seq, operation) = {
                 // Hold `field_serial` strictly for non-blocking E2E numbering
                 // and FIFO enqueue; never hold it while waiting for daemon ack.
-                let _serial = app.inner.field_serial.lock().unwrap();
+                let _serial = app.inner.field_serial.lock();
                 let (seq, wire_prefix, protected) = if let Some(cfg) = accessors
                     .notifier
                     .and_then(|n| app.inner.e2e_configs.get(&(service, n)))
@@ -341,7 +341,7 @@ impl Application {
                         payload.clone(),
                     )?
                 } else {
-                    let seq = app.inner.e2e.lock().unwrap().next_field_seq();
+                    let seq = app.inner.e2e.lock().next_field_seq();
                     (seq, None, payload.clone())
                 };
                 let op = app.inner.client().submit(Command::UpdateField {
@@ -353,7 +353,6 @@ impl Application {
                 app.inner
                     .e2e
                     .lock()
-                    .unwrap()
                     .record_field_submission(service, accessors, seq);
                 (seq, op)
             };
@@ -363,7 +362,6 @@ impl Application {
                 app.inner
                     .e2e
                     .lock()
-                    .unwrap()
                     .cache_field_value_if_newer(service, accessors, seq, payload);
             }
             result.inspect_err(|e| {
@@ -482,7 +480,7 @@ mod tests {
 
     #[test]
     fn publication_callbacks_run_on_result_workers_before_or_after_completion() {
-        let pools = SdkPools::new(WorkerCounts::default()).unwrap();
+        let pools = SdkPools::new(WorkerCounts::default(), None).unwrap();
         let caller = std::thread::current().id();
         for late_observer in [false, true] {
             let publication = Publish::new(

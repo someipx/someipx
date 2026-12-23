@@ -136,6 +136,7 @@ keep_files = 3                    # 保留的历史轮转文件总数（含当�
 | `tp_reassembly_timeout_ms`| 整数 | 1000 | 接收 UDP TP 分片时等待新片段的超时时限（毫秒） |
 | `discovery` | 表 | 可选 | 域内服务发现（SOME/IP-SD）配置，省略时表示纯静态通信 |
 | `socket_buffers` | 表 | 可选 | 请求操作系统为业务套接字设置的发送和接收缓冲区大小 |
+| `qos` | 表 | 可选 | 域级 DSCP 与 Linux `SO_PRIORITY` 默认 QoS 标记 |
 
 #### `[domains.socket_buffers]` 业务套接字缓冲区
 
@@ -158,6 +159,25 @@ udp_receive_bytes = 2097152
 部署前运行 [`someipxctl config check`](cli.md#部署前离线检查配置)，查看各网络域的请求值。TCP 字段显示 `null` 表示不设置该方向的大小，仍由操作系统管理。
 
 如果应用使用守护进程已加载的网络域，服务声明通过 `domain` 引用它即可。若多个文件都定义同名网络域，缓冲区设置也必须一致。
+
+#### `[domains.qos]` 与服务级 `[services.qos]` 以太网 QoS
+
+支持按网络域为 SD 控制面与业务传输面分别配置 `dscp`（`0..=63`，映射至 IPv4 `IP_TOS` / IPv6 `IPV6_TCLASS` 的高 6 位 `dscp << 2`）以及 `so_priority`（`0..=2147483647`，Linux 经 `SO_PRIORITY` 映射至 802.1Q VLAN PCP）。在非 Linux 主机上设置 `so_priority` 会明确返回 `Unsupported`，不会静默忽略。
+
+```toml
+[domains.qos.discovery]
+dscp = 48
+so_priority = 6
+
+[domains.qos.transport]
+dscp = 26
+so_priority = 3
+
+[domains.qos.udp]
+dscp = 34 # 覆盖 transport.dscp，仍继承 so_priority = 3
+```
+
+服务契约可配置可选 `[services.qos]` 或 `[remote_services.qos]` 覆盖所属域的对应传输默认值。同一网络域内共享同一业务端口的多个提供端服务必须具有相同的有效 QoS，否则配置校验拒绝冲突；出站客户端按有效 QoS 隔离底层物理连接。
 
 #### `[domains.discovery]` 服务发现与订阅地址
 
@@ -304,15 +324,33 @@ methods = [{ id = 1, transport = "udp" }]
 ```toml
 [[security_profiles]]
 name = "profile_ecu_sec"
-trust_file = "/etc/someipx/certs/ca.pem"          # 信任的 CA 根证书
-server_name = "gateway.ecu.internal"             # 对端身份验证主机名
-crl_file = "/etc/someipx/certs/issuer.crl"       # 可选：签发服务器证书的 CA 发布的吊销列表
-certificate_file = "/etc/someipx/certs/node.crt" # 提供 TLS/DTLS 服务时使用的证书链
-private_key_file = "/etc/someipx/certs/node.key" # 本地无密码私钥
-handshake_timeout_ms = 5000                      # 握手超时限制（毫秒）
+trust_file = "/etc/someipx/certs/ca.pem"               # 信任的 CA 根证书
+server_name = "gateway.ecu.internal"                  # 对端身份验证主机名
+crl_file = "/etc/someipx/certs/issuer.crl"            # 可选：签发方 CA 发布的吊销列表
+certificate_file = "/etc/someipx/certs/node.crt"      # 提供服务或开启 mTLS 时使用的证书链
+private_key_file = "/etc/someipx/certs/node.key"      # 本地无密码私钥（与 private_key_uri 互斥）
+# private_key_uri = "pkcs11:token=ecu;object=someip"  # 可选：OpenSSL 3 OSSL_STORE URI
+# openssl_providers = ["pkcs11"]                      # 可选：额外加载的 OpenSSL 3 Provider（最多 16 个）
+# openssl_property_query = "?provider=pkcs11"         # 可选：OSSL_STORE 算法属性查询
+require_client_auth = true                            # 可选：服务端强制双向认证（mTLS）
+allowed_client_names = ["client-a.ecu.internal"]      # 可选：仅 require_client_auth=true 时允许的客户端 SAN/主机名/IP
+handshake_timeout_ms = 5000                           # 握手超时限制（毫秒）
 ```
 
-消费端始终检查服务端证书的信任链、有效期和名称。设置 `crl_file` 后，还会检查服务端叶证书（证书链中代表该服务器的证书）的吊销状态。文件应是单份 PEM 格式的证书吊销列表。文件不可读或格式错误会使配置被拒绝；列表不适用于该证书、已过期或列有该序列号时，握手失败。未设置时不检查吊销状态，也不在线查询。仅覆盖原路径文件不会改变已加载的信任材料；轮换证书、CA 或吊销列表时，请改用新的文件路径重新接入配置，或重启 `someipxd` 守护进程以重新加载。
+消费端始终检查服务端证书的信任链、有效期和名称。开启 `require_client_auth` 后，必须同时配置服务端身份（`certificate_file` 及 `private_key_file` 或 `private_key_uri`），服务端在 TLS 与 DTLS 上同样强制校验客户端证书、信任链、有效期、可选 CRL 及 `allowed_client_names`。`private_key_uri` 通过 OpenSSL 3 原生 `OSSL_STORE` 在严格非交互模式（`UI_null`）下打开私钥，适合对接 Provider 托管密钥或 PKCS#11 HSM，且与 `private_key_file` 互斥；使用 `file:` scheme 时同样强制执行普通文件校验（拒绝 FIFO 管道、设备文件、目录与非本地 authority）及 4 MiB 大小上限。设置 `crl_file` 后，文件应是单份 PEM 格式的证书吊销列表；文件不可读或格式错误会使配置被拒绝或重载回滚。轮换证书、CA 或吊销列表时，可向 `someipxd` 发送 `SIGHUP` 或执行 [`someipxctl security reload`](cli.md) 触发原子热重载：重载成功会递增上下文代次并重置现有安全连接、按新上下文重建；仅在重载失败回滚时保持旧上下文与在途连接不受影响。
+
+### 5. SDK 轻量线程档位：`[sdk]`
+
+应用配置文件可在 `[sdk]` 表中调整本实例线程池规模（每项合法范围 `1..=16`），使 Rust SDK 与 C SDK 行为一致：
+
+```toml
+[sdk]
+control_timeout_ms = 2000
+io_workers = 1
+control_workers = 1
+business_workers = 1
+subscription_workers = 1
+```
 
 > [!CAUTION] 安全约束
 > - 证书和私钥文件必须是普通文件，且权限建议设为 `0600`。系统拒绝 FIFO 管道或设备文件。

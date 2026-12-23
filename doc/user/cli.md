@@ -7,7 +7,7 @@
 部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `trace` 采样请求耗时。
 
 > [!NOTE] 职责边界
-> `someipxctl` 是一项**只读诊断工具**，不参与业务通信，也不充当进程管理器。守护进程的启停与重启请通过系统的服务管理器（如 systemd）或直接发送进程信号（如 SIGINT / SIGTERM）管理。
+> `someipxctl` 的 `status` 与 `trace` 为**只读诊断操作**；`security reload` 与 `domain pause/resume` 属于**受权管理写操作**，须经守护进程核验管理员 UID（`--admin-uid`）及可选专用管理套接字（`--admin-socket`），不复用只读观察者通道。`--admin-socket` 固定为 `0600`，面向 `root` 或与 `someipxd` 同 UID 的特权管理进程；若需委派给非 root 异 UID 进程，请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）与 `--admin-uid`。守护进程的启停与重启请通过系统服务管理器（如 systemd）或 `SIGINT` / `SIGTERM` 管理。
 
 以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
 
@@ -19,15 +19,21 @@
 someipxctl config check FILE...
 someipxctl [--socket PATH] [status]
 someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
+someipxctl [--socket PATH] security reload
+someipxctl [--socket PATH] domain pause DOMAIN
+someipxctl [--socket PATH] domain resume DOMAIN
 someipxctl --help
 ```
 
 | 命令 / 选项 | 说明 | 默认值 / 备注 |
 | --- | --- | --- |
-| `config check FILE...` | 合并检查 1～64 个部署配置文件并输出格式化 JSON | 不连接守护进程；错误返回非零退出码 |
+| `config check FILE...` | 合并检查 1～64 个部署配置文件并输出格式化 JSON | 不连接守护进程；错误返回非零退出码；不输出私钥路径或 URI |
 | `status`（可省略） | 获取守护进程当前完整的运行时快照（JSON 格式） | 输出到标准输出；只读操作 |
 | `trace <SERVICE> <METHOD> <SECONDS>` | 对指定服务与方法开启限时耗时采样 | 采样窗口 1～60 秒，结束后输出统计 JSON |
-| `--socket PATH` | 指定守护进程的本地 UNIX Socket 路径 | 默认 `/tmp/someipxd.sock` |
+| `security reload` | 原子重载全部已配置的证书、私钥与 CRL | 受管理员 UID/`--admin-socket` 校验保护；成功递增上下文代次并重置现有安全连接按新上下文重建；失败原子回滚不影响旧上下文与在途连接 |
+| `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与业务通信（发出 `StopOffer`/`StopSubscribe`） | 受管理员权限保护；不影响其他域与物理网卡状态 |
+| `domain resume <DOMAIN>` | 恢复先前暂停的网络域，重新进入发现、通告与订阅流程 | 受管理员权限保护；若物理网卡离线则仍等待网卡上线 |
+| `--socket PATH` | 指定守护进程的本地 UNIX Socket（或 `--admin-socket`）路径 | 默认 `/tmp/someipxd.sock`；建议置于受控权限目录（如 `0750`/`0700`） |
 | `--help` | 显示命令行帮助信息 | 打印后退出 |
 
 ---
@@ -45,6 +51,7 @@ bin/someipxctl config check examples/sdk-example.toml
 - `remote_services` 展示远端依赖配置：静态直连（`static_direct`）会列出对端地址和端口，动态发现（`wait_for_offer`）的 `ports` 在收到 Offer 前为 `null`（`configured_ports` 仅为接口参考值，不代表实际发送目的地）；
 - 各域的 `discovery` 展示本域的本地 SD 端口、组播目标及 Find/订阅时序，若使用了非对称测试端口，会在 `warnings` 中提示；
 - 各域的 `socket_buffers` 展示业务套接字缓冲区的请求值；`null` 表示由操作系统管理。此处不读取内核实际采用的大小。
+- 各域的 `qos` 与各服务的 `qos` 展示合并继承后的 `dscp` 和 `so_priority` 设置（`discovery`、`udp`、`tcp`）。
 
 该命令仅校验 TOML 语法、跨文件引用和配置冲突，不打开套接字，也不检查本机网卡或加载证书；实际端口占用与证书可用性将在守护进程加载配置时检查。
 

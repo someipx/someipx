@@ -28,7 +28,7 @@ impl DirectManager {
     ) -> Result<(), Error> {
         let (key, generation, role) = (grant.key, grant.generation, grant.role);
         let service = app.ident(&grant.service);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let session = state.current_session();
         let owner = match role {
             DirectRole::Caller => grant.token_resource,
@@ -58,7 +58,7 @@ impl DirectManager {
                 && !state.grants.contains_key(&(key, generation))
                 && let Some(shared) = find_shared(&state)
             {
-                shared.submit.lock().unwrap().detached.record(generation);
+                shared.submit.lock().detached.record(generation);
                 shared.attached.notify_waiters();
             }
             return Err(err(ErrorCode::StaleHandle, "inactive direct session"));
@@ -96,7 +96,7 @@ impl DirectManager {
         } else {
             find_shared(&state).ok_or_else(DirectConnection::disconnected_err)?
         };
-        let mut submit = conn.submit.lock().unwrap();
+        let mut submit = conn.submit.lock();
         if submit.closed || conn.closed.load(Ordering::Acquire) {
             return Err(DirectConnection::disconnected_err());
         }
@@ -107,7 +107,6 @@ impl DirectManager {
             DirectRole::Provider => {
                 conn.provider
                     .lock()
-                    .unwrap()
                     .slots
                     .insert(generation, ProviderSlot::new(key, service, &methods, true));
             }
@@ -136,7 +135,7 @@ impl DirectManager {
             },
         );
         if role == DirectRole::Caller && subscription.is_none() {
-            let mut routes = self.routes.write().unwrap();
+            let mut routes = self.routes.write();
             for method in methods {
                 routes.insert(
                     (token_handle, method),
@@ -182,7 +181,7 @@ impl DirectManager {
         let mut removed = Vec::new();
         let mut route_keys = Vec::new();
         let client = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             let keys: Vec<(GrantKey, u64)> = state
                 .grants
                 .iter()
@@ -207,7 +206,7 @@ impl DirectManager {
             notify_daemon.then(|| state.online_client()).flatten()
         };
         if !route_keys.is_empty() {
-            let mut routes = self.routes.write().unwrap();
+            let mut routes = self.routes.write();
             for (handle, method, generation, conn) in route_keys {
                 if routes
                     .get(&(handle, method))
@@ -248,7 +247,7 @@ impl DirectManager {
         let mut aborts = Vec::new();
         let mut route_keys = Vec::new();
         let client = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             for (generation, key) in caller_keys.into_iter().chain(provider_keys) {
                 if let Some(grant) = state.grants.remove(&(key, generation)) {
                     if grant.role == DirectRole::Caller && grant.subscription.is_none() {
@@ -262,7 +261,7 @@ impl DirectManager {
             state.online_client()
         };
         if !route_keys.is_empty() {
-            let mut routes = self.routes.write().unwrap();
+            let mut routes = self.routes.write();
             for rk in route_keys {
                 if routes.get(&rk).is_some_and(|r| Arc::ptr_eq(&r.conn, conn)) {
                     routes.remove(&rk);
@@ -283,7 +282,7 @@ impl DirectManager {
     pub(in crate::engine::application) fn on_control_disconnect(&self, error: &Error) {
         let mut seen = HashSet::new();
         let conns: Vec<_> = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             state.daemon_online = false;
             state.daemon_client = None;
             state
@@ -338,14 +337,14 @@ impl DirectManager {
     }
 
     fn notify_daemon_attach_ack(&self, key: GrantKey, generation: u64) {
-        let client = self.state.lock().unwrap().online_client();
+        let client = self.state.lock().online_client();
         if let Some(client) = client {
             let _ = client.submit(Command::DirectAttachAck { key, generation });
         }
     }
 
     fn notify_daemon_detach(&self, key: GrantKey, generation: u64, reason: Error) {
-        let client = self.state.lock().unwrap().online_client();
+        let client = self.state.lock().online_client();
         if let Some(client) = client {
             let _ = client.submit(Command::DirectDetach {
                 key,

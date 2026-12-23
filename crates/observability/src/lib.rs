@@ -4,11 +4,11 @@
 pub mod application;
 mod record;
 pub mod resource;
+pub use log::Level;
 use log::Log;
 use record::LineFormat;
 pub use record::current_thread_id;
 mod storage;
-use log::Level;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -24,6 +24,13 @@ use std::{
     time::{Duration, Instant},
 };
 pub use storage::FilePolicy;
+
+static SINK_THREADS_SPAWNED: AtomicUsize = AtomicUsize::new(0);
+
+/// Total number of built-in asynchronous log sink threads spawned in this process.
+pub fn sink_threads_spawned() -> usize {
+    SINK_THREADS_SPAWNED.load(Ordering::Relaxed)
+}
 
 const PRIORITY_CAPACITY: usize = 64;
 
@@ -465,6 +472,7 @@ impl Logger {
                     }
                 }
             })?;
+        SINK_THREADS_SPAWNED.fetch_add(1, Ordering::Relaxed);
         let mut builder = env_logger::Builder::new();
         builder.filter_level(config.level.to_level_filter());
         for (prefix, level) in config.target_levels {

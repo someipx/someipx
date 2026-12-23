@@ -143,6 +143,7 @@ async fn measure(busy: bool) {
                 crate::execution::Admission::new(permit),
                 state.clone(),
                 manager.clone(),
+                crate::ipc_session::AdminPolicy::for_current_user(),
                 false,
                 rx.clone(),
             ));

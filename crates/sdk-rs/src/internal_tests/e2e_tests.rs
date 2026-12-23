@@ -80,11 +80,9 @@ fn ipc_and_direct_wire_carry_real_e2e_and_detect_tampering() {
         let client_e2e = Mutex::new(E2eState::default());
         client_e2e
             .lock()
-            .unwrap()
             .set_client_ids(7, BTreeMap::from([("local".into(), 0x1001)]));
         client_e2e
             .lock()
-            .unwrap()
             .set_remote_services(HashSet::from([service_id()]));
         let server_e2e = Mutex::new(E2eState::default());
 
@@ -275,10 +273,7 @@ fn fire_and_forget_error_is_dropped_and_timeout_updates_sm() {
         Payload::from(b"x".as_slice()),
     )
     .unwrap();
-    let status = client
-        .lock()
-        .unwrap()
-        .record_reply_timeout(&rr_check.unwrap());
+    let status = client.lock().record_reply_timeout(&rr_check.unwrap());
     assert_eq!(status.profile, ProfileCheckStatus::NoNewData);
     assert_eq!(status.state, Some(SmState::NoData));
 }
@@ -294,10 +289,10 @@ fn multiple_apps_have_independent_client_ids_and_subscribers_isolate_sm() {
     let app_a = Mutex::new(E2eState::default());
     let app_b = Mutex::new(E2eState::default());
     {
-        let mut a = app_a.lock().unwrap();
+        let mut a = app_a.lock();
         a.set_client_ids(1, BTreeMap::from([("local".into(), 0x2001)]));
         a.set_remote_services(HashSet::from([service_id()]));
-        let mut b = app_b.lock().unwrap();
+        let mut b = app_b.lock();
         b.set_client_ids(2, BTreeMap::from([("local".into(), 0x2002)]));
         b.set_remote_services(HashSet::from([service_id()]));
     }
@@ -412,7 +407,6 @@ fn ordinary_reply_length_violation_blocks_field_commit() {
     let client = Mutex::new(E2eState::default());
     client
         .lock()
-        .unwrap()
         .set_client_ids(1, BTreeMap::from([("local".into(), 0x3001)]));
     let server = Mutex::new(E2eState::default());
 
@@ -486,10 +480,7 @@ fn direct_socketpair_carries_e2e_rr_ff_and_detects_tampering() {
         let c_ff = member_cfg(&client_iface, 2);
         let s_ff = member_cfg(&server_iface, 2);
         let client_e2e = Mutex::new(E2eState::default());
-        client_e2e
-            .lock()
-            .unwrap()
-            .set_client_ids(11, BTreeMap::new());
+        client_e2e.lock().set_client_ids(11, BTreeMap::new());
         let server_e2e = Mutex::new(E2eState::default());
         let (mut tx_sock, mut rx_sock) = UnixStream::pair().unwrap();
 
@@ -668,7 +659,7 @@ fn ordinary_missing_or_mismatched_wire_prefix_fails_closed() {
     let c_evt = member_cfg(&client_iface, 0x8001);
     let client = Mutex::new(E2eState::default());
     {
-        let mut c = client.lock().unwrap();
+        let mut c = client.lock();
         c.set_client_ids(1, BTreeMap::from([("local".into(), 0x4001)]));
         c.set_remote_services(HashSet::from([service_id()]));
     }
@@ -749,7 +740,7 @@ fn ordinary_missing_or_mismatched_wire_prefix_fails_closed() {
             }
             _ => panic!("invalid ordinary prefix must reject"),
         }
-        assert!(server.lock().unwrap().server_rx.is_empty());
+        assert!(server.lock().server_rx.is_empty());
 
         let (_, rep_status) = verify_reply(
             &client,
@@ -825,10 +816,7 @@ fn server_rx_enforces_4096_cap_and_origin_key_distinguishes_transports() {
             ServerRxOutcome::Deliver { .. }
         ));
     }
-    assert_eq!(
-        server.lock().unwrap().server_rx.len(),
-        MAX_SERVER_RX_STREAMS
-    );
+    assert_eq!(server.lock().server_rx.len(), MAX_SERVER_RX_STREAMS);
 
     // The 4097th new dynamic source must be rejected without growing server_rx.
     let overflow_iface = sample_contract("p04m", Some(99999), true, "reply");
@@ -862,10 +850,7 @@ fn server_rx_enforces_4096_cap_and_origin_key_distinguishes_transports() {
             ..
         }
     ));
-    assert_eq!(
-        server.lock().unwrap().server_rx.len(),
-        MAX_SERVER_RX_STREAMS
-    );
+    assert_eq!(server.lock().server_rx.len(), MAX_SERVER_RX_STREAMS);
 }
 
 #[test]
@@ -891,14 +876,14 @@ fn prepare_request_validates_source_id_and_lease_before_advancing_tx() {
         .code,
         ErrorCode::InvalidConfig
     );
-    assert!(c.lock().unwrap().tx.is_empty());
+    assert!(c.lock().tx.is_empty());
 
     // Missing domain lease for centralized REMOTE Ordinary Profile must fail (no fallback to local_client_id).
     let ordinary = sample_contract("p04", None, true, "reply");
     let o_rr = member_cfg(&ordinary, 1);
     let c2 = Mutex::new(E2eState::default());
     {
-        let mut s = c2.lock().unwrap();
+        let mut s = c2.lock();
         s.set_client_ids(42, BTreeMap::new());
         s.set_remote_services(HashSet::from([service_id()]));
     }
@@ -919,7 +904,7 @@ fn prepare_request_validates_source_id_and_lease_before_advancing_tx() {
         .code,
         ErrorCode::InvalidConfig
     );
-    assert!(c2.lock().unwrap().tx.is_empty());
+    assert!(c2.lock().tx.is_empty());
 }
 
 #[test]
@@ -938,12 +923,9 @@ fn pure_local_ordinary_field_uses_local_client_id() {
     let g_cfg = member_cfg(&local_iface, 3);
     let s_cfg = member_cfg(&local_iface, 4);
     let local_client = Mutex::new(E2eState::default());
-    local_client
-        .lock()
-        .unwrap()
-        .set_client_ids(42, BTreeMap::new());
+    local_client.lock().set_client_ids(42, BTreeMap::new());
     let server = Mutex::new(E2eState::default());
-    server.lock().unwrap().cache_field_value(
+    server.lock().cache_field_value(
         service_id(),
         FieldAccessors {
             getter: Some(3),
@@ -991,7 +973,6 @@ fn pure_local_ordinary_field_uses_local_client_id() {
     assert!(g_body.is_empty());
     let g_val = server
         .lock()
-        .unwrap()
         .get_field_value(
             service_id(),
             FieldAccessors {
@@ -1069,7 +1050,7 @@ fn mixed_same_domain_local_service_uses_domain_lease_on_ipc() {
     let l_cfg = member_cfg(local_iface, 1);
     let app_e2e = Mutex::new(E2eState::default());
     {
-        let mut s = app_e2e.lock().unwrap();
+        let mut s = app_e2e.lock();
         s.set_client_ids(42, BTreeMap::from([("local".into(), 0x3344)]));
         s.set_remote_services(HashSet::from([remote_svc]));
     }
@@ -1149,7 +1130,6 @@ fn field_e2e_matrix_and_notifier_overflow_conversion() {
                     let client = Mutex::new(E2eState::default());
                     client
                         .lock()
-                        .unwrap()
                         .set_client_ids(1, BTreeMap::from([("local".into(), 0x5001)]));
                     let server = Mutex::new(E2eState::default());
                     let (prefix, wire_req, _) = prepare_request(
@@ -1217,7 +1197,7 @@ fn per_stream_tx_keeps_strict_order_and_cross_stream_runs_while_global_lock_held
     // Pre-populate both per-stream TX entries so cross-stream CRC does not touch
     // the global Mutex<E2eState> at all.
     let (tx1, tx2) = {
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock();
         (s.tx_stream(service_id(), 1), s.tx_stream(service_id(), 2))
     };
     assert!(!Arc::ptr_eq(&tx1, &tx2));

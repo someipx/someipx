@@ -153,7 +153,7 @@ impl DirectSubmit {
 
 impl DirectConnection {
     pub(in crate::engine) fn expire_call(self: &Arc<Self>, op_id: u64) {
-        let call = self.submit.lock().unwrap().remove_call(op_id);
+        let call = self.submit.lock().remove_call(op_id);
         if let Some(call) = call {
             let _ = self.send_control(&DirectMessage::Cancel {
                 generation: call.generation,
@@ -434,7 +434,7 @@ impl DirectConnection {
             | DirectMessage::Request { generation, .. }
             | DirectMessage::Reply { generation, .. } => *generation,
         };
-        let mut submit = self.submit.lock().unwrap();
+        let mut submit = self.submit.lock();
         let res = self.send_with_submit_locked(
             &mut submit,
             head,
@@ -463,7 +463,7 @@ impl DirectConnection {
         generation: u64,
     ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
         let (submit_empty, calls, acks) = {
-            let mut submit = self.submit.lock().unwrap();
+            let mut submit = self.submit.lock();
             submit.grants.remove(&generation);
             submit.slots.remove(&generation);
             submit.detached.record(generation);
@@ -496,7 +496,7 @@ impl DirectConnection {
             )
         };
         let provider_empty = {
-            let mut provider = self.provider.lock().unwrap();
+            let mut provider = self.provider.lock();
             if let Some(mut s) = provider.slots.remove(&generation) {
                 s.close_all();
             }
@@ -513,7 +513,7 @@ impl DirectConnection {
         self.stop.send_replace(true);
         self.output.shutdown_both();
         let (calls, acks, caller_keys) = {
-            let mut submit = self.submit.lock().unwrap();
+            let mut submit = self.submit.lock();
             submit.closed = true;
             let keys: Vec<(u64, GrantKey)> = submit
                 .slots
@@ -524,7 +524,7 @@ impl DirectConnection {
             (calls, acks, keys)
         };
         let provider_keys: Vec<(u64, GrantKey)> = {
-            let mut provider = self.provider.lock().unwrap();
+            let mut provider = self.provider.lock();
             provider.closed = true;
             let keys: Vec<(u64, GrantKey)> = provider
                 .slots
@@ -708,7 +708,7 @@ impl DirectConnection {
                                 Missing { evicted: bool },
                             }
                             let lookup = || {
-                                let submit = conn.submit.lock().unwrap();
+                                let submit = conn.submit.lock();
                                 if let Some(grant) = submit.grants.get(&generation) {
                                     Lookup::Grant(grant.clone())
                                 } else if submit.detached.contains(generation) {
@@ -928,7 +928,7 @@ pub(super) async fn drain_direct_frame(
             Wait,
         }
         let attempt = {
-            let mut submit = conn.submit.lock().unwrap();
+            let mut submit = conn.submit.lock();
             // Before the very first byte leaves this process, drop cancelled,
             // revoked, or already-expired requests immediately.
             if written == 0 {

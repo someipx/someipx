@@ -7,7 +7,7 @@ English | [简体中文](../../user/cli.md)
 Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state and `trace` to profile per-stage request latency.
 
 > [!NOTE] Scope
-> `someipxctl` is a **read-only diagnostic tool**. It does not carry business traffic and does not act as a process manager. Start, stop, and restart `someipxd` via your system service manager (such as `systemd`) or standard signals (`SIGINT` / `SIGTERM`).
+> `someipxctl status` and `trace` are **read-only diagnostics**. `security reload` and `domain pause/resume` are **privileged administrative writes** checked against `--admin-uid` and optional `--admin-socket`, never sharing the unauthenticated read-only observer path. `--admin-socket` is fixed at `0600` for `root` or same-UID privileged management processes; to delegate admin commands to a non-root different-UID process, reuse `--socket` (with `--socket-mode` / `--socket-group`) and `--admin-uid`. Start, stop, and restart `someipxd` via your service manager or `SIGINT` / `SIGTERM`.
 
 Run the commands below from the SDK package root; the binary is under `bin/` and does not need to be on `PATH`.
 
@@ -19,15 +19,21 @@ Run the commands below from the SDK package root; the binary is under `bin/` and
 someipxctl config check FILE...
 someipxctl [--socket PATH] [status]
 someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
+someipxctl [--socket PATH] security reload
+someipxctl [--socket PATH] domain pause DOMAIN
+someipxctl [--socket PATH] domain resume DOMAIN
 someipxctl --help
 ```
 
 | Command / Flag | Description | Default / Notes |
 | --- | --- | --- |
-| `config check FILE...` | Merge and validate 1–64 deployment config files and print formatted JSON | Offline (no daemon connection); exits non-zero on error |
+| `config check FILE...` | Merge and validate 1–64 deployment config files and print formatted JSON | Offline (no daemon connection); omits private key paths and URIs |
 | `status` (optional) | Fetch the daemon's current runtime snapshot as JSON | Writes to stdout; read-only |
 | `trace <SERVICE> <METHOD> <SECONDS>` | Run timed latency sampling for a specific service and method | Window 1–60 seconds; prints summary JSON on completion |
-| `--socket PATH` | Daemon local Unix socket path | Default `/tmp/someipxd.sock` |
+| `security reload` | Atomically reload configured certificates, keys, and CRLs | Protected by `--admin-uid` / `--admin-socket`; on success, bumps context generation and resets existing secure connections to rebuild; on failure, rolls back leaving existing contexts and in-flight connections untouched |
+| `domain pause <DOMAIN>` | Pause SD and business traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Admin-protected; leaves sibling domains and NIC state unchanged |
+| `domain resume <DOMAIN>` | Resume a previously paused domain to re-discover, re-offer, and re-subscribe | Admin-protected; stays offline if the physical interface is down |
+| `--socket PATH` | Daemon local Unix socket (or `--admin-socket`) path | Default `/tmp/someipxd.sock`; place in a restricted directory (e.g. `0750`/`0700`) |
 | `--help` | Print CLI usage help | Exits after printing |
 
 ---
@@ -46,6 +52,7 @@ In the JSON output:
 - `remote_services` shows remote dependencies: `static_direct` lists peer addresses and ports, while dynamic discovery (`wait_for_offer`) shows `ports: null` until an Offer arrives (`configured_ports` is only a template hint, not an active destination);
 - Each domain's `discovery` shows local SD port, multicast target, and Find/subscription timing, emitting `warnings` if asymmetric test ports are used;
 - Each domain's `socket_buffers` shows requested business socket buffer sizes (`null` means OS-managed; actual kernel-adopted values are not queried here).
+- Each domain's and service's `qos` shows the effective merged `dscp` and `so_priority` settings (`discovery`, `udp`, `tcp`).
 
 This command checks TOML syntax, cross-file references, and conflicts only. It does not open sockets, inspect host interfaces, or load TLS certificates; port reservation and certificate loading happen when the daemon loads the configuration.
 

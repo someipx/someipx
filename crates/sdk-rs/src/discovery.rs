@@ -76,7 +76,7 @@ impl Application {
                 "no configured service matches discovery query",
             ));
         }
-        let mut discovery = self.inner.discovery.lock().unwrap();
+        let mut discovery = self.inner.discovery.lock();
         if discovery.observers.len() >= 1024 {
             return Err(resource_error(
                 ResourceCause::ItemsExhausted,
@@ -148,7 +148,7 @@ impl Application {
                 "watch belongs to another application",
             ));
         }
-        let mut discovery = self.inner.discovery.lock().unwrap();
+        let mut discovery = self.inner.discovery.lock();
         let Some(observer) = discovery.observers.remove(&watch.id) else {
             return Ok(());
         };
@@ -278,7 +278,7 @@ impl Application {
                                     alive: AtomicBool::new(true),
                                     daemon_released: AtomicBool::new(false),
                                 }));
-                                let mut book = app.inner.book.lock().unwrap();
+                                let mut book = app.inner.book.lock();
                                 if app.inner.closed.load(Ordering::Acquire)
                                     || app.inner.control_offline()
                                 {
@@ -344,7 +344,7 @@ impl Inner {
         serial: u64,
         notice: DiscoveryNotice,
     ) {
-        let mut discovery = self.discovery.lock().unwrap();
+        let mut discovery = self.discovery.lock();
         let Some(lane) = discovery
             .lanes
             .get_mut(&service)
@@ -446,7 +446,7 @@ impl Inner {
                             }
                             return;
                         };
-                        let mut discovery = inner.discovery.lock().unwrap();
+                        let mut discovery = inner.discovery.lock();
                         let still_available = discovery.lanes.get(&service).is_some_and(|lane| {
                             lane.serial == lane_serial
                                 && matches!(lane.current, Some(DiscoveryNotice::Available(s)) if s.minor == found.minor)
@@ -490,7 +490,6 @@ impl Inner {
                                 inner
                                     .book
                                     .lock()
-                                    .unwrap()
                                     .tokens
                                     .insert(local_id, token.clone());
                                 observer.tokens.insert(service, token.clone());
@@ -528,7 +527,7 @@ impl Inner {
 }
 impl Inner {
     pub(super) fn close_discovery(self: &Arc<Self>, failure: Option<Error>) {
-        let discovery = std::mem::take(&mut *self.discovery.lock().unwrap());
+        let discovery = std::mem::take(&mut *self.discovery.lock());
         for observer in discovery.observers.into_values() {
             for token in observer.tokens.values() {
                 self.retire_token(token);

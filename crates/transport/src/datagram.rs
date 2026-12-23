@@ -35,6 +35,7 @@ impl DatagramSocket {
                     .map(|item| item.index)
                     .unwrap_or(0),
             },
+            someipx_config::SocketQos::default(),
         )
     }
     /// Reserve the concrete source/unicast descriptor and the group-only receive
@@ -43,6 +44,7 @@ impl DatagramSocket {
         local: SocketAddr,
         group: Option<IpAddr>,
         interface: u32,
+        qos: someipx_config::SocketQos,
     ) -> Result<Self, Error> {
         if local.ip().is_unspecified() || local.ip().is_multicast() {
             return Err(Error::Wire(someipx_wire::Error::Configuration));
@@ -53,10 +55,10 @@ impl DatagramSocket {
         {
             return Err(Error::Wire(someipx_wire::Error::Configuration));
         }
-        let socket = prepared_socket(local, interface)?;
+        let socket = prepared_socket(local, interface, qos)?;
         let mut local = local;
         local.set_port(socket.local_addr()?.port());
-        let multicast = prepare_multicast(&socket, local, group, interface)?;
+        let multicast = prepare_multicast(&socket, local, group, interface, qos)?;
         Ok(Self {
             socket,
             multicast,
@@ -69,9 +71,13 @@ impl DatagramSocket {
     }
     /// A configuration-only group change shares the one existing unicast socket,
     /// but reserves a new receiver/membership. Only the domain actor reads it.
-    pub fn with_group(&self, group: Option<IpAddr>) -> Result<Self, Error> {
+    pub fn with_group(
+        &self,
+        group: Option<IpAddr>,
+        qos: someipx_config::SocketQos,
+    ) -> Result<Self, Error> {
         let socket = self.socket.try_clone()?;
-        let multicast = prepare_multicast(&socket, self.local, group, self.interface)?;
+        let multicast = prepare_multicast(&socket, self.local, group, self.interface, qos)?;
         Ok(Self {
             socket,
             multicast,
@@ -892,6 +898,7 @@ fn prepare_multicast(
     local: SocketAddr,
     group: Option<IpAddr>,
     interface: u32,
+    qos: someipx_config::SocketQos,
 ) -> Result<Option<UdpSocket>, Error> {
     let Some(group) = group else {
         return Ok(None);
@@ -912,7 +919,7 @@ fn prepare_multicast(
             SocketAddr::V6(std::net::SocketAddrV6::new(ip, local.port(), 0, interface))
         }
     };
-    let receiver = prepared_socket(address, interface)?;
+    let receiver = prepared_socket(address, interface, qos)?;
     let interface_addr = match local {
         SocketAddr::V4(_) => local,
         SocketAddr::V6(mut v6) => {
@@ -935,7 +942,11 @@ fn prepare_multicast(
 /// Prepare destination ancillary data before binding, so even packets queued
 /// before reactor adoption retain their unicast/multicast/interface context.
 /// interface is the configured domain's ifindex, required on macOS.
-fn prepared_socket(local: SocketAddr, interface: u32) -> Result<UdpSocket, Error> {
+fn prepared_socket(
+    local: SocketAddr,
+    interface: u32,
+    qos: someipx_config::SocketQos,
+) -> Result<UdpSocket, Error> {
     let s = socket2::Socket::new(
         if local.is_ipv4() {
             socket2::Domain::IPV4
@@ -952,6 +963,7 @@ fn prepared_socket(local: SocketAddr, interface: u32) -> Result<UdpSocket, Error
         #[cfg(target_os = "linux")]
         someipx_platform::disable_linux_multicast_all(&s, local)?;
     }
+    someipx_platform::configure_socket_qos(&s, local, qos)?;
     enable_destination_metadata(&s, local)?;
     #[cfg(target_os = "macos")]
     someipx_platform::bind_macos_interface_index(&s, local, interface)?;

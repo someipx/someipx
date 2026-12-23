@@ -151,11 +151,13 @@ use std::future::Future;
 use std::io;
 
 #[cfg(unix)]
+use parking_lot::{Condvar, Mutex, RwLock};
+#[cfg(unix)]
 use std::pin::Pin;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(unix)]
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Weak};
 #[cfg(unix)]
 use std::task::{Context, Poll, Waker};
 #[cfg(unix)]
@@ -311,7 +313,7 @@ impl DirectManager {
     }
 
     pub(super) fn bind_app(&self, client: Arc<Client>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.owner_boot = client.session().boot;
         state.owner_session = client.session().id;
         state.owner_generation = client.session().generation;
@@ -319,10 +321,7 @@ impl DirectManager {
         state.daemon_online = true;
     }
     pub(super) fn route_status(&self, token_handle: u64, method: u16) -> bool {
-        self.routes
-            .read()
-            .unwrap()
-            .contains_key(&(token_handle, method))
+        self.routes.read().contains_key(&(token_handle, method))
     }
 }
 
@@ -345,8 +344,8 @@ impl DirectManager {
             generation,
         };
         {
-            let mut state = self.state.lock().unwrap();
-            let mut submit = conn.submit.lock().unwrap();
+            let mut state = self.state.lock();
+            let mut submit = conn.submit.lock();
             submit.slots.insert(
                 generation,
                 CallerSlot {
@@ -368,19 +367,19 @@ impl DirectManager {
                 },
             );
         }
-        let mut routes = self.routes.write().unwrap();
+        let mut routes = self.routes.write();
         for m in methods {
             routes.insert((token_handle, m), route.clone());
         }
     }
 
     pub(super) fn grant_count(&self) -> usize {
-        self.state.lock().unwrap().grants.len()
+        self.state.lock().grants.len()
     }
 
     pub(super) fn connection_count(&self) -> usize {
         let mut seen = HashSet::new();
-        for g in self.state.lock().unwrap().grants.values() {
+        for g in self.state.lock().grants.values() {
             seen.insert(Arc::as_ptr(&g.conn) as usize);
         }
         seen.len()
@@ -389,7 +388,7 @@ impl DirectManager {
     pub(super) fn connection_io_threads(&self) -> Vec<Option<std::thread::ThreadId>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for g in self.state.lock().unwrap().grants.values() {
+        for g in self.state.lock().grants.values() {
             if seen.insert(Arc::as_ptr(&g.conn) as usize) {
                 out.push(g.conn.io_thread.get().copied());
             }
@@ -413,7 +412,7 @@ impl DirectReplyTarget {
         Arc<DirectConnection>,
         Arc<DirectManager>,
     ) {
-        let pools = super::SdkPools::new(super::WorkerCounts::default()).unwrap();
+        let pools = super::SdkPools::new(super::WorkerCounts::default(), None).unwrap();
         let io = pools.io.handle().unwrap();
         let _enter = io.enter();
         let (a, b) = tokio::net::UnixStream::pair().unwrap();

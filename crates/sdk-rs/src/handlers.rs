@@ -3,12 +3,13 @@ use super::{
     Client, Command, Error, ErrorCode, Method, MethodResponse, Payload, RequestHandler, ReturnCode,
     ServiceId, err,
 };
+use parking_lot::Mutex;
 use someipx_ipc::protocol::{message_type, return_code};
 use std::{
     cell::RefCell,
     fmt,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -55,7 +56,7 @@ impl InvokeSlotGuard {
         std::mem::forget(self);
         match returned? {
             ReturnedSlot::Inline(sender) => sender,
-            ReturnedSlot::Shared(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            ReturnedSlot::Shared(arc) => arc.lock().take(),
         }
     }
 }
@@ -69,9 +70,7 @@ impl Drop for InvokeSlotGuard {
         });
         match returned {
             Some(ReturnedSlot::Inline(sender)) => drop(sender),
-            Some(ReturnedSlot::Shared(arc)) => {
-                drop(arc.lock().unwrap_or_else(|e| e.into_inner()).take())
-            }
+            Some(ReturnedSlot::Shared(arc)) => drop(arc.lock().take()),
             None => {}
         }
     }
@@ -90,7 +89,7 @@ impl ResponseCap {
     }
 
     fn take_if_expects_response(&self) -> Option<ResponseSender> {
-        let mut guard = self.0.lock().unwrap();
+        let mut guard = self.0.lock();
         match guard.as_mut()? {
             SlotState::Inline { sender, .. } => {
                 if sender
@@ -103,7 +102,7 @@ impl ResponseCap {
                 }
             }
             SlotState::Shared { slot, .. } => {
-                let mut sender = slot.lock().unwrap();
+                let mut sender = slot.lock();
                 if sender
                     .as_ref()
                     .is_some_and(ResponseSender::expects_response)
@@ -119,7 +118,7 @@ impl ResponseCap {
 
 impl Clone for ResponseCap {
     fn clone(&self) -> Self {
-        let mut guard = self.0.lock().unwrap();
+        let mut guard = self.0.lock();
         let (id, shared) = match guard.take() {
             Some(SlotState::Shared { id, slot }) => (id, slot),
             Some(SlotState::Inline { id, sender }) => (id, Arc::new(Mutex::new(sender))),
@@ -135,7 +134,7 @@ impl Clone for ResponseCap {
 
 impl Drop for ResponseCap {
     fn drop(&mut self) {
-        let state = self.0.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        let state = self.0.get_mut().take();
         let Some(state) = state else { return };
         match state {
             SlotState::Inline { id, sender } => {
@@ -289,12 +288,7 @@ pub(super) struct CallbackObservation {
 impl CallbackObservation {
     pub(super) fn set(&self, state: ActiveCallback) {
         if let Some(inner) = self.owner.upgrade()
-            && let Some(v) = inner
-                .book
-                .lock()
-                .unwrap()
-                .active_callbacks
-                .get_mut(&self.token)
+            && let Some(v) = inner.book.lock().active_callbacks.get_mut(&self.token)
         {
             *v = state;
         }
@@ -303,12 +297,7 @@ impl CallbackObservation {
 impl Drop for CallbackObservation {
     fn drop(&mut self) {
         if let Some(inner) = self.owner.upgrade() {
-            inner
-                .book
-                .lock()
-                .unwrap()
-                .active_callbacks
-                .remove(&self.token);
+            inner.book.lock().active_callbacks.remove(&self.token);
         }
     }
 }
@@ -360,18 +349,16 @@ fn commit_field_update(
     let handle = inner
         .book
         .lock()
-        .unwrap()
         .fields
         .get(&(service, accessors))
         .copied()
         .unwrap_or(info.handle);
     let cached_value = business_value.clone();
-    let _serial = inner.field_serial.lock().unwrap();
+    let _serial = inner.field_serial.lock();
     if let Some(seq) = setter_seq
         && inner
             .e2e
             .lock()
-            .unwrap()
             .field_submission_superseded(service, accessors, seq)
     {
         return;
@@ -386,18 +373,17 @@ fn commit_field_update(
                 business_value.clone(),
             ) {
                 Ok((prefix, protected)) => {
-                    let seq =
-                        setter_seq.unwrap_or_else(|| inner.e2e.lock().unwrap().next_field_seq());
+                    let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
                     (seq, prefix, protected, true)
                 }
                 Err(_) => return,
             }
         } else {
-            let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().unwrap().next_field_seq());
+            let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
             (seq, None, business_value, true)
         }
     } else {
-        let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().unwrap().next_field_seq());
+        let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
         (seq, None, business_value, false)
     };
     if client
@@ -414,7 +400,7 @@ fn commit_field_update(
                 if res.is_ok()
                     && let Some(inner) = weak.upgrade()
                 {
-                    inner.e2e.lock().unwrap().cache_field_value_if_newer(
+                    inner.e2e.lock().cache_field_value_if_newer(
                         service,
                         accessors,
                         seq,
@@ -428,7 +414,6 @@ fn commit_field_update(
         inner
             .e2e
             .lock()
-            .unwrap()
             .record_field_submission(service, accessors, seq);
     }
 }
@@ -522,8 +507,8 @@ impl ResponseSender {
                 let (field_seq, operation) = if let Some(((info, _), weak)) = &field_commit
                     && let Some(inner) = weak.upgrade()
                 {
-                    let _serial = inner.field_serial.lock().unwrap();
-                    let seq = inner.e2e.lock().unwrap().next_field_seq();
+                    let _serial = inner.field_serial.lock();
+                    let seq = inner.e2e.lock().next_field_seq();
                     let op = client.submit(Command::Reply {
                         confirm: true,
                         sdk_failure: None,
@@ -535,11 +520,10 @@ impl ResponseSender {
                         wire_prefix,
                     })?;
                     if !info.is_e2e_field {
-                        inner.e2e.lock().unwrap().record_field_submission(
-                            info.service,
-                            info.accessors,
-                            seq,
-                        );
+                        inner
+                            .e2e
+                            .lock()
+                            .record_field_submission(info.service, info.accessors, seq);
                     }
                     (Some(seq), op)
                 } else {
@@ -585,7 +569,7 @@ impl ResponseSender {
                                 control_timeout,
                             );
                         } else if let Some(seq) = field_seq {
-                            inner.e2e.lock().unwrap().cache_field_value_if_newer(
+                            inner.e2e.lock().cache_field_value_if_newer(
                                 info.service,
                                 info.accessors,
                                 seq,
@@ -637,8 +621,8 @@ impl ResponseSender {
                     && let Some(info) = &self.field_commit
                     && let Some(inner) = self.e2e_owner.as_ref().and_then(|w| w.upgrade())
                 {
-                    let _serial = inner.field_serial.lock().unwrap();
-                    let seq = inner.e2e.lock().unwrap().next_field_seq();
+                    let _serial = inner.field_serial.lock();
+                    let seq = inner.e2e.lock().next_field_seq();
                     let op = client.submit(Command::Reply {
                         confirm: true,
                         sdk_failure: None,
@@ -650,11 +634,10 @@ impl ResponseSender {
                         wire_prefix,
                     })?;
                     if !info.is_e2e_field {
-                        inner.e2e.lock().unwrap().record_field_submission(
-                            info.service,
-                            info.accessors,
-                            seq,
-                        );
+                        inner
+                            .e2e
+                            .lock()
+                            .record_field_submission(info.service, info.accessors, seq);
                     }
                     (Some(seq), op)
                 } else {
@@ -692,7 +675,7 @@ impl ResponseSender {
                             self.control_timeout,
                         );
                     } else if let Some(seq) = field_seq {
-                        inner.e2e.lock().unwrap().cache_field_value_if_newer(
+                        inner.e2e.lock().cache_field_value_if_newer(
                             info.service,
                             info.accessors,
                             seq,
@@ -747,12 +730,10 @@ impl ResponseSender {
                     let field_service = info.service;
                     let field_accessors = info.accessors;
                     let field_owner = weak.upgrade();
-                    let _serial = field_owner
-                        .as_ref()
-                        .map(|inner| inner.field_serial.lock().unwrap());
+                    let _serial = field_owner.as_ref().map(|inner| inner.field_serial.lock());
                     let field_seq = field_owner
                         .as_ref()
-                        .map(|inner| inner.e2e.lock().unwrap().next_field_seq());
+                        .map(|inner| inner.e2e.lock().next_field_seq());
                     let submitted = client.submit_method(
                         Command::Reply {
                             confirm: true,
@@ -780,7 +761,7 @@ impl ResponseSender {
                                         control_timeout,
                                     );
                                 } else if let Some(seq) = field_seq {
-                                    inner.e2e.lock().unwrap().cache_field_value_if_newer(
+                                    inner.e2e.lock().cache_field_value_if_newer(
                                         info.service,
                                         info.accessors,
                                         seq,
@@ -794,7 +775,7 @@ impl ResponseSender {
                         && !is_e2e_field
                         && let (Some(inner), Some(seq)) = (field_owner.as_ref(), field_seq)
                     {
-                        inner.e2e.lock().unwrap().record_field_submission(
+                        inner.e2e.lock().record_field_submission(
                             field_service,
                             field_accessors,
                             seq,
@@ -1351,7 +1332,7 @@ mod tests {
             commands.recv().unwrap(),
             Command::RegisterMethod { method: 1, .. }
         ));
-        assert_eq!(app.inner.book.lock().unwrap().requests.len(), 1);
+        assert_eq!(app.inner.book.lock().requests.len(), 1);
         assert_eq!(
             app.register_request_handler(service, Method::Any, |_| ())
                 .unwrap_err()
@@ -1363,7 +1344,7 @@ mod tests {
         })
         .unwrap();
         {
-            let book = app.inner.book.lock().unwrap();
+            let book = app.inner.book.lock();
             assert!(Arc::ptr_eq(
                 &book.requests[&(service, 1)].1,
                 &book.request_handlers[&(service, Method::Exact(1))]
@@ -1371,7 +1352,7 @@ mod tests {
         }
         app.unregister_request_handler(service, 1).unwrap();
         let in_flight = {
-            let book = app.inner.book.lock().unwrap();
+            let book = app.inner.book.lock();
             assert!(Arc::ptr_eq(
                 &book.requests[&(service, 1)].1,
                 &book.request_handlers[&(service, Method::Any)]
@@ -1388,7 +1369,7 @@ mod tests {
         app.unregister_request_handler(service, Method::Any)
             .unwrap();
         assert!(matches!(commands.recv().unwrap(), Command::Release { .. }));
-        assert!(app.inner.book.lock().unwrap().requests.is_empty());
+        assert!(app.inner.book.lock().requests.is_empty());
         server.join().unwrap();
     }
 
@@ -1825,7 +1806,7 @@ mod tests {
         }
         // Out-of-order cache updates never regress the cached value.
         {
-            let mut e2e = inner.e2e.lock().unwrap();
+            let mut e2e = inner.e2e.lock();
             e2e.cache_field_value_if_newer(svc, accessors, 200, Payload::from([20u8].as_slice()));
             e2e.cache_field_value_if_newer(svc, accessors, 199, Payload::from([19u8].as_slice()));
             assert_eq!(
@@ -1911,11 +1892,10 @@ mod tests {
             std::collections::HashMap::from([(svc, iface.clone())]),
             Duration::from_secs(2),
         );
-        inner.e2e.lock().unwrap().cache_field_value(
-            svc,
-            accessors,
-            Payload::from([19u8].as_slice()),
-        );
+        inner
+            .e2e
+            .lock()
+            .cache_field_value(svc, accessors, Payload::from([19u8].as_slice()));
 
         let make_sender = |token: u64| ResponseSender {
             reply_protection: None,
@@ -1955,7 +1935,6 @@ mod tests {
             inner
                 .e2e
                 .lock()
-                .unwrap()
                 .get_field_value(svc, accessors)
                 .unwrap()
                 .as_slice(),
@@ -1980,7 +1959,6 @@ mod tests {
             inner
                 .e2e
                 .lock()
-                .unwrap()
                 .get_field_value(svc, accessors)
                 .unwrap()
                 .as_slice(),
@@ -2014,7 +1992,6 @@ mod tests {
             if inner
                 .e2e
                 .lock()
-                .unwrap()
                 .get_field_value(svc, accessors)
                 .unwrap()
                 .as_slice()
@@ -2028,7 +2005,6 @@ mod tests {
             inner
                 .e2e
                 .lock()
-                .unwrap()
                 .get_field_value(svc, accessors)
                 .unwrap()
                 .as_slice(),
@@ -2078,13 +2054,12 @@ mod tests {
             notifier_e2e: iface.member_e2e(0x8001).map(|c| Arc::new(c.clone())),
             is_e2e_field: true,
         };
-        let older_setter_seq = inner.e2e.lock().unwrap().next_field_seq();
+        let older_setter_seq = inner.e2e.lock().next_field_seq();
         // A subsequent publish_field commits a newer value before the setter ack runs.
-        inner.e2e.lock().unwrap().cache_field_value(
-            svc,
-            accessors,
-            Payload::from([99u8].as_slice()),
-        );
+        inner
+            .e2e
+            .lock()
+            .cache_field_value(svc, accessors, Payload::from([99u8].as_slice()));
 
         // The delayed setter commit must skip UpdateField and leave the newer cache intact.
         commit_field_update(
@@ -2100,7 +2075,6 @@ mod tests {
             inner
                 .e2e
                 .lock()
-                .unwrap()
                 .get_field_value(svc, accessors)
                 .unwrap()
                 .as_slice(),
