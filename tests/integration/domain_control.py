@@ -89,7 +89,7 @@ def send_udp_rpc(client_sock, target_addr, service_id, method_id, session_id, pa
     client_sock.sendto(header + payload, target_addr)
 
 
-def wait_udp_rpc_reply(client_sock, provider_sock, psess, key, session_id, payload, timeout=2.0):
+def wait_udp_rpc_reply(client_sock, provider_sock, psess, operation_id, key, session_id, payload, timeout=2.0):
     deadline = time.monotonic() + timeout
     provider_sock.settimeout(timeout)
     client_sock.settimeout(timeout)
@@ -102,18 +102,16 @@ def wait_udp_rpc_reply(client_sock, provider_sock, psess, key, session_id, paylo
                 token = inv['token']
                 break
     assert token is not None, f'provider did not receive invocation for {key}'
-    send(provider_sock, {
-        'id': int(time.monotonic_ns() & 0x7FFFFFFF) | 1,
-        'session': psess,
-        'command': {
-            'Reply': {
-                'confirm': True,
-                'token': token,
-                'message_type': 0x80,
-                'return_code': 0,
-                'payload': list(payload),
-            }
-        },
+    # Continue the provider session's operation sequence. Masked clock values
+    # wrap every 2.15 seconds and can fall outside the IPC replay window.
+    request(provider_sock, psess, operation_id, {
+        'Reply': {
+            'confirm': True,
+            'token': token,
+            'message_type': 0x80,
+            'return_code': 0,
+            'payload': list(payload),
+        }
     })
     while time.monotonic() < deadline:
         data, _ = client_sock.recvfrom(65536)
@@ -272,9 +270,9 @@ transport = "udp"
 
             # Verify live UDP RPC on both domains.
             send_udp_rpc(peer_a_udp, ('127.0.0.1', port_a), 0x2101, 1, 1, b'a-init')
-            wait_udp_rpc_reply(peer_a_udp, app, sess, key_a, 1, b'a-init')
+            wait_udp_rpc_reply(peer_a_udp, app, sess, 8, key_a, 1, b'a-init')
             send_udp_rpc(peer_b_udp, ('127.0.0.1', port_b), 0x2102, 1, 1, b'b-init')
-            wait_udp_rpc_reply(peer_b_udp, app, sess, key_b, 1, b'b-init')
+            wait_udp_rpc_reply(peer_b_udp, app, sess, 9, key_b, 1, b'b-init')
 
             # Drain any stale buffered SD frames before pause.
             for s in (sd_a_mcast, ctrl_a):
@@ -301,7 +299,7 @@ transport = "udp"
             except socket.timeout:
                 pass
             send_udp_rpc(peer_b_udp, ('127.0.0.1', port_b), 0x2102, 1, 2, b'b-while-a-paused')
-            wait_udp_rpc_reply(peer_b_udp, app, sess, key_b, 2, b'b-while-a-paused')
+            wait_udp_rpc_reply(peer_b_udp, app, sess, 10, key_b, 2, b'b-while-a-paused')
             print('PASS pausing dom_a emits StopOffer & StopSubscribe, stops RPC, and leaves dom_b uninterrupted')
 
             # Resume dom_a -> fresh Offer(0x2101), re-subscribe to 0x2103, and RPC recovery.
@@ -312,9 +310,9 @@ transport = "udp"
             wait_sd_entry(ctrl_a, 6, 0x2103, True)
             time.sleep(0.1)
             send_udp_rpc(peer_a_udp, ('127.0.0.1', port_a), 0x2101, 1, 3, b'a-resumed')
-            wait_udp_rpc_reply(peer_a_udp, app, sess, key_a, 3, b'a-resumed')
+            wait_udp_rpc_reply(peer_a_udp, app, sess, 11, key_a, 3, b'a-resumed')
             send_udp_rpc(peer_b_udp, ('127.0.0.1', port_b), 0x2102, 1, 3, b'b-after-resume')
-            wait_udp_rpc_reply(peer_b_udp, app, sess, key_b, 3, b'b-after-resume')
+            wait_udp_rpc_reply(peer_b_udp, app, sess, 12, key_b, 3, b'b-after-resume')
             print('PASS resuming dom_a re-offers, re-subscribes, and recovers RPC seamlessly')
         except Exception:
             log.flush()

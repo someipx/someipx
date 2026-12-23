@@ -219,7 +219,8 @@ fn configure_socket_buffers(
 /// Returns `ErrorKind::Unsupported` on non-Linux hosts when `so_priority` is set
 /// so unsupported QoS settings are never silently ignored.
 pub fn configure_socket_qos(
-    socket: &impl std::os::fd::AsFd,
+    #[cfg(unix)] socket: &impl std::os::fd::AsFd,
+    #[cfg(windows)] socket: &impl std::os::windows::io::AsSocket,
     local: SocketAddr,
     qos: SocketQos,
 ) -> io::Result<()> {
@@ -1622,6 +1623,7 @@ mod tls_tests {
             allowed_client_names: &allowed,
         };
         let tls_acceptor = tls_acceptor(&server_id, Some(policy)).unwrap();
+        #[cfg(unix)]
         let dtls_server_ctx = super::async_dtls::server_context(
             &server_id,
             Some(super::security_material::ServerAuthPolicy {
@@ -1639,6 +1641,7 @@ mod tls_tests {
         let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         let buffers = someipx_config::SocketBuffers::default();
         let tcp_tuning = SocketTuning::new(buffers.tcp(), SocketQos::default());
+        #[cfg(unix)]
         let udp_tuning = SocketTuning::new(buffers.udp(), SocketQos::default());
 
         let cases = [
