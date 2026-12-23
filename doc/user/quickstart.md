@@ -2,7 +2,7 @@
 
 [English](../en/user/quickstart.md) | 简体中文
 
-[返回用户手册](README.md) · [业务概念](concepts.md) · [应用 API](api.md)
+[返回用户手册](README.md) · [核心概念](concepts.md) · [应用 API](api.md)
 
 本例先启动消费者，再启动提供者，观察服务发现、方法调用和 Field 通知。以下所有命令都从 **SDK 解压后的包根目录**执行。守护进程和诊断工具使用 `bin/` 内的预编译程序，只有 Rust 示例需要构建。
 
@@ -43,7 +43,7 @@ bin/someipxd --socket /tmp/someipxd.sock
 rust/target/debug/examples/application_consumer /tmp/someipxd.sock /tmp/someipx-example.toml
 ```
 
-终端会显示 `consumer started; press Enter to stop`。提供者尚未启动时，会收到包含 `offline; application stays running` 的服务不可用通知。消费者已完成监听注册，不需要阻塞等待提供者上线。
+终端会显示 `consumer started; press Enter to stop`。提供者尚未启动时，会收到包含 `offline; application stays running` 的服务不可用通知。消费者已完成监听注册，不需要阻塞等待提供者变为可用。
 
 ## 4. 启动提供者并观察调用
 
@@ -69,4 +69,4 @@ bin/someipxctl --socket /tmp/someipxd.sock status
 
 快照位于 JSON 的 `Ok.Snapshot.value`，包含 `core_ready`、`applications`、`resources`、`pending_calls` 和 `diagnostics`。结束时先在消费者终端按回车，再停止提供者，最后在 daemon 终端按 `Ctrl-C`。
 
-daemon 与应用会自动记录日志，位置和文件名规则见[运行与运维](operations.md#日志与故障信息)。下一步可阅读[业务概念](concepts.md)、[应用 API](api.md)或[配置参考](configuration.md)。
+daemon 与应用会自动记录日志，位置和文件名规则见[运行与故障排查](runtime.md#日志与故障信息)。下一步可阅读[核心概念](concepts.md)、[应用 API](api.md)或[配置参考](configuration.md)。

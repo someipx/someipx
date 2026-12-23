@@ -19,7 +19,7 @@ Requirement IDs (`PR-xxx`) provide stable references across design, implementati
 | Service Provider App | Offer or withdraw services, publish events, handle Methods and Fields |
 | Service Consumer App | Discover services, receive events, issue calls, and inspect outcomes |
 | System Integrator | Compose configs, assign endpoints, deploy and qualify on target hosts |
-| Operator & Tester | Inspect state, diagnose faults, reproduce failures, and verify recovery |
+| Tester & Diagnostician | Inspect state, diagnose faults, reproduce failures, and verify recovery |
 | External SOME/IP Peer | Exchange standard SOME/IP traffic over agreed service contracts |
 
 Key scenarios include multiple independent applications running concurrently, multiple local applications cooperatively providing a single service instance presented externally as one provider, fan-out to multiple event subscribers, service/network state transitions, peer reboots, slow consumers, mixed large and small messages, and independent-peer interoperability.
@@ -395,7 +395,7 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 **Acceptance**: Inject sensitive payloads, high error rates, blocked output, and full disk verifying redaction, rate limits, and uninterrupted business traffic.
 
-### 2.12 Observability and Operations
+### 2.12 Logging, Status, and Diagnostics
 
 #### PR-053 Logging and Fault Correlation
 
@@ -415,11 +415,11 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 **Acceptance**: Verify metrics under known workloads, concurrency, restarts, and concurrent reads.
 
-#### PR-056 Health and Readiness
+#### PR-056 Status and Readiness
 
-**Requirement**: Report liveness, core readiness, and per-service/connection/domain health separately; let apps distinguish control loss, direct disconnect, and centralized availability.
+**Requirement**: Report liveness, core readiness, and per-service/connection/domain runtime status separately; let apps distinguish control loss, direct disconnect, and centralized availability.
 
-**Acceptance**: Inject single-service loss, domain loss, diagnostic failure, and daemon disconnect verifying accurate scoped health reporting and callback-lane isolation.
+**Acceptance**: Inject single-service loss, domain loss, diagnostic failure, and daemon disconnect verifying accurate scoped status reporting and callback-lane isolation.
 
 ## 3. Acceptance, Quality Targets, and Traceability
 

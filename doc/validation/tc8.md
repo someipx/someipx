@@ -82,7 +82,7 @@ python3 -m unittest discover -s tests/tc8/server -p 'test_*.py' -v
 <a id="server-未通过项的原因分析"></a>
 
 基于 R24-11 规范与 TC8 原文核对，Server Tester 对以下 7 项存在规格歧义或前提遗漏的用例采用了明确修正后的检查：
-- **SD_MESSAGE_07**：Offer TTL 是接收端缓存有效期而非服务端自动停服计时；在配置周期续告（`CYCLE-INTV < TTL`）条件下，改为检查续告准时刷新与服务持续可用。
+- **SD_MESSAGE_07**：Offer TTL 是接收端缓存有效期而非服务端自动停止提供计时；在配置周期续告（`CYCLE-INTV < TTL`）条件下，改为检查续告准时刷新与服务持续可用。
 - **SD_MESSAGE_11 与 BASIC_03**：按 `PRS_SOMEIPSD_00846` 使用实际 Subscribe 中携带的客户端接收端口验证 Field 初值，而非 Offer 中的服务端口。
 - **SD_BEHAVIOR_01**：统一原页错写的微秒/毫秒单位，按 `2 * REP-BASE-INTV ± ToleranceTime` 保留严格开区间边界。
 - **SD_BEHAVIOR_03**：仅在声明支持半周期组播优化（`PRS_SOMEIPSD_00423`）时适用；测试等待最近 Offer 年龄进入 `[半周期, 1 周期)` 窗口后再发送 Find，若期间收到新 Offer 则重新计时。

@@ -7,9 +7,9 @@ Welcome to the someipx User Manual. someipx is an automotive Ethernet SOME/IP co
 The SDK consists of three components:
 - **`someipxd` daemon**: A resident background process handling network I/O, Service Discovery (SOME/IP-SD), connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels.
 - **Application libraries (SDK)**: An async/blocking Rust crate (`someipx_sdk`) and a C99 library (`someipx_sdk_c`, header `someipx.h`).
-- **`someipxctl` diagnostic CLI**: A read-only local command-line tool for offline configuration validation before deployment, live runtime state snapshots, and per-stage latency profiling.
+- **`someipxctl` CLI tool**: Local command-line utility for offline configuration validation, live runtime state snapshots, per-stage latency sampling, and (for authorized local UIDs) certificate reload or per-domain traffic pause/resume.
 
-Business code only declares which services it offers, which handlers it registers, and which events it subscribes to; wire encoding, event loops, and protocol state machines are managed by the SDK and daemon.
+Application code only declares which services it offers, which handlers it registers, and which events it subscribes to; wire encoding, event loops, and protocol state machines are managed by the SDK and daemon.
 
 ---
 
@@ -19,12 +19,12 @@ Choose the guide that matches your current goal:
 
 | Goal | Recommended Guide | Highlights |
 | --- | --- | --- |
-| **Try end-to-end communication quickly** | [Quick Start](quickstart.md) | Start the daemon, provider, and consumer locally and observe discovery and RPC |
+| **Try end-to-end communication quickly** | [Quick Start](quickstart.md) | Start the daemon, provider, and consumer locally and observe discovery and method calls |
 | **Understand the communication model** | [Core Concepts](concepts.md) | Daemon-centric architecture, services/instances, RR vs. FF, field caching, and readiness |
 | **Write application code** | [Application API Reference](api.md) | Compilable Rust/C consumer examples, API reference, and callback rules |
-| **Configure deployment & network topology** | [Configuration Reference](configuration.md) | Local and dual-host templates plus the full TOML schema |
-| **Troubleshoot failures & bottlenecks** | [Operations & Troubleshooting](operations.md) | Startup options, health monitoring, symptom playbooks, and call log tracing |
-| **Profile latency & inspect state via CLI** | [someipxctl CLI Reference](cli.md) | Runtime snapshot inspection and microsecond-level `trace` stage profiling |
+| **Configure deployment & network topology** | [Configuration Reference](configuration.md) | Local and cross-ECU templates plus the full TOML schema |
+| **Run the daemon & troubleshoot failures** | [Runtime & Troubleshooting](runtime.md) | Startup options, local direct transport, resource limits, symptom-based troubleshooting, and call log tracing |
+| **Profile latency & inspect state via CLI** | [someipxctl CLI Reference](cli.md) | Runtime snapshot inspection and microsecond-level `trace` stage sampling |
 
 ---
 
@@ -126,4 +126,4 @@ cc -std=c99 -pthread -I"$SDK_DIR/include" my_app.c \
 
 You can start from the [complete C example](api.md#complete-c-example). Some bundled C test harnesses use C11 atomics and require `-std=c11`. The shared library is `libsomeipx_sdk_c.dylib` on macOS or `libsomeipx_sdk_c.so` on Linux; for static linking, pass `lib/libsomeipx_sdk_c.a` along with any platform system libraries it requires.
 
-If you move the SDK directory later, relink or update the runtime library search path. Relative configuration file paths are resolved against the process working directory; use absolute paths in production deployments.
+If you move the SDK directory later, relink or update the runtime library search path. Relative configuration file paths are resolved against the process working directory; use absolute paths on target deployments.

@@ -4,7 +4,7 @@ English | [简体中文](../../user/api.md)
 
 [User Manual](README.md) · [Quick Start](quickstart.md) · [Core Concepts](concepts.md) · [Configuration Reference](configuration.md)
 
-someipx provides a consistent `Application` communication entry point for business applications:
+someipx provides a consistent `Application` communication entry point for applications:
 - **Rust SDK**: The `someipx_sdk` crate, offering `async/await` APIs and matching blocking wrappers (`_blocking`);
 - **C SDK**: The `someipx_sdk_c` library and C99 header (`include/someipx.h`).
 
@@ -182,7 +182,7 @@ app.register_request_handler(service, Method::Exact(2), |req| {
 
 #### Publishing Events
 
-`app.publish_event(service, event, payload)?` returns a publish operation. Submission reserves result capacity up front and occupies business queue capacity only when queueing is needed. If submission immediately returns `ResourceExhausted`, nothing was delivered. Once a publish operation handle is returned, a later error while awaiting completion means some subscribers may already have received the event (see [local direct delivery notes](operations.md#local-direct-transport-for-methods-and-events)).
+`app.publish_event(service, event, payload)?` returns a publish operation. Submission reserves result capacity up front and occupies business queue capacity only when queueing is needed. If submission immediately returns `ResourceExhausted`, nothing was delivered. Once a publish operation handle is returned, a later error while awaiting completion means some subscribers may already have received the event (see [local direct delivery notes](runtime.md#local-direct-transport-for-methods-and-events)).
 
 #### Field Registration and Publishing
 ```rust

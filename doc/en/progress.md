@@ -71,7 +71,7 @@ Of 64 requirements: **52 Implemented**, **12 Partial**, **0 Not Implemented**.
 | PR-021 Subscription States | Implemented | ACK/NACK checks, 1,024-peer cap protection, overflow rejection, and retries tested (see [deviations](standards.md#intentional-deviations)) | Multi-group + TLS/DTLS concurrency |
 | PR-022 Renewal & Retries | Implemented | Retry counts, ACK exhaustion, late ACK recovery, and mixed-transport readiness wait tested | Long-run physical link fault combos |
 | PR-023 Unsubscribe & Shared Subs | Implemented | Ref-counted shared subscriptions, last-exit StopSubscribe, and resubscribe isolation tested | Concurrent multi-group secure unsubscribes |
-| PR-024 Subscription Transports & Endpoints | Implemented | Source/whitelist validation, fixed-multicast exception, IPv4/IPv6 multicast, and link-local addresses tested | Multi-group pressure scenarios |
+| PR-024 Subscription Transports & Endpoints | Implemented | Source/allowlist validation, fixed-multicast exception, IPv4/IPv6 multicast, and link-local addresses tested | Multi-group pressure scenarios |
 | PR-025 Publish & Fan-Out | Implemented | Queue-full admission, re-offer isolation, mixed delivery ordering, token binding, collaborative gating, and round-robin fairness tested | Cross-domain mixed stress |
 | PR-026 Notification Semantics | Implemented | Source/ID filtering, Notification Session IDs, and partial TP counters tested | Additional fault edge cases |
 
@@ -116,14 +116,14 @@ Of 64 requirements: **52 Implemented**, **12 Partial**, **0 Not Implemented**.
 
 | Requirement | Status | Current Status & Tested Scope | Remaining Work |
 | --- | --- | --- | --- |
-| PR-049 External IAM Hook | Implemented | Unforgeable context propagation and policy contract verified via stub | Production IAM (outside Phase 1) |
+| PR-049 External IAM Hook | Implemented | Unforgeable context propagation and policy contract verified via stub | Target vehicle IAM (outside Phase 1) |
 | PR-050 Malformed Input Defense | Implemented | Seeded mutation, full-table recovery, 300 s invalid-IPC stress, and [6-hour physical fault-injection soak](validation/performance.md#six-hour-physical-soak) passed with zero leaks | Coverage-guided fuzzing, sustained fragment floods, TLS/DTLS malformed concurrency |
 | PR-051 TLS & DTLS | Implemented | Cert checks, slow-handshake cancel, weak-cipher exclusion, CA rotation locally; [physical dual-host](validation/local.md#physical-dual-host-validation) verified bidirectional traffic and expired/untrusted/wrong-name rejection | Phase 2 platforms, third-party TLS/DTLS interop, real ECU |
 | PR-052 Diagnostic Data Protection | Implemented | Snapshot redaction, zero payload/key logging, and log-failure resilience tested | Real full-filesystem recovery re-check |
 | PR-053 Logging & Fault Correlation | Partial | Rotating logs and centralized call correlation verified | Re-verify direct rejections/recovery and real-device disk overhead/retention |
 | PR-054 Status & Diagnostics | Implemented | Read-only `status` and `trace` stay responsive at 128 full sessions; clean zeroing on exit | Target-platform concurrency qualification |
 | PR-055 Runtime Metrics | Implemented | Per-process call outcomes, undeliverable counts, recoveries, and TP errors verified | Target workload & soak overhead |
-| PR-056 Health & Readiness | Partial | Centralized health, partial degradation, and log/callback isolation verified | Dedicated public direct-readiness state (currently distinguishable in app logs); physical link + callback saturation mixes |
+| PR-056 Status & Readiness | Partial | Centralized status, partial degradation, and log/callback isolation verified | Dedicated public direct-readiness state (currently distinguishable in app logs); physical link + callback saturation mixes |
 
 ### 3.7 Quality Targets and Acceptance
 
@@ -171,9 +171,9 @@ Detailed validation procedures and scopes live in [Local Regression](validation/
 - Linux `SO_PRIORITY` socket marking is implemented but returns `Unsupported` on macOS and has not yet been verified on a Linux kernel.
 - TLS/DTLS mutual authentication (mTLS), OpenSSL 3 `OSSL_STORE` private-key URI loading, and atomic online certificate/CRL reload (`SIGHUP` and `someipxctl security reload`) are implemented and verified locally with `file:` URIs; physical HSM / PKCS#11 hardware tokens have not been tested, and stateless DTLS cookies are not implemented.
 - No uniform hard ceiling on single message size; practical limits depend on available shared byte budgets.
-- `someipx-gen` supports `.sidl`, `profiles.toml`, and overrides (no direct ARXML import); full business config hot-reload and declarative out-of-process IAM policy files are not included (in-process `Authorizer` with `authorize_direct` is provided).
+- `someipx-gen` supports `.sidl`, `profiles.toml`, and overrides (no direct ARXML import); dynamic runtime config reload and declarative out-of-process IAM policy files are not included (in-process `Authorizer` with `authorize_direct` is provided).
 
-Out-of-scope enhancements excluded from the completion count above: business config hot-reload, per-field source explainer, declarative production IAM policy tables, DTLS cookies, per-service granular metrics, automatic task respawn, ARXML import, and multicast hop TTL config.
+Out-of-scope enhancements excluded from the completion count above: dynamic runtime config reload, per-field source explainer, declarative vehicle IAM policy tables, DTLS cookies, per-service granular metrics, automatic task respawn, ARXML import, and multicast hop TTL config.
 
 ---
 

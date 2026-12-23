@@ -90,13 +90,13 @@ Write each fact in one place and link to it via relative Markdown links:
 
 Before adding or editing a section, ask: "Who reads this, when, and what action do they take?" Split mixed-audience content into their respective documents and cross-link.
 
-- **Integration & operations** go in the user manual; **test topology, fault injection, and measurements** go in validation docs; **internal mechanisms** go in design.
+- **Integration, runtime usage, and troubleshooting** go in the user manual; **test topology, fault injection, and measurements** go in validation docs; **internal mechanisms** go in design.
 - **Requirements vs. current status**: passing a test updates validation docs and `progress.md`, never rewrites product requirements.
 - **Performance numbers**: full topologies, workloads, commands, and caveats belong in validation docs; cite concise conditioned conclusions in the user manual only when helpful for config/sizing.
 
 ### Clear, Reader-Focused Language
 
-Write in clear, direct prose for application developers, operators, and maintainers rather than internal jargon. Define domain/protocol terms briefly on first use and keep terminology consistent. Never sacrifice technical precision for vagueness.
+Write in clear, direct prose for application developers, system integrators, and maintainers rather than internal jargon. Define domain/protocol terms briefly on first use and keep terminology consistent. Never sacrifice technical precision for vagueness.
 
 ### Formatting and Consistency
 

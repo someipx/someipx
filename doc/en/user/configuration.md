@@ -2,7 +2,7 @@
 
 English | [简体中文](../../user/configuration.md)
 
-[User Manual](README.md) · [Application API](api.md) · [Operations & Troubleshooting](operations.md)
+[User Manual](README.md) · [Application API](api.md) · [Runtime & Troubleshooting](runtime.md)
 
 someipx uses TOML to declare network domains, service interfaces, remote topologies, and security profiles. Configuration can be loaded globally by `someipxd` at startup or submitted per application during `Application::connect`. Validate multi-file configs offline before deployment with [`someipxctl config check FILE...`](cli.md#offline-configuration-validation-before-deployment).
 
@@ -13,7 +13,7 @@ someipx uses TOML to declare network domains, service interfaces, remote topolog
 When the peer broadcasts SOME/IP-SD Offers, the consumer only needs to declare the service and members it uses; without SD, specify the peer's static address and ports explicitly.
 
 ### Template 1: Local Loopback Development & Debugging
-Ideal for single-host development. Uses the loopback interface (`lo0` on macOS, `lo` on Linux) with SD and UDP methods enabled.
+Ideal for local development and testing. Uses the loopback interface (`lo0` on macOS, `lo` on Linux) with SD and UDP methods enabled.
 
 ```toml
 schema_version = 1
@@ -48,7 +48,7 @@ transport = "udp"
 groups = [1]
 ```
 
-### Template 2: Dual-Host Ethernet with TLS Security
+### Template 2: Cross-ECU Ethernet with TLS Security
 For physical Ethernet communication between two ECUs using TCP and TLS.
 
 ```toml
@@ -103,14 +103,14 @@ transport = "tls"
 1. **Multi-source merge with conflict detection**: `someipxd` accepts multiple `--config FILE` arguments, and each application can submit its own config at connect time. All sources are merged and validated together. Conflicting definitions for the same key are rejected—**later files never silently overwrite earlier ones**.
 2. **Strict schema**: Files must be UTF-8. Unknown fields are rejected at every table level so typos fail fast rather than being silently ignored.
 3. **Atomic port reservation**: When activating config, the daemon binds all declared endpoints. If any port is already occupied, the entire config load rolls back atomically.
-4. **Path resolution**: Certificate paths (`trust_file`, `certificate_file`, etc.) are opened by `someipxd`. Use absolute paths in production to avoid working-directory ambiguity.
+4. **Path resolution**: Certificate paths (`trust_file`, `certificate_file`, etc.) are opened by `someipxd`. Use absolute paths on target ECU deployments to avoid working-directory ambiguity.
 
 ---
 
-## Host-Wide Logging Configuration
-<a id="host-wide-logging-configuration"></a>
+## Node-Wide Logging Configuration
+<a id="node-wide-logging-configuration"></a>
 
-Host-wide logging uses a separate file at `/etc/someipx/logging.toml` (or `~/.config/someipx/logging.toml` for local dev). Both `someipxd` and SDK applications load it automatically on startup:
+Node-wide logging uses a separate file at `/etc/someipx/logging.toml` (or `~/.config/someipx/logging.toml` for local dev). Both `someipxd` and SDK applications load it automatically on startup:
 
 ```toml
 [logging]
@@ -120,7 +120,7 @@ keep_files = 3                    # Total rotated files to keep (including activ
 ```
 
 - When the active file reaches `max_file_bytes`, it rotates (`someipxd.log.1`, `someipxd.log.2`, ...) and deletes older files beyond `keep_files`.
-- See [Logs and Diagnostics](operations.md#logs-and-diagnostics) for log format and tracing guidance.
+- See [Logs and Diagnostics](runtime.md#logs-and-diagnostics) for log format and tracing guidance.
 
 ---
 

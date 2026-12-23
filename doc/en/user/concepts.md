@@ -10,7 +10,7 @@ Understanding the communication model and resource lifecycles before writing app
 
 ## Architecture: Why a Centralized Daemon?
 
-Automotive Ethernet communication demands strict resource isolation and predictable timing. In SOME/IP, Service Discovery (SD) timers, multicast listeners, UDP TP reassembly, and TLS/DTLS handshakes all require complex host-wide protocol state machines.
+Automotive Ethernet communication demands strict resource isolation and predictable timing. In SOME/IP, Service Discovery (SD) timers, multicast listeners, UDP TP reassembly, and TLS/DTLS handshakes all require complex node-wide protocol state machines.
 
 someipx uses a classic **resident daemon (`someipxd`) + application SDK** architecture:
 - **Daemon (`someipxd`)**: The sole owner of host network protocol state. It binds ports, handles multicast traffic, drives SOME/IP-SD state machines, multiplexes UDP/TCP connections, and handles TP segmentation.
@@ -33,14 +33,14 @@ flowchart LR
 ```
 
 ### 1. Service and Instance
-- **Service**: A logical group of business capabilities identified by a 16-bit Service ID (for example, body control or perception).
+- **Service**: A logical group of application capabilities identified by a 16-bit Service ID (for example, body control or perception).
 - **Instance**: A concrete deployment of a service identified by an Instance ID (for example, front-left vs. front-right radar).
 - **Versioning**: Each service has a Major version (breaking changes) and a Minor version (backward-compatible changes). Consumers specify match rules to discover compatible instances.
 
 ### 2. Methods
 Methods trigger explicit operations or data queries between applications:
 - **Request-Response (RR)**: The client sends a request and waits (async or blocking) for the provider's reply. Even an empty payload is a valid business response.
-- **Fire-and-Forget (FF)**: The client sends a request without expecting a reply (commonly used for high-frequency telemetry or logging). The SDK reports success once the request is accepted into the local send path.
+- **Fire-and-Forget (FF)**: The client sends a request without expecting a reply (commonly used for high-frequency sensor sampling or logging). The SDK reports success once the request is accepted into the local send path.
 
 ### 3. Events and Eventgroups
 - **Event**: Publish-subscribe push notifications emitted when the provider has new data.
@@ -57,7 +57,7 @@ A Field combines state storage with change notifications:
 ## Provider Lifecycle and Readiness
 
 ### All-or-Nothing Readiness
-In automotive systems, multiple local microservices often cooperate to implement one service instance (for example, Process A handles methods while Process B publishes sensor events).
+In automotive systems, multiple local application processes often cooperate to implement one service instance (for example, Process A handles methods while Process B publishes sensor events).
 
 someipx enforces strict **all-or-nothing readiness**:
 1. Calling `app.offer_service()` registers only the local application's intent to provide its portion of the service.
@@ -65,7 +65,7 @@ someipx enforces strict **all-or-nothing readiness**:
 3. If any required capability disappears (for example, a process owning a required method exits unexpectedly), the daemon immediately marks the service unavailable and broadcasts StopOffer so external peers do not call a half-ready service.
 
 ### Suspending and Resuming
-- Call `app.stop_offer_service()` to withdraw a service temporarily for maintenance or reload.
+- Call `app.stop_offer_service()` to withdraw a service temporarily during mode changes or software updates.
 - Field registrations and current values are retained in the SDK during suspension, so calling `offer_service()` later resumes without re-initializing field state.
 
 ---
@@ -105,7 +105,7 @@ To guarantee deterministic latency and high throughput, the SDK decouples I/O an
   - **Result lane**: Async call completion callbacks;
   - **Diagnostic lane**: Disconnect and data-loss alerts.
 
-This isolation ensures that **even under heavy event bursts, critical discovery notifications and RPC results continue to be delivered promptly** without starvation.
+This isolation ensures that **even under heavy event bursts, critical discovery notifications and method call results continue to be delivered promptly** without starvation.
 
 > [!IMPORTANT] Best Practice
 > Keep callbacks lightweight. If a method needs slow disk I/O or heavy computation, hand the work off to your own worker pool and reply asynchronously using deferred responses (such as Rust's `ResponseSender`) instead of blocking SDK callback threads.

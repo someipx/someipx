@@ -1,10 +1,10 @@
-# Operations & Troubleshooting Guide
+# Runtime & Troubleshooting
 
-English | [简体中文](../../user/operations.md)
+English | [简体中文](../../user/runtime.md)
 
 [User Manual](README.md) · [CLI Reference](cli.md) · [Configuration Reference](configuration.md) · [Application API](api.md)
 
-This guide is for deployment engineers and operators managing the `someipxd` communication daemon, monitoring runtime health, reading logs, and diagnosing communication failures.
+This guide is for system integrators and test engineers covering `someipxd` startup options, runtime behavior, log inspection, and troubleshooting common communication issues.
 
 Run the commands below from the SDK package root; tools live in `bin/` and do not need to be on `PATH`.
 
@@ -12,7 +12,7 @@ Run the commands below from the SDK package root; tools live in `bin/` and do no
 
 ## Starting and Managing the Daemon
 
-`someipxd` is the resident process owning host network I/O and protocol state. Configure a single host-wide [logging configuration](configuration.md#host-wide-logging-configuration) and `someipxd` will automatically create and rotate log files.
+`someipxd` is the resident process owning node network I/O and protocol state. Configure a single node-wide [logging configuration](configuration.md#node-wide-logging-configuration) and `someipxd` will automatically create and rotate log files.
 
 ```sh
 # Basic startup command
@@ -20,7 +20,7 @@ bin/someipxd --socket /tmp/someipxd.sock --workers 4 \
   --config examples/sdk-example.toml
 ```
 
-On Linux, change `interface = "lo0"` to `"lo"` in the example config or use the temporary config generated in the [Quick Start](quickstart.md). In production deployments, pass absolute paths to `--config`.
+On Linux, change `interface = "lo0"` to `"lo"` in the example config or use the temporary config generated in the [Quick Start](quickstart.md). On target ECU deployments, pass absolute paths to `--config`.
 
 ### Startup CLI Options
 
@@ -39,7 +39,7 @@ On Linux, change `interface = "lo0"` to `"lo"` in the example config or use the 
 | `--log-filter PREFIX=LEVEL` | Override log level by module target prefix (e.g., `network=debug`) | Repeatable; longest prefix wins |
 | `--log-console` | Write logs to `stderr` for foreground debugging | Mutually exclusive with `--log-file` and `--log-udp` |
 | `--log-file FILE` | Explicitly specify a log output file path | Uses host logging config by default |
-| `--log-udp IP:PORT` | Forward logs over UDP to a remote collector | Useful for centralized collection; unencrypted |
+| `--log-udp IP:PORT` | Forward logs over UDP to an external log sink | Useful for bench debugging or external logging; unencrypted |
 
 ### Local Direct Transport for Methods and Events
 <a id="local-direct-transport-for-methods-and-events"></a>
@@ -85,7 +85,7 @@ When the control connection drops, the SDK closes direct channels and fails in-f
 ### 3. Subscribed to Events, but No Notifications Arrive
 - **Check Eventgroup mapping**: Confirm the Event ID belongs to an Eventgroup in the config.
 - **Check `SubscriptionStatus` callbacks**:
-  - `PendingAck`: Subscribe was sent and awaits peer ACK; check firewalls on unicast UDP/TCP ports.
+  - `PendingAck`: Subscribe was sent and awaits peer ACK; check host packet filters (`iptables`/`nftables`), VLAN configuration, or Ethernet switch ACLs on unicast UDP/TCP ports.
   - `Active`: Peer acknowledged the subscription; check whether the provider is actually calling `publish_event`.
 - **Check multicast**: For multicast events, verify the NIC has the `MULTICAST` flag and switches handle IGMP snooping properly.
 

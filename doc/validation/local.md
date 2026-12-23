@@ -117,7 +117,7 @@ sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linu
 ```
 
 已验证状态：
-- **Linux（x86_64 / aarch64，glibc 2.31 基线）**：守护进程静态链接内置 OpenSSL 3.x，ELF 最高符号版本不超过 `GLIBC_2.30`，已在 Linux x86_64 与 aarch64 物理双机上运行通过离线包检查、E2E、TLS/DTLS、C99 探针及 ETS。
+- **Linux（x86_64 / aarch64，glibc 2.31 基线）**：守护进程静态链接内置 OpenSSL 3.x，ELF 最高符号版本不超过 `GLIBC_2.30`，已在 Linux x86_64 与 aarch64 物理双机上运行通过离线包检查、E2E、TLS/DTLS、C99 验证程序及 ETS。
 - **macOS（arm64）**：动态库使用 `@rpath/libsomeipx_sdk_c.dylib`，已完成本机运行验证。
 - **Windows（`x86_64-pc-windows-gnu`）**：已完成工具链编译、C DLL/导入库链接和离线检查，未在 Windows 实机运行（本地 IPC 后端尚未实现）。QNX 尚无厂商 SDP，未构建。
 
@@ -174,6 +174,6 @@ cargo test --locked -p someipx-runtime --bin someipxd controlled_interface_loss_
 - 开发机已完成 Linux ARM64（IPC、Rust SDK 和 C SDK）交叉编译检查与 Windows GNU x86_64 C SDK DLL 交叉链接；Windows 目标机尚未实际运行。
 
 ## 3. 适用范围与已知限制
-- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18）原生通过全部 10 个 crate 单元测试、44 项 Python 集成脚本、`direct_rr.py`、`loopback_business.py`、`async_load.py`、`verify_secure_daemon.py` 与原生 C11 探针；并在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过 `tests/integration/multicast_isolation.py`（双网络命名空间 + 独立 `veth` + 802.1Q `vlan10`/`vlan20`，验证 IPv4/IPv6 共享组播组与端口下的 SD 与业务组播零串收，以及跨网卡单播不会串到错误接口）。
+- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18）原生通过全部 10 个 crate 单元测试、44 项 Python 集成脚本、`direct_rr.py`、`loopback_business.py`、`async_load.py`、`verify_secure_daemon.py` 与原生 C11 验证程序；并在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过 `tests/integration/multicast_isolation.py`（双网络命名空间 + 独立 `veth` + 802.1Q `vlan10`/`vlan20`，验证 IPv4/IPv6 共享组播组与端口下的 SD 与业务组播零串收，以及跨网卡单播不会串到错误接口）。
 - SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
 - 尚未接入按代码覆盖率引导的模糊测试（如 `cargo-fuzz` / libFuzzer）。

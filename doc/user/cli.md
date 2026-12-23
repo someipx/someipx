@@ -1,13 +1,13 @@
-# someipxctl 命令行诊断工具
+# someipxctl 命令行工具
 
 [English](../en/user/cli.md) | 简体中文
 
-[返回用户手册](README.md) · [运行与运维](operations.md) · [应用 API](api.md)
+[返回用户手册](README.md) · [运行与故障排查](runtime.md) · [应用 API](api.md)
 
 部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `trace` 采样请求耗时。
 
 > [!NOTE] 职责边界
-> `someipxctl` 的 `status` 与 `trace` 为**只读诊断操作**；`security reload` 与 `domain pause/resume` 属于**受权管理写操作**，须经守护进程核验管理员 UID（`--admin-uid`）及可选专用管理套接字（`--admin-socket`），不复用只读观察者通道。`--admin-socket` 固定为 `0600`，面向 `root` 或与 `someipxd` 同 UID 的特权管理进程；若需委派给非 root 异 UID 进程，请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）与 `--admin-uid`。守护进程的启停与重启请通过系统服务管理器（如 systemd）或 `SIGINT` / `SIGTERM` 管理。
+> `someipxctl` 的 `status` 与 `trace` 只读取运行状态；`security reload` 与 `domain pause/resume` 会修改运行状态，守护进程会校验调用进程的 UID（`--admin-uid`）及可选的专用控制套接字（`--admin-socket`），不走普通的只读诊断通道。`--admin-socket` 固定为 `0600`，供 `root` 或与 `someipxd` 同 UID 的系统管理进程调用；如果需要放行其他非 root 进程（如上层状态管理或密钥管理进程），请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）并用 `--admin-uid` 指定允许的 UID。守护进程的启停与重启请通过执行管理框架（如 AUTOSAR AP `ara::exec`）、系统进程管理器（如 `systemd`）或 `SIGINT` / `SIGTERM` 信号控制。
 
 以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
 
@@ -30,9 +30,9 @@ someipxctl --help
 | `config check FILE...` | 合并检查 1～64 个部署配置文件并输出格式化 JSON | 不连接守护进程；错误返回非零退出码；不输出私钥路径或 URI |
 | `status`（可省略） | 获取守护进程当前完整的运行时快照（JSON 格式） | 输出到标准输出；只读操作 |
 | `trace <SERVICE> <METHOD> <SECONDS>` | 对指定服务与方法开启限时耗时采样 | 采样窗口 1～60 秒，结束后输出统计 JSON |
-| `security reload` | 原子重载全部已配置的证书、私钥与 CRL | 受管理员 UID/`--admin-socket` 校验保护；成功递增上下文代次并重置现有安全连接按新上下文重建；失败原子回滚不影响旧上下文与在途连接 |
-| `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与业务通信（发出 `StopOffer`/`StopSubscribe`） | 受管理员权限保护；不影响其他域与物理网卡状态 |
-| `domain resume <DOMAIN>` | 恢复先前暂停的网络域，重新进入发现、通告与订阅流程 | 受管理员权限保护；若物理网卡离线则仍等待网卡上线 |
+| `security reload` | 原子重载全部已配置的证书、私钥与 CRL | 需通过 `--admin-uid` / `--admin-socket` 校验；成功递增上下文代次并重置现有安全连接按新上下文重建；失败原子回滚不影响旧上下文与在途连接 |
+| `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与业务通信（发出 `StopOffer`/`StopSubscribe`） | 需通过 `--admin-uid` / `--admin-socket` 校验；不影响其他域与物理网卡状态 |
+| `domain resume <DOMAIN>` | 恢复先前暂停的网络域，重新进入发现、通告与订阅流程 | 需通过 `--admin-uid` / `--admin-socket` 校验；若物理网卡离线则仍等待网卡就绪 |
 | `--socket PATH` | 指定守护进程的本地 UNIX Socket（或 `--admin-socket`）路径 | 默认 `/tmp/someipxd.sock`；建议置于受控权限目录（如 `0750`/`0700`） |
 | `--help` | 显示命令行帮助信息 | 打印后退出 |
 
@@ -55,9 +55,9 @@ bin/someipxctl config check examples/sdk-example.toml
 
 该命令仅校验 TOML 语法、跨文件引用和配置冲突，不打开套接字，也不检查本机网卡或加载证书；实际端口占用与证书可用性将在守护进程加载配置时检查。
 
-## 常用操作与实战技巧
+## 常用命令示例
 
-### 1. 快速检查守护进程健康状态
+### 1. 查看守护进程运行状态
 
 直接运行 `status` 命令（或省略子命令）获取当前快照：
 
@@ -65,8 +65,8 @@ bin/someipxctl config check examples/sdk-example.toml
 bin/someipxctl --socket /tmp/someipxd.sock status
 ```
 
-#### 配合 jq 进行自动化巡检
-输出顶层为 `Ok.Snapshot.value` 结构。在运维脚本或健康检查脚本中，可以提取关键指标：
+#### 配合 jq 提取关键字段
+输出顶层为 `Ok.Snapshot.value` 结构。在集成或测试脚本中，可以用 `jq` 提取常用状态字段：
 
 ```sh
 # 检查核心组件与事件循环是否正常就绪
@@ -75,7 +75,7 @@ bin/someipxctl status | jq -e '.Ok.Snapshot.value.core_ready == true'
 # 查看当前连接的应用会话数及在途未完成请求数
 bin/someipxctl status | jq '.Ok.Snapshot.value | {applications, pending_calls}'
 
-# 查看各网络域当前的物理端点与健康状态
+# 查看各网络域当前的网卡绑定与在线状态
 bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
 ```
 
@@ -83,14 +83,14 @@ bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
 
 ### 2. 按服务和方法进行分段耗时追踪（`trace`）
 
-排查性能或高延迟问题时，不用修改业务代码或开启 Debug 日志，可以直接在服务端启动限时采样：
+排查性能或高延迟问题时，不用修改应用代码或开启 Debug 日志，可以直接在服务端启动限时采样：
 
 ```sh
 # 对服务 0x6a61 的方法 1 开启 10 秒的耗时追踪
 bin/someipxctl --socket /tmp/someipxd.sock trace 0x6a61 1 10 > trace.json
 ```
 
-参数支持十进制或 `0x` 前缀的十六进制。采样期间在不改动业务代码的情况下计时。到期后，工具将输出包含分位数及最慢请求详情的统计结果：
+参数支持十进制或 `0x` 前缀的十六进制。采样期间不改动应用代码即可计时。到期后，工具将输出包含分位数及最慢请求详情的统计结果：
 
 ```sh
 jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' trace.json
@@ -131,7 +131,7 @@ flowchart LR
 | `receive_to_ipc` | 从网络层读取完整数据帧（含 TP 分片组包），到 daemon 准备写入本地 IPC | 网络反序列化、大报文 TP 重组或本地 IPC 队列拥塞 |
 | `ipc_to_sdk` | daemon 写入 IPC 到 SDK 完成 IPC 帧解码 | 进程间通信调度延迟或 CPU 抢占 |
 | `sdk_to_callback` | SDK 接收完成到开始调用业务回调函数 | SDK 内部业务调度通道繁忙 |
-| `callback_to_submit` | 业务回调函数开始执行，到业务提交响应（含延迟回复处理） | **最常见的瓶颈**：业务逻辑计算慢、同步磁盘/数据库 I/O 阻塞 |
+| `callback_to_submit` | 业务回调函数开始执行，到业务提交响应（含延迟回复处理） | **最常见的瓶颈**：应用逻辑计算慢、同步文件 I/O 或阻塞等待外部外设 |
 | `submit_to_write` | 业务提交回复到 SDK 开始向 IPC 发送 | SDK 内部结果编码与排队耗时 |
 | `write_to_daemon` | SDK 写入 IPC 到 daemon 接收并核实回复归属 | 本地 IPC 写入调度 |
 | `daemon_to_writer` | daemon 确认回复到移交网络发送任务 | daemon 内部网络路由分发 |
@@ -141,12 +141,12 @@ flowchart LR
 
 ## 状态快照输出字段参考
 
-`status` 命令输出的快照结构反映当前时刻的整机运行状态：
+`status` 命令输出的快照结构反映当前节点的运行状态：
 
 | 字段路径（基于 `.value`） | 含义与排查关注点 |
 | --- | --- |
 | `alive` / `core_ready` | 守护进程与核心通信循环是否就绪 |
-| `health.tasks` | 网络工作线程、服务发现线程及事件循环的心跳情况 |
+| `health.tasks` | 网络工作线程、服务发现线程及事件循环的活跃状态 |
 | `applications` | 当前已接入的本地应用会话数量 |
 | `resources` | 当前系统内已登记的服务、订阅与 Field 对象总数 |
 | `pending_calls` | 当前全系统处于在途等待响应的方法调用数 |

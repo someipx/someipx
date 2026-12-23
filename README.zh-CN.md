@@ -4,7 +4,7 @@
 
 someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议栈与 SDK，由常驻的后台通信守护进程（`someipxd`）和易于集成的应用库（Rust SDK 与 C SDK）组成。
 
-应用进程通过轻量级本地 IPC 接入守护进程，由守护进程统一管理整机的网络套接字、服务发现（SOME/IP-SD）状态机、连接多路复用、TP 传输分片重组与 TLS/DTLS 安全通道。应用层无需关注底层 socket 操作与原始报文编解码，专注于业务功能本身的实现。
+应用进程通过轻量级本地 IPC 接入守护进程，由守护进程统一管理本节点的网络套接字、服务发现（SOME/IP-SD）状态机、连接多路复用、TP 传输分片重组与 TLS/DTLS 安全通道。应用层无需关注底层 socket 操作与原始报文编解码，专注于应用功能本身的实现。
 
 当前版本为 `v0.1.0` 稳定维护基线，后续主要按需提供缺陷维护，不再投入新功能开发。本版本已完成 Linux（x86_64/aarch64）与 macOS 的核心功能、互操作、TC8 及物理双机验证；Windows 守护进程本地 IPC、QNX 与目标车规 ECU 验收未纳入本版范围。
 
@@ -14,17 +14,17 @@ someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议
 
 - **第一次体验通信？** 阅读 [快速开始指南](doc/user/quickstart.md)，在本地三步运行 daemon、消费者与提供者，观察异步发现与方法调用。
 - **将 SDK 接入已有工程？** 查阅 [构建与安装](doc/user/README.md#构建与安装)。
-- **编写业务代码？** 查阅 [应用 API 参考（Rust 与 C）](doc/user/api.md)，或[生成两种语言的编解码器](doc/user/api.md#用同一份-sidl-定义生成-rust-与-c99-编解码器)。
+- **编写应用代码？** 查阅 [应用 API 参考（Rust 与 C）](doc/user/api.md)，或[生成两种语言的编解码器](doc/user/api.md#用同一份-sidl-定义生成-rust-与-c99-编解码器)。
 - **配置网络域、端点与安全？** 查阅 [配置参考指南](doc/user/configuration.md)，部署前用 [`someipxctl config check`](doc/user/cli.md#部署前离线检查配置) 查看生效值。
-- **配置本机方法和事件的 SDK 直连？** 参阅 [本机方法和事件直连](doc/user/operations.md#本机方法和事件直连)。
-- **排查通信故障或调用超时？** 查阅 [常见症状排查](doc/user/operations.md#按症状排查) 与 [命令行诊断工具](doc/user/cli.md)。
+- **了解本机方法和事件的 SDK 直连？** 参阅 [本机方法和事件直连](doc/user/runtime.md#本机方法和事件直连)。
+- **排查通信故障或调用超时？** 查阅 [常见症状排查](doc/user/runtime.md#按症状排查) 与 [命令行诊断工具](doc/user/cli.md)。
 
 ---
 
 ## 核心特性
 
 - **服务发现（SOME/IP-SD）**：严格遵循 AUTOSAR Foundation R24-11 SOME/IP-SD 规范，支持 Offer/Find/StopOffer、服务有效期（TTL）、版本匹配、对端重启自动恢复与半周期广播优化。
-- **事件与发布订阅**：支持事件组（Eventgroup）映射、单播与组播订阅、ACK/NACK 握手确认、心跳续订与自动重试。
+- **事件与发布订阅**：支持事件组（Eventgroup）映射、单播与组播订阅、ACK/NACK 握手确认、周期续订与自动重试。
 - **丰富的通信模式**：
   - **方法调用（Method）**：支持请求-响应（Request-Response / RR）与单向调用（Fire-and-Forget / FF），具备超时控制、请求取消与迟到响应隔离。
   - **字段（Field）**：支持 Getter、Setter 与 Notifier 的自由组合，支持服务端当前值缓存及新订阅者初始值同步。
@@ -35,7 +35,7 @@ someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议
   - **透明 TP 分片（SOME/IP-TP）**：UDP 大数据自动分片传输与乱序重组，应用始终提交与接收完整数据，无需关心网络 MTU。
 - **汽车网络安全**：支持基于 TCP 的 TLS 与基于 UDP 的 DTLS 安全传输，强制证书与主体身份校验，握手失败即停止连接；可配置[证书吊销列表](doc/user/configuration.md)。
 - **多应用协作服务**：多个本地独立进程可协同提供同一服务实例的不同方法与字段，对外统一呈现为单一服务提供者。
-- **系统级可观测性**：内置只读状态快照、连接与订阅拓扑监控、自动轮转日志，以及基于 `someipxctl` 的微秒级请求分段耗时采样剖析。
+- **运行诊断与日志**：内置状态快照、连接与订阅状态查询、自动轮转日志，以及基于 `someipxctl` 的微秒级请求分段耗时采样。
 
 ---
 
@@ -114,7 +114,7 @@ crates/
   sdk-rs/         面向 Rust 开发者的 SDK crate
   sdk-c/          面向 C/C++ 开发者的 C99 头文件与库
   observability/  高性能轮转日志与运行时指标采集
-examples/         C 语言探针示例与参考 TOML 配置文件
+examples/         C 语言验证示例与参考 TOML 配置文件
 tests/            端到端集成测试、互操作测试与 TC8 一致性测试
 scripts/          构建、打包、代码检查与测试脚本
 doc/              双语用户手册、系统设计、规范遵循与验证文档

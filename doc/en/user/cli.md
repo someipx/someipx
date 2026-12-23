@@ -1,13 +1,13 @@
-# someipxctl Diagnostic CLI Reference
+# someipxctl CLI Reference
 
 English | [简体中文](../../user/cli.md)
 
-[User Manual](README.md) · [Operations & Troubleshooting](operations.md) · [Application API](api.md)
+[User Manual](README.md) · [Runtime & Troubleshooting](runtime.md) · [Application API](api.md)
 
-Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state and `trace` to profile per-stage request latency.
+Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state and `trace` to sample per-stage request latency.
 
 > [!NOTE] Scope
-> `someipxctl status` and `trace` are **read-only diagnostics**. `security reload` and `domain pause/resume` are **privileged administrative writes** checked against `--admin-uid` and optional `--admin-socket`, never sharing the unauthenticated read-only observer path. `--admin-socket` is fixed at `0600` for `root` or same-UID privileged management processes; to delegate admin commands to a non-root different-UID process, reuse `--socket` (with `--socket-mode` / `--socket-group`) and `--admin-uid`. Start, stop, and restart `someipxd` via your service manager or `SIGINT` / `SIGTERM`.
+> `someipxctl status` and `trace` are read-only queries. `security reload` and `domain pause/resume` modify live daemon state and are checked against `--admin-uid` and the optional `--admin-socket`, never sharing the read-only diagnostic path. `--admin-socket` is fixed at `0600` for `root` or same-UID system management processes; to allow another non-root process (such as upper-layer state management or key management) to run these commands, reuse `--socket` (with `--socket-mode` / `--socket-group`) and allow its UID via `--admin-uid`. Start, stop, and restart `someipxd` via your execution manager (such as AUTOSAR AP `ara::exec`), OS process manager (such as `systemd`), or `SIGINT` / `SIGTERM`.
 
 Run the commands below from the SDK package root; the binary is under `bin/` and does not need to be on `PATH`.
 
@@ -31,8 +31,8 @@ someipxctl --help
 | `status` (optional) | Fetch the daemon's current runtime snapshot as JSON | Writes to stdout; read-only |
 | `trace <SERVICE> <METHOD> <SECONDS>` | Run timed latency sampling for a specific service and method | Window 1–60 seconds; prints summary JSON on completion |
 | `security reload` | Atomically reload configured certificates, keys, and CRLs | Protected by `--admin-uid` / `--admin-socket`; on success, bumps context generation and resets existing secure connections to rebuild; on failure, rolls back leaving existing contexts and in-flight connections untouched |
-| `domain pause <DOMAIN>` | Pause SD and business traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Admin-protected; leaves sibling domains and NIC state unchanged |
-| `domain resume <DOMAIN>` | Resume a previously paused domain to re-discover, re-offer, and re-subscribe | Admin-protected; stays offline if the physical interface is down |
+| `domain pause <DOMAIN>` | Pause SD and business traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Checked against `--admin-uid` / `--admin-socket`; leaves sibling domains and NIC state unchanged |
+| `domain resume <DOMAIN>` | Resume a previously paused domain to re-discover, re-offer, and re-subscribe | Checked against `--admin-uid` / `--admin-socket`; stays offline if the physical interface is down |
 | `--socket PATH` | Daemon local Unix socket (or `--admin-socket`) path | Default `/tmp/someipxd.sock`; place in a restricted directory (e.g. `0750`/`0700`) |
 | `--help` | Print CLI usage help | Exits after printing |
 
@@ -56,9 +56,9 @@ In the JSON output:
 
 This command checks TOML syntax, cross-file references, and conflicts only. It does not open sockets, inspect host interfaces, or load TLS certificates; port reservation and certificate loading happen when the daemon loads the configuration.
 
-## Common Workflows
+## Common Usage
 
-### 1. Quick Daemon Health Check
+### 1. Inspecting Daemon Status
 
 Run `status` (or omit the subcommand) to inspect the runtime snapshot:
 
@@ -66,7 +66,7 @@ Run `status` (or omit the subcommand) to inspect the runtime snapshot:
 bin/someipxctl --socket /tmp/someipxd.sock status
 ```
 
-#### Automated Checks with `jq`
+#### Extracting Fields with `jq`
 Top-level output sits under `Ok.Snapshot.value`:
 
 ```sh
@@ -76,7 +76,7 @@ bin/someipxctl status | jq -e '.Ok.Snapshot.value.core_ready == true'
 # Check active application sessions and in-flight requests
 bin/someipxctl status | jq '.Ok.Snapshot.value | {applications, pending_calls}'
 
-# Inspect physical endpoints and health per network domain
+# Inspect physical endpoints and online state per network domain
 bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
 ```
 
@@ -84,7 +84,7 @@ bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
 
 ### 2. Per-Stage Request Latency Profiling (`trace`)
 
-Profile high latency or bottlenecks without editing business code or enabling debug logs:
+Profile high latency or bottlenecks without editing application code or enabling debug logs:
 
 ```sh
 # Sample service 0x6a61, method 1 for 10 seconds
@@ -132,7 +132,7 @@ flowchart LR
 | `receive_to_ipc` | Complete network frame received (including TP reassembly) → daemon ready to write IPC | Deserialization, large TP reassembly, or IPC queue pressure |
 | `ipc_to_sdk` | Daemon IPC write → SDK IPC frame decoded | Inter-process scheduling latency or CPU contention |
 | `sdk_to_callback` | SDK decoded request → business callback starts | Busy SDK business callback lane |
-| `callback_to_submit` | Business callback starts → response submitted (including deferred replies) | **Most common bottleneck**: slow business logic or blocking disk/DB I/O |
+| `callback_to_submit` | Business callback starts → response submitted (including deferred replies) | **Most common bottleneck**: slow application logic, blocking file I/O, or peripheral waits |
 | `submit_to_write` | Reply submitted → SDK starts IPC write | Result encoding and local send queueing |
 | `write_to_daemon` | SDK IPC write → daemon matches pending call | Local IPC write scheduling |
 | `daemon_to_writer` | Daemon matches reply → handed to network writer task | Daemon routing dispatch |
@@ -142,15 +142,15 @@ flowchart LR
 
 ## Status Snapshot Field Reference
 
-The `status` snapshot reflects the daemon's current host-wide state:
+The `status` snapshot reflects the daemon's current node state:
 
 | Field Path (under `.value`) | Meaning and Diagnostic Focus |
 | --- | --- |
 | `alive` / `core_ready` | Whether the daemon and core loops are ready |
-| `health.tasks` | Heartbeats of network workers, SD workers, and event loops |
+| `health.tasks` | Liveness status of network workers, SD workers, and event loops |
 | `applications` | Number of connected local application sessions |
 | `resources` | Total registered services, subscriptions, and fields |
-| `pending_calls` | Number of in-flight RPC calls across the daemon |
+| `pending_calls` | Number of in-flight method calls across the daemon |
 | `connections.active[].datagram_retained_bytes` | Bytes currently held by a datagram receiver, including partial TP buffers, overhead, and unreleased payloads (`0` when released, `null` if unmeasured) |
 | `connections.metrics` | Lifetime transport counters, notably `tp_timeouts` (reassembly timeouts), `tp_session_superseded` (same client/method overwritten by a newer Session ID), `tp_resource_rejections` (reassembly budget rejections), and `tp_invalid_segments` |
 | `connections.recent_tp_failures` | Up to 64 recent TP reassembly failures (timestamp, connection ID, peer, service, method, Session ID, reason) |

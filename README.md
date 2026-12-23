@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 someipx is a high-performance automotive Ethernet SOME/IP communication protocol stack and SDK implemented in Rust. It consists of a resident communication daemon (`someipxd`) and application libraries for both Rust and C99.
 
-Applications connect to the daemon over lightweight local IPC. The daemon centrally manages host network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on business logic rather than raw socket handling or wire encoding.
+Applications connect to the daemon over lightweight local IPC. The daemon centrally manages host network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on application logic rather than raw socket handling or wire encoding.
 
 The current release is the `v0.1.0` maintenance baseline (bug fixes only; no new feature development planned). Core functionality, interoperability, TC8 conformance, and dual-host physical Ethernet tests have been validated on Linux (`x86_64` / `aarch64`) and macOS. Windows daemon local IPC, QNX, and target automotive ECU qualification are out of scope for this release.
 
@@ -16,8 +16,8 @@ The current release is the `v0.1.0` maintenance baseline (bug fixes only; no new
 - **Integrating the SDK into an existing project?** See [Build & Installation](doc/en/user/README.md#build-and-installation).
 - **Writing application code?** Read the [Application API Reference (Rust & C)](doc/en/user/api.md) or [generate Rust and C99 codecs from a single `.sidl` schema](doc/en/user/api.md#generating-rust-and-c99-codecs-from-one-sidl-schema).
 - **Configuring domains, endpoints, and security?** See the [Configuration Reference](doc/en/user/configuration.md) and validate effective settings offline with [`someipxctl config check`](doc/en/user/cli.md#offline-configuration-validation-before-deployment).
-- **Local direct transport for methods and events?** See [Local Direct Transport for Methods and Events](doc/en/user/operations.md#local-direct-transport-for-methods-and-events).
-- **Troubleshooting failures or timeouts?** See [Symptom-Based Troubleshooting](doc/en/user/operations.md#troubleshooting-by-symptom) and the [CLI Diagnostics Reference](doc/en/user/cli.md).
+- **Local direct transport for methods and events?** See [Local Direct Transport for Methods and Events](doc/en/user/runtime.md#local-direct-transport-for-methods-and-events).
+- **Troubleshooting failures or timeouts?** See [Symptom-Based Troubleshooting](doc/en/user/runtime.md#troubleshooting-by-symptom) and the [CLI Diagnostics Reference](doc/en/user/cli.md).
 
 ---
 
@@ -35,7 +35,7 @@ The current release is the `v0.1.0` maintenance baseline (bug fixes only; no new
   - **Transparent SOME/IP-TP Segmentation**: Automatic UDP fragmentation and out-of-order reassembly for large payloads, hiding network MTU details from applications.
 - **Automotive Network Security**: TLS over TCP and DTLS over UDP with mandatory certificate and identity verification (fail-closed on handshake failure) and optional [Certificate Revocation Lists (CRLs)](doc/en/user/configuration.md#4-security-profiles-security_profiles).
 - **Multi-Application Collaborative Services**: Multiple independent local processes can cooperatively implement different methods and fields of the same service instance, presented externally as a single service provider.
-- **Built-In Observability**: Read-only runtime state snapshots, connection and subscription topology visibility, rotating structured logs, and microsecond-level stage latency profiling via `someipxctl`.
+- **Runtime Diagnostics & Logging**: Read-only runtime state snapshots, connection and subscription status inspection, rotating structured logs, and microsecond-level stage latency sampling via `someipxctl`.
 
 ---
 
@@ -111,10 +111,10 @@ crates/
   platform/       OS abstraction layer, domain-bound sockets, and async TLS/DTLS backend
   transport/      Network transport layer, SOME/IP-SD engine, and batch UDP I/O
   runtime/        Daemon core runtime (produces someipxd and someipxctl)
-  sdk-rs/         Rust SDK crate for business applications
+  sdk-rs/         Rust SDK crate for applications
   sdk-c/          C99 header and library bindings for C/C++ applications
   observability/  Async rotating file logging and runtime metrics
-examples/         C probe examples, reference TOML configs, and sample .sidl schemas
+examples/         C validation examples, reference TOML configs, and sample .sidl schemas
 tests/            End-to-end integration, interoperability, packaging, and TC8 conformance tests
 scripts/          Build, packaging, lint, and regression scripts
 doc/              Bilingual user manual, architecture & standards docs, diagrams, and validation reports

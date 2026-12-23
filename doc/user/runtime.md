@@ -1,10 +1,10 @@
-# 运行与运维排错手册
+# 运行与故障排查
 
-[English](../en/user/operations.md) | 简体中文
+[English](../en/user/runtime.md) | 简体中文
 
 [返回用户手册](README.md) · [命令行工具](cli.md) · [配置参考](configuration.md) · [应用 API](api.md)
 
-本文档面向系统部署工程师与日常运维人员，说明通信守护进程（`someipxd`）的启动管理、状态监控、日志分析以及常见通信故障的定位排查流程。
+本文档面向系统集成与测试工程师，说明通信守护进程（`someipxd`）的启动参数、运行机制、日志查看方法以及常见通信故障的排查步骤。
 
 以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
 
@@ -12,7 +12,7 @@
 
 ## 启动与管理通信守护进程（daemon）
 
-`someipxd` 是负责整机网络收发与协议状态管理的常驻服务进程。整机只需配置一份[日志配置](configuration.md#整机日志配置)，`someipxd` 会自动创建并维护轮转日志。
+`someipxd` 是负责本节点网络收发与协议状态管理的常驻进程。每个节点只需配置一份[日志配置](configuration.md#节点日志配置)，`someipxd` 会自动创建并维护轮转日志。
 
 ```sh
 # 基础启动命令
@@ -20,7 +20,7 @@ bin/someipxd --socket /tmp/someipxd.sock --workers 4 \
   --config examples/sdk-example.toml
 ```
 
-Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速开始](quickstart.md)生成的临时配置。正式部署时，把 `--config` 换成实际配置文件的绝对路径。
+Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速开始](quickstart.md)生成的临时配置。目标 ECU 部署时，把 `--config` 换成实际配置文件的绝对路径。
 
 ### 启动命令行参数
 
@@ -29,7 +29,7 @@ Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速�
 | `--socket PATH` | SDK 和诊断工具连接守护进程的 Unix 套接字（建议置于受控权限目录，如 `0750`/`0700`） | 默认 `/tmp/someipxd.sock`，权限为 0600 |
 | `--socket-mode MODE` | Unix 套接字八进制权限位（须保留属主读写，范围 `0600..0777`） | 默认 `0600` |
 | `--socket-group GROUP` | Unix 套接字属组（数字 GID 或系统组名），用于异 UID 进程接入 | 默认不修改 |
-| `--admin-socket PATH` | 可选专用管理控制 Unix 套接字（固定 `0600`，面向 `root` 或同 UID 管理进程）；指定后拒绝在业务套接字执行管理写命令；委派非 root 异 UID 请复用主 `--socket` 与 `--admin-uid` | 默认不启用；须与 `--socket` 不同 |
+| `--admin-socket PATH` | 可选专用控制 Unix 套接字（固定 `0600`，供 `root` 或同 UID 的系统管理进程使用）；指定后拒绝在主套接字执行写控制命令；需要放行非 root 异 UID 进程时请复用主 `--socket` 与 `--admin-uid` | 默认不启用；须与 `--socket` 不同 |
 | `--admin-uid UID` | 允许执行 `security reload` 与 `domain pause/resume` 的内核 UID（可重复） | 默认仅允许守护进程自身有效 UID |
 | `--lock-platform-config` | 锁定平台级配置：`domains` 与 `security_profiles` 仅允许由启动 `--config` 加载，应用仍可独立提交 `services`/`remote_services` 引用预加载名称 | 默认关闭 |
 | `--config FILE` | 加载的 TOML 配置文件路径（可重复传入多个文件整体合并） | 可重复；任一配置校验失败则全部不生效 |
@@ -39,7 +39,7 @@ Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速�
 | `--log-filter PREFIX=LEVEL`| 按模块 Target 前缀覆盖日志级别（如 `network=debug`） | 可重复指定；按最长前缀匹配 |
 | `--log-console` | 临时将日志直接输出到标准错误（stderr），便于前台交互调试 | 与 `--log-file`、`--log-udp` 互斥 |
 | `--log-file FILE` | 显式指定日志输出文件路径 | 默认使用系统全局日志配置 |
-| `--log-udp IP:PORT` | 向远程网络端点发送 UDP 格式日志 | 适用于集中式日志收集，不保证加密 |
+| `--log-udp IP:PORT` | 向远程网络端点发送 UDP 格式日志 | 适用于台架调试或转发至外部日志系统，不保证加密 |
 
 ### 本机方法和事件直连
 
@@ -58,9 +58,9 @@ macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。�
   3. 回收网络套接字与线程池；
   4. 刷新并同步日志写入缓冲区；
   5. 清理本地 UNIX Socket 文件并正常退出（退出码 0）。
-- **异常恢复**：如果系统断电或进程被强行 kill（`SIGKILL`）导致遗留了旧的 socket 文件，在重新启动前，请先使用 `ps aux | grep someipxd` 确认旧实例确实已退出，然后清理残留的 socket 文件再行启动。
-- **在线证书/CRL 轮换**：替换证书或吊销列表文件后，向 `someipxd` 发送 `SIGHUP` 或执行 `someipxctl --socket <管理或业务路径> security reload`。重载成功会递增上下文代次，现有安全连接会重置并按新上下文重建；仅在任一文件校验失败回滚时，保持旧上下文与在途连接不受影响。
-- **域级通信启停**：通过 `someipxctl --socket <管理或业务路径> domain pause <DOMAIN>` / `domain resume <DOMAIN>` 按域暂停与恢复 SD 及业务流量，供上层状态管理调用。暂停操作等待该域发出 `StopOffer` 与 `StopSubscribe` 后返回，不影响其他网络域；若设置了 `--admin-socket`，此类管理写操作仅能在 `--admin-socket` 上执行，且须满足 `--admin-uid` 校验。部署时建议将 `--socket` 与 `--admin-socket` 置于受控权限目录（如 `0750` 或 `0700`），避免 bind 到权限调整之间暴露给非授权本地用户。
+- **异常恢复**：如果系统断电或进程被强制终止（`SIGKILL`）导致遗留了旧的 socket 文件，在重新启动前，请先使用 `ps aux | grep someipxd` 确认旧实例确实已退出，然后清理残留的 socket 文件再行启动。
+- **在线证书/CRL 更新**：替换证书或吊销列表文件后，向 `someipxd` 发送 `SIGHUP` 或执行 `someipxctl --socket <控制或主套接字路径> security reload`。重载成功会递增上下文代次，现有安全连接会重置并按新上下文重建；仅在任一文件校验失败回滚时，保持旧上下文与在途连接不受影响。
+- **域级通信启停**：通过 `someipxctl --socket <控制或主套接字路径> domain pause <DOMAIN>` / `domain resume <DOMAIN>` 按域暂停与恢复 SD 及业务流量，供上层状态管理调用。暂停操作等待该域发出 `StopOffer` 与 `StopSubscribe` 后返回，不影响其他网络域；若设置了 `--admin-socket`，此类控制命令仅能在 `--admin-socket` 上执行，且须满足 `--admin-uid` 校验。部署时建议将 `--socket` 与 `--admin-socket` 置于受控权限目录（如 `0750` 或 `0700`），避免 bind 到权限调整之间暴露给非授权本地用户。
 
 ---
 
@@ -86,7 +86,7 @@ macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。�
 ### 3. 订阅了事件但始终收不到数据
 - **检查事件映射**：在配置文件中，该 Event ID 是否已归入某个 Eventgroup（事件组）？
 - **检查订阅状态**：通过消费者 SDK 订阅回调中的 `SubscriptionStatus` 观察：
-  - 若为 `PendingAck`：说明订阅报文已发出，正在等待对端响应。检查网络防火墙是否拦截了 UDP/TCP 单播端口；
+  - 若为 `PendingAck`：说明订阅报文已发出，正在等待对端响应。检查本机包过滤规则（如 `iptables`/`nftables`）、VLAN 配置或以太网交换机 ACL 是否拦截了 UDP/TCP 单播端口；
   - 若为 `Active`：说明对端已确认。此时应转向检查提供端是否有调用 `publish_event` 产生新数据。
 - **检查组播支持**：如果配置了组播事件分发，确认网卡是否启用了 MULTICAST 标志，交换机是否开启了 IGMP Snooping。
 
@@ -150,7 +150,7 @@ ss -u -a -m -p
 ### 日志文件分布与命名
 系统默认在 `/var/log/someipx/`（或当前用户的 `~/.local/state/someipx/log/`）下输出日志：
 - **`someipxd.log`**：守护进程的核心日志（网络收发、SD 服务发现、路由变更）；
-- **`app-<进程名>.log`**：各业务应用的 SDK 客户端日志（如 `app-consumer.log`、`app-provider.log`）。如果同一程序多实例运行，后续进程会自动追加后缀（如 `~2`、`~3`）。
+- **`app-<进程名>.log`**：各应用程序的 SDK 日志（如 `app-consumer.log`、`app-provider.log`）。如果同一程序多实例运行，后续进程会自动追加后缀（如 `~2`、`~3`）。
 
 ### 一行日志怎么看？
 

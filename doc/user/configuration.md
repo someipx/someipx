@@ -2,7 +2,7 @@
 
 [English](../en/user/configuration.md) | 简体中文
 
-[返回用户手册](README.md) · [应用 API](api.md) · [运行与运维](operations.md)
+[返回用户手册](README.md) · [应用 API](api.md) · [运行与故障排查](runtime.md)
 
 someipx 使用 TOML 格式定义网络域、服务接口、对端拓扑及安全证书。配置既可以在守护进程（`someipxd`）启动时整体加载，也可以在应用初始化接入时提交自身需要的声明。部署前可用 [`someipxctl config check FILE...`](cli.md#部署前离线检查配置) 合并检查这些文件。
 
@@ -13,7 +13,7 @@ someipx 使用 TOML 格式定义网络域、服务接口、对端拓扑及安全
 如果对端会发送服务通告（Offer），客户端只需声明要用的服务和成员；如果没有服务发现（SD），则要写明对端的地址和端口。
 
 ### 模板 1：本地回环开发与调试模板
-适用于单机开发测试。使用回环接口（macOS 为 `lo0`，Linux 为 `lo`），开启基础的服务发现与 UDP 方法调用。
+适用于本节点开发测试。使用回环接口（macOS 为 `lo0`，Linux 为 `lo`），开启基础的服务发现与 UDP 方法调用。
 
 ```toml
 schema_version = 1
@@ -48,7 +48,7 @@ transport = "udp"
 groups = [1]
 ```
 
-### 模板 2：跨机双机通信与安全传输模板
+### 模板 2：跨 ECU 以太网通信与安全传输模板
 适用于两台 ECU 之间的实际以太网通信，包含 TCP 传输与 TLS 加密通道。
 
 ```toml
@@ -103,13 +103,13 @@ transport = "tls"
 1. **整体合并与冲突校验**：daemon 支持通过多次 `--config FILE` 加载多份配置文件，应用在调用 `Application::connect` 时也会提交自己的配置。系统在内存中将所有配置合并后做统一完整性校验。如果同一键名在不同文件中存在定义冲突，系统会报错并拒绝启动，**不采用后加载覆盖先加载的做法**。
 2. **严格的 Schema 检查**：配置文件使用 UTF-8 编码。所有顶层与子表结构均拒绝未知字段，任何拼写错误（例如多写或错写键名）都会在解析时直接报错，避免隐式缺陷。
 3. **网络端口预留**：配置生效时，daemon 会向操作系统实际申请并绑定配置中的网络端点。如果端口已被第三方进程占用，配置将整体失败并回滚。
-4. **路径解析约定**：配置文件中涉及的安全证书（`trust_file`、`certificate_file` 等）由 daemon 进程打开。为了避免相对路径因不同运行目录产生歧义，生产部署建议使用绝对路径。
+4. **路径解析约定**：配置文件中涉及的安全证书（`trust_file`、`certificate_file` 等）由 daemon 进程打开。为了避免相对路径因不同运行目录产生歧义，目标 ECU 部署建议使用绝对路径。
 
 ---
 
-## 整机日志配置
+## 节点日志配置
 
-整机日志采用单独的配置文件，默认安装在 `/etc/someipx/logging.toml`（本地开发时也可放置在 `~/.config/someipx/logging.toml`）。daemon 和所有应用在初始化时会自动读取它，无需在业务代码中单独配置日志。
+节点日志采用单独的配置文件，默认安装在 `/etc/someipx/logging.toml`（本地开发时也可放置在 `~/.config/someipx/logging.toml`）。daemon 和所有应用在初始化时会自动读取它，无需在应用代码中单独配置日志。
 
 ```toml
 [logging]
@@ -119,7 +119,7 @@ keep_files = 3                    # 保留的历史轮转文件总数（含当�
 ```
 
 - 当单个文件写满时，系统会自动重命名并生成新文件（例如 `someipxd.log.1`、`someipxd.log.2`），旧日志超出保留数量后自动删除。
-- 更多运维与排查细节请参阅[运行与运维](operations.md#日志与故障信息)。
+- 更多日志格式与排查步骤请参阅[运行与故障排查](runtime.md#日志与故障信息)。
 
 ---
 
@@ -313,7 +313,7 @@ methods = [{ id = 1, transport = "udp" }]
 
 `minor` 是客户端接受的最低次版本，默认是 0。客户端用与本地服务相同的方式声明 `methods`、`events`、`fields` 和 `groups`；`ttl_seconds` 指动态订阅的有效期。
 
-未启用 SD 时，必须填写对端单播 `address` 及对应传输的 `udp_port` 或 `tcp_port`（如上面的双机模板所示）。启用 SD 时，动态消费方无需填写这些端点信息；若接口模板中保留了参考端口，系统也不会在收到兼容 Offer 前按参考端口发起调用，而是以 Offer 通告的地址与端口为准。若配置了静态通知接收端点（`static_subscription`），则仍需指定对端地址和端口。由于通知周期、组播分发和静态订阅列表均由提供端决定，`offer_timing`、`multicast_groups` 和 `static_subscribers` 只能写在 `[[services]]` 中。
+未启用 SD 时，必须填写对端单播 `address` 及对应传输的 `udp_port` 或 `tcp_port`（如上面的跨 ECU 模板所示）。启用 SD 时，动态消费方无需填写这些端点信息；若接口模板中保留了参考端口，系统也不会在收到兼容 Offer 前按参考端口发起调用，而是以 Offer 通告的地址与端口为准。若配置了静态通知接收端点（`static_subscription`），则仍需指定对端地址和端口。由于通知周期、组播分发和静态订阅列表均由提供端决定，`offer_timing`、`multicast_groups` 和 `static_subscribers` 只能写在 `[[services]]` 中。
 
 ---
 
@@ -337,7 +337,7 @@ allowed_client_names = ["client-a.ecu.internal"]      # 可选：仅 require_cli
 handshake_timeout_ms = 5000                           # 握手超时限制（毫秒）
 ```
 
-消费端始终检查服务端证书的信任链、有效期和名称。开启 `require_client_auth` 后，必须同时配置服务端身份（`certificate_file` 及 `private_key_file` 或 `private_key_uri`），服务端在 TLS 与 DTLS 上同样强制校验客户端证书、信任链、有效期、可选 CRL 及 `allowed_client_names`。`private_key_uri` 通过 OpenSSL 3 原生 `OSSL_STORE` 在严格非交互模式（`UI_null`）下打开私钥，适合对接 Provider 托管密钥或 PKCS#11 HSM，且与 `private_key_file` 互斥；使用 `file:` scheme 时同样强制执行普通文件校验（拒绝 FIFO 管道、设备文件、目录与非本地 authority）及 4 MiB 大小上限。设置 `crl_file` 后，文件应是单份 PEM 格式的证书吊销列表；文件不可读或格式错误会使配置被拒绝或重载回滚。轮换证书、CA 或吊销列表时，可向 `someipxd` 发送 `SIGHUP` 或执行 [`someipxctl security reload`](cli.md) 触发原子热重载：重载成功会递增上下文代次并重置现有安全连接、按新上下文重建；仅在重载失败回滚时保持旧上下文与在途连接不受影响。
+消费端始终检查服务端证书的信任链、有效期和名称。开启 `require_client_auth` 后，必须同时配置服务端身份（`certificate_file` 及 `private_key_file` 或 `private_key_uri`），服务端在 TLS 与 DTLS 上同样强制校验客户端证书、信任链、有效期、可选 CRL 及 `allowed_client_names`。`private_key_uri` 通过 OpenSSL 3 原生 `OSSL_STORE` 在严格非交互模式（`UI_null`）下打开私钥，适合对接 Provider 托管密钥或 PKCS#11 HSM，且与 `private_key_file` 互斥；使用 `file:` scheme 时同样强制执行普通文件校验（拒绝 FIFO 管道、设备文件、目录与非本地 authority）及 4 MiB 大小上限。设置 `crl_file` 后，文件应是单份 PEM 格式的证书吊销列表；文件不可读或格式错误会使配置被拒绝或重载回滚。轮换证书、CA 或吊销列表时，可向 `someipxd` 发送 `SIGHUP` 或执行 [`someipxctl security reload`](cli.md) 触发原子在线更新：重载成功会递增上下文代次并重置现有安全连接、按新上下文重建；仅在重载失败回滚时保持旧上下文与在途连接不受影响。
 
 ### 5. SDK 轻量线程档位：`[sdk]`
 

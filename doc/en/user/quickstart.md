@@ -69,4 +69,4 @@ bin/someipxctl --socket /tmp/someipxd.sock status
 
 The snapshot under `Ok.Snapshot.value` includes `core_ready`, `applications`, `resources`, `pending_calls`, and `diagnostics`. To shut down cleanly, press Enter in the consumer terminal, stop the provider, and finally press `Ctrl-C` in the daemon terminal.
 
-Both the daemon and applications write rotating logs automatically; see [Logs & Diagnostics](operations.md#logs-and-diagnostics) for file locations and format. Continue with [Core Concepts](concepts.md), [Application API](api.md), or the [Configuration Reference](configuration.md).
+Both the daemon and applications write rotating logs automatically; see [Logs & Diagnostics](runtime.md#logs-and-diagnostics) for file locations and format. Continue with [Core Concepts](concepts.md), [Application API](api.md), or the [Configuration Reference](configuration.md).

@@ -41,7 +41,7 @@ The script runs these stages in order (aborting on the first failure):
 ### 2.1 Protocol and Core Runtime Unit Tests
 - **`crates/wire`**: SOME/IP and SD codecs, primitive/typed serialization, standard test vectors and corruption recovery for all 12 E2E profiles, and TP segmentation/out-of-order reassembly.
 - **`crates/ipc` & `crates/config`**: Control/data lane isolation, multi-slot large-frame buffer reuse and byte budgets, strict TOML conflict rejection, and atomic port reservation.
-- **`crates/transport` & `crates/runtime`**: Session cleanup, all-or-nothing readiness, half-cycle multicast replies, SD peer capacity protection, late-reply isolation, and single-outcome RPC semantics.
+- **`crates/transport` & `crates/runtime`**: Session cleanup, all-or-nothing readiness, half-cycle multicast replies, SD peer capacity protection, late-reply isolation, and single-outcome method call semantics.
 - **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, C99 ABI symbol/header parity, callback lane isolation, and clean shutdown.
 
 Offline decoder mutation tests (8,192 rounds each by default; stress-testable via env var):

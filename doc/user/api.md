@@ -2,9 +2,9 @@
 
 [English](../en/user/api.md) | 简体中文
 
-[返回用户手册](README.md) · [快速开始](quickstart.md) · [业务概念](concepts.md) · [配置参考](configuration.md)
+[返回用户手册](README.md) · [快速开始](quickstart.md) · [核心概念](concepts.md) · [配置参考](configuration.md)
 
-someipx 面向业务应用提供了一致的通信入口 `Application`：
+someipx 面向应用程序提供了一致的通信入口 `Application`：
 - **Rust SDK**：`someipx_sdk` crate，提供 `async/await` 异步 API 及对应的阻塞封装（`_blocking`）；
 - **C SDK**：`someipx_sdk_c` 动态库与头文件（`include/someipx.h`），提供符合 C99 标准的类型化接口。
 
@@ -182,7 +182,7 @@ app.register_request_handler(service, Method::Exact(2), |req| {
 
 #### 发布事件
 
-`app.publish_event(service, event, payload)?` 返回发布操作。提交时需要为结果预留容量，只有需要排队时才占用业务队列容量。若提交直接返回 `ResourceExhausted`，本次事件尚未投递。若已取得发布操作，等待结果时发生错误则可能已有订阅者收到事件，参见[直连发送说明](operations.md)。
+`app.publish_event(service, event, payload)?` 返回发布操作。提交时需要为结果预留容量，只有需要排队时才占用业务队列容量。若提交直接返回 `ResourceExhausted`，本次事件尚未投递。若已取得发布操作，等待结果时发生错误则可能已有订阅者收到事件，参见[直连发送说明](runtime.md#本机方法和事件直连)。
 
 #### Field 注册与发布
 ```rust
@@ -210,10 +210,10 @@ publish.await?; // 等待本地写入完成
 ```rust
 let watch = app.watch_service(query, |status| match status {
     ServiceAvailability::Available(token) => {
-        // 服务上线，拿到 ServiceToken，开始发起订阅或调用
+        // 服务可用，拿到 ServiceToken，开始发起订阅或调用
     }
     ServiceAvailability::Unavailable(service) => {
-        // 服务下线，旧令牌自动失效
+        // 服务不可用，旧令牌自动失效
     }
     ServiceAvailability::Failed(err) => {
         // 发现任务异常
@@ -283,7 +283,7 @@ C 语言头文件位于 `include/someipx.h`。所有 C 函数均返回 `int32_t`
 | `SX_NOT_OWNER` | -7 | 无权操作该资源或句柄不匹配 |
 | `SX_STALE_HANDLE` | -8 | 句柄已失效（如服务重启或会话已更替） |
 | `SX_ALREADY_RELEASED` | -9 | 资源已被释放 |
-| `SX_UNAVAILABLE` | -10 | 服务尚未上线或底层网络端点未就绪 |
+| `SX_UNAVAILABLE` | -10 | 服务尚未可用或底层网络端点未就绪 |
 | `SX_TIMEOUT` | -11 | 操作超时 |
 | `SX_CANCELLED` | -12 | 操作已被取消 |
 | `SX_DISCONNECTED` | -13 | 与 daemon 的连接中断 |
