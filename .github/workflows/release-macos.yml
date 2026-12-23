@@ -68,8 +68,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: someipx-sdk-*
-          path: packages
+          # Single-artifact downloads extract directly into the requested path.
+          name: someipx-sdk-aarch64-apple-darwin
+          path: packages/someipx-sdk-aarch64-apple-darwin
       - name: Verify macOS archive and checksum
         run: python3 scripts/publish-release.py prepare-macos
       - name: Attach verified macOS SDK to the Linux release
