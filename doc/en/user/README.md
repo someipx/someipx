@@ -6,8 +6,8 @@ Welcome to the someipx User Manual. someipx is an automotive Ethernet SOME/IP co
 
 The SDK consists of three components:
 - **`someipxd` daemon**: A resident background process handling network I/O, Service Discovery (SOME/IP-SD), connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels.
-- **Application libraries (SDK)**: An async/blocking Rust crate (`someipx_sdk`) and a C99 library (`someipx_sdk_c`, header `someipx.h`).
-- **`someipxctl` CLI tool**: Local command-line utility for offline configuration validation, live runtime state snapshots, per-stage latency sampling, and (for authorized local UIDs) certificate reload or per-domain traffic pause/resume.
+- **Application libraries (SDK)**: An async/blocking Rust crate (`someipx_sdk`), a C99 library (`someipx_sdk_c`, header `include/someipx.h`), and a zero-dependency header-only C++17 RAII wrapper (`include/someipx.hpp`).
+- **`someipxctl` CLI tool**: Local command-line utility for offline configuration validation, live runtime state snapshots, in-memory protocol flight-event dumps, per-stage latency sampling, and (for authorized local UIDs) certificate reload, live log tuning, or per-domain traffic pause/resume.
 
 Application code only declares which services it offers, which handlers it registers, and which events it subscribes to; wire encoding, event loops, and protocol state machines are managed by the SDK and daemon.
 
@@ -36,7 +36,7 @@ After obtaining an SDK delivery package, run all setup and integration commands 
 ### Package Layout and Prerequisites
 
 - `bin/` contains prebuilt `someipxd`, `someipxctl`, `someipx-gen`, and the ETS test binary for the target platform.
-- `include/someipx.h` provides the C/C++ API; `lib/` contains the C shared and static libraries.
+- `include/someipx.h` provides the C99 API and `include/someipx.hpp` provides the zero-dependency header-only C++17 RAII wrapper (`-fno-exceptions` compatible); `lib/` contains the C shared and static libraries.
 - `rust/` is the Rust SDK and codegen workspace, containing `Cargo.toml`, `Cargo.lock`, `crates/`, `vendor/`, and `.cargo/config.toml`.
 - `examples/` contains sample configs, C examples, and `.sidl` schemas; `tests/` contains bundled TC8 and interoperability test sources.
 - `doc/en/user/` (English) and `doc/user/` (Chinese) contain the User Manual; `doc/en/design.md` and `doc/en/standards.md` (with Chinese counterparts under `doc/`) cover architecture and AUTOSAR standards conformance.
@@ -125,5 +125,14 @@ cc -std=c99 -pthread -I"$SDK_DIR/include" my_app.c \
 ```
 
 You can start from the [complete C example](api.md#complete-c-example). Some bundled C test harnesses use C11 atomics and require `-std=c11`. The shared library is `libsomeipx_sdk_c.dylib` on macOS or `libsomeipx_sdk_c.so` on Linux; for static linking, pass `lib/libsomeipx_sdk_c.a` along with any platform system libraries it requires.
+
+In C++17 projects, include `include/someipx.hpp` directly (header-only RAII over the C99 ABI, zero external dependencies, compatible with `-fno-exceptions`):
+
+```sh
+SDK_DIR="$(pwd)"
+c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_application_probe.cpp \
+  -L"$SDK_DIR/lib" -lsomeipx_sdk_c -Wl,-rpath,"$SDK_DIR/lib" \
+  -o /tmp/cpp-app
+```
 
 If you move the SDK directory later, relink or update the runtime library search path. Relative configuration file paths are resolved against the process working directory; use absolute paths on target deployments.

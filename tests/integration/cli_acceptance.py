@@ -137,6 +137,15 @@ groups=[1]
                 assert value['diagnostics']['configuration_sources']
                 assert value['diagnostics']['execution_workers'] == 2
                 assert 'PRIVATE_CLI_SAMPLE' not in result.stdout
+                # Query in-memory protocol flight recorder events without touching disk or payloads.
+                events_res = cli(['--socket', path, 'events', '--limit', '32'], True)
+                events_val = json.loads(events_res.stdout)['Ok']['Snapshot']['value']
+                assert events_val['capacity'] == 1024 and events_val['total_recorded'] >= 2
+                assert events_val['returned'] >= 2 and 'PRIVATE_CLI_SAMPLE' not in events_res.stdout
+                sess_res = cli(['--socket', path, 'events', '--category', 'session', '--limit', '16'], True)
+                sess_events = json.loads(sess_res.stdout)['Ok']['Snapshot']['value']['events']
+                assert any(e['event'] == 'attached' and 'provider' in e.get('detail', '') for e in sess_events), sess_events
+                cli(['--socket', path, 'events', '--category', 'bogus'], False)
                 # Default status and explicit status expose the same shape.
                 default = json.loads(cli(['--socket', path], True).stdout)['Ok']['Snapshot']['value']
                 assert set(default) == set(value)

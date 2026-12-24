@@ -541,6 +541,22 @@ fn every_variant_roundtrip_and_truncation() {
                 duration_secs: None,
             },
         ),
+        (
+            95,
+            Command::FlightEvents {
+                domain: Some("dom_a".into()),
+                category: Some("sd".into()),
+                limit: 64,
+            },
+        ),
+        (
+            96,
+            Command::FlightEvents {
+                domain: None,
+                category: None,
+                limit: 0,
+            },
+        ),
     ] {
         check(Request {
             id,

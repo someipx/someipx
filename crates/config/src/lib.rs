@@ -251,15 +251,75 @@ impl DomainQos {
     }
 }
 
-/// Combined kernel socket buffer and QoS settings applied when opening a socket.
+/// Per-domain TCP keepalive and dead-peer timeout policy for inbound and
+/// outbound TCP/TLS associations. Helps reclaim half-open sockets when a peer
+/// ECU loses power or enters sleep without transmitting TCP FIN/RST.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TcpKeepalive {
+    pub enabled: bool,
+    pub idle_secs: Option<u32>,
+    pub interval_secs: Option<u32>,
+    pub probes: Option<u32>,
+    /// Linux `TCP_USER_TIMEOUT` in milliseconds for unacknowledged sent data.
+    pub user_timeout_ms: Option<u32>,
+}
+impl TcpKeepalive {
+    pub fn is_empty(self) -> bool {
+        !self.enabled && self.user_timeout_ms.is_none()
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.enabled
+            && (self.idle_secs.is_some() || self.interval_secs.is_some() || self.probes.is_some())
+        {
+            return Err("idle_secs, interval_secs, and probes require enabled = true");
+        }
+        if self.idle_secs.is_some_and(|v| !(1..=86_400).contains(&v)) {
+            return Err("idle_secs must be in 1..=86400 seconds");
+        }
+        if self
+            .interval_secs
+            .is_some_and(|v| !(1..=86_400).contains(&v))
+        {
+            return Err("interval_secs must be in 1..=86400 seconds");
+        }
+        if self.probes.is_some_and(|v| !(1..=127).contains(&v)) {
+            return Err("probes must be in 1..=127");
+        }
+        if self
+            .user_timeout_ms
+            .is_some_and(|v| !(1..=86_400_000).contains(&v))
+        {
+            return Err("user_timeout_ms must be in 1..=86400000 milliseconds");
+        }
+        Ok(())
+    }
+}
+
+/// Combined kernel socket buffer, QoS, keepalive, and multicast hop settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SocketTuning {
     pub buffers: SocketBufferSizes,
     pub qos: SocketQos,
+    pub tcp_keepalive: TcpKeepalive,
+    pub multicast_ttl: Option<u8>,
 }
 impl SocketTuning {
     pub fn new(buffers: SocketBufferSizes, qos: SocketQos) -> Self {
-        Self { buffers, qos }
+        Self {
+            buffers,
+            qos,
+            tcp_keepalive: TcpKeepalive::default(),
+            multicast_ttl: None,
+        }
+    }
+    pub fn with_tcp_keepalive(mut self, tcp_keepalive: TcpKeepalive) -> Self {
+        self.tcp_keepalive = tcp_keepalive;
+        self
+    }
+    pub fn with_multicast_ttl(mut self, multicast_ttl: Option<u8>) -> Self {
+        self.multicast_ttl = multicast_ttl;
+        self
     }
 }
 
@@ -313,9 +373,19 @@ pub struct Domain {
     pub socket_buffers: SocketBuffers,
     #[serde(default)]
     pub qos: DomainQos,
+    #[serde(default)]
+    pub tcp_keepalive: TcpKeepalive,
+    /// Optional IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS` (1..=255)
+    /// for routed multi-hop automotive Ethernet topologies.
+    #[serde(default)]
+    pub multicast_ttl: Option<u8>,
     /// UDP/DTLS inactivity timeout, shared by all TP receive roles in this domain.
     #[serde(default = "default_tp_reassembly_timeout_ms")]
     pub tp_reassembly_timeout_ms: u64,
+    /// Minimum spacing in microseconds between consecutive outbound SOME/IP-TP
+    /// segments (`PRS_SOMEIP_00731`, 0 = full-rate batch transmission).
+    #[serde(default)]
+    pub tp_separation_time_us: u32,
 }
 impl Domain {
     pub fn sd_port_warning(&self) -> Option<String> {
@@ -1446,6 +1516,18 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
                     "domains.tp_reassembly_timeout_ms",
                     "expected 1..=86400000 milliseconds",
                 ));
+            }
+            if domain.tp_separation_time_us > 1_000_000 {
+                return Err(d.error(
+                    "domains.tp_separation_time_us",
+                    "expected 0..=1000000 microseconds",
+                ));
+            }
+            if domain.multicast_ttl == Some(0) {
+                return Err(d.error("domains.multicast_ttl", "expected 1..=255 hops"));
+            }
+            if let Err(reason) = domain.tcp_keepalive.validate() {
+                return Err(d.error("domains.tcp_keepalive", reason));
             }
             let buffers = domain.socket_buffers;
             for (field, size) in [

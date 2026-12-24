@@ -7,6 +7,7 @@ mod client_id;
 pub mod connections;
 pub mod direct;
 mod file_diagnostics;
+pub mod flight_recorder;
 mod global;
 pub mod health;
 pub mod limits;
@@ -204,6 +205,75 @@ impl Runtime {
     #[inline]
     pub fn request_trace(&self) -> &request_trace::RequestTrace {
         &self.global.request_trace
+    }
+
+    #[inline]
+    pub fn flight_recorder(&self) -> &Arc<flight_recorder::FlightRecorder> {
+        &self.global.flight_recorder
+    }
+
+    pub fn record_flight_event(
+        &self,
+        category: &'static str,
+        event: &'static str,
+        domain: Option<&str>,
+        service_id: Option<u16>,
+        instance_id: Option<u16>,
+        detail: impl AsRef<str>,
+    ) {
+        self.global.flight_recorder.record(
+            category,
+            event,
+            domain,
+            service_id,
+            instance_id,
+            detail,
+        );
+    }
+
+    pub fn observer_flight_events(
+        &self,
+        operation: u64,
+        peer: Option<&someipx_ipc::local_auth::PeerIdentity>,
+        domain: Option<String>,
+        category: Option<String>,
+        limit: u16,
+    ) -> Result<someipx_ipc::Reply, someipx_ipc::Error> {
+        if let Some(ref d) = domain
+            && (d.is_empty() || d.len() > 128)
+        {
+            return Err(GlobalState::err(
+                ErrorCode::InvalidConfig,
+                "invalid domain filter",
+            ));
+        }
+        if let Some(ref c) = category
+            && !flight_recorder::valid_category(c)
+        {
+            return Err(GlobalState::err(
+                ErrorCode::InvalidConfig,
+                "invalid flight event category filter",
+            ));
+        }
+        let command = Command::FlightEvents {
+            domain: domain.clone(),
+            category: category.clone(),
+            limit,
+        };
+        self.authorize_observer(operation, &command, peer)?;
+        let cap = if limit == 0 {
+            flight_recorder::FLIGHT_RECORDER_CAPACITY
+        } else {
+            usize::from(limit).min(flight_recorder::FLIGHT_RECORDER_CAPACITY)
+        };
+        Ok(Reply::Snapshot {
+            value: self.global.flight_recorder.export(
+                self.global.boot,
+                domain.as_deref(),
+                category.as_deref(),
+                cap,
+            ),
+        })
     }
 
     pub fn control_changes_for_shard(&self, shard: usize) -> tokio::sync::watch::Receiver<u64> {

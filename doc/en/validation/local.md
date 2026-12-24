@@ -26,8 +26,8 @@ The script runs these stages in order (aborting on the first failure):
 2. **Test Harness Self-Tests**: Python unit tests for the TC8 Server, ETS, interoperability, performance, packaging, and dual-host runners.
 3. **Workspace Unit & ETS Tests**: `cargo test --workspace --locked`, `tests/tc8/ets/run_ets.py`, and `network_acceptance`.
 4. **Release Build**: `cargo build --workspace --release --locked`.
-5. **Local End-to-End & Security Integration Tests**: All 43 scripts under `tests/integration/`, plus `loopback_business.py`, `async_load.py`, and `crates/platform/tests/verify_secure_daemon.py`.
-6. **C SDK & Documentation Checks**: `sh scripts/test-c-application.sh` and `python3 scripts/check-docs.py`.
+5. **Local End-to-End & Security Integration Tests**: All 44 scripts under `tests/integration/`, plus `loopback_business.py`, `async_load.py`, and `crates/platform/tests/verify_secure_daemon.py`.
+6. **C / C++17 SDK & Documentation Checks**: `sh scripts/test-c-application.sh` (covering C99 and `-std=c++17 -fno-exceptions`) and `python3 scripts/check-docs.py`.
 
 ### Environment and Prerequisites
 - **Supported Platforms**: macOS (`arm64`) and Linux (`x86_64` / `aarch64`); Windows and QNX are not yet part of the full local regression suite.
@@ -44,12 +44,17 @@ The script runs these stages in order (aborting on the first failure):
 - **`crates/transport`, `crates/runtime` & `crates/daemon`**: Domain-sharded runtime concurrency (`multi_shard_tests`), session cleanup, all-or-nothing readiness, half-cycle multicast replies, SD peer capacity protection, late-reply isolation, and single-outcome method call semantics.
 - **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, C99 ABI symbol/header parity, callback lane isolation, and clean shutdown.
 
-Offline decoder mutation tests (8,192 rounds each by default; stress-testable via env var):
+Offline decoder and 12-profile E2E mutation tests (8,192 rounds each by default; stress-testable via env var), plus 6 coverage-guided `cargo-fuzz` (libFuzzer) targets in the isolated `fuzz/` package (excluded from root workspace `Cargo.lock`):
 
 ```sh
 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
+cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
+
+# Coverage-guided fuzzing (requires nightly Rust and cargo-fuzz)
+# Targets: wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml
+(cd fuzz && cargo +nightly fuzz run wire_message -- -max_total_time=60)
 ```
 
 The ETS session wrap fixture sends its initial Offer after the receiver drains stale multicast traffic. The local direct event test waits for both subscriptions to become `Active` before checking the first publication.
@@ -61,7 +66,7 @@ Key integration scenarios covered by `scripts/test.sh`:
 - **Discovery & Subscriptions** (`discovery_minor.py`, `sd_subscription.py`, `static_events.py`): Version filtering, TTL transitions, dropped-ACK retries and late recovery, shared Eventgroup teardown, and capacity isolation.
 - **TP Reassembly Timeouts** (`tp_timeout.py`): Cleanup and normal reassembly across `80 / 800 / 2400 ms` timeout settings.
 - **Concurrency & Capacity Ceilings** (`application_races.py`, `multi_domain_concurrency.py`, `full_sessions.py`, `loopback_business.py`): Multi-domain concurrent centralized RR/events, cross-domain single-app cancel/disconnect and per-domain pause isolation, 128 in-flight call ceiling, diagnostic CLI availability at 128 full sessions, multi-app races, and zero resource leak on exit. For malformed-input concurrency see [Performance & Mixed-Load Validation](performance.md#malformed-input-with-live-traffic).
-- **Security & Fault Injection** (`certificate_matrix.py`, `slow_handshake.py`, `sd_secure_conditions.py`, `input_defense.py`, `log_storage_failure.py`): TLS/DTLS certificate validation (expired, revoked, untrusted CA, wrong subject), slow-handshake cancellation, CA rotation isolation, and full-disk log isolation.
+- **Security & Fault Injection** (`certificate_matrix.py`, `slow_handshake.py`, `sd_secure_conditions.py`, `security_production.py`, `pkcs11_security.py`, `input_defense.py`, `log_storage_failure.py`): TLS/DTLS certificate validation (expired, revoked, untrusted CA, wrong subject), stateless DTLS cookie exchange and slow-handshake cancellation, online certificate reload, PKCS#11 config validation (plus automated live SoftHSMv2 + OpenSSL 3 `pkcs11` provider mTLS handshake and reload whenever SoftHSMv2 is installed; pass `--require-softhsm` to fail when absent), and full-disk log isolation.
 
 #### Business Socket Buffers
 <a id="business-socket-buffers"></a>
@@ -79,7 +84,9 @@ python3 crates/platform/tests/verify_secure_daemon.py
 ### 2.3 C SDK and Release Package Validation
 <a id="23-c-sdk-and-package-validation"></a>
 
-- **C SDK Regression**: `sh scripts/test-c-application.sh` verifies all exported symbols against the public header and builds/runs `c_discovery_probe.c`, `c_application_probe.c`, `c_api_contract_probe.c`, and C diagnostic log checks.
+- **C / C++17 SDK Regression and Sanitizer Gate**:
+  - `sh scripts/test-c-application.sh` verifies all 39 exported symbols against `someipx.h` and builds/runs C99 probes (`c_discovery_probe.c`, `c_application_probe.c`, `c_api_contract_probe.c`, `c_typed_codec_probe.c`, `c_e2e_probe.c`) plus `examples/cpp_application_probe.cpp` under `-std=c++17 -fno-exceptions`;
+  - `sh scripts/test-c-sanitizers.sh` compiles and runs all 6 C99 and C++17 probes with `-fsanitize=address,undefined -fno-omit-frame-pointer` against a live `someipxd`.
 - **Package Build & Offline Self-Test**:
 
 ```sh
@@ -178,4 +185,4 @@ Verifies the daemon delivers interface-loss callbacks within milliseconds even w
 ## 3. Scope and Known Limitations
 - Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Both Linux ARM64 (Raspberry Pi 4B, Debian 13, Kernel 6.18) and Linux `x86_64` (Fedora 45, Kernel 7.2) passed all 17 `someipx-platform` unit tests (including IPv4/IPv6 DSCP and Linux `SO_PRIORITY` kernel socket marking) plus live `SIGHUP` TLS certificate rotation on `someipxd`; `tests/integration/multicast_isolation.py` passed on both Linux ARM64 (Kernel 6.18) and Linux `x86_64` (Kernel 6.6) using dual network namespaces + `veth` + 802.1Q `vlan10`/`vlan20` (zero cross-interface multicast bleed on shared IPv4/IPv6 groups/ports and zero cross-NIC unicast bleed).
 - For SD unicast Session ID wrap validation see [TC8 Validation](tc8.md#22-standalone-sd-session-id-wrap-check).
-- Coverage-guided fuzzing (`cargo-fuzz` / libFuzzer) has not yet been integrated.
+- Six coverage-guided `cargo-fuzz` targets (`wire_message`, `wire_sd`, `wire_tp`, `wire_e2e`, `ipc_frame`, `config_toml`) are integrated under `fuzz/`; sustained nightly fuzzing runs remain pending in a `cargo-fuzz`-equipped environment.

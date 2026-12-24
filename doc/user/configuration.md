@@ -141,8 +141,11 @@ rate_limit = "protocol=20/500ms,data=10/1s" # 可选；支持 off / default / BU
 | `address` | 字符串 | 必填 | 该网卡上的本地单播 IPv4/IPv6 地址 |
 | `client_id_prefix` | 表 | `{ value = 0, bits = 0 }` | 分配给该域的 Client ID 高位前缀，用于整车多 ECU 间的 Client ID 空间隔离 |
 | `tp_reassembly_timeout_ms`| 整数 | 1000 | 接收 UDP TP 分片时等待新片段的超时时限（毫秒） |
+| `tp_separation_time_us` | 整数 | 0 | 发送 UDP/DTLS TP 分片时的片间最小发送间隔（微秒，0～1000000，对应 `PRS_SOMEIP_00731`）；设为 `0` 时不限速并启用批量发送 |
+| `multicast_ttl` | 整数 | 可选 | 该域组播发送跳数上限（`1..=255`，映射 IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS`）；省略时沿用操作系统默认值 |
 | `discovery` | 表 | 可选 | 域内服务发现（SOME/IP-SD）配置，省略时表示纯静态通信 |
 | `socket_buffers` | 表 | 可选 | 请求操作系统为业务套接字设置的发送和接收缓冲区大小 |
+| `tcp_keepalive` | 表 | 可选 | TCP/TLS 连接保活探测参数与可选 Linux `TCP_USER_TIMEOUT` 死链超时 |
 | `qos` | 表 | 可选 | 域级 DSCP 与 Linux `SO_PRIORITY` 默认 QoS 标记 |
 
 #### `[domains.socket_buffers]` 业务套接字缓冲区
@@ -166,6 +169,26 @@ udp_receive_bytes = 2097152
 部署前运行 [`someipxctl config check`](cli.md#部署前离线检查配置)，查看各网络域的请求值。TCP 字段显示 `null` 表示不设置该方向的大小，仍由操作系统管理。
 
 如果应用使用守护进程已加载的网络域，服务声明通过 `domain` 引用它即可。若多个文件都定义同名网络域，缓冲区设置也必须一致。
+
+#### `[domains.tcp_keepalive]` TCP/TLS 死链检测
+
+用于缩短对端 ECU 静默断电或物理链路中断时的 TCP/TLS 连接感知时间，同时适用于服务端接收连接和客户端主动连接：
+
+```toml
+[domains.tcp_keepalive]
+enabled = true
+idle_secs = 5            # 空闲后首次发送保活探测的秒数（1..=86400）
+interval_secs = 2        # 两次探测之间的间隔秒数（1..=3600）
+probes = 3               # 判定断链前的最大探测次数（1..=64）
+user_timeout_ms = 10000  # 可选（仅 Linux）：TCP_USER_TIMEOUT（1..=3600000 毫秒）
+```
+
+省略该表时关闭协议栈主动设置（保留操作系统默认）。配置 `user_timeout_ms` 时须满足 `enabled = true` 或直接作用于所有该域 TCP 套接字；在非 Linux 主机上设置 `user_timeout_ms` 会明确返回 `Unsupported`，不会静默忽略。
+
+#### 组播跳数（`multicast_ttl`）与 TP 片间发送节流（`tp_separation_time_us`）
+
+- **`multicast_ttl`**（`1..=255`，可选）：统一作用于该域的 SOME/IP-SD 组播套接字与 UDP/DTLS 业务组播发送套接字，分别设置 IPv4 `IP_MULTICAST_TTL` 或 IPv6 `IPV6_MULTICAST_HOPS`。需要限制组播仅在本地二层网段内传播时可设为 `1`，跨三层车载网关转发时可按实际跳数调整。
+- **`tp_separation_time_us`**（`0..=1000000`，默认 `0`）：按 `PRS_SOMEIP_00731` 在发送多片 UDP/DTLS SOME/IP-TP 报文时于相邻分片之间插入最小发送间隔（微秒），避免高速 ECU 瞬时突发打满低算力或小缓冲接收端。保持默认 `0` 时维持全速发送并在 Linux 上启用 `sendmmsg` 批量提交。
 
 #### `[domains.qos]` 与服务级 `[services.qos]` 以太网 QoS
 
@@ -262,7 +285,7 @@ cyclic_offer_ms = 1500
 所有基于 UDP/DTLS 的方法、事件和 Field 访问均在协议栈内部自动启用 TP（SOME/IP-TP）支持。
 - **发送端**：应用提交完整业务载荷。如果数据小于等于 1400 字节，SDK 直接发送单包 UDP；如果超过 1400 字节，底层自动拆分为每片 1392 字节的 TP 分段传输。
 - **接收端**：底层重组器自动处理乱序与片段补齐，重组成完整报文后再交由应用处理。
-- **无需手动配置**：用户无需配置 MTU、TP 开关或分片大小，协议栈自动选择最优边界。
+- **默认零配置，按需可节流**：无需手动配置 MTU、TP 开关或分片大小；若对端接收缓冲受限，可在所属 `[[domains]]` 中配置 `tp_separation_time_us` 控制片间最小发送间隔。
 
 #### `[[services.fields]]` 字段定义
 ```toml

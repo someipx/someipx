@@ -54,6 +54,7 @@ fn dual_ipv6_sources_share_multicast_without_stealing_unicast_and_receive_fairly
         Some(group),
         index,
         someipx_config::SocketQos::default(),
+        None,
     )
     .unwrap();
     assert!(first.bound_to_interface(index).unwrap());
@@ -342,10 +343,15 @@ fn datagram_socket_prepare_applies_qos_dscp_and_reports_so_priority_support() {
             "ff02::118".parse::<IpAddr>().unwrap(),
         ),
     ] {
-        let prepared = DatagramSocket::prepare(local, Some(group), index, dscp_qos).unwrap();
+        let prepared =
+            DatagramSocket::prepare(local, Some(group), index, dscp_qos, Some(8)).unwrap();
         assert_eq!(
             someipx_platform::socket_dscp(&prepared.socket, local).unwrap(),
             48
+        );
+        assert_eq!(
+            someipx_platform::socket_multicast_ttl(&prepared.socket, local).unwrap(),
+            8
         );
         if let Some(mcast) = &prepared.multicast {
             assert_eq!(someipx_platform::socket_dscp(mcast, local).unwrap(), 48);
@@ -355,7 +361,7 @@ fn datagram_socket_prepare_applies_qos_dscp_and_reports_so_priority_support() {
         dscp: None,
         so_priority: Some(6),
     };
-    let res = DatagramSocket::prepare("127.0.0.1:0".parse().unwrap(), None, index, prio_qos);
+    let res = DatagramSocket::prepare("127.0.0.1:0".parse().unwrap(), None, index, prio_qos, None);
     #[cfg(target_os = "linux")]
     {
         let sock = res.unwrap();

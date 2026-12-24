@@ -6,8 +6,8 @@
 
 整个 SDK 由三部分组成：
 - **`someipxd` 守护进程**：后台常驻进程，负责网络收发、服务发现（SOME/IP-SD）、连接多路复用、TP 传输分片重组与 TLS/DTLS 安全通道；
-- **应用库（SDK）**：提供 Rust 异步库（`someipx_sdk`）和 C99 库（`someipx_sdk_c`，头文件 `someipx.h`）；
-- **`someipxctl` 命令行工具**：离线检查配置、查看守护进程运行状态和采样请求耗时，也可在通过进程 UID 校验后重载证书或暂停/恢复指定网络域的通信。
+- **应用库（SDK）**：提供 Rust 异步库（`someipx_sdk`）、C99 库（`someipx_sdk_c`，头文件 `include/someipx.h`）以及零外部依赖的 C++17 RAII 头文件封装（`include/someipx.hpp`）；
+- **`someipxctl` 命令行工具**：离线检查配置、查看守护进程运行状态、导出内存协议事件回放和采样请求耗时，也可在通过进程 UID 校验后重载证书、调整日志级别或暂停/恢复指定网络域的通信。
 
 应用代码只需要关注提供哪些服务、注册哪些处理函数以及订阅哪些事件，报文编解码、事件循环和状态机由 SDK 与守护进程处理。
 
@@ -36,7 +36,7 @@
 ### 包内目录与运行前提
 
 - `bin/` 提供本平台预编译的 `someipxd`、`someipxctl`、`someipx-gen` 和 ETS 测试程序。
-- `include/someipx.h` 是 C/C++ 接口；`lib/` 包含 C 动态库和静态库。
+- `include/someipx.h` 是 C99 接口，`include/someipx.hpp` 是零外部依赖的 C++17 RAII 头文件封装（兼容 `-fno-exceptions`）；`lib/` 包含 C 动态库和静态库。
 - `rust/` 是 Rust SDK 与代码生成器的工作区，包含 `Cargo.toml`、`Cargo.lock`、`crates/`、`vendor/` 和 `.cargo/config.toml`。
 - `examples/` 提供配置、C 示例及 `.sidl` 类型定义；`tests/` 提供随包的 TC8 和互操作测试源文件。
 - `doc/user/` 是使用手册；`doc/design.md` 与 `doc/standards.md` 说明系统架构与 AUTOSAR 规范遵循情况。
@@ -122,5 +122,14 @@ cc -std=c99 -pthread -I"$SDK_DIR/include" my_app.c \
 ```
 
 源文件可采用 [C 完整示例](api.md#c-完整示例)。包内部分 C 验证程序使用 C11 原子操作，编译那些程序时应改用 `-std=c11`。动态库为 macOS 的 `libsomeipx_sdk_c.dylib` 或 Linux 的 `libsomeipx_sdk_c.so`；静态链接时直接指定 `lib/libsomeipx_sdk_c.a`，还需按目标系统补充它依赖的系统库。
+
+在 C++17 工程中可直接包含 `include/someipx.hpp`（仅封装 C99 ABI，无需额外运行库，且完整支持 `-fno-exceptions` 车规编译选项）：
+
+```sh
+SDK_DIR="$(pwd)"
+c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_application_probe.cpp \
+  -L"$SDK_DIR/lib" -lsomeipx_sdk_c -Wl,-rpath,"$SDK_DIR/lib" \
+  -o /tmp/cpp-app
+```
 
 SDK 文件移动后，需重新链接或调整运行时库搜索路径。配置文件路径同样由启动时的工作目录决定；目标 ECU 部署建议使用绝对路径。

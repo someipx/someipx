@@ -512,6 +512,7 @@ async fn write_datagram_job(
     socket: &impl DatagramWrite,
     job: &mut WriteJob,
     scratch: &mut Vec<u8>,
+    tp_separation: Duration,
 ) -> io::Result<()> {
     if !job.binding.is_valid() {
         return Err(io::Error::new(
@@ -527,6 +528,7 @@ async fn write_datagram_job(
         .segments
         .as_ref()
         .map_or(job.packets.len(), |segments| segments.len());
+    let pace_tp = total > 1 && !tp_separation.is_zero();
     // These futures register watches lazily on the first blocked record, then
     // retain them across the job instead of subscribing again for each TP part.
     let binding_invalidated = job.binding.wait_invalidated();
@@ -545,7 +547,8 @@ async fn write_datagram_job(
         }
         let burst_end =
             (((index / NETWORK_DATAGRAM_BURST) + 1) * NETWORK_DATAGRAM_BURST).min(total);
-        if let Some(segments) = &job.segments
+        if !pace_tp
+            && let Some(segments) = &job.segments
             && let Some(batch) =
                 socket.try_send_segments(&segments[index..burst_end], session, job.target)
         {
@@ -627,10 +630,21 @@ async fn write_datagram_job(
             ));
         }
         index += 1;
-        // Limit synchronous work to a small UDP burst. Per-fragment yields
-        // amplify scheduling overhead at TP rates; this bound still lets other
-        // domains, SD timers and cancellation run during a large publication.
-        if total > 1 && index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+        if pace_tp && index < total {
+            // PRS_SOMEIP_00731: honor configured separation time between
+            // consecutive TP segments to protect low-memory peer ECU rings.
+            tokio::select! {
+                biased;
+                _ = &mut binding_invalidated => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "endpoint binding ended during TP pacing")),
+                _ = &mut scope_invalidated => {
+                    if socket.cancellation_retires() {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "secure publication withdrawn during TP pacing"));
+                    }
+                    break;
+                },
+                _ = tokio::time::sleep(tp_separation) => {}
+            }
+        } else if total > 1 && index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
             tokio::task::yield_now().await;
         }
     }
@@ -684,6 +698,7 @@ async fn datagram_writer(
     socket: &impl DatagramWrite,
     mut writes: mpsc::Receiver<WriteJob>,
     active: Rc<Cell<bool>>,
+    tp_separation: Duration,
 ) {
     let _association = AssociationGuard(active);
     let mut scratch = Vec::with_capacity(1416);
@@ -691,7 +706,8 @@ async fn datagram_writer(
         someipx_observability::KeyedRateLimiter::data_path();
     while let Some(mut job) = writes.recv().await {
         job.scope.writing();
-        if let Err(error) = write_datagram_job(socket, &mut job, &mut scratch).await {
+        if let Err(error) = write_datagram_job(socket, &mut job, &mut scratch, tp_separation).await
+        {
             if !job.binding.is_valid() && error.kind() == io::ErrorKind::ConnectionAborted {
                 return;
             }
@@ -1582,10 +1598,10 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
     }
     let routes: Rc<RefCell<HashMap<u64, ResponseRoute, someipx_runtime::FastBuildHasher>>> =
         Rc::new(RefCell::new(HashMap::with_hasher(
-            someipx_runtime::FastBuildHasher,
+            someipx_runtime::FastBuildHasher::new(),
         )));
     let mut peers: HashMap<SocketAddr, u64, someipx_runtime::FastBuildHasher> =
-        HashMap::with_hasher(someipx_runtime::FastBuildHasher);
+        HashMap::with_hasher(someipx_runtime::FastBuildHasher::new());
     let mut tick = tokio::time::interval(NETWORK_RECONCILE);
     let mut registered: Option<Rc<Vec<EffectiveProvidedService>>> = None;
     let direct = incoming.direct_responder();
@@ -2299,12 +2315,13 @@ async fn dtls_connection(
     stop: watch::Receiver<bool>,
     settings: (
         u64,
+        Duration,
         someipx_wire::ReceiveReturnCode,
         someipx_runtime::connections::Connection,
         Binding,
     ),
 ) {
-    let (tp_timeout_ms, receive_return_code, diagnostic, binding) = settings;
+    let (tp_timeout_ms, tp_separation, receive_return_code, diagnostic, binding) = settings;
     diagnostic.ready(Some(session.local_addr().unwrap_or(peer)), Some(peer));
     let budget = session.plaintext_budget();
     let (writer, mut writes) = Writer::channel(binding);
@@ -2316,7 +2333,7 @@ async fn dtls_connection(
         let mut scratch = Vec::with_capacity(1416);
         while let Some(mut job) = writes.recv().await {
             job.scope.writing();
-            if write_datagram_job(&session, &mut job, &mut scratch)
+            if write_datagram_job(&session, &mut job, &mut scratch, tp_separation)
                 .await
                 .is_err()
             {
@@ -2382,12 +2399,15 @@ struct EndpointConfig {
     interface: String,
     socket_buffers: someipx_config::SocketBuffers,
     socket_qos: someipx_config::SocketQos,
+    tcp_keepalive: someipx_config::TcpKeepalive,
+    multicast_ttl: Option<u8>,
     addr: SocketAddr,
     transport: Transport,
     budget: usize,
     profile: Option<someipx_config::SecurityProfile>,
     drain: bool,
     tp_timeout_ms: u64,
+    tp_separation_time_us: u32,
     receive_return_code: someipx_wire::ReceiveReturnCode,
 }
 async fn endpoint(
@@ -2415,14 +2435,18 @@ async fn endpoint_work(
         interface,
         socket_buffers,
         socket_qos,
+        tcp_keepalive,
+        multicast_ttl,
         addr,
         transport,
         budget,
         profile,
         drain,
         tp_timeout_ms,
+        tp_separation_time_us,
         receive_return_code,
     } = settings;
+    let tp_separation = Duration::from_micros(u64::from(tp_separation_time_us));
     let contexts = profile
         .as_ref()
         .map(|p| ctx.endpoints().security_profile(p))
@@ -2453,7 +2477,7 @@ async fn endpoint_work(
             let read = socket.clone();
             let write_active = writer.active.clone();
             children.spawn_local(async move {
-                datagram_writer(socket.as_ref(), writes, write_active).await;
+                datagram_writer(socket.as_ref(), writes, write_active, tp_separation).await;
             });
             connection(
                 ConnectionContext {
@@ -2543,10 +2567,19 @@ async fn endpoint_work(
                             if t == Transport::Tls {
                                 connection.handshaking();
                                 if let Some(acceptor)=c.and_then(|c|c.tls_server) {
-                                    match someipx_platform::async_security::tls_accept(&acceptor,stream,someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos),Duration::from_millis(p.unwrap().handshake_timeout_ms)).await {
+                                    match someipx_platform::async_security::tls_accept(&acceptor,stream,someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos).with_tcp_keepalive(tcp_keepalive),Duration::from_millis(p.unwrap().handshake_timeout_ms)).await {
                                         Ok(tls)=>stream_connection(tls,peer,table,child_ctx,child_stop,t,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
                                         Err(error)=>{
                                             connection.failed(error.kind());
+                                            let dom = table.borrow().first().map(|s| s.domain.clone());
+                                            child_ctx.runtime().record_flight_event(
+                                                "security",
+                                                "handshake_failed",
+                                                dom.as_deref(),
+                                                None,
+                                                None,
+                                                format!("transport=tls peer={peer} kind={:?}", error.kind()),
+                                            );
                                             static TLS_ACCEPT_RATE: someipx_observability::RateLimiter =
                                                 someipx_observability::RateLimiter::protocol();
                                             if let Some(suppressed) = TLS_ACCEPT_RATE.check() {
@@ -2560,7 +2593,7 @@ async fn endpoint_work(
                                         }
                                     }
                                 } else {connection.failed(io::ErrorKind::InvalidInput);}
-                            } else if let Err(error) = someipx_platform::configure_async_tcp_stream(&stream, someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos)) {
+                            } else if let Err(error) = someipx_platform::configure_async_tcp_stream(&stream, someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos).with_tcp_keepalive(tcp_keepalive)) {
                                 connection.failed(error.kind());
                             } else {
                                 tcp_connection(stream, peer, table, child_ctx, child_stop, (tp_timeout_ms,receive_return_code,connection.clone(),binding)).await;
@@ -2578,15 +2611,14 @@ async fn endpoint_work(
                 if drain {
                     drain_udp(&raw).await;
                 }
-                let listener = tokio::net::UdpSocket::from_std(raw)?;
-                diagnostic.ready(Some(listener.local_addr()?), None);
                 let profile = profile.ok_or_else(|| invalid("DTLS profile"))?;
                 let context = contexts
                     .unwrap()
                     .dtls_server
                     .ok_or_else(|| invalid("DTLS identity"))?;
+                let mut listener = someipx_platform::async_dtls::Listener::new(raw, context)?;
+                diagnostic.ready(Some(listener.local_addr()?), None);
                 let peers = Rc::new(RefCell::new(std::collections::BTreeSet::new()));
-                let mut bytes = [0u8; 65536];
                 loop {
                     tokio::select! {
                         biased;
@@ -2594,21 +2626,25 @@ async fn endpoint_work(
                         _ = stop.changed() => break,
                         Some(_) = children.join_next(), if !children.is_empty() => {
                         },
-                        received = listener.recv_from(&mut bytes) => {
-                            let (_, peer) = received?;
+                        verified = listener.listen_verified() => {
+                            let (verified_client, raw_peer) = verified?;
+                            let peer = match someipx_platform::scope_socket_addr(raw_peer, &interface) {
+                                Ok(scoped) => scoped,
+                                Err(_) => continue,
+                            };
                             if peers.borrow().len() >= 32 || !peers.borrow_mut().insert(peer) {
                                 continue;
                             }
                             let raw = someipx_platform::bind_reusable_udp(
                                 addr,
                                 &interface,
-                                someipx_config::SocketTuning::new(socket_buffers.udp(), socket_qos),
+                                someipx_config::SocketTuning::new(socket_buffers.udp(), socket_qos)
+                                    .with_multicast_ttl(multicast_ttl),
                             )?;
-                            let (table, child_ctx, child_stop, context, peers, binding) = (
+                            let (table, child_ctx, child_stop, peers, binding) = (
                                 table.clone(),
                                 ctx.clone(),
                                 stop.clone(),
-                                context.clone(),
                                 peers.clone(),
                                 binding.clone(),
                             );
@@ -2616,10 +2652,19 @@ async fn endpoint_work(
                             let connection=ctx.connection(someipx_runtime::connections::Identity{domain:table.borrow().first().map(|s|s.domain.clone()).unwrap_or_default(),services:table.borrow().iter().map(key).collect(),role:"inbound",transport:"dtls",local:Some(addr),peer:Some(peer),recoverable:false});
                             connection.handshaking();
                             children.spawn_local(async move {
-                                match someipx_platform::async_dtls::Session::accept_with_context(raw,peer,&context,timeout,budget as u32).await {
-                                    Ok(session)=>dtls_connection(session,peer,table,child_ctx,child_stop,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
+                                match someipx_platform::async_dtls::Session::accept_verified(verified_client,raw,peer,timeout,budget as u32).await {
+                                    Ok(session)=>dtls_connection(session,peer,table,child_ctx,child_stop,(tp_timeout_ms,tp_separation,receive_return_code,connection.clone(),binding)).await,
                                     Err(error)=>{
                                         connection.failed(error.kind());
+                                        let dom = table.borrow().first().map(|s| s.domain.clone());
+                                        child_ctx.runtime().record_flight_event(
+                                            "security",
+                                            "handshake_failed",
+                                            dom.as_deref(),
+                                            None,
+                                            None,
+                                            format!("transport=dtls peer={peer} kind={:?}", error.kind()),
+                                        );
                                         static DTLS_ACCEPT_RATE: someipx_observability::RateLimiter =
                                             someipx_observability::RateLimiter::protocol();
                                         if let Some(suppressed) = DTLS_ACCEPT_RATE.check() {
@@ -2664,10 +2709,12 @@ type DesiredEndpoint = (
     usize,
     Option<someipx_config::SecurityProfile>,
     u64,
+    u32,
     someipx_wire::ReceiveReturnCode,
 );
 struct Worker {
     tp_timeout_ms: u64,
+    tp_separation_time_us: u32,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     epoch: u64,
     security_generation: Option<u64>,
@@ -2761,6 +2808,7 @@ pub fn start(
                                 someipx_config::UDP_DATAGRAM_BUDGET,
                                 p,
                                 d.tp_reassembly_timeout_ms,
+                                d.tp_separation_time_us,
                                 crate::host::receive_return_code(d),
                             )
                         })
@@ -2790,7 +2838,18 @@ pub fn start(
                     w.diagnostic.abandon();
                 }
             }
-            for (k, (services, budget, profile, tp_timeout_ms, receive_return_code)) in desired {
+            for (
+                k,
+                (
+                    services,
+                    budget,
+                    profile,
+                    tp_timeout_ms,
+                    tp_separation_time_us,
+                    receive_return_code,
+                ),
+            ) in desired
+            {
                 let Some(epoch) = ctx.endpoints().generation(
                     k.1,
                     matches!(k.2, Transport::Udp | Transport::Dtls),
@@ -2808,6 +2867,7 @@ pub fn start(
                     && w.epoch == epoch
                     && w.security_generation == security_generation
                     && w.tp_timeout_ms == tp_timeout_ms
+                    && w.tp_separation_time_us == tp_separation_time_us
                     && w.receive_return_code == receive_return_code
                     && w.budget == budget
                     && w.profile == profile
@@ -2857,12 +2917,15 @@ pub fn start(
                         interface: domain.interface.clone(),
                         socket_buffers: domain.socket_buffers,
                         socket_qos,
+                        tcp_keepalive: domain.tcp_keepalive,
+                        multicast_ttl: domain.multicast_ttl,
                         addr: k.1,
                         transport,
                         budget,
                         profile: profile.clone(),
                         drain,
                         tp_timeout_ms,
+                        tp_separation_time_us,
                         receive_return_code,
                     },
                     table.clone(),
@@ -2874,6 +2937,7 @@ pub fn start(
                     k,
                     Worker {
                         tp_timeout_ms,
+                        tp_separation_time_us,
                         receive_return_code,
                         epoch,
                         security_generation,

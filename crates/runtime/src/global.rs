@@ -20,7 +20,9 @@ use crate::limits::*;
 use crate::metrics::{FastMap, RuntimeMetrics};
 use crate::routing::{CallSite, OperationContext};
 use crate::shard::SHARD_MASK;
-use crate::{AuthorizationContext, Authorizer, connections, health, request_trace};
+use crate::{
+    AuthorizationContext, Authorizer, connections, flight_recorder, health, request_trace,
+};
 use parking_lot::{Mutex, RwLock};
 use someipx_ipc::*;
 use someipx_observability::resource::{RejectionTracker, ResourceKind, ResourceReason};
@@ -345,6 +347,7 @@ pub(crate) struct GlobalState {
     pub(crate) discovered_count: AtomicUsize,
     pub(crate) publish_remaining_rate: someipx_observability::RateLimiter,
     pub(crate) request_trace: request_trace::RequestTrace,
+    pub(crate) flight_recorder: Arc<flight_recorder::FlightRecorder>,
     pub(crate) health: Mutex<health::CoreHealth>,
     pub(crate) connections: connections::Monitor,
     pub(crate) diagnostics: Mutex<DiagnosticsState>,
@@ -361,6 +364,7 @@ pub(crate) struct GlobalState {
 
 impl GlobalState {
     pub(crate) fn new(boot: u64) -> Self {
+        let flight_recorder = Arc::new(flight_recorder::FlightRecorder::default());
         Self {
             boot,
             stopping: AtomicBool::new(false),
@@ -376,8 +380,9 @@ impl GlobalState {
             discovered_count: AtomicUsize::new(0),
             publish_remaining_rate: someipx_observability::RateLimiter::data_path(),
             request_trace: Default::default(),
+            connections: connections::Monitor::with_flight_recorder(Arc::clone(&flight_recorder)),
+            flight_recorder,
             health: Mutex::new(health::CoreHealth::default()),
-            connections: connections::Monitor::default(),
             diagnostics: Mutex::new(DiagnosticsState::default()),
             observer_snapshot_permits: Arc::new(tokio::sync::Semaphore::new(OBSERVER_SLOTS)),
             app_snapshot_permits: Arc::new(tokio::sync::Semaphore::new(APP_SNAPSHOT_SLOTS)),
@@ -630,6 +635,16 @@ impl GlobalState {
             disconnect_mu: Mutex::new(()),
         });
         table.apps.insert(id, Arc::clone(&record));
+        if role == AppRole::Local {
+            self.flight_recorder.record(
+                "session",
+                "attached",
+                None,
+                None,
+                None,
+                format!("session={} name={}", session.id, record.name),
+            );
+        }
         log::info!(
             target: "runtime.session",
             "application attached session={} applications={} name={} role={} boot={}",

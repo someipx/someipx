@@ -783,6 +783,14 @@ impl DomainShard {
         let effective_online = online && !self.paused_domains.contains(domain);
         global.connections.domain_state(domain, effective_online);
         if self.offline_domains.contains(domain) == online {
+            global.flight_recorder.record(
+                "domain",
+                if online { "online" } else { "offline" },
+                Some(domain),
+                None,
+                None,
+                format!("paused={}", self.paused_domains.contains(domain)),
+            );
             log::info!(
                 target: "runtime.domain",
                 "domain={domain} online={online} paused={}",
@@ -811,6 +819,9 @@ impl DomainShard {
         if !self.paused_domains.insert(domain.to_owned()) {
             return false;
         }
+        global
+            .flight_recorder
+            .record("domain", "paused", Some(domain), None, None, "");
         log::info!(target: "runtime.domain", "domain={domain} paused=true");
         global.connections.domain_state(domain, false);
         self.deactivate_domain(
@@ -833,6 +844,14 @@ impl DomainShard {
         if !self.paused_domains.remove(domain) {
             return false;
         }
+        global.flight_recorder.record(
+            "domain",
+            "resumed",
+            Some(domain),
+            None,
+            None,
+            format!("offline={}", self.offline_domains.contains(domain)),
+        );
         log::info!(
             target: "runtime.domain",
             "domain={domain} paused=false offline={}",

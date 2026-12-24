@@ -142,8 +142,11 @@ rate_limit = "protocol=20/500ms,data=10/1s" # Optional; supports off / default /
 | `address` | string | Required | Local unicast IPv4/IPv6 address on that interface |
 | `client_id_prefix` | table | `{ value = 0, bits = 0 }` | High-bit Client ID prefix for isolating Client ID spaces across ECUs |
 | `tp_reassembly_timeout_ms` | integer | `1000` | Timeout (ms) while waiting for subsequent UDP TP segments |
+| `tp_separation_time_us` | integer | `0` | Minimum inter-segment pacing delay (`0..=1_000_000` µs, `PRS_SOMEIP_00731`) for outbound UDP/DTLS TP bursts; `0` preserves full-rate batched transmission |
+| `multicast_ttl` | integer | Optional | Outbound multicast hop limit (`1..=255`, IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS`) for SD and business sockets; OS default when omitted |
 | `discovery` | table | Optional | SOME/IP-SD settings; omit for purely static communication |
 | `socket_buffers` | table | Optional | Requested OS send/receive socket buffer sizes for business sockets |
+| `tcp_keepalive` | table | Optional | TCP/TLS keepalive probe settings and optional Linux `TCP_USER_TIMEOUT` dead-peer timeout |
 | `qos` | table | Optional | Default domain-level DSCP and Linux `SO_PRIORITY` QoS markings |
 
 #### `[domains.socket_buffers]` Business Socket Buffers
@@ -165,6 +168,26 @@ udp_receive_bytes = 2097152
 Each field accepts `1..=2147483647` bytes and applies per socket. Actual sizes are determined by the OS; if the OS rejects `setsockopt`, the endpoint/connection fails to establish. Restart `someipxd` after changing buffer settings. This table does not affect SD sockets, local IPC, or SOME/IP segmentation boundaries.
 
 Check effective requested values with [`someipxctl config check`](cli.md#offline-configuration-validation-before-deployment) (`null` means OS-managed). If multiple files declare the same domain name, their buffer settings must match.
+
+#### `[domains.tcp_keepalive]` TCP/TLS Dead-Peer Detection
+
+Configure TCP keepalive probes and optional Linux `TCP_USER_TIMEOUT` to detect silent peer power-off or severed links on both accepted server sockets and outbound client sockets:
+
+```toml
+[domains.tcp_keepalive]
+enabled = true
+idle_secs = 5            # Idle time before first keepalive probe (1..=86400 s)
+interval_secs = 2        # Interval between probes (1..=3600 s)
+probes = 3               # Probe count before declaring the peer dead (1..=64)
+user_timeout_ms = 10000  # Optional (Linux only): TCP_USER_TIMEOUT (1..=3600000 ms)
+```
+
+Omit this table to leave OS defaults untouched. Setting `user_timeout_ms` on non-Linux hosts returns `Unsupported` rather than silently ignoring the setting.
+
+#### Multicast Hop Limit (`multicast_ttl`) and Outbound TP Pacing (`tp_separation_time_us`)
+
+- **`multicast_ttl`** (`1..=255`, optional): Applied to both SOME/IP-SD and UDP/DTLS business multicast sockets (`IP_MULTICAST_TTL` on IPv4, `IPV6_MULTICAST_HOPS` on IPv6). Set `1` to keep multicast on the local L2 segment or raise it when traversing L3 automotive gateways.
+- **`tp_separation_time_us`** (`0..=1_000_000`, default `0`): Enforces a minimum inter-segment spacing in microseconds (`PRS_SOMEIP_00731`) when sending multi-segment UDP/DTLS SOME/IP-TP payloads so fast ECUs do not overrun constrained receivers. Leaving it at `0` keeps full-rate transmission and Linux `sendmmsg` batching.
 
 #### `[domains.qos]` and Service-Level QoS
 
@@ -261,7 +284,7 @@ Unspecified fields inherit from `[domains.discovery.offer]` and then built-in de
 All UDP/DTLS methods, events, and fields enable SOME/IP-TP automatically:
 - **Sender**: Payloads `<= 1400` bytes go as a single UDP datagram; larger payloads automatically segment into 1,392-byte TP segments.
 - **Receiver**: Automatically handles bounded out-of-order segments and delivers complete reassembled payloads to applications.
-- **Zero configuration**: No manual MTU, TP flag, or segment size tuning required.
+- **Zero configuration by default, optional pacing**: No manual MTU, TP flag, or segment size tuning is required; when targeting receivers with tight buffers, set `tp_separation_time_us` on the owning `[[domains]]` entry to pace outbound segments.
 
 #### `[[services.fields]]` Field Definitions
 ```toml

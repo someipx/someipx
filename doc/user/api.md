@@ -6,7 +6,7 @@
 
 someipx 面向应用程序提供了一致的通信入口 `Application`：
 - **Rust SDK**：`someipx_sdk` crate，提供 `async/await` 异步 API 及对应的阻塞封装（`_blocking`）；
-- **C SDK**：`someipx_sdk_c` 动态库与头文件（`include/someipx.h`），提供符合 C99 标准的类型化接口。
+- **C / C++ SDK**：`someipx_sdk_c` 库提供符合 C99 标准的类型化头文件（`include/someipx.h`）以及零外部依赖的 C++17 RAII 头文件封装（`include/someipx.hpp`，兼容 `-fno-exceptions`）。
 
 应用只需调用业务 API 完成服务发现、方法调用、事件发布与订阅，底层的 IPC 封包、网络协议状态机及事件循环均由 SDK 与守护进程协同管理。
 
@@ -377,7 +377,14 @@ int main(int argc, char **argv) {
 上层平台（如 AUTOSAR AP `ara::exec` / `ara::log`）可在连接前注册进程级钩子：
 - **线程启动钩子**：Rust 使用 `Config::with_thread_start_hook`（守护进程使用 `someipx_runtime::set_thread_start_hook`），C 使用 `sx_set_thread_start_hook(handler, user)`，在每个新建工作线程（`io`/`ctl`/`biz`/`sub`）启动时触发一次，传入角色、序号与线程名；配合 `[sdk]` 四类线程数或 `Config::with_worker_counts(io, control, business, subscription)` 可缩减至轻量档位（最小各 1 线程）。
 - **统一可插拔日志接口**：默认直接输出到 `stderr`（不创建本地文件或后台日志线程，受 `SOMEIPX_LOG` 与 `SOMEIPX_LOG_RATE_LIMIT` 控制）；Rust 提供 `set_log_handler`、`clear_log_handler`、`use_rust_log_facade`、`set_log_file`、`set_log_level`、`set_log_filter` 与 `set_log_rate_limit`，C 提供 `sx_set_log_handler`（传 `NULL` 恢复默认 `stderr`）、`sx_set_log_file`、`sx_set_log_level`、`sx_set_log_filter` 与 `sx_set_log_rate_limit`。回调记录包含壁钟毫秒（`wall_unix_ms`）、节点共享单调毫秒（`mono_ms`）、进程号、线程号及脱敏截断后的消息，级别过滤在格式化前执行。
-- **权限策略回调**：嵌入式守护进程通过 `Authorizer::authorize` 与 `Authorizer::authorize_direct`（均接收内核 `PeerIdentity`）执行集中路径与本机直连准入控制。
+- **权限策略与嵌入式守护进程宿主**：Rust 宿主进程可通过 `someipx_daemon::DaemonBuilder`（设置套接字、配置、工作线程数、`AdminPolicy`、自定义 `Authorizer` 与就绪回调 `on_ready`）在同一进程内启动守护进程并持有 `DaemonHandle` 控制优雅停机，同时支持原生 Unix `NOTIFY_SOCKET`（`sd_notify` `READY=1` / `STOPPING=1`）通知。安装 `Authorizer` 后，`authorize` 与默认拒绝的 `authorize_direct` 均接收内核 `PeerIdentity` 执行准入校验。
+
+## C++17 RAII 封装（`include/someipx.hpp`）
+
+面向车规 C++17 应用提供零外部依赖的单头文件封装 `include/someipx.hpp`，直接包装 C99 ABI 且完整支持 `-fno-exceptions`（通过 `someipx::Result<T>` 返回 `int32_t` 状态码，不抛出异常）：
+- **确定性资源回收**：`someipx::Application`、`ServiceToken`（支持显式 `retain()` 跨线程持有）、`WatchGuard`、`SubscriptionGuard` 与 `DeferredResponse` 均遵循仅移动（move-only）RAII 语义，析构时自动退订、停止监听、释放令牌或安全关闭会话；
+- **回调安全托管**：通过堆稳定回调上下文统一管理持久与一次性 `std::function` 回调，在 `Application::deinit()` 成功排空回调池后释放未执行的一次性上下文，确保回调不访问悬空内存；
+- **完整通信能力**：覆盖同步/异步 RR、FF、延迟回复、`SX_ERROR` 扩展错误、事件发布/订阅、Field 读写通知及 `someipx::hooks` 日志与线程启动钩子。端到端用法见随包示例 `examples/cpp_application_probe.cpp`，编译命令见[在 C/C++ 工程中接入](README.md#在-cc-工程中接入)。
 
 ## 用同一份 `.sidl` 定义生成 Rust 与 C99 编解码器
 

@@ -36,6 +36,7 @@ impl DatagramSocket {
                     .unwrap_or(0),
             },
             someipx_config::SocketQos::default(),
+            None,
         )
     }
     /// Reserve the concrete source/unicast descriptor and the group-only receive
@@ -45,6 +46,7 @@ impl DatagramSocket {
         group: Option<IpAddr>,
         interface: u32,
         qos: someipx_config::SocketQos,
+        multicast_ttl: Option<u8>,
     ) -> Result<Self, Error> {
         if local.ip().is_unspecified() || local.ip().is_multicast() {
             return Err(Error::Wire(someipx_wire::Error::Configuration));
@@ -55,7 +57,7 @@ impl DatagramSocket {
         {
             return Err(Error::Wire(someipx_wire::Error::Configuration));
         }
-        let socket = prepared_socket(local, interface, qos)?;
+        let socket = prepared_socket(local, interface, qos, multicast_ttl)?;
         let mut local = local;
         local.set_port(socket.local_addr()?.port());
         let multicast = prepare_multicast(&socket, local, group, interface, qos)?;
@@ -919,7 +921,7 @@ fn prepare_multicast(
             SocketAddr::V6(std::net::SocketAddrV6::new(ip, local.port(), 0, interface))
         }
     };
-    let receiver = prepared_socket(address, interface, qos)?;
+    let receiver = prepared_socket(address, interface, qos, None)?;
     let interface_addr = match local {
         SocketAddr::V4(_) => local,
         SocketAddr::V6(mut v6) => {
@@ -946,6 +948,7 @@ fn prepared_socket(
     local: SocketAddr,
     interface: u32,
     qos: someipx_config::SocketQos,
+    multicast_ttl: Option<u8>,
 ) -> Result<UdpSocket, Error> {
     let s = socket2::Socket::new(
         if local.is_ipv4() {
@@ -964,6 +967,7 @@ fn prepared_socket(
         someipx_platform::disable_linux_multicast_all(&s, local)?;
     }
     someipx_platform::configure_socket_qos(&s, local, qos)?;
+    someipx_platform::configure_multicast_ttl(&s, local, multicast_ttl)?;
     enable_destination_metadata(&s, local)?;
     #[cfg(target_os = "macos")]
     someipx_platform::bind_macos_interface_index(&s, local, interface)?;

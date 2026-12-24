@@ -108,6 +108,7 @@ fn classify_command(command: &Command, shard_count: usize) -> CommandTarget {
         | Command::Attach { .. }
         | Command::BindData { .. }
         | Command::TraceRequests { .. }
+        | Command::FlightEvents { .. }
         | Command::ReloadSecurity
         | Command::PauseDomain { .. }
         | Command::ResumeDomain { .. }
@@ -1939,7 +1940,9 @@ impl Runtime {
             Command::RegisterField { .. } => ("runtime.config", "register_field"),
             Command::DirectAttachAck { .. } => ("runtime.direct", "direct_attach_ack"),
             Command::DirectDetach { .. } => ("runtime.direct", "direct_detach"),
-            Command::Snapshot | Command::TraceRequests { .. } => ("runtime.diagnostics", "observe"),
+            Command::Snapshot | Command::TraceRequests { .. } | Command::FlightEvents { .. } => {
+                ("runtime.diagnostics", "observe")
+            }
             Command::ReloadSecurity
             | Command::PauseDomain { .. }
             | Command::ResumeDomain { .. }
@@ -2287,6 +2290,7 @@ impl Runtime {
                             | Command::Publish { .. }
                             | Command::Snapshot
                             | Command::TraceRequests { .. }
+                            | Command::FlightEvents { .. }
                             | Command::CallbackObservation { .. }
                             | Command::DirectAttachAck { .. }
                     );
@@ -2525,10 +2529,10 @@ impl Runtime {
             Command::Attach { .. } | Command::BindData { .. } => {
                 return Err(GlobalState::err(ErrorCode::Conflict, "already attached"));
             }
-            Command::TraceRequests { .. } => {
+            Command::TraceRequests { .. } | Command::FlightEvents { .. } => {
                 return Err(GlobalState::err(
                     ErrorCode::NotOwner,
-                    "trace requires diagnostic connection",
+                    "diagnostic query requires observer connection",
                 ));
             }
             Command::ReloadSecurity

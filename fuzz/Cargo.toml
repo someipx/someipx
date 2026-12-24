@@ -1,0 +1,44 @@
+[package]
+name = "someipx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+someipx-config = { path = "../crates/config" }
+someipx-ipc = { path = "../crates/ipc" }
+someipx-wire = { path = "../crates/wire" }
+
+[[bin]]
+name = "wire_message"
+path = "fuzz_targets/wire_message.rs"
+doc = false
+
+[[bin]]
+name = "wire_sd"
+path = "fuzz_targets/wire_sd.rs"
+doc = false
+
+[[bin]]
+name = "wire_tp"
+path = "fuzz_targets/wire_tp.rs"
+doc = false
+
+[[bin]]
+name = "wire_e2e"
+path = "fuzz_targets/wire_e2e.rs"
+doc = false
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+doc = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+doc = false

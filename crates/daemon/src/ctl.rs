@@ -5,6 +5,7 @@ fn run(path: &str, command: someipx_ipc::Command) -> Result<(), Box<dyn std::err
     let mut stream = UnixStream::connect(path)?;
     let (action, seconds) = match &command {
         Command::TraceRequests { seconds, .. } => ("trace", u64::from(*seconds)),
+        Command::FlightEvents { .. } => ("events", 0),
         Command::ReloadSecurity => ("security reload", 0),
         Command::PauseDomain { .. } => ("domain pause", 0),
         Command::ResumeDomain { .. } => ("domain resume", 0),
@@ -80,6 +81,59 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
                 path = Some(value.clone());
             }
             "status" if command.is_none() => command = Some(Command::Snapshot),
+            "events" if command.is_none() => {
+                let mut domain = None;
+                let mut category = None;
+                let mut limit: u16 = 64;
+                while let Some(next) = args.get(cursor + 1).map(String::as_str) {
+                    match next {
+                        "--domain" => {
+                            if domain.is_some() {
+                                return Err("duplicate --domain".into());
+                            }
+                            let value = args
+                                .get(cursor + 2)
+                                .filter(|v| !v.is_empty() && v.len() <= 128 && !v.starts_with("--"))
+                                .ok_or("--domain requires a valid DOMAIN name")?;
+                            domain = Some(value.clone());
+                            cursor += 2;
+                        }
+                        "--category" => {
+                            if category.is_some() {
+                                return Err("duplicate --category".into());
+                            }
+                            let value = args
+                                .get(cursor + 2)
+                                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                                .ok_or("--category requires domain|sd|subscription|direct|tp|security|session")?;
+                            if !someipx_runtime::flight_recorder::valid_category(value) {
+                                return Err(format!(
+                                    "invalid --category {value:?} (expected domain|sd|subscription|direct|tp|security|session)"
+                                ));
+                            }
+                            category = Some(value.clone());
+                            cursor += 2;
+                        }
+                        "--limit" => {
+                            let raw = args.get(cursor + 2).ok_or("--limit requires 1..=1024")?;
+                            let n = raw
+                                .parse::<u16>()
+                                .map_err(|_| "invalid --limit (expected 1..=1024)")?;
+                            if !(1..=1024).contains(&n) {
+                                return Err("invalid --limit (expected 1..=1024)".into());
+                            }
+                            limit = n;
+                            cursor += 2;
+                        }
+                        _ => break,
+                    }
+                }
+                command = Some(Command::FlightEvents {
+                    domain,
+                    category,
+                    limit,
+                });
+            }
             "security" if command.is_none() => {
                 if args.get(cursor + 1).map(String::as_str) != Some("reload") {
                     return Err("security requires subcommand: reload".into());
@@ -274,6 +328,10 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
             warnings.extend(domain.sd_port_warning());
             json!({"name": domain.name, "interface": domain.interface, "address": domain.address,
             "socket_buffers": domain.socket_buffers,
+            "tcp_keepalive": domain.tcp_keepalive,
+            "multicast_ttl": domain.multicast_ttl,
+            "tp_reassembly_timeout_ms": domain.tp_reassembly_timeout_ms,
+            "tp_separation_time_us": domain.tp_separation_time_us,
             "qos": {
                 "discovery": domain.qos.discovery(),
                 "udp": domain.qos.udp(),
@@ -399,7 +457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((path, command)) => run(&path, command),
         None => {
             println!(
-                "someipxctl [--socket PATH] [status | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN | log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600] | log rate-limit SPEC [--duration 1..3600] | log reset]\nsomeipxctl config check FILE..."
+                "someipxctl [--socket PATH] [status | events [--domain DOMAIN] [--category CAT] [--limit 1..1024] | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN | log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600] | log rate-limit SPEC [--duration 1..3600] | log reset]\nsomeipxctl config check FILE..."
             );
             Ok(())
         }
@@ -508,6 +566,27 @@ mod tests {
                 .1,
             someipx_ipc::Command::ResumeDomain { domain } if domain == "dom_a"
         ));
+        assert!(matches!(
+            arguments(&[
+                "events".into(),
+                "--domain".into(),
+                "dom_a".into(),
+                "--category".into(),
+                "sd".into(),
+                "--limit".into(),
+                "128".into(),
+            ])
+            .unwrap()
+            .unwrap()
+            .1,
+            someipx_ipc::Command::FlightEvents {
+                domain: Some(d),
+                category: Some(c),
+                limit: 128,
+            } if d == "dom_a" && c == "sd"
+        ));
+        assert!(arguments(&["events".into(), "--category".into(), "bogus".into()]).is_err());
+        assert!(arguments(&["events".into(), "--limit".into(), "0".into()]).is_err());
         assert!(matches!(
             arguments(&[
                 "log".into(),

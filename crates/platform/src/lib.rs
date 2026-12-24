@@ -2,7 +2,7 @@
 //! interface enumeration, route-change notifications, thread CPU time, and OpenSSL
 //! TLS/DTLS backends.
 pub mod interface_events;
-use someipx_config::{SocketBufferSizes, SocketQos, SocketTuning};
+use someipx_config::{SocketBufferSizes, SocketQos, SocketTuning, TcpKeepalive};
 use std::{
     io,
     net::{IpAddr, SocketAddr, TcpListener, UdpSocket},
@@ -352,6 +352,120 @@ pub fn socket_priority(socket: &impl std::os::fd::AsFd) -> io::Result<u32> {
     Ok(value as u32)
 }
 
+/// Apply optional IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS` (1..=255)
+/// for routed multi-hop Ethernet topologies.
+pub fn configure_multicast_ttl(
+    #[cfg(unix)] socket: &impl std::os::fd::AsFd,
+    #[cfg(windows)] socket: &impl std::os::windows::io::AsSocket,
+    local: SocketAddr,
+    ttl: Option<u8>,
+) -> io::Result<()> {
+    let Some(ttl) = ttl else {
+        return Ok(());
+    };
+    if ttl == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "multicast_ttl must be in 1..=255",
+        ));
+    }
+    let sock = socket2::SockRef::from(socket);
+    if local.is_ipv4() {
+        sock.set_multicast_ttl_v4(u32::from(ttl))
+    } else {
+        sock.set_multicast_hops_v6(u32::from(ttl))
+    }
+}
+
+/// Read the kernel-effective IPv4 multicast TTL or IPv6 multicast hop limit.
+pub fn socket_multicast_ttl(
+    #[cfg(unix)] socket: &impl std::os::fd::AsFd,
+    #[cfg(windows)] socket: &impl std::os::windows::io::AsSocket,
+    local: SocketAddr,
+) -> io::Result<u32> {
+    let sock = socket2::SockRef::from(socket);
+    if local.is_ipv4() {
+        sock.multicast_ttl_v4()
+    } else {
+        sock.multicast_hops_v6()
+    }
+}
+
+/// Apply TCP keepalive probes and optional Linux `TCP_USER_TIMEOUT`.
+/// Returns `ErrorKind::Unsupported` on non-Linux hosts when `user_timeout_ms` is set.
+pub fn configure_tcp_keepalive(
+    #[cfg(unix)] socket: &impl std::os::fd::AsFd,
+    #[cfg(windows)] socket: &impl std::os::windows::io::AsSocket,
+    keepalive: TcpKeepalive,
+) -> io::Result<()> {
+    keepalive
+        .validate()
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    let sock = socket2::SockRef::from(socket);
+    if keepalive.enabled {
+        sock.set_keepalive(true)?;
+        let has_params = keepalive.idle_secs.is_some()
+            || keepalive.interval_secs.is_some()
+            || keepalive.probes.is_some();
+        if has_params {
+            let mut ka = socket2::TcpKeepalive::new();
+            if let Some(idle) = keepalive.idle_secs {
+                ka = ka.with_time(std::time::Duration::from_secs(u64::from(idle)));
+            }
+            #[cfg(not(target_os = "nto"))]
+            if let Some(interval) = keepalive.interval_secs {
+                ka = ka.with_interval(std::time::Duration::from_secs(u64::from(interval)));
+            }
+            #[cfg(not(target_os = "nto"))]
+            if let Some(probes) = keepalive.probes {
+                ka = ka.with_retries(probes);
+            }
+            sock.set_tcp_keepalive(&ka)?;
+        }
+    }
+    if let Some(user_timeout_ms) = keepalive.user_timeout_ms {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let value = user_timeout_ms as libc::c_uint;
+            // SAFETY: `value` is a valid `c_uint` living through `setsockopt`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    socket.as_fd().as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    std::ptr::addr_of!(value).cast(),
+                    std::mem::size_of_val(&value) as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("TCP_USER_TIMEOUT ({user_timeout_ms}ms): {err}"),
+                ));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = user_timeout_ms;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TCP_USER_TIMEOUT is only supported on Linux",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read whether `SO_KEEPALIVE` is enabled on a TCP socket.
+pub fn socket_tcp_keepalive_enabled(
+    #[cfg(unix)] socket: &impl std::os::fd::AsFd,
+    #[cfg(windows)] socket: &impl std::os::windows::io::AsSocket,
+) -> io::Result<bool> {
+    socket2::SockRef::from(socket).keepalive()
+}
+
 fn configure_socket_tuning(
     socket: &socket2::Socket,
     local: SocketAddr,
@@ -379,6 +493,7 @@ pub fn bind_domain_udp(
         Some(socket2::Protocol::UDP),
     )?;
     configure_socket_tuning(&socket, address, tuning)?;
+    configure_multicast_ttl(&socket, address, tuning.multicast_ttl)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, address, interface)?;
     #[cfg(target_os = "linux")]
@@ -405,6 +520,7 @@ pub fn bind_domain_tcp(
     )?;
     // Apply before listen so TCP window negotiation can use the requested size.
     configure_socket_tuning(&socket, address, tuning)?;
+    configure_tcp_keepalive(&socket, tuning.tcp_keepalive)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, address, interface)?;
     #[cfg(target_os = "linux")]
@@ -429,6 +545,7 @@ pub fn bind_async_tcp_client(
         tokio::net::TcpSocket::new_v6()?
     };
     configure_socket_tuning(&socket2::SockRef::from(&socket), local, tuning)?;
+    configure_tcp_keepalive(&socket, tuning.tcp_keepalive)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, local, interface)?;
     #[cfg(target_os = "linux")]
@@ -452,6 +569,7 @@ pub fn configure_async_tcp_stream(
         let local = stream.local_addr()?;
         configure_socket_qos(stream, local, tuning.qos)?;
     }
+    configure_tcp_keepalive(stream, tuning.tcp_keepalive)?;
     // R24-11 FO §4.2.1.2 recommends disabling Nagle on both sides.
     stream.set_nodelay(true)
 }
@@ -1001,6 +1119,59 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn tcp_keepalive_and_multicast_ttl_apply_and_report_user_timeout_support() {
+        let interface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let keepalive = TcpKeepalive {
+            enabled: true,
+            idle_secs: Some(15),
+            interval_secs: Some(5),
+            probes: Some(3),
+            user_timeout_ms: None,
+        };
+        let udp_tuning = SocketTuning::new(SocketBuffers::default().udp(), SocketQos::default())
+            .with_multicast_ttl(Some(12));
+        let tcp_tuning = SocketTuning::new(SocketBuffers::default().tcp(), SocketQos::default())
+            .with_tcp_keepalive(keepalive);
+        for local_str in ["127.0.0.1:0", "[::1]:0"] {
+            let local: SocketAddr = local_str.parse().unwrap();
+            let udp = bind_domain_udp(local, interface, udp_tuning).unwrap();
+            assert_eq!(socket_multicast_ttl(&udp, local).unwrap(), 12, "{local}");
+            let listener = bind_domain_tcp(local, interface, tcp_tuning).unwrap();
+            assert!(socket_tcp_keepalive_enabled(&listener).unwrap(), "{local}");
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let client_sock = bind_async_tcp_client(local, interface, tcp_tuning).unwrap();
+            let client = client_sock
+                .connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (accepted, _) = listener.accept().await.unwrap();
+            configure_async_tcp_stream(&client, tcp_tuning).unwrap();
+            configure_async_tcp_stream(&accepted, tcp_tuning).unwrap();
+            assert!(socket_tcp_keepalive_enabled(&client).unwrap(), "{local}");
+            assert!(socket_tcp_keepalive_enabled(&accepted).unwrap(), "{local}");
+        }
+        let with_timeout = TcpKeepalive {
+            user_timeout_ms: Some(5_000),
+            ..Default::default()
+        };
+        let res = bind_domain_tcp(
+            "127.0.0.1:0".parse().unwrap(),
+            interface,
+            SocketTuning::default().with_tcp_keepalive(with_timeout),
+        );
+        #[cfg(target_os = "linux")]
+        assert!(res.is_ok());
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
 }
 
 /// TLS server acceptor construction (TLS 1.2+ with Mozilla Intermediate ciphers).
@@ -1381,6 +1552,90 @@ mod tls_tests {
                         );
                     };
                     tokio::join!(dtls_server, dtls_client);
+
+                    // Verify stateless DTLSv1_listen cookie verification ignores
+                    // unverified/garbage datagrams without yielding peers, then
+                    // accepts a legitimate client via Session::accept_verified.
+                    let listen_raw = super::bind_reusable_udp(
+                        local,
+                        interface,
+                        SocketTuning::new(buffers.udp(), SocketQos::default()),
+                    )
+                    .unwrap();
+                    let listen_addr = listen_raw.local_addr().unwrap();
+                    let mut dtls_listener =
+                        super::async_dtls::Listener::new(listen_raw, server_ctx.clone()).unwrap();
+                    let spoof_task = async {
+                        for _ in 0..48 {
+                            let s = std::net::UdpSocket::bind(local).unwrap();
+                            // Send malformed record and truncated ClientHello without completing cookie.
+                            let _ = s.send_to(
+                                &[
+                                    0x16, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                    0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00,
+                                ],
+                                listen_addr,
+                            );
+                        }
+                        let client_udp = super::bind_domain_udp(
+                            local,
+                            interface,
+                            SocketTuning::new(buffers.udp(), SocketQos::default()),
+                        )
+                        .unwrap();
+                        let client = super::async_dtls::Session::connect_with_context(
+                            client_udp,
+                            listen_addr,
+                            "localhost",
+                            &client_ctx,
+                            Duration::from_secs(3),
+                            1400,
+                        )
+                        .await
+                        .unwrap();
+                        client
+                            .send(b"cookie-ok", Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            client.receive(Duration::from_secs(2)).await.unwrap(),
+                            b"verified"
+                        );
+                    };
+                    let listen_task = async {
+                        let (verified, raw_peer) = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            dtls_listener.listen_verified(),
+                        )
+                        .await
+                        .expect("verified DTLS client timed out")
+                        .unwrap();
+                        let peer = super::scope_socket_addr(raw_peer, interface).unwrap();
+                        let peer_sock = super::bind_reusable_udp(
+                            listen_addr,
+                            interface,
+                            SocketTuning::new(buffers.udp(), SocketQos::default()),
+                        )
+                        .unwrap();
+                        let server = super::async_dtls::Session::accept_verified(
+                            verified,
+                            peer_sock,
+                            peer,
+                            Duration::from_secs(3),
+                            1400,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(
+                            server.receive(Duration::from_secs(2)).await.unwrap(),
+                            b"cookie-ok"
+                        );
+                        server
+                            .send(b"verified", Duration::from_secs(2))
+                            .await
+                            .unwrap();
+                    };
+                    tokio::join!(listen_task, spoof_task);
                 }
             });
     }
@@ -1786,6 +2041,7 @@ pub fn bind_reusable_udp(
         Some(socket2::Protocol::UDP),
     )?;
     configure_socket_tuning(&socket, address, tuning)?;
+    configure_multicast_ttl(&socket, address, tuning.multicast_ttl)?;
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;

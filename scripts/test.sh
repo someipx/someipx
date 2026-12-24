@@ -118,6 +118,7 @@ python3 scripts/run-integration.py \
     tests/integration/config_check.py \
     tests/integration/network_generation.py \
     tests/integration/security_production.py \
+    tests/integration/pkcs11_security.py \
     tests/integration/domain_control.py \
     tests/integration/multi_domain_concurrency.py \
     tests/integration/tcp_lifecycle.py \

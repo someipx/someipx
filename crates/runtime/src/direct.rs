@@ -469,6 +469,20 @@ impl DomainShard {
                 .unacked_fds
                 .push_back((Instant::now() + DIRECT_ATTACH_FD_HOLD, key));
         }
+        global.flight_recorder.record(
+            "direct",
+            "grant_issued",
+            Some(&grant.service.domain),
+            Some(grant.service.service_id),
+            Some(grant.service.instance_id),
+            format!(
+                "grant={} gen={} caller={} provider={}",
+                key.grant_id,
+                generation,
+                caller.id(),
+                provider.id()
+            ),
+        );
         let mut peers = [
             (provider, grant, provider_fd),
             (caller, caller_grant, caller_fd),
@@ -567,6 +581,14 @@ impl DomainShard {
             self.direct.grants.insert(key, entry);
             return;
         }
+        global.flight_recorder.record(
+            "direct",
+            "grant_revoked",
+            Some(&entry.service.domain),
+            Some(entry.service.service_id),
+            Some(entry.service.instance_id),
+            format!("grant={} gen={} reason={reason}", key.grant_id, generation),
+        );
         let shard_idx = self.shard_index();
         let err = GlobalState::err(ErrorCode::Cancelled, reason);
         if exclude_app != Some(entry.caller.id()) {

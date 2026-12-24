@@ -3,7 +3,8 @@ use crate::protocol::message_type;
 #[cfg(test)]
 use crate::protocol::return_code;
 use crate::{ByteBudget, Bytes, Error, Message, Reservation};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
 #[derive(Debug, Clone)]
 pub struct TpConfig {
     pub datagram_budget: usize,
@@ -125,18 +126,38 @@ struct Key<P> {
     version: u8,
     kind: u8,
 }
-#[derive(Default, Clone)]
-struct FastBuildHasher;
+#[derive(Clone, Copy)]
+struct FastBuildHasher {
+    seed: u64,
+}
+impl FastBuildHasher {
+    fn new() -> Self {
+        // Derive an unpredictable per-instance seed from the OS-seeded RandomState
+        // so attacker-controlled network keys cannot trigger HashDoS collisions.
+        Self {
+            seed: RandomState::new().hash_one(0u64),
+        }
+    }
+}
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 struct FastHasher(u64);
 impl std::hash::BuildHasher for FastBuildHasher {
     type Hasher = FastHasher;
     fn build_hasher(&self) -> Self::Hasher {
-        FastHasher(0)
+        FastHasher(self.seed)
     }
 }
 impl std::hash::Hasher for FastHasher {
     fn finish(&self) -> u64 {
-        self.0
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
     }
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517cc1b727220a95;
@@ -282,7 +303,7 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
     }
     pub fn with_budget(budget: ByteBudget, max_sessions: usize, timeout_ms: u64) -> Self {
         Self {
-            entries: HashMap::with_hasher(FastBuildHasher),
+            entries: HashMap::with_hasher(FastBuildHasher::new()),
             observer: None,
             budget,
             max_sessions,
@@ -704,6 +725,21 @@ impl PayloadInput<'_> {
         }
     }
 }
+#[cfg(test)]
+mod hasher_tests {
+    use super::FastBuildHasher;
+    use std::hash::BuildHasher;
+
+    #[test]
+    fn tp_fast_build_hasher_randomizes_seed_per_instance() {
+        let key = (0x1234u16, 0x0001u16, 0x0002u16, 0x01u8);
+        let first = FastBuildHasher::new();
+        assert_eq!(first.hash_one(key), first.hash_one(key));
+        let distinct = (0..16).any(|_| FastBuildHasher::new().hash_one(key) != first.hash_one(key));
+        assert!(distinct, "FastBuildHasher must not use a fixed zero seed");
+    }
+}
+
 #[cfg(test)]
 #[path = "internal_tests/tp_more_tests.rs"]
 mod more_tests;

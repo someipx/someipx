@@ -361,7 +361,7 @@ async fn udp_tp_fast_path_is_bounded_and_blocked_records_resume_or_cancel_withou
         let mut fairness_observed = false;
         let mut scratch = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), async {
-            let sent = write_datagram_job(&output, &mut job, &mut scratch);
+            let sent = write_datagram_job(&output, &mut job, &mut scratch, Duration::ZERO);
             let control = async {
                 if block_at == Some(0) {
                     assert_eq!(output.messages.borrow().len(), 0);
@@ -452,7 +452,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
             first_error: Cell::new(Some(kind)),
             sent: RefCell::new(Vec::new()),
         };
-        datagram_writer(&output, queue, Rc::new(Cell::new(true))).await;
+        datagram_writer(&output, queue, Rc::new(Cell::new(true)), Duration::ZERO).await;
     }
     let live = Rc::new(Cell::new(true));
     let (writer, queue) = Writer::channel(Binding::from_fn({
@@ -484,7 +484,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         first_error: Cell::new(None),
         sent: RefCell::new(Vec::new()),
     };
-    datagram_writer(&output, queue, active.clone()).await;
+    datagram_writer(&output, queue, active.clone(), Duration::ZERO).await;
     assert!(!active.get());
     assert!(completed.await.is_err());
     assert!(someipx_observability::flush(Duration::from_secs(1)));
@@ -564,7 +564,7 @@ async fn udp_send_failure_is_registration_scoped_and_keeps_other_targets_writabl
             sent: RefCell::new(Vec::new()),
         };
         drop(writer);
-        datagram_writer(&output, queue, Rc::new(Cell::new(true))).await;
+        datagram_writer(&output, queue, Rc::new(Cell::new(true)), Duration::ZERO).await;
         let expected = usize::from(matches!(
             kind,
             io::ErrorKind::NetworkUnreachable
@@ -637,9 +637,14 @@ async fn multicast_keeps_live_static_participant_after_dynamic_registration_expi
         first_error: Cell::new(None),
         sent: RefCell::new(Vec::new()),
     };
-    write_datagram_job(&output, &mut queue.recv().await.unwrap(), &mut Vec::new())
-        .await
-        .unwrap();
+    write_datagram_job(
+        &output,
+        &mut queue.recv().await.unwrap(),
+        &mut Vec::new(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert_eq!(output.sent.borrow().len(), 1);
     assert_eq!(expired.get(), 1);
 }
@@ -681,7 +686,7 @@ async fn udp_queue_pressure_and_withdrawal_do_not_report_peer_failure() {
         sent: RefCell::new(Vec::new()),
     };
     while let Ok(mut job) = queue.try_recv() {
-        write_datagram_job(&output, &mut job, &mut Vec::new())
+        write_datagram_job(&output, &mut job, &mut Vec::new(), Duration::ZERO)
             .await
             .unwrap();
     }
@@ -739,9 +744,14 @@ async fn notification_session_follows_actual_transmissions_including_tp_failure_
         limit: 0,
     };
     assert!(
-        write_datagram_job(&failed, &mut queue.recv().await.unwrap(), &mut Vec::new())
-            .await
-            .is_err()
+        write_datagram_job(
+            &failed,
+            &mut queue.recv().await.unwrap(),
+            &mut Vec::new(),
+            Duration::ZERO
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
         writer.notification_session.get(),
@@ -753,9 +763,14 @@ async fn notification_session_follows_actual_transmissions_including_tp_failure_
         limit: 1,
     };
     assert!(
-        write_datagram_job(&partial, &mut queue.recv().await.unwrap(), &mut Vec::new())
-            .await
-            .is_err()
+        write_datagram_job(
+            &partial,
+            &mut queue.recv().await.unwrap(),
+            &mut Vec::new(),
+            Duration::ZERO
+        )
+        .await
+        .is_err()
     );
     assert_eq!(partial.messages.borrow()[0].session_id, 1);
     assert_eq!(
@@ -767,9 +782,14 @@ async fn notification_session_follows_actual_transmissions_including_tp_failure_
         messages: RefCell::new(Vec::new()),
         limit: usize::MAX,
     };
-    write_datagram_job(&complete, &mut queue.recv().await.unwrap(), &mut Vec::new())
-        .await
-        .unwrap();
+    write_datagram_job(
+        &complete,
+        &mut queue.recv().await.unwrap(),
+        &mut Vec::new(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert!(
         complete
             .messages
@@ -797,9 +817,14 @@ async fn notification_session_follows_actual_transmissions_including_tp_failure_
         messages: RefCell::new(Vec::new()),
         limit: usize::MAX,
     };
-    write_datagram_job(&wrap, &mut queue.recv().await.unwrap(), &mut Vec::new())
-        .await
-        .unwrap();
+    write_datagram_job(
+        &wrap,
+        &mut queue.recv().await.unwrap(),
+        &mut Vec::new(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert!(
         wrap.messages
             .borrow()
@@ -826,9 +851,14 @@ async fn notification_session_follows_actual_transmissions_including_tp_failure_
         messages: RefCell::new(Vec::new()),
         limit: usize::MAX,
     };
-    write_datagram_job(&next, &mut queue.recv().await.unwrap(), &mut Vec::new())
-        .await
-        .unwrap();
+    write_datagram_job(
+        &next,
+        &mut queue.recv().await.unwrap(),
+        &mut Vec::new(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         next.messages.borrow()[0].session_id,
         1,
@@ -855,9 +885,14 @@ async fn notification_session_follows_actual_transmissions_including_tp_failure_
         messages: RefCell::new(Vec::new()),
         limit: usize::MAX,
     };
-    write_datagram_job(&replies, &mut queue.recv().await.unwrap(), &mut Vec::new())
-        .await
-        .unwrap();
+    write_datagram_job(
+        &replies,
+        &mut queue.recv().await.unwrap(),
+        &mut Vec::new(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert_eq!(replies.messages.borrow()[0].session_id, 77);
     assert_eq!(replies.messages.borrow()[0].client_id, 42);
     assert_eq!(
@@ -939,9 +974,14 @@ async fn withdrawn_notification_before_its_first_datagram_does_not_consume_sessi
         messages: RefCell::new(Vec::new()),
         limit: usize::MAX,
     };
-    write_datagram_job(&output, &mut queue.recv().await.unwrap(), &mut Vec::new())
-        .await
-        .unwrap();
+    write_datagram_job(
+        &output,
+        &mut queue.recv().await.unwrap(),
+        &mut Vec::new(),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert!(output.messages.borrow().is_empty());
     assert_eq!(writer.notification_session.get(), 1);
 }
@@ -1804,7 +1844,7 @@ groups=[1]
             let actor_socket = socket.clone();
             let active = tx.active.clone();
             let writer_task = tokio::task::spawn_local(async move {
-                datagram_writer(actor_socket.as_ref(), queue, active).await;
+                datagram_writer(actor_socket.as_ref(), queue, active, Duration::ZERO).await;
             });
             let control = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let local = control.local_addr().unwrap();
@@ -2216,7 +2256,7 @@ async fn ordinary_fanout_passes_publisher_session_and_crc_verbatim() {
             messages: Default::default(),
             limit: 4,
         };
-        write_datagram_job(&output, &mut job, &mut Vec::new())
+        write_datagram_job(&output, &mut job, &mut Vec::new(), Duration::ZERO)
             .await
             .unwrap();
         let mut rx = Reassembler::new(65536, 2, 1000);
@@ -2611,4 +2651,43 @@ fn network_ingress_generations_are_unique_across_worker_threads() {
         }
     }
     assert_eq!(ids.len(), 256);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tp_separation_spaces_consecutive_segments_and_honors_binding_invalidation() {
+    let target = "127.0.0.1:9".parse().unwrap();
+    let cfg = TpConfig {
+        datagram_budget: 36,
+    };
+    let message = notification(vec![0x5a; 64]); // 4 TP segments of 16 bytes each
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
+    encode_send(
+        &writer,
+        &message,
+        target,
+        &cfg,
+        true,
+        false,
+        WriteScope::Protocol,
+    )
+    .unwrap();
+    let output = RecordedDatagrams {
+        messages: RefCell::new(Vec::new()),
+        limit: 16,
+    };
+    let start = tokio::time::Instant::now();
+    write_datagram_job(
+        &output,
+        &mut queue.recv().await.unwrap(),
+        &mut Vec::new(),
+        Duration::from_millis(8),
+    )
+    .await
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(output.messages.borrow().len(), 4);
+    assert!(
+        elapsed >= Duration::from_millis(20),
+        "expected >= 3 gaps * 8ms spacing, got {elapsed:?}"
+    );
 }

@@ -1,28 +1,294 @@
-//! Native DTLS datagram BIO driven by Tokio readiness and OpenSSL retransmit deadlines.
-use foreign_types::ForeignType;
+//! Native DTLS datagram BIO driven by Tokio readiness, RFC 6347 stateless
+//! cookie exchange (`DTLSv1_listen`), and OpenSSL retransmit deadlines.
+use foreign_types::{ForeignType, ForeignTypeRef};
 use openssl::{
     error::ErrorStack,
-    ssl::{Ssl, SslContext, SslMethod, SslOptions, SslVerifyMode, SslVersion},
+    hash::MessageDigest,
+    memcmp,
+    pkey::PKey,
+    rand::rand_bytes,
+    sign::Signer,
+    ssl::{Ssl, SslContext, SslMethod, SslOptions, SslRef, SslVerifyMode, SslVersion},
 };
 use openssl_sys as ffi;
 use std::{
     cell::{Cell, RefCell},
     io,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     os::fd::AsRawFd,
     rc::Rc,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant as StdInstant},
 };
 use tokio::{
     io::{Interest, unix::AsyncFd},
     time::{Instant, sleep_until},
 };
+const BIO_CTRL_DGRAM_SET_CONNECTED: libc::c_int = 32;
+const BIO_CTRL_DGRAM_GET_PEER: libc::c_int = 46;
+const BIO_FLAGS_WRITE: libc::c_int = 0x02;
+const BIO_FLAGS_SHOULD_RETRY: libc::c_int = 0x08;
+const COOKIE_EPOCH_SECONDS: u64 = 60;
+const COOKIE_LEN: usize = 32;
+const LISTEN_BURST_LIMIT: usize = 16;
+
 unsafe extern "C" {
     fn BIO_new_dgram(fd: libc::c_int, close_flag: libc::c_int) -> *mut ffi::BIO;
+    fn BIO_test_flags(b: *const ffi::BIO, flags: libc::c_int) -> libc::c_int;
+    fn BIO_ADDR_new() -> *mut ffi::BIO_ADDR;
+    fn BIO_ADDR_free(ap: *mut ffi::BIO_ADDR);
+    fn BIO_ADDR_family(ap: *const ffi::BIO_ADDR) -> libc::c_int;
+    fn BIO_ADDR_rawaddress(
+        ap: *const ffi::BIO_ADDR,
+        p: *mut libc::c_void,
+        l: *mut usize,
+    ) -> libc::c_int;
+    fn BIO_ADDR_rawport(ap: *const ffi::BIO_ADDR) -> libc::c_ushort;
+    fn DTLSv1_listen(s: *mut ffi::SSL, client: *mut ffi::BIO_ADDR) -> libc::c_int;
     fn DTLS_get_data_mtu(ssl: *const ffi::SSL) -> usize;
 }
 fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+struct BioAddrGuard(*mut ffi::BIO_ADDR);
+impl BioAddrGuard {
+    fn new() -> io::Result<Self> {
+        let ptr = unsafe { BIO_ADDR_new() };
+        if ptr.is_null() {
+            return Err(error(ErrorStack::get()));
+        }
+        Ok(Self(ptr))
+    }
+    fn as_mut_ptr(&mut self) -> *mut ffi::BIO_ADDR {
+        self.0
+    }
+    fn to_socket_addr(&self) -> io::Result<SocketAddr> {
+        let family = unsafe { BIO_ADDR_family(self.0) };
+        let port = u16::from_be(unsafe { BIO_ADDR_rawport(self.0) });
+        if family == libc::AF_INET {
+            let mut raw = [0u8; 4];
+            let mut len = raw.len();
+            let ok = unsafe { BIO_ADDR_rawaddress(self.0, raw.as_mut_ptr().cast(), &mut len) };
+            if ok != 1 || len != 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid IPv4 DTLS peer address",
+                ));
+            }
+            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(raw)), port))
+        } else if family == libc::AF_INET6 {
+            let mut raw = [0u8; 16];
+            let mut len = raw.len();
+            let ok = unsafe { BIO_ADDR_rawaddress(self.0, raw.as_mut_ptr().cast(), &mut len) };
+            if ok != 1 || len != 16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid IPv6 DTLS peer address",
+                ));
+            }
+            Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(raw)), port))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported DTLS peer address family {family}"),
+            ))
+        }
+    }
+}
+impl Drop for BioAddrGuard {
+    fn drop(&mut self) {
+        unsafe { BIO_ADDR_free(self.0) };
+    }
+}
+
+struct CookieSecret {
+    secret: [u8; 32],
+    origin: StdInstant,
+}
+impl CookieSecret {
+    fn new() -> io::Result<Self> {
+        let mut secret = [0u8; 32];
+        rand_bytes(&mut secret).map_err(error)?;
+        Ok(Self {
+            secret,
+            origin: StdInstant::now(),
+        })
+    }
+    fn current_epoch(&self) -> u64 {
+        self.origin.elapsed().as_secs() / COOKIE_EPOCH_SECONDS
+    }
+    fn compute_mac(&self, epoch: u64, peer: SocketAddr) -> Result<[u8; 32], ErrorStack> {
+        let key = PKey::hmac(&self.secret)?;
+        let mut signer = Signer::new(MessageDigest::sha256(), &key)?;
+        signer.update(&epoch.to_be_bytes())?;
+        match peer {
+            SocketAddr::V4(v4) => {
+                signer.update(&[4])?;
+                signer.update(&v4.ip().octets())?;
+                signer.update(&v4.port().to_be_bytes())?;
+            }
+            SocketAddr::V6(v6) => {
+                signer.update(&[6])?;
+                signer.update(&v6.ip().octets())?;
+                signer.update(&v6.port().to_be_bytes())?;
+            }
+        }
+        let mac = signer.sign_to_vec()?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&mac[..32]);
+        Ok(out)
+    }
+    fn generate(&self, peer: SocketAddr, buf: &mut [u8]) -> Result<usize, ErrorStack> {
+        if buf.len() < COOKIE_LEN {
+            return Err(ErrorStack::get());
+        }
+        let epoch = self.current_epoch();
+        let mac = self.compute_mac(epoch, peer)?;
+        buf[..8].copy_from_slice(&epoch.to_be_bytes());
+        buf[8..COOKIE_LEN].copy_from_slice(&mac[..COOKIE_LEN - 8]);
+        Ok(COOKIE_LEN)
+    }
+    fn verify(&self, peer: SocketAddr, cookie: &[u8]) -> bool {
+        if cookie.len() != COOKIE_LEN {
+            return false;
+        }
+        let cookie_epoch = u64::from_be_bytes(cookie[..8].try_into().unwrap());
+        let now_epoch = self.current_epoch();
+        // Accept current and immediately preceding 60 s window to survive epoch boundaries.
+        if cookie_epoch > now_epoch || now_epoch - cookie_epoch > 1 {
+            return false;
+        }
+        let Ok(mac) = self.compute_mac(cookie_epoch, peer) else {
+            return false;
+        };
+        memcmp::eq(&cookie[8..COOKIE_LEN], &mac[..COOKIE_LEN - 8])
+    }
+}
+
+fn peer_from_ssl_bio(ssl: &SslRef) -> Option<SocketAddr> {
+    let bio = unsafe { ffi::SSL_get_rbio(ssl.as_ptr()) };
+    if bio.is_null() {
+        return None;
+    }
+    let mut addr = BioAddrGuard::new().ok()?;
+    let rc = unsafe { ffi::BIO_ctrl(bio, BIO_CTRL_DGRAM_GET_PEER, 0, addr.as_mut_ptr().cast()) };
+    if rc <= 0 {
+        return None;
+    }
+    addr.to_socket_addr().ok()
+}
+
+/// A client that has passed RFC 6347 stateless cookie verification via
+/// `Listener::listen_verified` and is ready to finish the DTLS handshake on a
+/// connected per-peer UDP socket.
+pub struct VerifiedClient {
+    ssl: Ssl,
+}
+
+/// Stateless DTLS listener driving `DTLSv1_listen` on an unconnected UDP socket.
+/// Invalid datagrams and initial ClientHellos without a valid cookie are handled
+/// in-place without allocating per-peer sockets or session slots.
+pub struct Listener {
+    socket: AsyncFd<UdpSocket>,
+    context: Context,
+    ssl: Ssl,
+}
+
+impl Listener {
+    fn make_listen_ssl(context: &Context, fd: libc::c_int) -> io::Result<Ssl> {
+        let mut ssl = Ssl::new(context).map_err(error)?;
+        ssl.set_accept_state();
+        // SAFETY: `fd` is owned by `Listener::socket` and outlives the listen BIO;
+        // `BIO_NOCLOSE` (0) ensures freeing the BIO never closes the listener socket.
+        unsafe {
+            let bio = BIO_new_dgram(fd, 0);
+            if bio.is_null() {
+                return Err(error(ErrorStack::get()));
+            }
+            ffi::SSL_set_bio(ssl.as_ptr(), bio, bio);
+        }
+        Ok(ssl)
+    }
+
+    pub fn new(socket: UdpSocket, context: Context) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        let fd = socket.as_raw_fd();
+        let ssl = Self::make_listen_ssl(&context, fd)?;
+        Ok(Self {
+            socket: AsyncFd::new(socket)?,
+            context,
+            ssl,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.get_ref().local_addr()
+    }
+
+    /// Wait for a client to complete stateless cookie verification.
+    pub async fn listen_verified(&mut self) -> io::Result<(VerifiedClient, SocketAddr)> {
+        let mut peer_addr = BioAddrGuard::new()?;
+        loop {
+            let mut guard = self.socket.readable().await?;
+            let mut burst = 0usize;
+            loop {
+                unsafe { ffi::ERR_clear_error() };
+                let rc = unsafe { DTLSv1_listen(self.ssl.as_ptr(), peer_addr.as_mut_ptr()) };
+                if rc > 0 {
+                    let peer = peer_addr.to_socket_addr()?;
+                    let replacement =
+                        Self::make_listen_ssl(&self.context, self.socket.as_raw_fd())?;
+                    let verified = std::mem::replace(&mut self.ssl, replacement);
+                    return Ok((VerifiedClient { ssl: verified }, peer));
+                }
+                let rbio = unsafe { ffi::SSL_get_rbio(self.ssl.as_ptr()) };
+                let wbio = unsafe { ffi::SSL_get_wbio(self.ssl.as_ptr()) };
+                let read_retry =
+                    !rbio.is_null() && unsafe { BIO_test_flags(rbio, BIO_FLAGS_SHOULD_RETRY) } != 0;
+                let write_retry = !wbio.is_null()
+                    && unsafe { BIO_test_flags(wbio, BIO_FLAGS_SHOULD_RETRY | BIO_FLAGS_WRITE) }
+                        == (BIO_FLAGS_SHOULD_RETRY | BIO_FLAGS_WRITE);
+                if rc == 0 {
+                    let _ = ErrorStack::get();
+                    if write_retry {
+                        drop(guard);
+                        self.socket.writable().await?.clear_ready();
+                        break;
+                    }
+                    if read_retry {
+                        guard.clear_ready();
+                        break;
+                    }
+                    // A datagram was consumed (HelloVerifyRequest sent or invalid
+                    // packet ignored). Bound per-wakeup work so a flood cannot
+                    // starve other tasks sharing the reactor thread.
+                    burst += 1;
+                    if burst >= LISTEN_BURST_LIMIT {
+                        drop(guard);
+                        tokio::task::yield_now().await;
+                        break;
+                    }
+                    continue;
+                }
+                let code = unsafe { ffi::SSL_get_error(self.ssl.as_ptr(), rc) };
+                if code == ffi::SSL_ERROR_WANT_READ || read_retry {
+                    guard.clear_ready();
+                    break;
+                }
+                if code == ffi::SSL_ERROR_WANT_WRITE || write_retry {
+                    drop(guard);
+                    self.socket.writable().await?.clear_ready();
+                    break;
+                }
+                // Reset the reusable listen SSL after a fatal/decode error so one
+                // malformed peer packet can never poison subsequent handshakes.
+                let _ = ErrorStack::get();
+                self.ssl = Self::make_listen_ssl(&self.context, self.socket.as_raw_fd())?;
+                break;
+            }
+        }
+    }
 }
 
 pub type Context = SslContext;
@@ -61,6 +327,18 @@ impl Session {
         ssl.set_accept_state();
         Self::start(ssl, socket, peer, timeout, mtu).await
     }
+    /// Complete a server handshake for a client that already passed stateless
+    /// cookie verification in `Listener::listen_verified`, migrating its SSL
+    /// state onto a dedicated connected UDP socket.
+    pub async fn accept_verified(
+        verified: VerifiedClient,
+        socket: UdpSocket,
+        peer: SocketAddr,
+        timeout: Duration,
+        mtu: u32,
+    ) -> io::Result<Self> {
+        Self::start(verified.ssl, socket, peer, timeout, mtu).await
+    }
     async fn start(
         mut ssl: Ssl,
         socket: UdpSocket,
@@ -85,7 +363,13 @@ impl Session {
                 return Err(error(ErrorStack::get()));
             }
             let address = socket2::SockAddr::from(peer);
-            if ffi::BIO_ctrl(bio, 32, 0, address.as_ptr() as *mut _) <= 0 {
+            if ffi::BIO_ctrl(
+                bio,
+                BIO_CTRL_DGRAM_SET_CONNECTED,
+                0,
+                address.as_ptr() as *mut _,
+            ) <= 0
+            {
                 ffi::BIO_free_all(bio);
                 return Err(error("cannot bind connected datagram BIO"));
             }
@@ -295,6 +579,17 @@ pub fn server_context(
     client_auth: Option<crate::security_material::ServerAuthPolicy<'_>>,
 ) -> io::Result<Context> {
     let mut c = context(SslMethod::dtls_server())?;
+    let secret = Arc::new(CookieSecret::new()?);
+    let gen_secret = Arc::clone(&secret);
+    let ver_secret = Arc::clone(&secret);
+    c.set_options(SslOptions::COOKIE_EXCHANGE);
+    c.set_cookie_generate_cb(move |ssl, buf| {
+        let peer = peer_from_ssl_bio(ssl).ok_or_else(ErrorStack::get)?;
+        gen_secret.generate(peer, buf)
+    });
+    c.set_cookie_verify_cb(move |ssl, cookie| {
+        peer_from_ssl_bio(ssl).is_some_and(|peer| ver_secret.verify(peer, cookie))
+    });
     crate::security_material::install_identity(&mut c, identity)?;
     if let Some(policy) = client_auth {
         crate::security_material::install_server_client_auth(&mut c, &policy)?;
@@ -357,6 +652,27 @@ mod tests {
             assert!(exact.iter().all(|byte| *byte == 7));
         }
     }
+    #[test]
+    fn stateless_cookie_binds_peer_and_rejects_tampering() {
+        let secret = CookieSecret::new().unwrap();
+        let peer_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let peer_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let peer_v6: SocketAddr = "[::1]:41001".parse().unwrap();
+        let mut cookie = [0u8; 64];
+        let len = secret.generate(peer_a, &mut cookie).unwrap();
+        assert_eq!(len, COOKIE_LEN);
+        assert!(secret.verify(peer_a, &cookie[..len]));
+        assert!(!secret.verify(peer_b, &cookie[..len]));
+        assert!(!secret.verify(peer_v6, &cookie[..len]));
+        let mut tampered = cookie[..len].to_vec();
+        tampered[len - 1] ^= 0x01;
+        assert!(!secret.verify(peer_a, &tampered));
+        assert!(!secret.verify(peer_a, &cookie[..len - 1]));
+        let mut future_epoch = cookie[..len].to_vec();
+        future_epoch[..8].copy_from_slice(&999u64.to_be_bytes());
+        assert!(!secret.verify(peer_a, &future_epoch));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_blackhole_does_not_block_reactor_timers() {
         tokio::task::LocalSet::new()

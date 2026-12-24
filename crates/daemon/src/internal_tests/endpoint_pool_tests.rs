@@ -639,6 +639,9 @@ fn link_local_domain_cannot_bind_another_interfaces_address() {
         someipx_config::Domain {
             socket_buffers: Default::default(),
             qos: Default::default(),
+            tcp_keepalive: Default::default(),
+            multicast_ttl: None,
+            tp_separation_time_us: 0,
             protocol: Default::default(),
             name: "d".into(),
             interface: "someipx-no-such-interface".into(),

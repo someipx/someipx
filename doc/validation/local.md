@@ -26,8 +26,8 @@ sh scripts/test.sh
 2. **测试工具自测**：TC8 Server、ETS、互操作、性能、打包与双机运行器的 Python 单元测试。
 3. **Workspace 单元与 ETS 测试**：`cargo test --workspace --locked`、`tests/tc8/ets/run_ets.py` 与 `network_acceptance`。
 4. **Release 构建**：`cargo build --workspace --release --locked`。
-5. **本地端到端与安全集成测试**：遍历 `tests/integration/` 全部 43 个脚本，以及 `loopback_business.py`、`async_load.py` 和 `crates/platform/tests/verify_secure_daemon.py`。
-6. **C SDK 与文档校验**：`sh scripts/test-c-application.sh` 与 `python3 scripts/check-docs.py`。
+5. **本地端到端与安全集成测试**：遍历 `tests/integration/` 全部 44 个脚本，以及 `loopback_business.py`、`async_load.py` 和 `crates/platform/tests/verify_secure_daemon.py`。
+6. **C/C++ SDK 与文档校验**：`sh scripts/test-c-application.sh`（覆盖 C99 与 `-std=c++17 -fno-exceptions` 验证）与 `python3 scripts/check-docs.py`。
 
 ### 运行环境与前提
 - **支持平台**：macOS（arm64）与 Linux（x86_64 / aarch64）；Windows 与 QNX 尚未纳入本机完整回归。
@@ -44,12 +44,17 @@ sh scripts/test.sh
 - **`crates/transport`、`crates/runtime` & `crates/daemon`**：按域状态分片（`multi_shard_tests`）、会话清理、服务整体就绪、半周期广播、订阅对端容量保护、迟到响应隔离与请求唯一结果。
 - **`crates/sdk-rs` & `crates/sdk-c`**：异步/阻塞 API、C99 ABI 导出与头文件一致性、回调通道隔离及退出清理。
 
-离线解码器变异测试（默认各 8,192 轮，可通过环境变量加压）：
+离线解码器与 12 种 E2E Profile 变异测试（默认各 8,192 轮，可通过环境变量加压），以及基于 `cargo-fuzz`（libFuzzer）的 6 个覆盖率引导模糊测试目标（位于独立 `fuzz/` 工程，不污染根工作区 `Cargo.lock`）：
 
 ```sh
 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
+cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
+
+# 覆盖率引导模糊测试（需安装 nightly 工具链与 cargo-fuzz）
+# 可选目标：wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml
+(cd fuzz && cargo +nightly fuzz run wire_message -- -max_total_time=60)
 ```
 
 ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 Offer。本机直连事件测试等待两条订阅均进入 `Active` 后再核对首次发布，避免把订阅建立期间的报文当成已生效后的通知。
@@ -61,7 +66,7 @@ ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 O
 - **服务发现与订阅**（`discovery_minor.py`、`sd_subscription.py`、`static_events.py`）：版本筛选、TTL 转换、丢 ACK 重试与迟到恢复、共享事件组退订与容量隔离。
 - **TP 重组超时**（`tp_timeout.py`）：验证不同超时配置（80 / 800 / 2400 ms）下的回收与正常重组。
 - **并发与容量边界**（`application_races.py`、`multi_domain_concurrency.py`、`full_sessions.py`、`loopback_business.py`）：多网络域并发集中 RR/事件与单应用跨双域取消/断开及单域暂停隔离、128 在途上限、128 满会话下诊断 CLI 仍可用、多应用并发交错与退出资源归零。异常输入并发见[性能与混合负载验证](performance.md#网络异常输入与正常业务并发)。
-- **安全与故障注入**（`certificate_matrix.py`、`slow_handshake.py`、`sd_secure_conditions.py`、`input_defense.py`、`log_storage_failure.py`）：TLS/DTLS 证书校验（过期、吊销、非信任 CA、主体不符）、慢握手取消、CA 切换隔离及日志存储满隔离。
+- **安全与故障注入**（`certificate_matrix.py`、`slow_handshake.py`、`sd_secure_conditions.py`、`security_production.py`、`pkcs11_security.py`、`input_defense.py`、`log_storage_failure.py`）：TLS/DTLS 证书校验（过期、吊销、非信任 CA、主体不符）、无状态 DTLS Cookie 交换与慢握手取消、在线证书重载、PKCS#11 配置校验（在已安装 SoftHSMv2 与 OpenSSL 3 `pkcs11` Provider 的主机上自动拉起临时 SoftHSMv2 令牌执行实时 TLS/DTLS 双向握手与重载，加 `--require-softhsm` 强制要求实跑）及日志存储满隔离。
 
 #### 业务套接字缓冲区
 <a id="业务套接字缓冲区"></a>
@@ -79,7 +84,9 @@ python3 crates/platform/tests/verify_secure_daemon.py
 ### 2.3 C SDK 与发布交付包验证
 <a id="23-c-sdk-与发布交付包验证"></a>
 
-- **C SDK 回归**：`sh scripts/test-c-application.sh` 核对全部导出符号与公开头文件一致，并编译运行 `c_discovery_probe.c`、`c_application_probe.c`、`c_api_contract_probe.c` 与 C 诊断日志检查。
+- **C / C++17 SDK 回归与内存消毒门禁**：
+  - `sh scripts/test-c-application.sh` 核对全部 39 个导出符号与公开头文件一致，编译并运行 C99 示例（`c_discovery_probe.c`、`c_application_probe.c`、`c_api_contract_probe.c`、`c_typed_codec_probe.c`、`c_e2e_probe.c`）及 `-std=c++17 -fno-exceptions` 下的 `examples/cpp_application_probe.cpp`；
+  - `sh scripts/test-c-sanitizers.sh` 使用 `-fsanitize=address,undefined -fno-omit-frame-pointer` 对上述全部 C99 与 C++17 验证程序针对真实运行的 `someipxd` 执行 AddressSanitizer 与 UndefinedBehaviorSanitizer 检查。
 - **交付包构建与离线自测**：
 
 ```sh
@@ -178,4 +185,4 @@ cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_cal
 ## 3. 适用范围与已知限制
 - 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18）与 Linux x86_64（Fedora 45，内核 7.2）通过 `someipx-platform` 全部 17 项原生单元测试（含 IPv4/IPv6 DSCP 与 Linux `SO_PRIORITY` 内核套接字优先级核验）及 `someipxd` 在线 `SIGHUP` 安全证书重载；并在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过 `tests/integration/multicast_isolation.py`（双网络命名空间 + 独立 `veth` + 802.1Q `vlan10`/`vlan20`，验证 IPv4/IPv6 共享组播组与端口下的 SD 与业务组播零串收，以及跨网卡单播不会串到错误接口）。
 - SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
-- 尚未接入按代码覆盖率引导的模糊测试（如 `cargo-fuzz` / libFuzzer）。
+- 已在 `fuzz/` 提供 6 个覆盖率引导模糊测试目标（`wire_message`、`wire_sd`、`wire_tp`、`wire_e2e`、`ipc_frame`、`config_toml`），尚待在具备 `cargo-fuzz` 与 nightly 工具链的环境中开展持续长时搜索。

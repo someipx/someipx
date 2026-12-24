@@ -168,6 +168,7 @@ struct Book {
     recent_bytes: usize,
     domains: BTreeMap<String, bool>,
     outages: BTreeMap<String, Instant>,
+    flight_recorder: Option<Arc<crate::flight_recorder::FlightRecorder>>,
 }
 impl Book {
     // Service membership can change without changing the failed physical
@@ -286,6 +287,12 @@ impl Drop for Lease {
     }
 }
 impl Monitor {
+    pub fn with_flight_recorder(recorder: Arc<crate::flight_recorder::FlightRecorder>) -> Self {
+        let monitor = Self::default();
+        monitor.0.lock().flight_recorder = Some(recorder);
+        monitor
+    }
+
     pub fn register(&self, identity: Identity) -> Connection {
         let mut b = self.0.lock();
         let weight = identity.weight();
@@ -493,6 +500,28 @@ impl Connection {
             "connection_id":self.0.id,"domain":entry.map(|e|&e.identity.domain),"role":entry.map(|e|e.identity.role),
             "peer":peer,"service":id.service,"method":id.method,
             "client_id":id.client,"session_id":id.session,"reason":reason,"superseded_by_session":superseded_by});
+        let recorder = book.flight_recorder.clone();
+        let flight_domain = entry.map(|e| e.identity.domain.clone());
+        if let Some(recorder) = recorder {
+            let mut detail = format!(
+                "role={role} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={reason}",
+                id.method, id.client, id.session
+            );
+            if let Some(by) = superseded_by {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut detail,
+                    format_args!(" superseded_by=0x{by:04x}"),
+                );
+            }
+            recorder.record(
+                "tp",
+                "reassembly_failed",
+                flight_domain.as_deref(),
+                Some(id.service),
+                None,
+                detail,
+            );
+        }
         if let Some(suppressed) = RATE.check(role_idx * 4 + reason_idx) {
             let conn = self.0.id.unwrap_or(0);
             let mut msg =

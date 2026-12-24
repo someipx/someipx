@@ -239,6 +239,8 @@ def validate(package, fix_links, target):
                 errors.append(f'Packaged source differs: {target}')
     if (ROOT / 'crates/sdk-c/include/someipx.h').read_bytes() != (package / 'include/someipx.h').read_bytes():
         errors.append('Packaged C header differs')
+    if not (package / 'include/someipx.hpp').is_file() or (ROOT / 'crates/sdk-c/include/someipx.hpp').read_bytes() != (package / 'include/someipx.hpp').read_bytes():
+        errors.append('Packaged C++ header missing or differs')
     return errors
 
 

@@ -48,6 +48,7 @@ Check `direct.active_grants` (active daemon-issued direct grants) and `direct.ce
 When the control connection drops, the SDK closes direct channels and fails in-flight calls. After reconnecting, rediscover the service and acquire a new token; verify business state before retrying calls that may already have executed.
 
 ### Graceful Shutdown and Crash Recovery
+- **Readiness notification (`NOTIFY_SOCKET`)**: On Unix, when `NOTIFY_SOCKET` points to a local datagram socket (filesystem path or Linux `@abstract` namespace), `someipxd` automatically sends `READY=1` once config loading, socket binding, and IPC listening are live and `STOPPING=1` when initiating shutdown—zero `libsystemd` dependency, ready for `systemd` `Type=notify` or upper execution managers.
 - **Graceful stop**: Press `Ctrl-C` in the foreground or send `SIGINT` / `SIGTERM`. The daemon runs an orderly teardown:
   1. Stops accepting new network and IPC connections;
   2. Broadcasts StopOffer announcements on the network;
@@ -146,6 +147,7 @@ When any pool reaches capacity, the SDK immediately returns `ResourceExhausted` 
 - **Explicit rotating files**: Set `[logging].file` (with optional `max_bytes` and `keep_files`) in the daemon's deployment TOML, or use `[sdk.logging]` / `set_log_file` / `sx_set_log_file` in an application.
 - **External logging frameworks**: Register `set_log_handler` / `use_rust_log_facade` / `sx_set_log_handler` to forward sanitized records directly into `ara::log`, DLT, QNX `slog2`, host tool UIs, or third-party loggers.
 - **Live level changes without restart**: Use `someipxctl log level <SPEC> [--duration SECONDS]` and `someipxctl log reset` to adjust daemon verbosity dynamically (see [CLI Reference](cli.md)).
+- **In-memory protocol flight recorder (zero disk I/O)**: Even with file logging disabled, the daemon records up to 1,024 recent structured protocol transitions (domain online/pause, SD reboots, subscriptions, direct grants/revokes, TP failures, and TLS/DTLS reload or handshake errors—never retaining payloads or keys) in a fixed ring buffer queryable via `someipxctl events [--domain D] [--category C] [--limit N]`.
 
 ### Reading a Log Line
 

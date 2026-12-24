@@ -466,6 +466,11 @@ pub enum Command {
         rate_limit: Option<String>,
         duration_secs: Option<u32>,
     },
+    FlightEvents {
+        domain: Option<String>,
+        category: Option<String>,
+        limit: u16,
+    },
     Snapshot,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

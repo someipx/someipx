@@ -1738,3 +1738,72 @@ file = "/tmp/hijack.log"
         );
     }
 }
+
+#[test]
+fn domain_tcp_keepalive_multicast_ttl_and_tp_separation_validate_bounds() {
+    let valid = ConfigDocument::parse(
+        "tuning.toml",
+        r#"
+schema_version = 1
+[[domains]]
+name = "ecu"
+interface = "lo"
+address = "127.0.0.1"
+multicast_ttl = 16
+tp_separation_time_us = 250
+[domains.tcp_keepalive]
+enabled = true
+idle_secs = 15
+interval_secs = 5
+probes = 3
+user_timeout_ms = 20000
+"#,
+    )
+    .unwrap();
+    let mut store = ConfigStore::new();
+    store.attach("tuning", vec![valid]).unwrap();
+    let domain = &store.effective().domains["ecu"];
+    assert_eq!(domain.multicast_ttl, Some(16));
+    assert_eq!(domain.tp_separation_time_us, 250);
+    assert!(domain.tcp_keepalive.enabled);
+    assert_eq!(domain.tcp_keepalive.idle_secs, Some(15));
+    assert_eq!(domain.tcp_keepalive.interval_secs, Some(5));
+    assert_eq!(domain.tcp_keepalive.probes, Some(3));
+    assert_eq!(domain.tcp_keepalive.user_timeout_ms, Some(20_000));
+
+    // user_timeout_ms is valid even when keepalive probes are disabled.
+    let timeout_only = ConfigDocument::parse(
+        "timeout-only.toml",
+        "schema_version = 1\n[[domains]]\nname = 'd'\ninterface = 'lo'\naddress = '127.0.0.1'\n[domains.tcp_keepalive]\nuser_timeout_ms = 5000\n",
+    )
+    .unwrap();
+    let mut s = ConfigStore::new();
+    s.attach("timeout", vec![timeout_only]).unwrap();
+    assert!(!s.effective().domains["d"].tcp_keepalive.enabled);
+    assert_eq!(
+        s.effective().domains["d"].tcp_keepalive.user_timeout_ms,
+        Some(5000)
+    );
+
+    for bad in [
+        // multicast_ttl = 0 rejected.
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\nmulticast_ttl = 0\n",
+        // tp_separation_time_us > 1_000_000 rejected.
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\ntp_separation_time_us = 1000001\n",
+        // keepalive tuning without enabled = true rejected.
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[domains.tcp_keepalive]\nidle_secs = 10\n",
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[domains.tcp_keepalive]\nenabled = true\nidle_secs = 0\n",
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[domains.tcp_keepalive]\nenabled = true\ninterval_secs = 86401\n",
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[domains.tcp_keepalive]\nenabled = true\nprobes = 128\n",
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[domains.tcp_keepalive]\nuser_timeout_ms = 0\n",
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[domains.tcp_keepalive]\nunknown = 1\n",
+    ] {
+        let mut s = ConfigStore::new();
+        assert!(
+            ConfigDocument::parse("bad-tuning.toml", bad)
+                .and_then(|d| s.attach("bad", vec![d]).map(|_| ()))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+}

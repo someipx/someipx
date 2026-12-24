@@ -47,6 +47,7 @@ macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。�
 控制连接断开时，SDK 关闭直连并结束未完成的调用。恢复连接后，请重新发现服务并取得新令牌。对可能已执行的请求，应先核实业务结果再决定是否重试。
 
 ### 进程停止与退出机制
+- **就绪通知（`NOTIFY_SOCKET`）**：在 Unix 平台上，当环境变量 `NOTIFY_SOCKET` 指向有效的本地数据报套接字（支持文件系统路径及 Linux 抽象命名空间 `@name`）时，`someipxd` 会在配置加载、端口绑定与 IPC 监听就绪后自动发送 `READY=1`，并在进入优雅退出前发送 `STOPPING=1`，无需链接外部 `libsystemd`，可直接配合 `systemd` `Type=notify` 或上层执行管理器使用。
 - **正常停止**：在前台运行时按 `Ctrl-C`，或向进程发送 `SIGINT` / `SIGTERM` 信号。守护进程会依序完成以下收尾动作：
   1. 停止接受新的网络与 IPC 连接；
   2. 向外部网络广播服务的 StopOffer 通告；
@@ -147,6 +148,7 @@ ss -u -a -m -p
 - **显式本地轮转文件**：守护进程在统一配置文件 `[logging]` 中设置 `file`（可选 `max_bytes`、`keep_files`）落盘，应用侧通过 `[sdk.logging]` 或 `set_log_file` / `sx_set_log_file` 显式开启有界轮转文件。
 - **接入外部日志框架**：应用侧通过 `set_log_handler` / `use_rust_log_facade` / `sx_set_log_handler` 将脱敏日志直接送入 `ara::log`、DLT、QNX `slog2`、上位机界面或第三方日志库。
 - **运行期免重启调级**：守护进程支持通过 `someipxctl log level <SPEC> [--duration SECONDS]` 临时或持久调整级别与模块过滤，并通过 `someipxctl log reset` 恢复启动配置（详见[命令行工具](cli.md)）。
+- **内存协议事件回放（零磁盘 I/O）**：即使未开启磁盘日志文件，守护进程仍持续在 1024 条固定容量的内存环形缓冲区中记录关键协议事件（域启停、SD 重启、订阅状态、直连授权/撤销、TP 失败及 TLS/DTLS 证书重载与握手异常，不保存业务载荷与密钥），随时可通过 `someipxctl events [--domain D] [--category C] [--limit N]` 导出排查。
 
 ### 一行日志怎么看？
 

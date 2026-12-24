@@ -6,7 +6,7 @@ English | [简体中文](../../user/api.md)
 
 someipx provides a consistent `Application` communication entry point for applications:
 - **Rust SDK**: The `someipx_sdk` crate, offering `async/await` APIs and matching blocking wrappers (`_blocking`);
-- **C SDK**: The `someipx_sdk_c` library and C99 header (`include/someipx.h`).
+- **C / C++ SDK**: The `someipx_sdk_c` library with a C99 header (`include/someipx.h`) and a zero-dependency header-only C++17 RAII wrapper (`include/someipx.hpp`, `-fno-exceptions` compatible).
 
 Applications invoke high-level APIs for service discovery, method calls, events, and fields while the SDK and daemon manage IPC framing, protocol state machines, and event loops.
 
@@ -378,7 +378,14 @@ int main(int argc, char **argv) {
 Upper frameworks (such as AUTOSAR AP `ara::exec` / `ara::log`) can register process-level hooks before connecting:
 - **Thread-start hook**: Use `Config::with_thread_start_hook` in Rust (`someipx_runtime::set_thread_start_hook` for the daemon) or `sx_set_thread_start_hook(handler, user)` in C. Invoked once on each spawned worker thread (`io`/`ctl`/`biz`/`sub`) with role, index, and name; combine with `[sdk]` worker counts or 4-argument `Config::with_worker_counts(io, control, business, subscription)` to run lightweight single-thread-per-pool deployments.
 - **Unified pluggable logging APIs**: Default output goes directly to `stderr` (zero local files or background sink threads; respects `SOMEIPX_LOG` and `SOMEIPX_LOG_RATE_LIMIT`). Rust exposes `set_log_handler`, `clear_log_handler`, `use_rust_log_facade`, `set_log_file`, `set_log_level`, `set_log_filter`, and `set_log_rate_limit`; C exposes `sx_set_log_handler` (`NULL` restores default `stderr`), `sx_set_log_file`, `sx_set_log_level`, `sx_set_log_filter`, and `sx_set_log_rate_limit`. Callback records include `wall_unix_ms`, node-wide `mono_ms`, `pid`, OS `tid`, and sanitized bounded text, with pre-format level/target filtering.
-- **Authorization policy**: Embedded daemons implement `Authorizer::authorize` and fail-closed `Authorizer::authorize_direct`, both receiving kernel `PeerIdentity`.
+- **Authorization policy and embedded daemon host**: Rust host processes can embed the daemon in-process via `someipx_daemon::DaemonBuilder` (configuring sockets, configs, worker count, `AdminPolicy`, custom `Authorizer`, and `on_ready` callback) returning a `DaemonHandle` for graceful shutdown, with built-in Unix `NOTIFY_SOCKET` (`sd_notify` `READY=1` / `STOPPING=1`) support. When an `Authorizer` is installed, both `authorize` and fail-closed `authorize_direct` receive kernel `PeerIdentity`.
+
+## C++17 RAII Wrapper (`include/someipx.hpp`)
+
+`include/someipx.hpp` provides a zero-dependency header-only C++17 wrapper over the C99 ABI designed for automotive `-fno-exceptions` builds (returning `int32_t` status codes via `someipx::Result<T>` without throwing):
+- **Deterministic RAII ownership**: `someipx::Application`, `ServiceToken` (with explicit `retain()` for cross-thread sharing), `WatchGuard`, `SubscriptionGuard`, and `DeferredResponse` are move-only guards that automatically unsubscribe, stop watching, release tokens, or drain/close cleanly on destruction;
+- **Safe callback lifetime**: Heap-stable callback contexts manage both persistent and one-shot `std::function` handlers, reclaiming unexecuted one-shot contexts only after `Application::deinit()` drains all SDK callback pools;
+- **Full feature parity**: Supports sync/deferred RR, FF, `SX_ERROR` extended errors, event pub/sub, Field getter/setter/notifier, and `someipx::hooks` for logging and thread-start hooks. See `examples/cpp_application_probe.cpp` and [C/C++ integration](README.md#integrating-into-a-cc-project).
 
 ## Generating Rust and C99 Codecs from One `.sidl` Schema
 <a id="generating-rust-and-c99-codecs-from-one-sidl-schema"></a>

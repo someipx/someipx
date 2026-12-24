@@ -625,7 +625,19 @@ impl EndpointPool {
             } else {
                 qos_map.get(&(addr, kind)).copied().unwrap_or_default()
             };
-            let tuning = SocketTuning::new(buffers, qos);
+            let tuning = SocketTuning::new(buffers, qos)
+                .with_tcp_keepalive(if matches!(kind, Kind::Tcp | Kind::Tls) {
+                    domain.tcp_keepalive
+                } else {
+                    Default::default()
+                })
+                .with_multicast_ttl(
+                    if matches!(kind, Kind::Udp | Kind::Dtls | Kind::Discovery) {
+                        domain.multicast_ttl
+                    } else {
+                        None
+                    },
+                );
             let existing = current
                 .get(&(addr, kind))
                 .filter(|entry| entry.matches_network(snapshot, domain));
@@ -695,6 +707,7 @@ impl EndpointPool {
                                 discovery_groups.get(&addr).copied(),
                                 someipx_platform::interface_index(interface)?,
                                 tuning.qos,
+                                tuning.multicast_ttl,
                             )
                             .map_err(transport_error)?,
                         ),

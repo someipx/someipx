@@ -1076,6 +1076,14 @@ async fn run(
                                     );
                                 }
                                 log::info!(target: "network.sd", "{msg}");
+                                runtime.record_flight_event(
+                                    "sd",
+                                    "offer_available",
+                                    Some(&k.domain),
+                                    Some(k.service_id),
+                                    Some(k.instance_id),
+                                    format!("major={} peer={}", k.major, remote.peer),
+                                );
                             }
                             routes.borrow_mut().insert(k.clone(), route.clone());
                             routes_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -1117,6 +1125,14 @@ async fn run(
                             remote.service,
                             remote.instance,
                             remote.major
+                        );
+                        runtime.record_flight_event(
+                            "sd",
+                            "offer_lost",
+                            Some(&domain.name),
+                            Some(remote.service),
+                            Some(remote.instance),
+                            format!("major={} peer={peer} cause={cause_str}", remote.major),
                         );
                         pending_discovery.remove(&remote);
                         let k = key(&domain.name, remote);
@@ -1185,6 +1201,14 @@ async fn run(
                             }
                             someipx_transport::discovery::SubscriptionState::Closed => "closed",
                         };
+                        runtime.record_flight_event(
+                            "subscription",
+                            "state_changed",
+                            Some(&domain.name),
+                            Some(remote.service),
+                            Some(remote.instance),
+                            format!("major={} eg=0x{group:04x} state={state_str}", remote.major),
+                        );
                         if matches!(
                             state,
                             someipx_transport::discovery::SubscriptionState::Rejected(_)

@@ -85,7 +85,10 @@ struct Inner {
     local: SocketAddr,
     socket_buffers: someipx_config::SocketBuffers,
     domain_qos: someipx_config::DomainQos,
+    tcp_keepalive: someipx_config::TcpKeepalive,
+    multicast_ttl: Option<u8>,
     tp_timeout_ms: u64,
+    tp_separation_time_us: u32,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     budget: usize,
     security: Option<crate::endpoint_pool::SecurityContexts>,
@@ -150,7 +153,10 @@ impl Outbound {
                 client_id_prefix: domain.client_id_prefix,
                 socket_buffers: domain.socket_buffers,
                 domain_qos: domain.qos,
+                tcp_keepalive: domain.tcp_keepalive,
+                multicast_ttl: domain.multicast_ttl,
                 tp_timeout_ms: domain.tp_reassembly_timeout_ms,
+                tp_separation_time_us: domain.tp_separation_time_us,
                 receive_return_code: crate::host::receive_return_code(domain),
                 budget: someipx_config::UDP_DATAGRAM_BUDGET,
                 security,
@@ -240,6 +246,8 @@ impl Outbound {
                     .domain_qos
                     .for_transport(&transport)
                     .merge_override(self.inner.service.qos),
+                tcp_keepalive: self.inner.tcp_keepalive,
+                multicast_ttl: self.inner.multicast_ttl,
                 network_interface: self.inner.network_interface.clone(),
                 network_generation,
                 network_address: self.inner.local.ip(),
@@ -268,6 +276,7 @@ impl Outbound {
                     &self.inner.network_interface,
                 )?,
                 tp_timeout_ms: self.inner.tp_timeout_ms,
+                tp_separation_time_us: self.inner.tp_separation_time_us,
                 receive_return_code: self.inner.receive_return_code,
                 budget: self.inner.budget,
                 security: if matches!(transport, Transport::Tls | Transport::Dtls) {
@@ -449,6 +458,8 @@ fn same_physical(a: &Definition, b: &Definition) -> bool {
         && a.transport == b.transport
         && a.socket_buffers == b.socket_buffers
         && a.socket_qos == b.socket_qos
+        && a.tcp_keepalive == b.tcp_keepalive
+        && a.multicast_ttl == b.multicast_ttl
         && a.security
             .as_ref()
             .map(|context| context.context_generation)
@@ -456,6 +467,7 @@ fn same_physical(a: &Definition, b: &Definition) -> bool {
                 .as_ref()
                 .map(|context| context.context_generation)
         && a.tp_timeout_ms == b.tp_timeout_ms
+        && a.tp_separation_time_us == b.tp_separation_time_us
         && a.receive_return_code == b.receive_return_code
         && a.budget == b.budget
 }
@@ -648,6 +660,8 @@ impl Notifications {
                 .qos
                 .for_transport(&transport)
                 .merge_override(route.interface.qos),
+            tcp_keepalive: domain.tcp_keepalive,
+            multicast_ttl: domain.multicast_ttl,
             network_interface: domain.interface.clone(),
             network_generation,
             network_address: domain.address,
@@ -664,6 +678,7 @@ impl Notifications {
                 &domain.interface,
             )?,
             tp_timeout_ms: domain.tp_reassembly_timeout_ms,
+            tp_separation_time_us: domain.tp_separation_time_us,
             receive_return_code: crate::host::receive_return_code(domain),
             budget: someipx_config::UDP_DATAGRAM_BUDGET,
             security,
@@ -798,6 +813,8 @@ struct Definition {
     ctx: Rc<WorkerContext>,
     socket_buffers: someipx_config::SocketBuffers,
     socket_qos: someipx_config::SocketQos,
+    tcp_keepalive: someipx_config::TcpKeepalive,
+    multicast_ttl: Option<u8>,
     network_interface: String,
     network_generation: u64,
     network_address: std::net::IpAddr,
@@ -806,6 +823,7 @@ struct Definition {
     target: SocketAddr,
     local: SocketAddr,
     tp_timeout_ms: u64,
+    tp_separation_time_us: u32,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     budget: usize,
     security: Option<crate::endpoint_pool::SecurityContexts>,
@@ -1438,10 +1456,12 @@ async fn write_udp_request(
     write: &tokio::net::UdpSocket,
     job: &SendJob,
     bytes: &mut Vec<u8>,
+    tp_separation: Duration,
 ) -> io::Result<()> {
     let parts = segment_parts(&job.message, &job.cfg).map_err(protocol)?;
+    let pace_tp = parts.len() > 1 && !tp_separation.is_zero();
     #[cfg(target_os = "linux")]
-    if parts.len() > 1 {
+    if parts.len() > 1 && !pace_tp {
         let segments: Vec<_> = parts.collect();
         let total = segments.len();
         let mut index = 0;
@@ -1497,10 +1517,23 @@ async fn write_udp_request(
         return Ok(());
     }
     for (index, part) in parts.enumerate() {
-        // Yield between bursts, never between the final send and
-        // its timestamp: a fast response is gated by that timestamp.
-        if index != 0 && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
-            tokio::task::yield_now().await;
+        if index != 0 {
+            if pace_tp {
+                // PRS_SOMEIP_00731: space consecutive TP segments by separation time.
+                tokio::time::timeout_at(
+                    job.deadline,
+                    while_bound(&job.binding, async {
+                        tokio::time::sleep(tp_separation).await;
+                        Ok(())
+                    }),
+                )
+                .await
+                .map_err(|_| failure(io::ErrorKind::TimedOut, "TP separation deadline"))??;
+            } else if index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+                // Yield between bursts, never between the final send and
+                // its timestamp: a fast response is gated by that timestamp.
+                tokio::task::yield_now().await;
+            }
         }
         if !job.binding.binding_current() {
             return Err(failure(
@@ -1529,6 +1562,7 @@ async fn datagram(
     budget: usize,
     members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
     tp_timeout_ms: u64,
+    tp_separation: Duration,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
 ) -> Connection {
@@ -1614,7 +1648,7 @@ async fn datagram(
                 continue;
             }
             busy.set(true);
-            let result = write_udp_request(&write, &job, &mut bytes).await;
+            let result = write_udp_request(&write, &job, &mut bytes, tp_separation).await;
             busy.set(false);
             match result {
                 Ok(()) => {
@@ -1655,6 +1689,7 @@ async fn dtls(
     socket: someipx_platform::async_dtls::Session,
     members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
     tp_timeout_ms: u64,
+    tp_separation: Duration,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
 ) -> Connection {
@@ -1712,7 +1747,22 @@ async fn dtls(
             }
             busy.set(true);
             let result = async {
-                for part in segment_parts(&job.message, &job.cfg).map_err(protocol)? {
+                let parts = segment_parts(&job.message, &job.cfg).map_err(protocol)?;
+                let pace_tp = parts.len() > 1 && !tp_separation.is_zero();
+                for (index, part) in parts.enumerate() {
+                    if index != 0 && pace_tp {
+                        tokio::time::timeout_at(
+                            job.deadline,
+                            while_bound(&job.binding, async {
+                                tokio::time::sleep(tp_separation).await;
+                                Ok(())
+                            }),
+                        )
+                        .await
+                        .map_err(|_| {
+                            failure(io::ErrorKind::TimedOut, "TP separation deadline")
+                        })??;
+                    }
                     while_bound(
                         &job.binding,
                         socket.send(&part.encode(), remaining(job.deadline)?),
@@ -1837,6 +1887,7 @@ async fn connect_work(
     client_id: Rc<ClientId>,
 ) -> io::Result<Connection> {
     let target = d.target;
+    let tp_separation = Duration::from_micros(u64::from(d.tp_separation_time_us));
     match d.transport {
         Transport::Udp => {
             let socket = if d.local.port() != 0 {
@@ -1847,7 +1898,8 @@ async fn connect_work(
                 let raw = someipx_platform::bind_domain_udp(
                     d.local,
                     &d.network_interface,
-                    someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos),
+                    someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos)
+                        .with_multicast_ttl(d.multicast_ttl),
                 )?;
                 raw.set_nonblocking(true)?;
                 tokio::net::UdpSocket::from_std(raw)?
@@ -1858,24 +1910,21 @@ async fn connect_work(
                 d.budget,
                 members,
                 d.tp_timeout_ms,
+                tp_separation,
                 d.receive_return_code,
                 diagnostic,
             )
             .await)
         }
         Transport::Tcp => {
-            let socket = someipx_platform::bind_async_tcp_client(
-                d.local,
-                &d.network_interface,
-                someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos),
-            )?;
+            let tuning = someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos)
+                .with_tcp_keepalive(d.tcp_keepalive);
+            let socket =
+                someipx_platform::bind_async_tcp_client(d.local, &d.network_interface, tuning)?;
             let socket = tokio::time::timeout_at(deadline, socket.connect(target))
                 .await
                 .map_err(|_| failure(io::ErrorKind::TimedOut, "TCP connect deadline"))??;
-            someipx_platform::configure_async_tcp_stream(
-                &socket,
-                someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos),
-            )?;
+            someipx_platform::configure_async_tcp_stream(&socket, tuning)?;
             let local = socket.local_addr()?;
             Ok(plain_tcp(
                 socket,
@@ -1899,7 +1948,8 @@ async fn connect_work(
             let socket = someipx_platform::async_security::tls_connect_bound_with_context(
                 d.local,
                 &d.network_interface,
-                someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos),
+                someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos)
+                    .with_tcp_keepalive(d.tcp_keepalive),
                 target,
                 &name,
                 &context.tls_client,
@@ -1933,7 +1983,8 @@ async fn connect_work(
                 let raw = someipx_platform::bind_domain_udp(
                     d.local,
                     &d.network_interface,
-                    someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos),
+                    someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos)
+                        .with_multicast_ttl(d.multicast_ttl),
                 )?;
                 let session = someipx_platform::async_dtls::Session::connect_with_context(
                     raw,
@@ -1948,6 +1999,7 @@ async fn connect_work(
                     session,
                     members,
                     d.tp_timeout_ms,
+                    tp_separation,
                     d.receive_return_code,
                     diagnostic,
                 )

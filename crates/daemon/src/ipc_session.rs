@@ -488,7 +488,7 @@ fn is_observer(frame: &Frame<Request>) -> bool {
         && frame.value.id != 0
         && matches!(
             frame.value.command,
-            Command::Snapshot | Command::TraceRequests { .. }
+            Command::Snapshot | Command::TraceRequests { .. } | Command::FlightEvents { .. }
         )
 }
 
@@ -687,6 +687,30 @@ async fn reply_observer(
             Lane::Control,
         )
         .await;
+        return;
+    }
+    if let Command::FlightEvents {
+        domain,
+        category,
+        limit,
+    } = frame.value.command
+    {
+        let permit = runtime.try_acquire_observer_snapshot_permit();
+        let result = if permit.is_some() {
+            runtime.observer_flight_events(id, peer.as_ref(), domain, category, limit)
+        } else {
+            Err(Error::resource_exhausted(
+                ResourceCause::ItemsExhausted,
+                "status busy",
+            ))
+        };
+        let _ = send(
+            &mut stream,
+            &ServerMessage::Result { id, result },
+            Lane::Control,
+        )
+        .await;
+        drop(permit);
         return;
     }
     let permit = runtime.try_acquire_observer_snapshot_permit();

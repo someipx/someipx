@@ -4,10 +4,10 @@
 
 [返回用户手册](README.md) · [运行与故障排查](runtime.md) · [应用 API](api.md)
 
-部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `trace` 采样请求耗时。
+部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `events` 回放近期内存协议事件，用 `trace` 采样请求耗时。
 
 > [!NOTE] 职责边界
-> `someipxctl` 的 `status` 与 `trace` 只读取运行状态；`security reload`、`domain pause/resume` 与 `log level/reset` 会修改运行状态，守护进程会校验调用进程的 UID（`--admin-uid`）及可选的专用控制套接字（`--admin-socket`），不走普通的只读诊断通道。`--admin-socket` 固定为 `0600`，供 `root` 或与 `someipxd` 同 UID 的系统管理进程调用；如果需要放行其他非 root 进程（如上层状态管理或密钥管理进程），请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）并用 `--admin-uid` 指定允许的 UID。守护进程的启停与重启请通过执行管理框架（如 AUTOSAR AP `ara::exec`）、系统进程管理器（如 `systemd`）或 `SIGINT` / `SIGTERM` 信号控制。
+> `someipxctl` 的 `status`、`events` 与 `trace` 只读取运行状态；`security reload`、`domain pause/resume` 与 `log level/reset` 会修改运行状态，守护进程会校验调用进程的 UID（`--admin-uid`）及可选的专用控制套接字（`--admin-socket`），不走普通的只读诊断通道。`--admin-socket` 固定为 `0600`，供 `root` 或与 `someipxd` 同 UID 的系统管理进程调用；如果需要放行其他非 root 进程（如上层状态管理或密钥管理进程），请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）并用 `--admin-uid` 指定允许的 UID。守护进程的启停与重启请通过执行管理框架（如 AUTOSAR AP `ara::exec`）、系统进程管理器（如 `systemd`）或 `SIGINT` / `SIGTERM` 信号控制。
 
 以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
 
@@ -18,6 +18,7 @@
 ```text
 someipxctl config check FILE...
 someipxctl [--socket PATH] [status]
+someipxctl [--socket PATH] events [--domain DOMAIN] [--category CAT] [--limit 1..1024]
 someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
 someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
@@ -32,6 +33,7 @@ someipxctl --help
 | --- | --- | --- |
 | `config check FILE...` | 合并检查 1～64 个部署配置文件并输出格式化 JSON | 不连接守护进程；错误返回非零退出码；不输出私钥路径或 URI |
 | `status`（可省略） | 获取守护进程当前完整的运行时快照（JSON 格式） | 输出到标准输出；只读操作 |
+| `events [--domain D] [--category C] [--limit N]` | 导出守护进程内存环形缓冲区中最近的结构化协议事件（JSON 格式） | 只读操作；容量上限 1024 条，不保存业务载荷与密钥；`category` 支持 `domain`/`sd`/`subscription`/`direct`/`tp`/`security`/`session` |
 | `trace <SERVICE> <METHOD> <SECONDS>` | 对指定服务与方法开启限时耗时采样 | 采样窗口 1～60 秒，结束后输出统计 JSON |
 | `security reload` | 原子重载全部已配置的证书、私钥与 CRL | 需通过 `--admin-uid` / `--admin-socket` 校验；成功递增上下文代次并重置现有安全连接按新上下文重建；失败原子回滚不影响旧上下文与在途连接 |
 | `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与业务通信（发出 `StopOffer`/`StopSubscribe`） | 需通过 `--admin-uid` / `--admin-socket` 校验；不影响其他域与物理网卡状态 |
@@ -57,6 +59,7 @@ bin/someipxctl config check examples/sdk-example.toml
 - `remote_services` 展示远端依赖配置：静态直连（`static_direct`）会列出对端地址和端口，动态发现（`wait_for_offer`）的 `ports` 在收到 Offer 前为 `null`（`configured_ports` 仅为接口参考值，不代表实际发送目的地）；
 - 各域的 `discovery` 展示本域的本地 SD 端口、组播目标及 Find/订阅时序，若使用了非对称测试端口，会在 `warnings` 中提示；
 - 各域的 `socket_buffers` 展示业务套接字缓冲区的请求值；`null` 表示由操作系统管理。此处不读取内核实际采用的大小。
+- 各域的 `tcp_keepalive`、`multicast_ttl` 与 `tp_separation_time_us` 展示已校验生效的死链检测、组播跳数及 TP 片间间隔设置。
 - 各域的 `qos` 与各服务的 `qos` 展示合并继承后的 `dscp` 和 `so_priority` 设置（`discovery`、`udp`、`tcp`）。
 
 该命令仅校验 TOML 语法、跨文件引用和配置冲突，不打开套接字，也不检查本机网卡或加载证书；实际端口占用与证书可用性将在守护进程加载配置时检查。
@@ -142,6 +145,23 @@ flowchart LR
 | `write_to_daemon` | SDK 写入 IPC 到 daemon 接收并核实回复归属 | 本地 IPC 写入调度 |
 | `daemon_to_writer` | daemon 确认回复到移交网络发送任务 | daemon 内部网络路由分发 |
 | `network_write` | 网络发送任务开始到套接字写入成功 | 底层网络物理链路拥塞或对端 TCP 窗口已满 |
+
+---
+
+### 3. 导出内存协议事件回放（`events`）
+
+守护进程在内存中维护固定容量的环形事件记录器（最多 1024 条，零磁盘写入，不记录业务载荷或密钥），持续捕获域启停与网卡变化、服务可用性迁移、SD 对端重启、订阅状态变化、直连授权/撤销、TP 重组失败及 TLS/DTLS 证书重载与握手告警。即使当时未开启磁盘日志或已过日志轮转窗口，也能即时按域或类别回放现场：
+
+```sh
+# 导出最近 100 条结构化协议事件
+bin/someipxctl --socket /tmp/someipxd.sock events --limit 100
+
+# 仅查看 vehicle_ethernet 域的安全与服务发现事件
+bin/someipxctl events --domain vehicle_ethernet --category security --limit 50
+bin/someipxctl events --domain vehicle_ethernet --category sd --limit 50
+```
+
+返回结果包含总记录数（`recorded_total`）、环形缓冲区因覆盖淘汰的条数（`overwritten_total`）以及按序号升序排列的 `events` 数组，每条事件均携带系统壁钟毫秒（`wall_unix_ms`）与节点单调毫秒（`mono_ms`）双时间戳。
 
 ---
 

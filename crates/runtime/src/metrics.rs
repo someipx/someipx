@@ -3,7 +3,8 @@
 use crate::limits::MAX_REACTORS;
 use parking_lot::Mutex;
 use someipx_ipc::ServiceKey;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
@@ -99,10 +100,27 @@ impl RuntimeMetrics {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-pub struct FastBuildHasher;
+#[derive(Clone, Copy)]
+pub struct FastBuildHasher {
+    seed: u64,
+}
 
-#[derive(Default)]
+impl FastBuildHasher {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0u64),
+        }
+    }
+}
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct FastHasher(u64);
 
 impl std::hash::Hasher for FastHasher {
@@ -126,7 +144,11 @@ impl std::hash::Hasher for FastHasher {
     }
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
     }
 }
 
@@ -134,7 +156,7 @@ impl std::hash::BuildHasher for FastBuildHasher {
     type Hasher = FastHasher;
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        FastHasher::default()
+        FastHasher(self.seed)
     }
 }
 
@@ -158,4 +180,20 @@ pub(crate) fn provide_index_key(owner: u64, service: &ServiceKey) -> ProvideInde
         service.instance_id,
         service.major,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FastBuildHasher;
+    use std::hash::BuildHasher;
+
+    #[test]
+    fn runtime_fast_build_hasher_randomizes_seed_per_instance() {
+        let key = (0x1234u16, 0x0001u16, 1u8, 0x0002u16);
+        let first = FastBuildHasher::default();
+        assert_eq!(first.hash_one(key), first.hash_one(key));
+        let distinct =
+            (0..16).any(|_| FastBuildHasher::default().hash_one(key) != first.hash_one(key));
+        assert!(distinct, "FastBuildHasher must randomize per-map seeds");
+    }
 }

@@ -4,10 +4,10 @@ English | [简体中文](../../user/cli.md)
 
 [User Manual](README.md) · [Runtime & Troubleshooting](runtime.md) · [Application API](api.md)
 
-Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state and `trace` to sample per-stage request latency.
+Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state, `events` to dump recent in-memory protocol events, and `trace` to sample per-stage request latency.
 
 > [!NOTE] Scope
-> `someipxctl status` and `trace` are read-only queries. `security reload`, `domain pause/resume`, and `log level/reset` modify live daemon state and are checked against `--admin-uid` and the optional `--admin-socket`, never sharing the read-only diagnostic path. `--admin-socket` is fixed at `0600` for `root` or same-UID system management processes; to allow another non-root process (such as upper-layer state management or key management) to run these commands, reuse `--socket` (with `--socket-mode` / `--socket-group`) and allow its UID via `--admin-uid`. Start, stop, and restart `someipxd` via your execution manager (such as AUTOSAR AP `ara::exec`), OS process manager (such as `systemd`), or `SIGINT` / `SIGTERM`.
+> `someipxctl status`, `events`, and `trace` are read-only queries. `security reload`, `domain pause/resume`, and `log level/reset` modify live daemon state and are checked against `--admin-uid` and the optional `--admin-socket`, never sharing the read-only diagnostic path. `--admin-socket` is fixed at `0600` for `root` or same-UID system management processes; to allow another non-root process (such as upper-layer state management or key management) to run these commands, reuse `--socket` (with `--socket-mode` / `--socket-group`) and allow its UID via `--admin-uid`. Start, stop, and restart `someipxd` via your execution manager (such as AUTOSAR AP `ara::exec`), OS process manager (such as `systemd`), or `SIGINT` / `SIGTERM`.
 
 Run the commands below from the SDK package root; the binary is under `bin/` and does not need to be on `PATH`.
 
@@ -18,6 +18,7 @@ Run the commands below from the SDK package root; the binary is under `bin/` and
 ```text
 someipxctl config check FILE...
 someipxctl [--socket PATH] [status]
+someipxctl [--socket PATH] events [--domain DOMAIN] [--category CAT] [--limit 1..1024]
 someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
 someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
@@ -32,6 +33,7 @@ someipxctl --help
 | --- | --- | --- |
 | `config check FILE...` | Merge and validate 1–64 deployment config files and print formatted JSON | Offline (no daemon connection); omits private key paths and URIs |
 | `status` (optional) | Fetch the daemon's current runtime snapshot as JSON | Writes to stdout; read-only |
+| `events [--domain D] [--category C] [--limit N]` | Dump recent structured protocol events from the daemon's in-memory flight recorder (JSON) | Read-only; 1,024-event bounded ring buffer, zero payload/key retention; `category` accepts `domain`/`sd`/`subscription`/`direct`/`tp`/`security`/`session` |
 | `trace <SERVICE> <METHOD> <SECONDS>` | Run timed latency sampling for a specific service and method | Window 1–60 seconds; prints summary JSON on completion |
 | `security reload` | Atomically reload configured certificates, keys, and CRLs | Protected by `--admin-uid` / `--admin-socket`; on success, bumps context generation and resets existing secure connections to rebuild; on failure, rolls back leaving existing contexts and in-flight connections untouched |
 | `domain pause <DOMAIN>` | Pause SD and business traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Checked against `--admin-uid` / `--admin-socket`; leaves sibling domains and NIC state unchanged |
@@ -58,6 +60,7 @@ In the JSON output:
 - `remote_services` shows remote dependencies: `static_direct` lists peer addresses and ports, while dynamic discovery (`wait_for_offer`) shows `ports: null` until an Offer arrives (`configured_ports` is only a template hint, not an active destination);
 - Each domain's `discovery` shows local SD port, multicast target, and Find/subscription timing, emitting `warnings` if asymmetric test ports are used;
 - Each domain's `socket_buffers` shows requested business socket buffer sizes (`null` means OS-managed; actual kernel-adopted values are not queried here).
+- Each domain's `tcp_keepalive`, `multicast_ttl`, and `tp_separation_time_us` show the validated dead-peer detection, multicast hop limit, and TP segment pacing settings.
 - Each domain's and service's `qos` shows the effective merged `dscp` and `so_priority` settings (`discovery`, `udp`, `tcp`).
 
 This command checks TOML syntax, cross-file references, and conflicts only. It does not open sockets, inspect host interfaces, or load TLS certificates; port reservation and certificate loading happen when the daemon loads the configuration.
@@ -143,6 +146,23 @@ flowchart LR
 | `write_to_daemon` | SDK IPC write → daemon matches pending call | Local IPC write scheduling |
 | `daemon_to_writer` | Daemon matches reply → handed to network writer task | Daemon routing dispatch |
 | `network_write` | Network writer starts → socket write succeeds | Physical link congestion or full peer TCP window |
+
+---
+
+### 3. Querying In-Memory Protocol Flight Events (`events`)
+
+The daemon maintains a bounded in-memory ring buffer (1,024 events, zero disk I/O, never retaining application payloads or cryptographic keys) that captures domain online/pause transitions, service availability updates, SD peer reboots, subscription state changes, local direct grant/revoke events, TP reassembly failures, and TLS/DTLS reload or handshake diagnostics. Use `events` to reconstruct recent fault timelines even when file logging is disabled:
+
+```sh
+# Dump the latest 100 structured protocol events
+bin/someipxctl --socket /tmp/someipxd.sock events --limit 100
+
+# Filter security or service discovery events for a single domain
+bin/someipxctl events --domain vehicle_ethernet --category security --limit 50
+bin/someipxctl events --domain vehicle_ethernet --category sd --limit 50
+```
+
+The JSON response reports `recorded_total`, `overwritten_total` (entries evicted by wraparound), and an ascending `events` array where every record carries dual timestamps (`wall_unix_ms` and node-wide `mono_ms`).
 
 ---
 

@@ -474,3 +474,88 @@ fn scatter_gather_all_12_profiles_match_legacy_concat_and_strip_zero_copy() {
         }
     }
 }
+
+#[test]
+fn deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics() {
+    use Profile::*;
+    let profiles = [
+        P04, P05, P06, P07, P08, P11, P22, P44, P04m, P07m, P08m, P44m,
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let prefix = [0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00];
+    for i in 0..768usize {
+        let profile = profiles[i % profiles.len()];
+        let len = (next_u64() as usize) % (if profile == P11 { 20 } else { 128 });
+        let mut body = vec![0u8; len];
+        for b in &mut body {
+            *b = (next_u64() & 0xff) as u8;
+        }
+        let counter = (next_u64() as u32) % (profile.counter_max().min(255) + 1);
+        let offset = if profile.method() { 0 } else { 64 };
+        let fixed = matches!(profile, P05 | P11 | P22);
+        let total_bits =
+            ((if profile.method() { 0 } else { 8 }) + profile.header_bytes() + body.len()) as u64
+                * 8;
+        let cfg = ProfileConfig {
+            profile,
+            data_id: (profile != P22).then_some(0x0123),
+            data_id_mode: (profile == P11).then_some(DataIdMode::Both),
+            data_id_list: (profile == P22)
+                .then_some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+            offset,
+            data_length: fixed.then_some(total_bits),
+            min_data_length: (!fixed)
+                .then_some(u64::from(offset) + profile.header_bytes() as u64 * 8),
+            max_data_length: (!fixed).then_some(4096 * 8),
+            max_delta_counter: 1,
+        };
+        if cfg.validate().is_err() {
+            continue;
+        }
+        if profile.method() {
+            let _ = cfg.inspect_with_prefix(None, &body, Some(MethodKind::Request));
+            let stamp = Stamp {
+                counter,
+                method: Some(MethodHeader {
+                    kind: MethodKind::Request,
+                    source_id: 0x0001_0002,
+                }),
+            };
+            let protected = cfg.protect_with_prefix(None, &body, stamp).unwrap();
+            let (_, _, checked) = cfg
+                .inspect_with_prefix(None, &protected, Some(MethodKind::Request))
+                .unwrap();
+            assert_eq!(checked, stamp);
+            let mut corrupted = protected;
+            let flip = (next_u64() as usize) % corrupted.len();
+            corrupted[flip] ^= 1;
+            assert!(
+                cfg.inspect_with_prefix(None, &corrupted, Some(MethodKind::Request))
+                    .is_err()
+            );
+        } else {
+            let _ = cfg.inspect_with_prefix(Some(&prefix), &body, None);
+            let stamp = Stamp::ordinary(counter);
+            let protected = cfg
+                .protect_with_prefix(Some(&prefix), &body, stamp)
+                .unwrap();
+            let (_, _, checked) = cfg
+                .inspect_with_prefix(Some(&prefix), &protected, None)
+                .unwrap();
+            assert_eq!(checked, stamp);
+            let mut corrupted = protected;
+            let flip = (next_u64() as usize) % corrupted.len();
+            corrupted[flip] ^= 1;
+            assert!(
+                cfg.inspect_with_prefix(Some(&prefix), &corrupted, None)
+                    .is_err()
+            );
+        }
+    }
+}

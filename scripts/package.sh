@@ -74,6 +74,7 @@ for artifact in "someipxd$exe" "someipxctl$exe" "someipx-gen$exe" "$dynamic" lib
  [ -f "$release_dir/$artifact" ] || { echo "Missing artifact: $release_dir/$artifact" >&2; exit 1; }
 done
 [ -f crates/sdk-c/include/someipx.h ] || { echo "Missing C header" >&2; exit 1; }
+[ -f crates/sdk-c/include/someipx.hpp ] || { echo "Missing C++ header" >&2; exit 1; }
 if [ "$mode" = --check-layout ]; then echo "Release artifacts found for $target"; exit 0; fi
 mkdir -p target/package
 name="someipx-sdk-$target-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -113,7 +114,7 @@ cp "$release_dir/someipxd$exe" "$release_dir/someipxctl$exe" "$release_dir/somei
 cp "$release_dir/examples/tc8_ets$exe" "$out/bin/"
 cp "$release_dir/$dynamic" "$release_dir/libsomeipx_sdk_c.a" "$out/lib/"
 if [ -n "$import_lib" ]; then cp "$release_dir/$import_lib" "$out/lib/"; fi
-cp crates/sdk-c/include/someipx.h "$out/include/"
+cp crates/sdk-c/include/someipx.h crates/sdk-c/include/someipx.hpp "$out/include/"
 for crate in config ipc wire observability sdk-rs codegen; do
  mkdir -p "$out/rust/crates/$crate"
  cp "crates/$crate/Cargo.toml" "$out/rust/crates/$crate/"
@@ -149,7 +150,7 @@ for crate in ('config', 'ipc', 'wire', 'observability', 'sdk-rs', 'codegen'):
     copy_sources(f'crates/{crate}/src', out / f'rust/crates/{crate}/src', ('**/*.rs',))
 copy_sources('crates/codegen/tests', out / 'rust/crates/codegen/tests',
              ('*.rs', '*.py', '*.c', 'codec_vectors.json'))
-copy_sources('examples', out / 'examples', ('**/*.c', '**/*.h', '**/*.rs', '**/*.toml', '**/*.sidl'))
+copy_sources('examples', out / 'examples', ('**/*.c', '**/*.cpp', '**/*.h', '**/*.rs', '**/*.toml', '**/*.sidl'))
 copy_sources('doc', out / 'doc', ('design.md', 'standards.md'))
 copy_sources('doc/en', out / 'doc/en', ('design.md', 'standards.md'))
 for folder, patterns in (

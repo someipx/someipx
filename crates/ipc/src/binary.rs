@@ -848,6 +848,26 @@ fn encode_command(v: &Command, e: &mut Encoder) {
                 e.bool(&false);
             }
         }
+        Command::FlightEvents {
+            domain,
+            category,
+            limit,
+        } => {
+            e.u8(&34);
+            if let Some(domain) = domain {
+                e.bool(&true);
+                e.str(domain);
+            } else {
+                e.bool(&false);
+            }
+            if let Some(category) = category {
+                e.bool(&true);
+                e.str(category);
+            } else {
+                e.bool(&false);
+            }
+            e.u16(limit);
+        }
         Command::BindData {
             session,
             credential,
@@ -988,6 +1008,16 @@ fn decode_command(d: &mut Decoder<'_>) -> io::Result<Command> {
                 spec,
                 rate_limit,
                 duration_secs,
+            }
+        }
+        34 => {
+            let domain = if d.bool()? { Some(d.str()?) } else { None };
+            let category = if d.bool()? { Some(d.str()?) } else { None };
+            let limit = d.u16()?;
+            Command::FlightEvents {
+                domain,
+                category,
+                limit,
             }
         }
         18 => Command::BindData {

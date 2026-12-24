@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-someipx is a high-performance automotive Ethernet SOME/IP communication protocol stack and SDK implemented in Rust. It consists of a resident communication daemon (`someipxd`) and application libraries for both Rust and C99.
+someipx is a high-performance automotive Ethernet SOME/IP communication protocol stack and SDK implemented in Rust. It consists of a resident communication daemon (`someipxd`, also embeddable as a Rust library) and application libraries for Rust, C99, and header-only C++17 RAII.
 
 Applications connect to the daemon over lightweight local IPC. The daemon centrally manages host network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on application logic rather than raw socket handling or wire encoding.
 
@@ -31,11 +31,11 @@ The current release is `v0.2.0`. Core functionality, interoperability, TC8 confo
 - **Typed Serialization & Code Generation**: `someipx-gen` ([codegen source](crates/codegen/)) reads language-neutral `.sidl` schemas and shared `profiles.toml` wire rules to generate standalone Rust and C99 codecs for cross-language messaging.
 - **End-to-End Protection (E2E)**: Configurable per method, event, or field ([E2E configuration](doc/en/user/configuration.md#enabling-end-to-end-protection-for-members)). Both Rust and C99 applications receive the business payload, per-frame check status, and optional continuous reception state-machine status.
 - **High-Performance Transport Stack**:
-  - UDP and TCP over unicast and multicast;
-  - **Transparent SOME/IP-TP Segmentation**: Automatic UDP fragmentation and out-of-order reassembly for large payloads, hiding network MTU details from applications.
-- **Automotive Network Security**: TLS over TCP and DTLS over UDP with mandatory certificate and identity verification (fail-closed on handshake failure) and optional [Certificate Revocation Lists (CRLs)](doc/en/user/configuration.md#4-security-profiles-security_profiles).
+  - UDP and TCP over unicast and multicast with configurable domain-level TCP keepalive / Linux `TCP_USER_TIMEOUT`, multicast hop limit (`multicast_ttl`), and Ethernet QoS (DSCP + Linux `SO_PRIORITY`);
+  - **Transparent SOME/IP-TP Segmentation**: Automatic UDP fragmentation, optional inter-segment pacing (`tp_separation_time_us`, `PRS_SOMEIP_00731`), and out-of-order reassembly for large payloads, hiding network MTU details from applications.
+- **Automotive Network Security**: TLS over TCP and DTLS over UDP with mandatory certificate/identity/CRL verification, RFC 6347 stateless DTLS Cookie exchange (`DTLSv1_listen`) against spoofed UDP floods, OpenSSL 3 `OSSL_STORE` / PKCS#11 URI key loading, online certificate reload (`SIGHUP` / `someipxctl security reload`), and fail-closed handshakes ([security profiles](doc/en/user/configuration.md#4-security-profiles-security_profiles)).
 - **Multi-Application Collaborative Services**: Multiple independent local processes can cooperatively implement different methods and fields of the same service instance, presented externally as a single service provider.
-- **Runtime Diagnostics & Logging**: Read-only runtime state snapshots, connection and subscription status inspection, rotating structured logs, and microsecond-level stage latency sampling via `someipxctl`.
+- **Runtime Diagnostics & Logging**: Read-only runtime state snapshots, zero-disk-I/O in-memory protocol flight recorder (`someipxctl events`), native `NOTIFY_SOCKET` (`sd_notify`) readiness reporting, rotating structured logs, and microsecond-level stage latency sampling via `someipxctl`.
 
 ---
 
@@ -113,9 +113,10 @@ crates/
   runtime/        Domain-sharded protocol-core state machine (sessions, routing, subscriptions, direct grants)
   daemon/         Daemon process, domain-pinned reactor workers, and network/IPC I/O (produces someipxd and someipxctl)
   sdk-rs/         Rust SDK crate for applications
-  sdk-c/          C99 header and library bindings for C/C++ applications
+  sdk-c/          C99 header, header-only C++17 RAII wrapper (someipx.hpp), and library bindings
   observability/  Async rotating file logging and runtime metrics
-examples/         C validation examples, reference TOML configs, and sample .sidl schemas
+examples/         C/C++ validation examples, reference TOML configs, and sample .sidl schemas
+fuzz/             Coverage-guided cargo-fuzz targets for wire, SD, TP, E2E, IPC, and config parsers
 tests/            End-to-end integration, interoperability, packaging, and TC8 conformance tests
 scripts/          Build, packaging, lint, and regression scripts
 doc/              Bilingual user manual, architecture & standards docs, diagrams, and validation reports

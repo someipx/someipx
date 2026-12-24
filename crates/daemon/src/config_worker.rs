@@ -179,10 +179,27 @@ impl Configuration {
                                         format!("security reload failed: {:?}", error.kind())
                                     });
                             if let Ok(generations) = &res {
+                                daemon.runtime().record_flight_event(
+                                    "security",
+                                    "reloaded",
+                                    None,
+                                    None,
+                                    None,
+                                    format!("profiles={}", generations.len()),
+                                );
                                 log::info!(
                                     target: "runtime.config",
                                     "security reloaded profiles={:?}",
                                     generations
+                                );
+                            } else {
+                                daemon.runtime().record_flight_event(
+                                    "security",
+                                    "reload_rejected",
+                                    None,
+                                    None,
+                                    None,
+                                    "atomic rollback preserved active contexts",
                                 );
                             }
                             let _ = reply.send(res);

@@ -24,6 +24,8 @@ pub mod ipc_session;
 mod outbound;
 #[cfg(any(unix, test))]
 mod remote;
+#[cfg(unix)]
+pub mod server;
 #[cfg(any(unix, test))]
 mod stream_send;
 
@@ -33,6 +35,8 @@ pub use config_worker::{ConfigWorker, Configuration};
 pub use config_worker::{attach_configuration, detach_configuration, report_config_error};
 #[cfg(any(unix, test))]
 pub use context::{DaemonContext, WorkerContext};
+#[cfg(unix)]
+pub use server::{DaemonBuilder, DaemonHandle, DaemonReadyInfo, ReadyHook, sd_notify};
 
 /// Remember the bound pathname identity for startup-error cleanup. Normal
 /// shutdown skips completed replacements instead of unlinking unconditionally.

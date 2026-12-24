@@ -18,6 +18,8 @@ fn definition(ctx: &Rc<WorkerContext>, port: u16) -> Definition {
         ctx: ctx.clone(),
         socket_buffers: doc.domains[0].socket_buffers,
         socket_qos: doc.domains[0].qos.udp(),
+        tcp_keepalive: doc.domains[0].tcp_keepalive,
+        multicast_ttl: doc.domains[0].multicast_ttl,
         network_interface: iface.into(),
         network_generation: ctx
             .host()
@@ -29,6 +31,7 @@ fn definition(ctx: &Rc<WorkerContext>, port: u16) -> Definition {
         target: SocketAddr::from(([127, 0, 0, 1], port)),
         local: "127.0.0.1:0".parse().unwrap(),
         tp_timeout_ms: doc.domains[0].tp_reassembly_timeout_ms,
+        tp_separation_time_us: doc.domains[0].tp_separation_time_us,
         receive_return_code: crate::host::receive_return_code(&doc.domains[0]),
         budget: someipx_config::UDP_DATAGRAM_BUDGET,
         security: None,
@@ -47,6 +50,9 @@ fn client(ctx: &Rc<WorkerContext>, definition: Definition, next: u32) -> Outboun
         &someipx_config::Domain {
             socket_buffers: definition.socket_buffers,
             qos: Default::default(),
+            tcp_keepalive: Default::default(),
+            multicast_ttl: None,
+            tp_separation_time_us: 0,
             protocol: Default::default(),
             name: "d".into(),
             interface: if cfg!(target_os = "macos") {
@@ -158,6 +164,9 @@ async fn narrow_client_prefix_supports_repeated_tcp_recovery_beyond_its_capacity
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
                 qos: Default::default(),
+                tcp_keepalive: Default::default(),
+                multicast_ttl: None,
+                tp_separation_time_us: 0,
                 protocol: Default::default(),
                 name: definition.interface.domain.clone(),
                 interface: if cfg!(target_os = "macos") {
@@ -256,6 +265,9 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
                 qos: Default::default(),
+                tcp_keepalive: Default::default(),
+                multicast_ttl: None,
+                tp_separation_time_us: 0,
                 protocol: Default::default(),
                 name: def.interface.domain.clone(),
                 interface: if cfg!(target_os = "macos") {
@@ -414,7 +426,7 @@ async fn fixed_udp_ids_survive_wrap_and_owner_recreation_without_late_results() 
         ctx.endpoints().prepare(store.effective()).unwrap();
         let domain=&document.domains[0]; let route=crate::remote::Route::from_config(&document.remote_services[0]).unwrap();
         let outbound=Outbound::new(ctx.clone(),route.clone(),domain, None);
-        let def=Definition { ctx: ctx.clone(), socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), network_interface:domain.interface.clone(), network_generation:ctx.host().generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
+        let def=Definition { ctx: ctx.clone(), socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), tcp_keepalive: domain.tcp_keepalive, multicast_ttl: domain.multicast_ttl, network_interface:domain.interface.clone(), network_generation:ctx.host().generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,tp_separation_time_us:domain.tp_separation_time_us,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
         let association=new_association(def,65535).unwrap();
         association.shared.members.borrow_mut().push(Rc::downgrade(&outbound.inner.service));
         ctx.outbound().associations.borrow_mut().push(Rc::downgrade(&association));
@@ -613,6 +625,9 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
                 qos: Default::default(),
+                tcp_keepalive: Default::default(),
+                multicast_ttl: None,
+                tp_separation_time_us: 0,
                 protocol: Default::default(),
                 name: "d".into(),
                 interface: definition.network_interface.clone(),
@@ -780,7 +795,7 @@ async fn a_new_network_generation_cannot_acquire_a_still_live_old_association() 
         let socket=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target=socket.local_addr().unwrap();let mut definition=definition(&ctx, target.port());
         definition.interface.events.push(serde_json::from_value(serde_json::json!({"id":32769,"transport":"udp","groups":[1]})).unwrap());
-        let domain=someipx_config::Domain{socket_buffers: Default::default(), qos: Default::default(), protocol:Default::default(),name:"d".into(),interface:definition.network_interface.clone(),address:target.ip(),client_id_prefix:Default::default(),discovery:None,tp_reassembly_timeout_ms:40};
+        let domain=someipx_config::Domain{socket_buffers: Default::default(), qos: Default::default(), tcp_keepalive: Default::default(), multicast_ttl: None, tp_separation_time_us: 0, protocol:Default::default(),name:"d".into(),interface:definition.network_interface.clone(),address:target.ip(),client_id_prefix:Default::default(),discovery:None,tp_reassembly_timeout_ms:40};
         let route=crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig{static_subscription: None, contract:definition.interface,address: Some(target.ip())}).unwrap();
         let old=Outbound::new(ctx.clone(),route.clone(),&domain, None);
         let old_notifications=Notifications::connect(ctx.clone(),&domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap();
@@ -820,7 +835,7 @@ async fn one_physical_reader_serves_methods_and_notifications_in_both_orders_and
                 let mut def = definition(&ctx, address.port());
                 def.interface.events.push(serde_json::from_value(serde_json::json!({"id":32769,"transport":if tcp {"tcp"} else {"udp"},"groups":[1]})).unwrap());
                 if tcp { def.interface.tcp_port = Some(address.port()); def.interface.udp_port = None; def.interface.methods[0].transport = Transport::Tcp; }
-                let domain = someipx_config::Domain { socket_buffers: Default::default(), qos: Default::default(), protocol: Default::default(), name:"d".into(), interface:if cfg!(target_os="macos") {"lo0"} else {"lo"}.into(), address:address.ip(),  client_id_prefix:Default::default(), discovery:None, tp_reassembly_timeout_ms:40 };
+                let domain = someipx_config::Domain { socket_buffers: Default::default(), qos: Default::default(), tcp_keepalive: Default::default(), multicast_ttl: None, tp_separation_time_us: 0, protocol: Default::default(), name:"d".into(), interface:if cfg!(target_os="macos") {"lo0"} else {"lo"}.into(), address:address.ip(),  client_id_prefix:Default::default(), discovery:None, tp_reassembly_timeout_ms:40 };
                 let route = crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig { static_subscription: None, contract:def.interface.clone(), address: Some(address.ip()) }).unwrap();
                 let transport = if tcp { Transport::Tcp } else { Transport::Udp };
                 let outbound = Outbound::new(ctx.clone(), route.clone(), &domain, None);
@@ -886,7 +901,7 @@ async fn queued_datagram_prefix_cannot_restart_the_tail_tp_reception_clock() {
         let service=Rc::new(definition(&ctx, peer.local_addr().unwrap().port()).interface);
         let members=Rc::new(RefCell::new(vec![Rc::downgrade(&service)]));
         let diagnostic=ctx.connection(someipx_runtime::connections::Identity {domain:"tp-datagram-tail".into(),services:vec![],role:"outbound",transport:"udp",local:Some(local),peer:Some(peer.local_addr().unwrap()),recoverable:true});
-        let mut connection=datagram(Rc::new(socket),1416,members,40,Default::default(),diagnostic).await;
+        let mut connection=datagram(Rc::new(socket),1416,members,40,Duration::ZERO,Default::default(),diagnostic).await;
         let response=|session|Message {service_id:4660,method_id:1,client_id:1,session_id:session,interface_version:1,message_type:message_type::RESPONSE,return_code:0,payload:vec![7].into()};
         let mut bytes=Vec::new();
         for id in 1..=OUTBOUND_QUEUE_ITEMS+1 {bytes.extend(response(id as u16).encode().unwrap());}
@@ -1051,7 +1066,7 @@ async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
         deadline: Instant::now() + Duration::from_secs(1),
     };
     let mut bytes = Vec::new();
-    let operation = write_udp_request(&socket, &job, &mut bytes);
+    let operation = write_udp_request(&socket, &job, &mut bytes, Duration::ZERO);
     tokio::pin!(operation);
     assert!(matches!(
         operation
@@ -1445,6 +1460,9 @@ async fn ending_failed_actor_abandons_only_its_connection_intent() {
             let domain = someipx_config::Domain {
                 socket_buffers: Default::default(),
                 qos: Default::default(),
+                tcp_keepalive: Default::default(),
+                multicast_ttl: None,
+                tp_separation_time_us: 0,
                 protocol: Default::default(),
                 name: "d".into(),
                 interface: if cfg!(target_os = "macos") {
