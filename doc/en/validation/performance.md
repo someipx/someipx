@@ -68,6 +68,60 @@ All 120 local benchmark runs across both hosts used local direct transport (zero
 | 64 KiB, 1 client | 4,669 / 2,651 | +76.1% | 210.01 / 373.34 | 245.55 / 431.63 | 276.99 / 474.67 | 315.0 / 510.0 |
 | 512 KiB, 1 client | 563 / 291 | +93.7% | 1,772.21 / 3,436.99 | 1,841.35 / 3,503.03 | 1,871.08 / 3,534.93 | 3,100.0 / 4,725.0 |
 
+### 1.4 Multi-Domain Centralized Domain-Sharding Comparison (2026-12-24)
+<a id="14-multi-domain-centralized-domain-sharding-comparison"></a>
+
+To measure lock-contention elimination and multi-core scaling after splitting the single global `Mutex<Runtime>` into worker-aligned `DomainShard`s (with lock-free connection queue counters and per-shard padded metrics), 5 interleaved before/after rounds were executed on two physical Linux hosts and across their physical Gigabit Ethernet link using an identical benchmark driver source (`tests/performance/driver.rs` SHA-256 unchanged, `cargo zigbuild --release --locked --target {x86_64,aarch64}-unknown-linux-gnu.2.31 --features someipx-daemon/vendored-openssl`, `rustc 1.99.1`, `zig 0.17.1`, `--log-mode console-error`, median reported, `errors == 0` in every run):
+
+- **Host A (Linux `x86_64`)**: AMD Ryzen 5 5600H (6 cores / 12 threads, up to 4.28 GHz, 13 GiB RAM), Fedora 45, Kernel `7.2.15-300.fc45.x86_64`, glibc 2.44, Gigabit NIC `br-home`.
+- **Host B (Linux `ARM64`)**: Raspberry Pi 4B (Broadcom BCM2711 Cortex-A72, 4 cores at 1.5 GHz, 3.7 GiB RAM), Debian 13, Kernel `6.18.60+rpt-rpi-v8`, glibc 2.41, Gigabit NIC `eth0`.
+- **Multi-domain centralized workloads**:
+  - `multi-domain-rr`: 4 independent domains (`perf-0`–`perf-3`, hashing 1:1 onto 4 workers and 4 `DomainShard`s), 1 TCP echo peer and 2 client sessions per domain (8 clients total), all routed centrally through `someipxd` (`direct.active_grants == 0`, `centralized_calls_forwarded_delta == total_ops`).
+  - `multi-domain-events`: 4 independent domains, each served by two collaborative local provider sessions (keeping `direct.active_grants == 0` so local direct channels are bypassed) with 1 local publisher and 2 local subscribers per domain (8 subscribers total), measuring **4-domain collaborative local publish and multi-subscriber centralized delivery** (`DomainShard` enqueueing, `event_bridge` draining, and local subscriber fan-out, rather than cross-host wire subscriptions).
+
+Cells show `single-lock baseline → domain-sharded`:
+
+#### Linux `x86_64` (AMD Ryzen 5 5600H, Single-Host 5-Round Medians)
+
+| Scenario (`--workers 4`) | Ops/Round | Throughput (ops/s) | Delta | P50 (µs) | P99 (µs) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `multi-domain-rr` 64 B, 8 clients | 160,000 | 31,269 → 43,573 | +39.4% | 250.4 → 175.0 | 382.4 → 289.6 | 327,675 → 0 | 5,235.95 → 0.00 | `200,446 × 4` |
+| `multi-domain-rr` 1400 B, 8 clients | 160,000 | 30,943 → 42,349 | +36.9% | 251.1 → 179.7 | 387.9 → 343.9 | 325,741 → 0 | 5,256.31 → 0.00 | `200,457 × 4` |
+| `multi-domain-events` 64 B, 8 subscribers | 40,000 | 33,298 → 34,009 | +2.1% | 115.2 → 113.1 | 190.4 → 185.6 | 14,786 → 0 | 90.24 → 0.00 | `20,143 × 4` |
+| `multi-domain-events` 1400 B, 8 subscribers | 40,000 | 33,033 → 33,762 | +2.2% | 116.4 → 113.8 | 191.8 → 187.8 | 14,771 → 0 | 90.50 → 0.00 | `20,144 × 4` |
+| Single-domain `network` 64 B, 1 client | 5,000 | 8,629 → 8,612 | -0.2% | 110.7 → 111.0 | 146.8 → 149.0 | 19 → 0 | 0.09 → 0.00 | Active shard |
+| Single-domain `network` 1400 B, 1 client | 5,000 | 9,010 → 8,973 | -0.4% | 107.1 → 108.0 | 144.5 → 147.4 | 22 → 0 | 0.09 → 0.00 | Active shard |
+| Single-domain direct `ipc` 64 B (`async`), 1 client | 5,000 | 23,894 → 23,442 | -1.9% | 39.6 → 39.9 | 56.8 → 62.0 | 0 → 0 | 0.00 → 0.00 | Tick only |
+| Single-domain direct `ipc` 1400 B (`async`), 1 client | 5,000 | 23,190 → 23,147 | -0.2% | 40.6 → 40.9 | 58.7 → 63.9 | 0 → 0 | 0.00 → 0.00 | Tick only |
+
+- **Multi-worker scaling**: On `x86_64`, domain-sharded `multi-domain-rr` scales from `--workers 1` (`20,251` ops/s at 64 B; `19,865` ops/s at 1400 B) to `43,573` and `42,349` ops/s at `--workers 4` (**2.15× and 2.13×**, with measured daemon CPU scaling from `100.0%` to `384.5%` and `376.8%`).
+
+#### Linux `ARM64` (Raspberry Pi 4B Cortex-A72, Single-Host 5-Round Medians)
+
+In single-host mode, `someipxd` (~202% CPU) and the co-located 8-client + 4-echo driver process (~198% CPU) saturate all 4 Cortex-A72 cores:
+
+| Scenario (`--workers 4`) | Ops/Round | Throughput (ops/s) | Delta | P50 (µs) | P99 (µs) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `multi-domain-rr` 64 B, 8 clients | 80,000 | 7,811 → 8,603 | +10.1% | 983.9 → 879.7 | 1,896.9 → 1,492.4 | 84,533 → 0 | 6,154.46 → 0.00 | `101,128 × 4` |
+| `multi-domain-rr` 1400 B, 8 clients | 80,000 | 7,026 → 7,714 | +9.8% | 1,095.6 → 988.2 | 2,083.8 → 1,639.5 | 83,731 → 0 | 6,532.16 → 0.00 | `101,265 × 4` |
+| `multi-domain-events` 64 B, 8 subscribers | 40,000 | 6,884 → 7,669 | +11.4% | 570.9 → 510.3 | 910.9 → 770.2 | 26,473 → 0 | 1,754.86 → 0.00 | `20,649–20,650` |
+| `multi-domain-events` 1400 B, 8 subscribers | 40,000 | 6,451 → 7,171 | +11.2% | 609.3 → 544.7 | 1,030.7 → 848.6 | 26,327 → 0 | 1,937.12 → 0.00 | `20,703–20,704` |
+| Single-domain `network` 64 B, 1 client | 5,000 | 4,111 → 4,224 | +2.8% | 234.7 → 230.2 | 328.0 → 326.6 | 14 → 0 | 0.13 → 0.00 | Active shard |
+| Single-domain `network` 1400 B, 1 client | 5,000 | 3,984 → 3,913 | -1.8% | 242.9 → 249.2 | 337.4 → 348.7 | 18 → 0 | 0.24 → 0.00 | Active shard |
+| Single-domain direct `ipc` 64 B (`async`), 1 client | 5,000 | 10,577 → 10,526 | -0.5% | 94.0 → 93.7 | 114.4 → 121.5 | 0 → 0 | 0.00 → 0.00 | Tick only |
+| Single-domain direct `ipc` 1400 B (`async`), 1 client | 5,000 | 10,381 → 10,277 | -1.0% | 95.9 → 96.1 | 116.6 → 129.5 | 0 → 0 | 0.00 → 0.00 | Tick only |
+
+- **Multi-worker scaling**: Even with the driver sharing half of the 4-core CPU budget, domain-sharded `multi-domain-rr` on Raspberry Pi 4B scales positively from `--workers 1` (`7,612` ops/s at 64 B; `6,796` ops/s at 1400 B) to `8,603` (**+13.0%**) and `7,714` ops/s (**+13.5%**) at `--workers 4`, cutting P99 latency by **21.3%** vs. the single-lock baseline.
+
+#### Physical Gigabit Ethernet Dual-Host 4-Domain 8-Client Centralized RR (Pi `eth0` ↔ Fedora `br-home`, 5-Round Medians)
+
+Fedora hosted 4 remote TCP SOME/IP echo domains while Raspberry Pi 4B ran `someipxd --workers 4` and 8 local C99 SDK clients (1 synchronous in-flight call per client, 24,000 physical-LAN calls/round; aggregate rate is RTT-bounded across 8 synchronous clients):
+
+| Payload | Throughput (calls/s) | P50 (µs) | P95 (µs) | P99 (µs) | Daemon CPU (µs/call) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 64 B | 3,855 → 3,915 (+1.6%) | 2,062.1 → 2,040.5 | 2,496.9 → 2,466.2 | 2,687.9 → 2,629.7 | 283.8 → 269.2 (-5.1%) | 29,213 → 0 | 1,697.19 → 0.00 | `30,746 × 4` |
+| 1400 B | 3,519 → 3,576 (+1.6%) | 2,267.9 → 2,236.0 | 2,740.9 → 2,704.2 | 2,938.5 → 2,873.6 | 307.5 → 292.1 (-5.0%) | 27,433 → 0 | 1,749.40 → 0.00 | `30,814–30,815` |
+
 ---
 
 ## 2. Cross-Host Network Baseline
@@ -145,8 +199,8 @@ Run on 2026-11-18 for 6 hours on the Pi ↔ Fedora physical link with bidirectio
 
 ## 4. Known Bottlenecks and Evaluated Trade-Offs
 
-- **Cross-host single-call fixed overhead**: +29–32 µs P50 vs. vSomeIP 3.8.0 at 64 B / 1400 B stems from daemon-side Tokio task scheduling, shared runtime lock, byte-budget accounting, and single-writer forwarding; echo app CPU is on par.
-- **Multi-domain centralized lock contention**: 4 domains × 8 clients contend on one runtime lock; read-only route snapshots saved at most ~4% lock time and were not adopted.
+- **Cross-host single-call fixed overhead**: +29–32 µs P50 vs. vSomeIP 3.8.0 at 64 B / 1400 B stems from daemon-side Tokio task scheduling, per-shard state lock, byte-budget accounting, and single-writer forwarding; echo app CPU is on par.
+- **Same-domain multi-client shard serialization**: Partitioning runtime state by network domain eliminates cross-domain lock contention (`lock_contended == 0` under 4 domains × 8 clients at `--workers 4`); multiple local sessions attached to the *same* network domain share that domain's worker and `DomainShard` sequentially by design, contending on the shard lock only when multi-domain applications access that domain from other workers.
 - **Cross-process UDS queueing**: Single-writer UDS queueing adds ~22 µs across both hops; idle direct UDS writes were prototyped and rejected due to coordination complexity vs. marginal gain.
 - **Near-gigabit inbound reassembly**: Pi Cortex-A72 hits single-worker inbound reassembly ceiling at 100 Hz × 16 subscribers × 64 KiB UDP.
 - **Unmerged experiments**: Method-pattern indexes, domain-keyed member indexes, inline first-request proxy forwarding, immediate `WouldBlock` vectored retry, direct publish-result pop, idle UDS direct writes, split TCP readers, reused close-notify waits, stack `MaybeUninit` buffers, and empty-buffer TCP fast paths were evaluated and dropped (skipping redundant proxy ACKs was merged).
@@ -166,10 +220,14 @@ python3 tests/integration/loopback_business.py --network-check --duration 3
 python3 tests/integration/full_sessions.py
 ```
 
-### Local IPC Benchmark & Paired vSomeIP Run
+### Local IPC, Multi-Domain Sharding Benchmark & Paired vSomeIP Run
 
 ```sh
 python3 scripts/performance.py --build-only --output "$BUILD_DIR"
+python3 scripts/performance.py --scenario multi-domain-rr --workers 4 --rounds 5 \
+  --log-mode console-error --build "$BASE_DIR" "$BUILD_DIR" --output target/multi-domain-rr.json
+python3 scripts/performance.py --scenario multi-domain-events --workers 4 --rounds 5 \
+  --log-mode console-error --build "$BASE_DIR" "$BUILD_DIR" --output target/multi-domain-events.json
 python3 scripts/performance.py --scenario ipc --ipc-completion async registered \
   --payload-bytes 64 --clients 1 --rounds 5 --samples 100000 \
   --build "$BUILD_DIR" --output target/ipc.json
@@ -213,6 +271,6 @@ python3 tests/acceptance/vm_soak.py --packages --seconds 21600 --hold 240 --samp
 
 ## 6. Untested Scope
 
-- Soak runs beyond 8 hours, continuous single-app endurance, and target automotive ECU `Q01`–`Q03` qualification.
-- `x86_64` local IPC and ARM64 → `x86_64` cross-host comparisons against vSomeIP 3.8.0.
+- Soak runs beyond 8 hours, continuous single-app endurance, and target automotive ECU / QNX `Q01`–`Q03` qualification.
+- `x86_64` local IPC and ARM64 → `x86_64` cross-host comparisons against vSomeIP 3.8.0, and cross-host multi-domain remote wire event-subscription throughput benchmarks (`multi-domain-events` above measures same-host 4-domain collaborative publish and centralized delivery).
 - Physical link-down pulls, sustained fragment floods, and malformed-traffic concurrency over TLS/DTLS.

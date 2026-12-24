@@ -129,7 +129,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 | 需求 | 状态 | 现状与已测范围 | 还缺什么 |
 | --- | --- | --- | --- |
-| PR-057 性能测量与对标 | 部分实现 | 已完成 Linux x86_64 与 ARM64 的[本机跨进程基线](validation/performance.md#1-本机跨进程调用基线)及[跨机网络基线](validation/performance.md#2-跨机网络基线)测量（ARM64 本机直连 6 档领先 vSomeIP 3.8.0，跨机 64 B 与 1400 B 单并发 P50 稳定在同量级，64 KiB UDP 并发 4 / 16 / 32 与[物理有线大 UDP 分档](validation/performance.md#物理双机分档结果)零丢包通过） | 需减轻多域集中调用锁争用，并在目标 ECU 上验证性能 |
+| PR-057 性能测量与对标 | 部分实现 | 已完成 Linux x86_64 与 ARM64 的[本机跨进程基线](validation/performance.md#1-本机跨进程调用基线)、[跨机网络基线](validation/performance.md#2-跨机网络基线)及[按域分片多域并发实测](validation/performance.md#14-多网络域集中路径按域分片前后对照)（ARM64 本机直连 6 档领先 vSomeIP 3.8.0；4 域 8 客户端 `--workers 4` 在 x86_64 与 ARM64 单机及物理有线双机上均将运行时锁争用降至 0，x86_64 多域集中 RR 吞吐提升 36.9%～39.4%；64 KiB UDP 并发 4 / 16 / 32 与[物理有线大 UDP 分档](validation/performance.md#物理双机分档结果)零丢包通过） | 在目标车载 ECU 上验证最终性能指标（Q01～Q03） |
 | PR-058 容量与资源测量 | 部分实现 | 分档测量应用、服务、在途调用与重组容量拒绝及释放恢复；[16 端点事件测量](validation/performance.md#物理双机分档结果)通过 50 Hz 基线与 200 Hz 恢复，优化后树莓派 100 Hz 发送 4800/4800、SDK 接收 4690/4800 | 目标环境组合负载与 Q02 数值 |
 | PR-059 标准过载行为 | 已实现 | 容量内保留 SD 回复、成功才推进 Session/Reboot 及过载 `E_NOT_READY` 恢复已测 | 其余过载组合 |
 | PR-060 混合负载测量 | 部分实现 | 完成 300 秒本机混合压力测试、8 路大 TP 与 4 目标事件并发；物理双机六小时双向小/大 UDP/TCP、FF、事件、Field 与异常输入并发通过 | 目标硬件部署验收 |
@@ -168,7 +168,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 - Windows 后端尚未实现，QNX 仅完成部分 Unix 代码复用。
 - 接口不可用通知耗时目前已在本机受控注入与 Linux 虚拟接口上验证，不含物理网卡断链及操作系统底层上报耗时，实车 200 ms 指标尚未在目标硬件验收。
 - 本机日志保留份数受配置上限控制，超限会被覆盖；UDP 远程日志不保证送达。
-- Linux `SO_PRIORITY` 内核设置路径已实现，但在 macOS 主机上返回 `Unsupported`，尚未在 Linux 目标内核上实机验证。
+- Linux `SO_PRIORITY` 内核套接字优先级设置与回读已在 Linux x86_64（内核 7.2）与 Linux ARM64（内核 6.18）实机验证通过；在 macOS 等不支持该套接字选项的主机上显式配置时按契约返回 `Unsupported`。
 - TLS/DTLS 双向认证（mTLS）、OpenSSL 3 `OSSL_STORE` 私钥 URI 加载以及证书/CRL 在线更新（`SIGHUP` 与 `someipxctl security reload`）已实现并在本机使用 `file:` URI 完成验证；物理 HSM / PKCS#11 硬件令牌与无状态 DTLS Cookie 尚未实机验证或实现。
 - 系统不设置单条业务消息的统一硬上限，实际可发送规模受限于当前可用的共享字节额度。
 - 当前代码生成器支持 `.sidl`、序列化 Profile 与可选例外覆盖，不支持直接导入 ARXML；不支持运行期配置动态更新与声明式独立进程 IAM 策略文件加载（当前提供进程内 `Authorizer` 与 `authorize_direct` 接口）。
