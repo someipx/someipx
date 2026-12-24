@@ -414,11 +414,8 @@ impl Connection {
         }
     }
     pub fn decode_failure(&self, error: &someipx_wire::Error) {
-        static RATE: someipx_observability::RateLimiter =
-            someipx_observability::RateLimiter::new(1);
-        let Some(suppressed) = RATE.check() else {
-            return;
-        };
+        static RATE: someipx_observability::KeyedRateLimiter<4> =
+            someipx_observability::KeyedRateLimiter::new(1);
         let book = self.0.monitor.0.lock();
         let identity = self
             .0
@@ -428,6 +425,15 @@ impl Connection {
         let conn = self.0.id.unwrap_or(0);
         let domain = identity.map_or("-", |i| i.domain.as_str());
         let transport = identity.map_or("-", |i| i.transport);
+        let slot = match transport {
+            "udp" => 0,
+            "tcp" => 1,
+            "tls" => 2,
+            _ => 3,
+        };
+        let Some(suppressed) = RATE.check(slot) else {
+            return;
+        };
         match identity.and_then(|i| i.peer) {
             Some(peer) => log::warn!(
                 target: "network.response",
@@ -447,39 +453,47 @@ impl Connection {
         id: someipx_wire::tp::FragmentId,
         failure: someipx_wire::tp::ReassemblyFailure,
     ) {
-        static RATE: someipx_observability::RateLimiter =
-            someipx_observability::RateLimiter::new(1);
+        // Rate-limit independently per (role, reason) so inbound/outbound/event
+        // TP failures or distinct failure causes never mask one another.
+        static RATE: someipx_observability::KeyedRateLimiter<16> =
+            someipx_observability::KeyedRateLimiter::new(1);
         use someipx_wire::tp::ReassemblyFailure;
         let mut book = self.0.monitor.0.lock();
         let mut superseded_by = None;
-        let reason = match failure {
+        let (reason, reason_idx) = match failure {
             ReassemblyFailure::InactivityTimeout => {
                 book.metrics.tp_timeouts += 1;
-                "inactivity_timeout"
+                ("inactivity_timeout", 0usize)
             }
             ReassemblyFailure::SessionSuperseded { by_session } => {
                 book.metrics.tp_session_superseded += 1;
                 superseded_by = Some(by_session);
-                "session_superseded"
+                ("session_superseded", 1)
             }
             ReassemblyFailure::Rejected(someipx_wire::Error::ResourceExhausted) => {
                 book.metrics.tp_resource_rejections += 1;
-                "resource_exhausted"
+                ("resource_exhausted", 2)
             }
             ReassemblyFailure::Rejected(_) => {
                 book.metrics.tp_invalid_segments += 1;
-                "invalid_segment"
+                ("invalid_segment", 3)
             }
         };
         let entry = self.0.id.and_then(|k| book.entries.get(&k));
         let peer = source.or_else(|| entry.and_then(|e| e.identity.peer));
         let domain = entry.map_or("-", |e| e.identity.domain.as_str());
         let role = entry.map_or("-", |e| e.identity.role);
+        let role_idx = match role {
+            "inbound" => 0usize,
+            "outbound" => 1,
+            "notification" => 2,
+            _ => 3,
+        };
         let event = serde_json::json!({"unix_millis":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             "connection_id":self.0.id,"domain":entry.map(|e|&e.identity.domain),"role":entry.map(|e|e.identity.role),
             "peer":peer,"service":id.service,"method":id.method,
             "client_id":id.client,"session_id":id.session,"reason":reason,"superseded_by_session":superseded_by});
-        if let Some(suppressed) = RATE.check() {
+        if let Some(suppressed) = RATE.check(role_idx * 4 + reason_idx) {
             let conn = self.0.id.unwrap_or(0);
             let mut msg =
                 format!("event=reassembly_failed conn={conn} domain={domain} role={role}");
