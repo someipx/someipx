@@ -6,7 +6,7 @@ from network_smoke import ROOT,request,send,recv
 def main():
     with tempfile.TemporaryDirectory(prefix='sx-defense-') as temp:
         path=str(pathlib.Path(temp)/'sdk.sock');log=open(pathlib.Path(temp)/'log','w+')
-        p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',path],stderr=log)
+        p=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',path],stderr=log)
         def connect():
             s=socket.socket(socket.AF_UNIX);s.settimeout(7);s.connect(path);return s
         try:

@@ -5,9 +5,11 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 [dependencies]
 someipx-config = { path = "../config" }
+someipx-observability = { path = "../observability" }
 someipx-platform = { path = "../platform" }
 someipx-wire = { path = "../wire" }
 libc = "0.2"
+log = "0.4"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["net", "time", "rt", "macros"] }
 

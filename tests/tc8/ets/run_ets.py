@@ -130,7 +130,7 @@ def unavailable(case, alternate):
 
 
 def start_daemon(stack, paths, ipc, err):
-    daemon = subprocess.Popen([paths['daemon'], '--log-console', '--socket', ipc, '--allow-unconfigured'],
+    daemon = subprocess.Popen([paths['daemon'], '--socket', ipc, '--allow-unconfigured'],
                               stdout=subprocess.DEVNULL, stderr=err)
     stack.callback(stop, daemon, False)
     deadline = monotonic() + 5

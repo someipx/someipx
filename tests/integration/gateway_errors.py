@@ -221,5 +221,7 @@ with tempfile.TemporaryDirectory(prefix='someipx-gateway-errors-') as tmp:
   if peer:peer.close()
   process.send_signal(signal.SIGINT);process.wait(timeout=8);log.close()
  ingress=[r['text'] for r in map(parse_record,(tmp/'device.log').read_text().splitlines()) if r['target']=='network.ingress']
- assert any('stage=decode' in r and 'service=39321 method=1' in r and 'session_id=10' in r for r in ingress),ingress
- assert any('stage=lookup' in r and 'return_code=' in r and 'peer=' in r for r in ingress),ingress
+ assert any('stage=decode' in r and 'reason=Version' in r and 'svc=0x' in r and 'method=0x' in r and 'ses=0x' in r for r in ingress),ingress
+ assert any('stage=decode' in r and 'reason=Length' in r and 'svc=0x' in r and 'method=0x' in r and 'ses=0x' in r for r in ingress),ingress
+ assert any('stage=lookup' in r and 'rc=0x' in r and 'peer=' in r for r in ingress),ingress
+ assert len(ingress) < 15, ingress

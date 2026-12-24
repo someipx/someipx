@@ -122,12 +122,8 @@ def parse_log_records(log_dir):
 
 
 def make_env(log_dir):
-    xdg = Path(log_dir) / 'xdg'
-    (xdg / 'someipx').mkdir(parents=True, exist_ok=True)
-    (xdg / 'someipx/logging.toml').write_text(
-        f'[logging]\ndirectory={json.dumps(str(log_dir))}\nmax_file_bytes=262144\nkeep_files=4\n'
-    )
-    return dict(os.environ, XDG_CONFIG_HOME=str(xdg))
+    Path(log_dir).mkdir(parents=True, exist_ok=True)
+    return dict(os.environ, SX_TEST_LOG_DIR=str(log_dir))
 
 
 class DaemonProc:
@@ -144,7 +140,7 @@ class DaemonProc:
         if unlink_stale and self.sock.exists():
             self.sock.unlink()
         cmd = [str(self.bin_dir / 'someipxd'), '--socket', str(self.sock), '--allow-unconfigured']
-        stderr_path = self.log_dir / f'daemon-{time.monotonic_ns()}.stderr'
+        stderr_path = self.log_dir / f'daemon-{time.monotonic_ns()}.log'
         self._stderr = stderr_path.open('w+')
         self.proc = subprocess.Popen(cmd, env=self.env, stdin=subprocess.DEVNULL,
                                      stdout=self._stderr, stderr=self._stderr)
@@ -196,10 +192,13 @@ class DaemonProc:
 class AppProc:
     def __init__(self, binary, sock, name, cfg_path, env):
         self.name = name
+        log_dir = Path(env['SX_TEST_LOG_DIR'])
+        self._stderr_path = log_dir / f'app-{name}-{time.monotonic_ns()}.log'
+        self._stderr = self._stderr_path.open('w+')
         self.proc = subprocess.Popen(
             [str(binary), str(sock), name, str(cfg_path)],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1,
+            stderr=self._stderr, text=True, bufsize=1,
         )
         self.lines = queue.Queue()
         self.history = []
@@ -232,7 +231,8 @@ class AppProc:
                 except queue.Empty:
                     raise TimeoutError(f'{self.name}: timed out waiting for {prefix!r}; seen={self.history[-20:]}') from None
                 if item is None:
-                    err = self.proc.stderr.read()
+                    self._stderr.flush()
+                    err = self._stderr_path.read_text(errors='replace')
                     raise EOFError(f'{self.name}: exited waiting for {prefix!r}; stderr={err}; seen={self.history[-10:]}')
                 if item.startswith(prefix):
                     return item
@@ -255,6 +255,7 @@ class AppProc:
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGKILL)
             self.proc.wait(timeout=5)
+        self._close_stderr()
 
     def deinit(self):
         if self.proc.poll() is None:
@@ -264,6 +265,11 @@ class AppProc:
                 self.proc.wait(timeout=5)
             except Exception:
                 self.kill()
+        self._close_stderr()
+
+    def _close_stderr(self):
+        if hasattr(self, '_stderr') and self._stderr and not self._stderr.closed:
+            self._stderr.close()
 
 
 def wait_until(predicate, timeout=8.0, interval=0.05, msg='condition not met'):

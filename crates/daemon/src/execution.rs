@@ -245,7 +245,7 @@ impl WorkerPool {
         let mut failed = false;
         for (index, join) in self.joins.into_iter().enumerate() {
             if join.join().is_err() {
-                log::error!("reactor thread panicked worker={index}");
+                log::error!(target: "runtime.lifecycle", "reactor thread panicked worker={index}");
                 failed = true;
             }
         }
@@ -369,6 +369,7 @@ async fn run_worker(
     ctx.runtime()
         .task_state(index, "reactor", TaskState::Running);
     log::info!(
+        target: "runtime.lifecycle",
         "reactor started worker={index} critical_tasks={}",
         workers.len()
     );
@@ -420,7 +421,11 @@ async fn run_worker(
             },
             result = sessions.join_next(), if !sessions.is_empty() => {
                 if let Some(Err(error)) = result {
-                    log::warn!("IPC session task failed worker={index} cancelled={}", error.is_cancelled());
+                    log::warn!(
+                        target: "runtime.session",
+                        "IPC session task failed worker={index} cancelled={}",
+                        error.is_cancelled()
+                    );
                 }
             },
             scheduled = timer.tick() => {
@@ -455,7 +460,7 @@ async fn run_worker(
     if tokio::time::timeout_at(deadline, async {
         while let Some(result) = sessions.join_next().await {
             if result.is_err() {
-                log::warn!("IPC task failed during shutdown worker={index}");
+                log::warn!(target: "runtime.session", "IPC task failed during shutdown worker={index}");
             }
         }
     })
@@ -463,6 +468,7 @@ async fn run_worker(
     .is_err()
     {
         log::warn!(
+            target: "runtime.lifecycle",
             "IPC drain deadline exceeded worker={index} remaining={}",
             sessions.len()
         );
@@ -471,7 +477,7 @@ async fn run_worker(
     }
     ctx.runtime()
         .task_state(index, "reactor", TaskState::Stopped);
-    log::info!("reactor stopped worker={index}");
+    log::info!(target: "runtime.lifecycle", "reactor stopped worker={index}");
 }
 
 #[cfg(any(unix, test))]
@@ -494,6 +500,7 @@ fn observe_task(
     runtime.task_state(worker, name, exit_state);
     if !healthy_exit {
         log::error!(
+            target: "runtime.lifecycle",
             "critical task exited worker={worker} component={name} stopping={stopping} outcome={}",
             match result {
                 Ok(()) => "unexpected_return",
@@ -519,7 +526,10 @@ async fn finish_task(
         }
         Err(_) => {
             runtime.task_state(worker, name, TaskState::Failed);
-            log::error!("critical task drain deadline exceeded worker={worker} component={name}");
+            log::error!(
+                target: "runtime.lifecycle",
+                "critical task drain deadline exceeded worker={worker} component={name}"
+            );
             task.abort();
             let _ = task.await;
         }
@@ -559,6 +569,7 @@ impl Drop for CriticalThread {
         );
         if failed {
             log::error!(
+                target: "runtime.lifecycle",
                 "critical thread panicked worker={} component={}",
                 self.worker,
                 self.component

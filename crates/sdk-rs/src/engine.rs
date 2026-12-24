@@ -73,10 +73,8 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-use someipx_observability::{
-    application as app_log,
-    resource::{RejectionTracker, ResourceKind, ResourceReason},
-};
+use someipx_observability as app_log;
+use someipx_observability::resource::{RejectionTracker, ResourceKind, ResourceReason};
 #[path = "local_transport.rs"]
 mod local_transport;
 use parking_lot::{Condvar, Mutex};
@@ -687,7 +685,23 @@ fn start_lane(
                             else {
                                 unreachable!()
                             };
-                            inner.warn("sdk.loss",format_args!("reason=receive_queue_full service={service:?} event={event} subscription={subscription:?}"));
+                            if let Some(sub) = subscription {
+                                inner.warn(
+                                    "sdk.loss",
+                                    format_args!(
+                                        "reason=receive_queue_full domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} subscription={sub}",
+                                        service.domain, service.service_id, service.instance_id, service.major
+                                    ),
+                                );
+                            } else {
+                                inner.warn(
+                                    "sdk.loss",
+                                    format_args!(
+                                        "reason=receive_queue_full domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x}",
+                                        service.domain, service.service_id, service.instance_id, service.major
+                                    ),
+                                );
+                            }
                             // Report even if no later event arrives. If the reserved
                             // control queue cannot report loss, terminate explicitly.
                             if inner
@@ -1041,7 +1055,23 @@ impl Client {
         } = &command
             && (*return_code != 0 || sdk_failure.is_some())
         {
-            self.inner.warn("sdk.reply",format_args!("stage=attempt trace_id={token} return_code={return_code} fallback={sdk_failure:?}"));
+            let fallback = match sdk_failure {
+                None => "none",
+                Some(someipx_ipc::SdkReplyFailure::HandlerMissing) => "handler_missing",
+                Some(someipx_ipc::SdkReplyFailure::CallbackCapacity) => "callback_capacity",
+                Some(someipx_ipc::SdkReplyFailure::Unanswered) => "unanswered",
+                Some(someipx_ipc::SdkReplyFailure::CallbackUnwinding) => "callback_unwinding",
+                Some(someipx_ipc::SdkReplyFailure::ReplyCapacity) => "reply_capacity",
+                Some(someipx_ipc::SdkReplyFailure::InvalidCallbackReply) => {
+                    "invalid_callback_reply"
+                }
+            };
+            self.inner.warn(
+                "sdk.reply",
+                format_args!(
+                    "stage=attempt trace_id={token} rc=0x{return_code:02x} fallback={fallback}"
+                ),
+            );
         }
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(disconnected());

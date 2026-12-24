@@ -111,6 +111,7 @@ fn classify_command(command: &Command, shard_count: usize) -> CommandTarget {
         | Command::ReloadSecurity
         | Command::PauseDomain { .. }
         | Command::ResumeDomain { .. }
+        | Command::SetLogFilter { .. }
         | Command::Snapshot => CommandTarget::SessionOnly,
     }
 }
@@ -1941,7 +1942,8 @@ impl Runtime {
             Command::Snapshot | Command::TraceRequests { .. } => ("runtime.diagnostics", "observe"),
             Command::ReloadSecurity
             | Command::PauseDomain { .. }
-            | Command::ResumeDomain { .. } => ("runtime.admin", "admin"),
+            | Command::ResumeDomain { .. }
+            | Command::SetLogFilter { .. } => ("runtime.admin", "admin"),
         };
         log::debug!(
             target: target,
@@ -2531,7 +2533,8 @@ impl Runtime {
             }
             Command::ReloadSecurity
             | Command::PauseDomain { .. }
-            | Command::ResumeDomain { .. } => {
+            | Command::ResumeDomain { .. }
+            | Command::SetLogFilter { .. } => {
                 return Err(GlobalState::err(
                     ErrorCode::NotOwner,
                     "administrative command requires privileged control channel",

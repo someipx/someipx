@@ -185,7 +185,6 @@ groups = [1]
                 str(cfg_path),
                 "--workers",
                 "4",
-                "--log-console",
             ],
             stdout=log_file,
             stderr=log_file,

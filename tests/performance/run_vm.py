@@ -419,7 +419,7 @@ def run_stack(args,vm,out,stack,repeat):
     vm.write(remote+'/provider.toml',sx);vm.write(remote+'/vsomeip.json',vs)
     binaries=args.remote_source+'/target/release'
     vmtool=args.remote_source+'/target/performance-tools/vsomeip-performance-server'
-    daemon_command=shlex.quote(args.daemon_binary or binaries+'/someipxd')+' --log-console --socket '+shlex.quote(remote+'/ipc.sock')
+    daemon_command=shlex.quote(args.daemon_binary or binaries+'/someipxd')+' --socket '+shlex.quote(remote+'/ipc.sock')
     # Resource watcher timestamps are VM monotonic; phase boundaries use VM's
     # clock too, so SSH latency never masquerades as CPU attribution.
     clock=lambda:float(vm.run("python3 -c 'import time; print(time.monotonic())'",capture_output=True,text=True).stdout)

@@ -21,7 +21,7 @@ transport="tcp"
 key={'domain':'local','service_id':4660,'instance_id':1,'major':1}
 with tempfile.TemporaryDirectory(prefix='someipx-generation-') as tmp:
  path=pathlib.Path(tmp)/'ipc';log=open(pathlib.Path(tmp)/'log','w+')
- daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(path)],stdout=log,stderr=log)
+ daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(path)],stdout=log,stderr=log)
  apps=[];connections=[]
  try:
   for _ in range(200):

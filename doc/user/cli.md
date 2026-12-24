@@ -7,7 +7,7 @@
 部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `trace` 采样请求耗时。
 
 > [!NOTE] 职责边界
-> `someipxctl` 的 `status` 与 `trace` 只读取运行状态；`security reload` 与 `domain pause/resume` 会修改运行状态，守护进程会校验调用进程的 UID（`--admin-uid`）及可选的专用控制套接字（`--admin-socket`），不走普通的只读诊断通道。`--admin-socket` 固定为 `0600`，供 `root` 或与 `someipxd` 同 UID 的系统管理进程调用；如果需要放行其他非 root 进程（如上层状态管理或密钥管理进程），请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）并用 `--admin-uid` 指定允许的 UID。守护进程的启停与重启请通过执行管理框架（如 AUTOSAR AP `ara::exec`）、系统进程管理器（如 `systemd`）或 `SIGINT` / `SIGTERM` 信号控制。
+> `someipxctl` 的 `status` 与 `trace` 只读取运行状态；`security reload`、`domain pause/resume` 与 `log level/reset` 会修改运行状态，守护进程会校验调用进程的 UID（`--admin-uid`）及可选的专用控制套接字（`--admin-socket`），不走普通的只读诊断通道。`--admin-socket` 固定为 `0600`，供 `root` 或与 `someipxd` 同 UID 的系统管理进程调用；如果需要放行其他非 root 进程（如上层状态管理或密钥管理进程），请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）并用 `--admin-uid` 指定允许的 UID。守护进程的启停与重启请通过执行管理框架（如 AUTOSAR AP `ara::exec`）、系统进程管理器（如 `systemd`）或 `SIGINT` / `SIGTERM` 信号控制。
 
 以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
 
@@ -22,6 +22,8 @@ someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
 someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
 someipxctl [--socket PATH] domain resume DOMAIN
+someipxctl [--socket PATH] log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600]
+someipxctl [--socket PATH] log reset
 someipxctl --help
 ```
 
@@ -33,6 +35,8 @@ someipxctl --help
 | `security reload` | 原子重载全部已配置的证书、私钥与 CRL | 需通过 `--admin-uid` / `--admin-socket` 校验；成功递增上下文代次并重置现有安全连接按新上下文重建；失败原子回滚不影响旧上下文与在途连接 |
 | `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与业务通信（发出 `StopOffer`/`StopSubscribe`） | 需通过 `--admin-uid` / `--admin-socket` 校验；不影响其他域与物理网卡状态 |
 | `domain resume <DOMAIN>` | 恢复先前暂停的网络域，重新进入发现、通告与订阅流程 | 需通过 `--admin-uid` / `--admin-socket` 校验；若物理网卡离线则仍等待网卡就绪 |
+| `log level <SPEC> [--filter TARGET=LEVEL ...] [--duration SECONDS]` | 运行期免重启调整守护进程日志级别与模块前缀过滤 | 需通过 `--admin-uid` / `--admin-socket` 校验；可选 `--duration`（1～3600 秒）到期后自动恢复启动配置 |
+| `log reset` | 取消临时覆盖并将守护进程日志过滤恢复为启动配置 | 需通过 `--admin-uid` / `--admin-socket` 校验 |
 | `--socket PATH` | 指定守护进程的本地 UNIX Socket（或 `--admin-socket`）路径 | 默认 `/tmp/someipxd.sock`；建议置于受控权限目录（如 `0750`/`0700`） |
 | `--help` | 显示命令行帮助信息 | 打印后退出 |
 
@@ -106,7 +110,7 @@ jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' tr
 > [!NOTE] 本机直连调用不在 `trace` 采样范围内
 > 走本机直连（`socketpair`）的方法调用不经过 `someipxd` 守护进程，因此不会被 `someipxctl trace` 采样，也不会计入 `local` 统计。如果某个本机方法在 `trace` 中始终显示为 `0`，请先排查它是否已启用本机直连：
 > - 用 `someipxctl status` 查看 `direct.active_grants` 与 `direct.centralized_calls_forwarded`，或在应用中调用 `method_path`（C 为 `sx_app_method_path`）确认该方法当前走的是直连还是集中通道；
-> - 排查直连故障时，直接查看调用端与提供端应用日志（`app-<进程名>.log`）中的 `sdk.direct` / `sdk.call` 记录，按 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端请求上下文中的 `trace_id`）关联两端；
+> - 排查直连故障时，直接查看调用端与提供端应用日志中的 `sdk.direct` / `sdk.call` 记录，按 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端请求上下文中的 `trace_id`）关联两端；
 > - 测量直连路径的延迟与业务耗时时，请在应用调用前后或提供端业务回调中自行计时。
 
 - `stages_us`：对完整请求统计的 P50、P95、P99 分段耗时（单位：微秒）。

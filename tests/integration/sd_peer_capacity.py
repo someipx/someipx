@@ -121,7 +121,7 @@ target="239.255.43.72:{sd}"
 
     with tempfile.TemporaryDirectory(prefix='sx-sd-capacity-') as tmp, (output / 'daemon.log').open('w+') as log:
         ipc = tmp + '/ipc'
-        process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', ipc, '--allow-unconfigured'], stdout=log, stderr=log)
+        process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', ipc, '--allow-unconfigured'], stdout=log, stderr=log)
         try:
             observer = connect(ipc, process)
             observer_session = request(observer, None, 1, {'Attach': dict(name='capacity-observer', config='')})['Attached']['session']

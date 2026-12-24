@@ -83,7 +83,7 @@ groups=[1]
     remote = dict(key, service_id=4661)
     with tempfile.TemporaryDirectory(prefix='sx-tp-ipc-') as ipc_directory, (directory / 'daemon.log').open('w') as log:
         path = str(pathlib.Path(ipc_directory) / 'sdk.sock')
-        process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', path], stdout=log, stderr=log)
+        process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path], stdout=log, stderr=log)
         try:
             provider = connect(path, process)
             apps.append(provider)

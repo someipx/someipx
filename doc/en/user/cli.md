@@ -7,7 +7,7 @@ English | [简体中文](../../user/cli.md)
 Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state and `trace` to sample per-stage request latency.
 
 > [!NOTE] Scope
-> `someipxctl status` and `trace` are read-only queries. `security reload` and `domain pause/resume` modify live daemon state and are checked against `--admin-uid` and the optional `--admin-socket`, never sharing the read-only diagnostic path. `--admin-socket` is fixed at `0600` for `root` or same-UID system management processes; to allow another non-root process (such as upper-layer state management or key management) to run these commands, reuse `--socket` (with `--socket-mode` / `--socket-group`) and allow its UID via `--admin-uid`. Start, stop, and restart `someipxd` via your execution manager (such as AUTOSAR AP `ara::exec`), OS process manager (such as `systemd`), or `SIGINT` / `SIGTERM`.
+> `someipxctl status` and `trace` are read-only queries. `security reload`, `domain pause/resume`, and `log level/reset` modify live daemon state and are checked against `--admin-uid` and the optional `--admin-socket`, never sharing the read-only diagnostic path. `--admin-socket` is fixed at `0600` for `root` or same-UID system management processes; to allow another non-root process (such as upper-layer state management or key management) to run these commands, reuse `--socket` (with `--socket-mode` / `--socket-group`) and allow its UID via `--admin-uid`. Start, stop, and restart `someipxd` via your execution manager (such as AUTOSAR AP `ara::exec`), OS process manager (such as `systemd`), or `SIGINT` / `SIGTERM`.
 
 Run the commands below from the SDK package root; the binary is under `bin/` and does not need to be on `PATH`.
 
@@ -22,6 +22,8 @@ someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
 someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
 someipxctl [--socket PATH] domain resume DOMAIN
+someipxctl [--socket PATH] log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600]
+someipxctl [--socket PATH] log reset
 someipxctl --help
 ```
 
@@ -33,6 +35,8 @@ someipxctl --help
 | `security reload` | Atomically reload configured certificates, keys, and CRLs | Protected by `--admin-uid` / `--admin-socket`; on success, bumps context generation and resets existing secure connections to rebuild; on failure, rolls back leaving existing contexts and in-flight connections untouched |
 | `domain pause <DOMAIN>` | Pause SD and business traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Checked against `--admin-uid` / `--admin-socket`; leaves sibling domains and NIC state unchanged |
 | `domain resume <DOMAIN>` | Resume a previously paused domain to re-discover, re-offer, and re-subscribe | Checked against `--admin-uid` / `--admin-socket`; stays offline if the physical interface is down |
+| `log level <SPEC> [--filter TARGET=LEVEL ...] [--duration SECONDS]` | Update daemon log level and target prefix filters live without restart | Checked against `--admin-uid` / `--admin-socket`; optional `--duration` (1–3600 s) auto-reverts to startup filters |
+| `log reset` | Cancel any temporary override and restore startup daemon log filters | Checked against `--admin-uid` / `--admin-socket` |
 | `--socket PATH` | Daemon local Unix socket (or `--admin-socket`) path | Default `/tmp/someipxd.sock`; place in a restricted directory (e.g. `0750`/`0700`) |
 | `--help` | Print CLI usage help | Exits after printing |
 
@@ -107,7 +111,7 @@ Top-level statistics cover inbound network requests; `local` separately reports 
 > [!NOTE] Local Direct Calls Are Outside `trace` Scope
 > Same-host calls running over local direct transport (`socketpair`) bypass `someipxd` completely and therefore do not appear in `someipxctl trace` or its `local` stats. If a local method shows `0` samples in `trace`, check whether direct transport is active:
 > - Inspect `direct.active_grants` and `direct.centralized_calls_forwarded` in `someipxctl status`, or query `method_path` (C: `sx_app_method_path`) in your application;
-> - For direct-path troubleshooting, inspect `sdk.direct` and `sdk.call` entries in both `app-<name>.log` files and correlate them by `boot`, `session`, `peer`, `grant_id`, `generation`, and `operation` (provider `trace_id`);
+> - For direct-path troubleshooting, inspect `sdk.direct` and `sdk.call` entries in both application logs and correlate them by `boot`, `session`, `peer`, `grant_id`, `generation`, and `operation` (provider `trace_id`);
 > - Measure direct-path latency directly around your application call or inside the provider callback.
 
 - `stages_us`: P50, P95, and P99 latencies per stage in microseconds across complete requests.

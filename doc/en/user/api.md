@@ -377,7 +377,7 @@ int main(int argc, char **argv) {
 
 Upper frameworks (such as AUTOSAR AP `ara::exec` / `ara::log`) can register process-level hooks before connecting:
 - **Thread-start hook**: Use `Config::with_thread_start_hook` in Rust (`someipx_runtime::set_thread_start_hook` for the daemon) or `sx_set_thread_start_hook(handler, user)` in C. Invoked once on each spawned worker thread (`io`/`ctl`/`biz`/`sub`) with role, index, and name; combine with `[sdk]` worker counts or 4-argument `Config::with_worker_counts(io, control, business, subscription)` to run lightweight single-thread-per-pool deployments.
-- **External log callback**: Use `someipx_sdk::set_log_handler` (`someipx_observability::application::set_external_handler`) in Rust or `sx_set_log_handler(handler, user)` in C before the first connect (duplicate registration returns `Conflict` / `SX_CONFLICT`). Bypasses local rotating file creation and the `someipx-log-sink` thread while preserving payload sanitization and length bounds.
+- **Unified pluggable logging APIs**: Default output goes directly to `stderr` (zero local files or background sink threads; respects `SOMEIPX_LOG`). Rust exposes `set_log_handler`, `clear_log_handler`, `use_rust_log_facade`, `set_log_file`, `set_log_level`, and `set_log_filter`; C exposes `sx_set_log_handler` (`NULL` restores default `stderr`), `sx_set_log_file`, `sx_set_log_level`, and `sx_set_log_filter`. Callback records include `wall_unix_ms`, node-wide `mono_ms`, `pid`, OS `tid`, and sanitized bounded text, with pre-format level/target filtering.
 - **Authorization policy**: Embedded daemons implement `Authorizer::authorize` and fail-closed `Authorizer::authorize_direct`, both receiving kernel `PeerIdentity`.
 
 ## Generating Rust and C99 Codecs from One `.sidl` Schema

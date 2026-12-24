@@ -5,7 +5,7 @@ use openssl::{
     error::ErrorStack,
     pkey::{PKey, Private},
     ssl::SslContextBuilder,
-    x509::{X509, X509Crl, verify::X509VerifyFlags},
+    x509::{X509, X509Crl, X509VerifyResult, verify::X509VerifyFlags},
 };
 use openssl_sys as ffi;
 use std::{
@@ -525,12 +525,26 @@ pub(crate) fn install_server_client_auth(
             if store_ctx.error_depth() > 0 {
                 return true;
             }
-            store_ctx
+            let matched = store_ctx
                 .current_cert()
-                .is_some_and(|cert| cert_matches_allowed_name(cert, &allowed))
+                .is_some_and(|cert| cert_matches_allowed_name(cert, &allowed));
+            if !matched {
+                store_ctx.set_error(X509VerifyResult::APPLICATION_VERIFICATION);
+            }
+            matched
         });
     }
     Ok(())
+}
+
+pub(crate) fn format_verify_error(verify: X509VerifyResult) -> Option<String> {
+    if verify == X509VerifyResult::OK {
+        None
+    } else if verify == X509VerifyResult::APPLICATION_VERIFICATION {
+        Some("client_name_not_allowed".to_string())
+    } else {
+        Some(verify.error_string().to_string())
+    }
 }
 pub(crate) fn install_trust(
     context: &mut SslContextBuilder,

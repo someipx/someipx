@@ -210,6 +210,27 @@ impl SnapshotData {
             }
         }
 
+        let logging_info = {
+            let filter = logging::filter_snapshot();
+            match logging::stats() {
+                Some(stats) => serde_json::json!({
+                    "level": filter.level,
+                    "filters": filter.filters,
+                    "accepted": stats.accepted,
+                    "filtered": stats.filtered,
+                    "dropped": stats.dropped,
+                    "priority_dropped": stats.priority_dropped,
+                    "truncated": stats.truncated,
+                    "written": stats.written,
+                    "io_errors": stats.io_errors,
+                    "queued": stats.queued,
+                }),
+                None => serde_json::json!({
+                    "level": filter.level,
+                    "filters": filter.filters,
+                }),
+            }
+        };
         serde_json::json!({
             "boot": self.boot,
             "applications": self.application_count,
@@ -246,7 +267,7 @@ impl SnapshotData {
             },
             "recent_failures": self.recent_failures,
             "metrics": self.metrics,
-            "logging": logging::stats(),
+            "logging": logging_info,
             "diagnostics": diagnostics,
             "network_publication_queue": self.network_publication_queue,
             "objects": {

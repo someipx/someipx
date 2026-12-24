@@ -139,7 +139,7 @@ def wire_server(base, stack, round_id, udp, tcp, provider_ip, interface, client_
         provider_command = [vs[1], control]
     else:
         env = dict(os.environ)
-        router_command = [base/stack/'someipxd', '--socket', sock, '--log-console', '--log-level', 'error']
+        router_command = [base/stack/'someipxd', '--socket', sock, '--log-level', 'error']
         provider_command = [base/stack/'performance-server', sock, sx_path, control]
 
     def launch(proc, log):

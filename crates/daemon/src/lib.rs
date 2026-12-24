@@ -90,7 +90,7 @@ impl BoundSocketPath {
 impl Drop for BoundSocketPath {
     fn drop(&mut self) {
         if let Err(error) = self.remove_owned() {
-            log::warn!("IPC socket path cleanup failed: {error}");
+            log::warn!(target: "runtime.lifecycle", "IPC socket path cleanup failed: {error}");
         }
     }
 }

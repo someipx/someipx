@@ -376,7 +376,25 @@ fn commit_field_update(
                     let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
                     (seq, prefix, protected, true)
                 }
-                Err(_) => return,
+                Err(err) => {
+                    static FIELD_E2E_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::new(1);
+                    if let Some(suppressed) = FIELD_E2E_RATE.check() {
+                        someipx_observability::emit(
+                            someipx_observability::Level::Warn,
+                            "sdk.e2e",
+                            format_args!(
+                                "event=field_notifier_protect_failed svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{notifier:04x} error={:?}{}",
+                                info.service.service_id,
+                                info.service.instance_id,
+                                info.service.major,
+                                err.code,
+                                someipx_observability::Suppressed(suppressed)
+                            ),
+                        );
+                    }
+                    return;
+                }
             }
         } else {
             let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());

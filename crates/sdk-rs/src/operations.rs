@@ -210,7 +210,10 @@ impl Application {
             self.inner.client().inner.warn(
                 "sdk.publish",
                 format_args!(
-                    "stage=local_admission service={service:?} event={event} error={:?} reason={}",
+                    "stage=local_admission svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} error={:?} reason={}",
+                    service.service_id,
+                    service.instance_id,
+                    service.major,
                     e.code,
                     local_cause(e)
                 ),
@@ -244,10 +247,17 @@ impl Application {
         };
         let publish = self.reserve_publication()?;
         let log_error = move |app: &Application, e: &Error| {
-            app.inner.client().inner.warn("sdk.publish", format_args!(
-                    "stage=execute service={service:?} event={event} offer={offer} error={:?} reason={}",
-                    e.code, local_cause(e)
-                ));
+            app.inner.client().inner.warn(
+                "sdk.publish",
+                format_args!(
+                    "stage=execute svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} offer={offer} error={:?} reason={}",
+                    service.service_id,
+                    service.instance_id,
+                    service.major,
+                    e.code,
+                    local_cause(e)
+                ),
+            );
         };
         let mut pre_protected = None;
         if administration.is_some()
@@ -293,9 +303,17 @@ impl Application {
         payload: Payload,
     ) -> Result<Publish, Error> {
         self.submit_field(service, accessors, payload).inspect_err(|e| {
-            self.inner.client().inner.warn("sdk.publish", format_args!(
-                "stage=local_admission service={service:?} accessors={accessors:?} error={:?} reason={}", e.code, local_cause(e)
-            ));
+            self.inner.client().inner.warn(
+                "sdk.publish",
+                format_args!(
+                    "stage=local_admission svc=0x{:04x} inst=0x{:04x} major={} error={:?} reason={}",
+                    service.service_id,
+                    service.instance_id,
+                    service.major,
+                    e.code,
+                    local_cause(e)
+                ),
+            );
         })
     }
     fn submit_field(
@@ -320,7 +338,13 @@ impl Application {
             if book.offers.get(&service).copied() != offer
                 || book.fields.get(&(service, accessors)) != Some(&handle)
             {
-                app.inner.client().inner.warn("sdk.publish",format_args!("stage=execute service={service:?} field={handle} reason=registration_changed"));
+                app.inner.client().inner.warn(
+                    "sdk.publish",
+                    format_args!(
+                        "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={handle} reason=registration_changed",
+                        service.service_id, service.instance_id, service.major
+                    ),
+                );
                 return Err(err(ErrorCode::StaleHandle, "publication incarnation changed"));
             }
             drop(book);
@@ -368,8 +392,8 @@ impl Application {
                 app.inner.client().inner.warn(
                     "sdk.publish",
                     format_args!(
-                        "stage=execute service={service:?} field={handle} error={:?}",
-                        e.code
+                        "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={handle} error={:?}",
+                        service.service_id, service.instance_id, service.major, e.code
                     ),
                 );
             })

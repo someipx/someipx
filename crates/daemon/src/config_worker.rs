@@ -66,13 +66,13 @@ pub fn detach_configuration(
     match store.detach(source) {
         Ok(true) if store.effective().revision != before_revision => {
             if let Err(e) = endpoints.prepare(store.effective()) {
-                log::warn!("endpoint cleanup: {e}");
+                log::warn!(target: "runtime.config", "endpoint cleanup failed error={e}");
             }
             true
         }
         Ok(_) => false,
         Err(e) => {
-            log::warn!("configuration cleanup: {e}");
+            log::warn!(target: "runtime.config", "configuration cleanup failed error={e}");
             false
         }
     }
@@ -104,7 +104,7 @@ pub struct ConfigWorker {
 impl ConfigWorker {
     pub fn join(self) -> std::io::Result<()> {
         if self.join.join().is_err() {
-            log::error!("configuration thread panicked");
+            log::error!(target: "runtime.lifecycle", "configuration thread panicked");
             Err(std::io::Error::other("configuration thread failed"))
         } else {
             Ok(())
@@ -195,14 +195,18 @@ impl Configuration {
                                     Ok(failures) => {
                                         if failures != endpoint_failures {
                                             if let Some((address, kind)) = failures.first() {
-                                                log::warn!("network endpoint preparation pending count={} first_endpoint={address} kind={kind:?}", failures.len());
+                                                log::warn!(
+                                                    target: "runtime.config",
+                                                    "network endpoint preparation pending count={} first_endpoint={address} kind={kind:?}",
+                                                    failures.len()
+                                                );
                                             } else {
-                                                log::info!("network endpoints prepared");
+                                                log::info!(target: "runtime.config", "network endpoints prepared");
                                             }
                                             endpoint_failures = failures;
                                         }
                                         if refresh_failed {
-                                            log::info!("network endpoint preparation recovered");
+                                            log::info!(target: "runtime.config", "network endpoint preparation recovered");
                                         }
                                         refresh_failed = false;
                                         retry = !endpoint_failures.is_empty();
@@ -213,7 +217,8 @@ impl Configuration {
                                     Err(error) => {
                                         if !refresh_failed {
                                             log::warn!(
-                                                "network endpoint preparation failed: {error}"
+                                                target: "runtime.config",
+                                                "network endpoint preparation failed error={error}"
                                             );
                                         }
                                         refresh_failed = true;
@@ -276,7 +281,11 @@ impl Configuration {
                     })();
                     if result.is_ok() && effective_changed {
                         last_network_revision = None;
-                        log::info!("configuration committed revision={} attaching={attaching} source={source:?}", store.effective().revision);
+                        log::info!(
+                            target: "runtime.config",
+                            "configuration committed revision={} attaching={attaching} source={source}",
+                            store.effective().revision
+                        );
                         // Publish config diagnostics before replying so an immediate Snapshot
                         // after Attach/Detach never observes stale configuration fields.
                         execution::publish_config_diagnostics(daemon.runtime(), &store);

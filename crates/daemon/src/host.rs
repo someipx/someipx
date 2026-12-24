@@ -263,7 +263,12 @@ pub fn monitor(
         let host = Arc::clone(daemon.host());
         // Subscribe before the first enumeration to close the startup race.
         let mut events = someipx_platform::interface_events::InterfaceEvents::open()
-            .inspect_err(|e| log::warn!("interface notifications unavailable: {e}; polling"))
+            .inspect_err(|e| {
+                log::warn!(
+                    target: "runtime.domain",
+                    "interface notifications unavailable error={e} mode=polling"
+                )
+            })
             .ok();
         host.native.store(events.is_some(), Ordering::Relaxed);
         let mut failed = false;
@@ -275,14 +280,15 @@ pub fn monitor(
             match result {
                 Ok(Ok(_)) => {
                     if failed {
-                        log::info!("interface enumeration recovered");
+                        log::info!(target: "runtime.domain", "interface enumeration recovered");
                     }
                     failed = false;
                 }
                 failure => {
                     if !failed {
                         log::warn!(
-                            "interface enumeration failed; configured domains become offline outcome={}",
+                            target: "runtime.domain",
+                            "interface enumeration failed outcome={}",
                             if failure.is_err() {
                                 "task_failed"
                             } else {
@@ -313,7 +319,10 @@ pub fn monitor(
                     _ = retry.tick(), if configuration.needs_endpoint_retry() => configuration.refresh_network(),
                     changed = source.changed() => {
                         if let Err(e) = changed {
-                            log::warn!("interface notifications stopped: {e}; polling");
+                            log::warn!(
+                                target: "runtime.domain",
+                                "interface notifications stopped error={e} mode=polling"
+                            );
                             host.native.store(false, Ordering::Relaxed);
                             events = None;
                         }

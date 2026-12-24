@@ -281,7 +281,7 @@ transport = "dtls"
         log_path = tmp / 'daemon.log'
         with log_path.open('w+') as log:
             proc = subprocess.Popen(
-                [daemon, '--socket', sock, '--config', str(cfg), '--workers', '2', '--log-console'],
+                [daemon, '--socket', sock, '--config', str(cfg), '--workers', '2'],
                 stdout=log, stderr=log,
             )
             app = None

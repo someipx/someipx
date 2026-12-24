@@ -64,7 +64,7 @@ notifier=32770
 '''
     key={'domain':'loopback','service_id':4660,'instance_id':1,'major':1}
     with tempfile.TemporaryDirectory(prefix='someipx-sd-') as temp:
-        path=str(pathlib.Path(temp)/'ipc.sock');log=open(pathlib.Path(temp)/'log','w+');p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',path],stdout=log,stderr=log)
+        path=str(pathlib.Path(temp)/'ipc.sock');log=open(pathlib.Path(temp)/'log','w+');p=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',path],stdout=log,stderr=log)
         try:
             for _ in range(200):
                 if os.path.exists(path):break
@@ -121,7 +121,7 @@ notifier=32770
     config=re.sub(r'target="[^"]+"',f'target="{group}:{sdport}"',config)
     config=re.sub(r'udp_port=\d+',f'udp_port={localdata}',config)
     with tempfile.TemporaryDirectory(prefix='someipx-sd-consumer-') as temp:
-        path=str(pathlib.Path(temp)/'ipc.sock');log=open(pathlib.Path(temp)/'log','w+');p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',path],stdout=log,stderr=log)
+        path=str(pathlib.Path(temp)/'ipc.sock');log=open(pathlib.Path(temp)/'log','w+');p=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',path],stdout=log,stderr=log)
         try:
             for _ in range(200):
                 if os.path.exists(path):break

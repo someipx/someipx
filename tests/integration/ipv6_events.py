@@ -79,7 +79,7 @@ notifier=32770
   try:
    for i,config in enumerate([provider_config,consumer_config]):
     path=tmp/f'{case}-{transport}-{mode}-{i}.sock';cfg=tmp/f'{case}-{transport}-{mode}-{i}.toml';cfg.write_text(config);log=open(tmp/f'{case}-{transport}-{mode}-{i}.log','w+');logs.append(log)
-    p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log);procs.append(p)
+    p=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log);procs.append(p)
     for _ in range(200):
      if path.exists():break
      assert p.poll() is None;time.sleep(.01)

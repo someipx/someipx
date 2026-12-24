@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory(prefix='someipx-shared-') as tmp:
  subprocess.run([OPENSSL,'req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),'-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  for transport in ['udp','tcp','tls','dtls']:
   datagram=transport in ['udp','dtls'];pnum=port(socket.SOCK_DGRAM if datagram else socket.SOCK_STREAM);path=tmp/f'{transport}.sock';log=open(tmp/f'{transport}.log','w+')
-  daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(path)],stdout=log,stderr=log);apps=[];client=None;openssl=None;threads=[]
+  daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(path)],stdout=log,stderr=log);apps=[];client=None;openssl=None;threads=[]
   try:
    for _ in range(200):
     if path.exists():break

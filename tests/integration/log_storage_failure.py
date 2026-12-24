@@ -5,7 +5,7 @@ RLIMIT_FSIZE applies only to child processes and creates EFBIG, not ENOSPC.
 Linux additionally exercises /dev/full when the operating system provides it.
 No disk is filled and no parent-process or system resource limit is changed.
 """
-from log_record import parse_record
+from log_record import parse_kv, parse_record
 import argparse
 import errno
 import json
@@ -175,12 +175,15 @@ def run_case(directory, name, log_path, limited, expected_errno):
             end = time.monotonic() + 5
             while True:
                 lines = log_path.read_bytes().split(b"\n")[:-1]  # complete records only
-                failures = [json.loads(r["text"]) for r in map(parse_record, lines)
+                failures = [parse_kv(r["text"]) for r in map(parse_record, lines)
                             if r["target"] == "runtime.failure" and r["level"] == "WARN"]
-                if any(f["details"]["reason"] == "no_handler" and
-                       f["details"]["call"]["service"] == KEY and
-                       f["details"]["call"]["method"] == 99 and
-                       f["details"]["operation"] == consumer_sequence for f in failures):
+                if any(f.get("reason") == "no_handler" and
+                       f.get("domain") == KEY["domain"] and
+                       f.get("svc") == f"0x{KEY['service_id']:04x}" and
+                       f.get("inst") == f"0x{KEY['instance_id']:04x}" and
+                       f.get("major") == str(KEY["major"]) and
+                       f.get("method") == "0x0063" and
+                       f.get("operation") == str(consumer_sequence) for f in failures):
                     break
                 assert time.monotonic() < end, failures
                 time.sleep(.01)
@@ -236,7 +239,7 @@ def run_case(directory, name, log_path, limited, expected_errno):
             assert content == b"", "zero-length child limit allowed a file write"
         else:
             records = [parse_record(line) for line in content.splitlines()]
-            keys = {"time", "elapsed_ms", "pid", "tid", "level", "target", "text"}
+            keys = {"time", "mono_ms", "pid", "tid", "level", "target", "text"}
             assert records and all(set(r) in (keys, keys | {"thread"}) for r in records)
             assert all(r["pid"] == daemon.pid and r["tid"] > 0 for r in records)
             assert any("daemon stopped resources_released=true" in record["text"]

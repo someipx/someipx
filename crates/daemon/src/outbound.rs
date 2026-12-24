@@ -1807,6 +1807,25 @@ async fn connect(d: &Definition, deadline: Instant, shared: &Shared) -> io::Resu
     });
     if let Err(error) = &result {
         diagnostic.failed(error.kind());
+        static CONNECT_ERR_RATE: someipx_observability::KeyedRateLimiter<4> =
+            someipx_observability::KeyedRateLimiter::new(1);
+        let slot = match d.transport {
+            Transport::Udp => 0,
+            Transport::Tcp => 1,
+            Transport::Tls => 2,
+            Transport::Dtls => 3,
+        };
+        if let Some(suppressed) = CONNECT_ERR_RATE.check(slot) {
+            log::warn!(
+                target: "network.connection",
+                "event=connect_failed role=outbound domain={} transport={} peer={} kind={:?} detail={error}{}",
+                d.interface.domain,
+                crate::execution::transport(&d.transport),
+                d.target,
+                error.kind(),
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
     }
     result
 }
@@ -2367,7 +2386,31 @@ fn handle_event(
                 None => Some("no_pending_session"),
             };
             if let Some(reason) = mismatch {
-                log::warn!(target:"network.response","ignored reason={reason} domain={:?} peer={} transport={:?} service={} method={} client_id={} session_id={} interface_version={}",definition.interface.domain, definition.target, definition.transport, message.service_id,message.method_id,message.client_id,message.session_id,message.interface_version);
+                static RESP_RATE: someipx_observability::KeyedRateLimiter<6> =
+                    someipx_observability::KeyedRateLimiter::new(1);
+                let slot = match reason {
+                    "client_id" => 0,
+                    "session_id" => 1,
+                    "service_id" => 2,
+                    "method_id" => 3,
+                    "interface_version" => 4,
+                    _ => 5,
+                };
+                if let Some(suppressed) = RESP_RATE.check(slot) {
+                    log::warn!(
+                        target: "network.response",
+                        "ignored reason={reason} domain={} peer={} transport={} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} iface_ver={}{}",
+                        definition.interface.domain,
+                        definition.target,
+                        crate::execution::transport(&definition.transport),
+                        message.service_id,
+                        message.method_id,
+                        message.client_id,
+                        message.session_id,
+                        message.interface_version,
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
                 return;
             }
             let p = pending.remove(&id).unwrap();

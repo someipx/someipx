@@ -9,7 +9,7 @@ def main():
     rows=[];key={'domain':'measure','service_id':4660,'instance_id':1,'major':1}
     with tempfile.TemporaryDirectory(prefix='sx-measure-') as tmp:
         path=str(pathlib.Path(tmp)/'sdk.sock');log=open(pathlib.Path(tmp)/'log','w+')
-        p=subprocess.Popen([str(ROOT/'target/release/someipxd'),'--log-console', '--socket',path,'--allow-unconfigured'],stderr=log)
+        p=subprocess.Popen([str(ROOT/'target/release/someipxd'), '--socket',path,'--allow-unconfigured'],stderr=log)
         def connect(name):
             s=socket.socket(socket.AF_UNIX);s.settimeout(10);s.connect(path);return s,request(s,None,1,{'Attach':{'name':name,'config':''}})['Attached']['session']
         def resources():

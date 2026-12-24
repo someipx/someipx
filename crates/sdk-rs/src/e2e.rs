@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use someipx_config::{E2eConfig, E2eErrorPolicy, ServiceContract};
 use someipx_ipc::protocol::{message_type, return_code};
 use someipx_ipc::{ErrorCode, RequestOrigin};
+use someipx_observability::{self as app_log, KeyedRateLimiter, Level, Suppressed};
 use someipx_wire::e2e::{
     E2eStatus, MethodHeader, MethodKind, ProfileCheckStatus, Sequence, SmState, Stamp, StateMachine,
 };
@@ -31,6 +32,47 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 const MAX_SERVER_RX_STREAMS: usize = 4096;
+
+static E2E_RATE: KeyedRateLimiter<5> = KeyedRateLimiter::new(1);
+const RATE_SERVER_RX_CHECK: usize = 0;
+const RATE_SERVER_RX_CAP: usize = 1;
+const RATE_CLIENT_REPLY_CHECK: usize = 2;
+const RATE_CLIENT_EVENT_CHECK: usize = 3;
+const RATE_REPLY_PROTECT: usize = 4;
+
+fn log_sm_transition(
+    direction: &'static str,
+    service: Option<ServiceId>,
+    member: u16,
+    profile: someipx_wire::e2e::Profile,
+    from: SmState,
+    to: SmState,
+    check: ProfileCheckStatus,
+) {
+    let level = if to == SmState::Invalid {
+        Level::Warn
+    } else {
+        Level::Info
+    };
+    if let Some(svc) = service {
+        app_log::emit(
+            level,
+            "sdk.e2e",
+            format_args!(
+                "event=sm_transition direction={direction} svc=0x{:04x} inst=0x{:04x} major={} mem=0x{member:04x} profile={profile:?} from={from:?} to={to:?} check={check:?}",
+                svc.service_id, svc.instance_id, svc.major
+            ),
+        );
+    } else {
+        app_log::emit(
+            level,
+            "sdk.e2e",
+            format_args!(
+                "event=sm_transition direction={direction} mem=0x{member:04x} profile={profile:?} from={from:?} to={to:?} check={check:?}"
+            ),
+        );
+    }
+}
 
 #[derive(Default)]
 struct TxCounterState {
@@ -394,6 +436,21 @@ impl ReplyProtection {
                         .is_err()
                 });
         if setter_len_invalid || notifier_len_invalid {
+            if let Some(suppressed) = E2E_RATE.check(RATE_REPLY_PROTECT) {
+                app_log::emit(
+                    Level::Warn,
+                    "sdk.e2e",
+                    format_args!(
+                        "event=reply_protect_failed reason=invalid_length svc=0x{:04x} inst=0x{:04x} major={} len={} setter_invalid={setter_len_invalid} notifier_invalid={notifier_len_invalid} fallback_rc=0x{:02x}{}",
+                        self.service.service_id,
+                        self.service.instance_id,
+                        self.service.major,
+                        response.payload.len(),
+                        return_code::E2E_NOT_AVAILABLE,
+                        Suppressed(suppressed)
+                    ),
+                );
+            }
             let (mt, code, wire_prefix, payload) = protect_error_reply(
                 &self.cfg,
                 self.service,
@@ -412,6 +469,20 @@ impl ReplyProtection {
         }
 
         let Some(req_stamp) = self.req_stamp else {
+            if let Some(suppressed) = E2E_RATE.check(RATE_REPLY_PROTECT) {
+                app_log::emit(
+                    Level::Warn,
+                    "sdk.e2e",
+                    format_args!(
+                        "event=reply_protect_failed reason=missing_request_stamp svc=0x{:04x} inst=0x{:04x} major={} fallback_rc=0x{:02x}{}",
+                        self.service.service_id,
+                        self.service.instance_id,
+                        self.service.major,
+                        return_code::E2E,
+                        Suppressed(suppressed)
+                    ),
+                );
+            }
             let (mt, code, wire_prefix, payload) = protect_error_reply(
                 &self.cfg,
                 self.service,
@@ -468,6 +539,20 @@ impl ReplyProtection {
                 } else {
                     return_code::E2E_NOT_AVAILABLE
                 };
+            if let Some(suppressed) = E2E_RATE.check(RATE_REPLY_PROTECT) {
+                app_log::emit(
+                    Level::Warn,
+                    "sdk.e2e",
+                    format_args!(
+                        "event=reply_protect_failed reason=protect_error svc=0x{:04x} inst=0x{:04x} major={} len={} fallback_rc=0x{fallback_code:02x}{}",
+                        self.service.service_id,
+                        self.service.instance_id,
+                        self.service.major,
+                        response.payload.len(),
+                        Suppressed(suppressed)
+                    ),
+                );
+            }
             let (mt, code, wire_prefix, payload) = protect_error_reply(
                 &self.cfg,
                 self.service,
@@ -686,6 +771,7 @@ impl E2eState {
 
     fn step_reply_sm(
         &mut self,
+        service: Option<ServiceId>,
         token_handle: u64,
         method: u16,
         cfg: &E2eConfig,
@@ -696,13 +782,26 @@ impl E2eState {
             .client_reply_sm
             .entry((token_handle, method))
             .or_insert_with(|| StateMachine::new(sm_cfg.clone()).expect("validated E2E config"));
-        Some(sm.step(profile))
+        let prev = sm.state();
+        let next = sm.step(profile);
+        if prev != next {
+            log_sm_transition(
+                "reply",
+                service,
+                method,
+                cfg.protection.profile,
+                prev,
+                next,
+                profile,
+            );
+        }
+        Some(next)
     }
 
     /// Feed `NoNewData` into the SDK reply state machine on local call timeout.
     pub(super) fn record_reply_timeout(&mut self, check: &PendingReplyCheck) -> E2eStatus {
         let profile = ProfileCheckStatus::NoNewData;
-        let state = self.step_reply_sm(check.token_handle, check.method, &check.cfg, profile);
+        let state = self.step_reply_sm(None, check.token_handle, check.method, &check.cfg, profile);
         E2eStatus { profile, state }
     }
 
@@ -737,6 +836,22 @@ impl E2eState {
         if !self.server_rx.contains_key(&key)
             && (stamp.is_none() || self.server_rx.len() >= MAX_SERVER_RX_STREAMS)
         {
+            if self.server_rx.len() >= MAX_SERVER_RX_STREAMS
+                && let Some(suppressed) = E2E_RATE.check(RATE_SERVER_RX_CAP)
+            {
+                app_log::emit(
+                    Level::Warn,
+                    "sdk.e2e",
+                    format_args!(
+                        "event=server_rx_capacity svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} streams={} limit={MAX_SERVER_RX_STREAMS}{}",
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        self.server_rx.len(),
+                        Suppressed(suppressed)
+                    ),
+                );
+            }
             return (ProfileCheckStatus::Error, None);
         }
         let receiver = self.server_rx.entry(key).or_insert_with(|| RxStream {
@@ -754,12 +869,28 @@ impl E2eState {
             &cfg.protection,
             Some(stamp.ok_or(ProfileCheckStatus::Error)),
         );
-        let state = receiver.sm.as_mut().map(|sm| sm.step(profile));
+        let state = receiver.sm.as_mut().map(|sm| {
+            let prev = sm.state();
+            let next = sm.step(profile);
+            if prev != next {
+                log_sm_transition(
+                    "server_rx",
+                    Some(service),
+                    method,
+                    cfg.protection.profile,
+                    prev,
+                    next,
+                    profile,
+                );
+            }
+            next
+        });
         (profile, state)
     }
 
     fn step_event_rx(
         &mut self,
+        service: ServiceId,
         subscription_handle: u64,
         event: u16,
         cfg: &E2eConfig,
@@ -777,12 +908,28 @@ impl E2eState {
                     .map(|c| StateMachine::new(c).expect("validated E2E config")),
             });
         let profile = rx.sequence.check(&cfg.protection, Some(stamp_res));
-        let state = rx.sm.as_mut().map(|sm| sm.step(profile));
+        let state = rx.sm.as_mut().map(|sm| {
+            let prev = sm.state();
+            let next = sm.step(profile);
+            if prev != next {
+                log_sm_transition(
+                    "event_rx",
+                    Some(service),
+                    event,
+                    cfg.protection.profile,
+                    prev,
+                    next,
+                    profile,
+                );
+            }
+            next
+        });
         E2eStatus { profile, state }
     }
 
     fn step_event_error(
         &mut self,
+        service: ServiceId,
         subscription_handle: u64,
         event: u16,
         cfg: &E2eConfig,
@@ -799,7 +946,22 @@ impl E2eState {
                     .map(|c| StateMachine::new(c).expect("validated E2E config")),
             });
         let profile = ProfileCheckStatus::Error;
-        let state = rx.sm.as_mut().map(|sm| sm.step(profile));
+        let state = rx.sm.as_mut().map(|sm| {
+            let prev = sm.state();
+            let next = sm.step(profile);
+            if prev != next {
+                log_sm_transition(
+                    "event_rx",
+                    Some(service),
+                    event,
+                    cfg.protection.profile,
+                    prev,
+                    next,
+                    profile,
+                );
+            }
+            next
+        });
         E2eStatus { profile, state }
     }
 }
@@ -1000,10 +1162,28 @@ pub(super) fn verify_reply(
     } else {
         let Some(p) = validate_ordinary_prefix(wire_prefix, service.major, msg_type) else {
             let profile = ProfileCheckStatus::Error;
-            let sm_state =
-                state
-                    .lock()
-                    .step_reply_sm(check.token_handle, check.method, &check.cfg, profile);
+            if let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_REPLY_CHECK) {
+                app_log::emit(
+                    Level::Warn,
+                    "sdk.e2e",
+                    format_args!(
+                        "event=reply_check_failed reason=invalid_prefix svc=0x{:04x} inst=0x{:04x} major={} method=0x{:04x} profile={:?}{}",
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        check.method,
+                        check.cfg.protection.profile,
+                        Suppressed(suppressed)
+                    ),
+                );
+            }
+            let sm_state = state.lock().step_reply_sm(
+                Some(service),
+                check.token_handle,
+                check.method,
+                &check.cfg,
+                profile,
+            );
             return (
                 Payload::new(),
                 E2eStatus {
@@ -1038,10 +1218,30 @@ pub(super) fn verify_reply(
         }
         _ => ProfileCheckStatus::Error,
     };
-    let sm_state =
-        state
-            .lock()
-            .step_reply_sm(check.token_handle, check.method, &check.cfg, profile);
+    if profile != ProfileCheckStatus::Ok
+        && let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_REPLY_CHECK)
+    {
+        app_log::emit(
+            Level::Warn,
+            "sdk.e2e",
+            format_args!(
+                "event=reply_check_failed svc=0x{:04x} inst=0x{:04x} major={} method=0x{:04x} profile={:?} check={profile:?}{}",
+                service.service_id,
+                service.instance_id,
+                service.major,
+                check.method,
+                check.cfg.protection.profile,
+                Suppressed(suppressed)
+            ),
+        );
+    }
+    let sm_state = state.lock().step_reply_sm(
+        Some(service),
+        check.token_handle,
+        check.method,
+        &check.cfg,
+        profile,
+    );
     (
         body,
         E2eStatus {
@@ -1074,6 +1274,25 @@ pub(super) fn verify_request(
         None
     } else {
         let Some(p) = validate_ordinary_prefix(wire_prefix, service.major, default_type) else {
+            if let Some(suppressed) = E2E_RATE.check(RATE_SERVER_RX_CHECK) {
+                let action = if cfg.on_error == E2eErrorPolicy::Reply {
+                    if ff { "drop" } else { "reject" }
+                } else {
+                    "deliver"
+                };
+                app_log::emit(
+                    Level::Warn,
+                    "sdk.e2e",
+                    format_args!(
+                        "event=request_check_failed reason=invalid_prefix svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} ff={ff} profile={:?} action={action}{}",
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        cfg.protection.profile,
+                        Suppressed(suppressed)
+                    ),
+                );
+            }
             if cfg.on_error == E2eErrorPolicy::Reply {
                 if ff {
                     return ServerRxOutcome::Drop;
@@ -1121,6 +1340,27 @@ pub(super) fn verify_request(
         state
             .lock()
             .check_server_rx(service, method, origin, cfg, stamp, source_hint);
+    if !profile.accepted()
+        && let Some(suppressed) = E2E_RATE.check(RATE_SERVER_RX_CHECK)
+    {
+        let action = if cfg.on_error == E2eErrorPolicy::Reply {
+            if ff { "drop" } else { "reject" }
+        } else {
+            "deliver"
+        };
+        app_log::emit(
+            Level::Warn,
+            "sdk.e2e",
+            format_args!(
+                "event=request_check_failed svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} ff={ff} profile={:?} check={profile:?} action={action}{}",
+                service.service_id,
+                service.instance_id,
+                service.major,
+                cfg.protection.profile,
+                Suppressed(suppressed)
+            ),
+        );
+    }
     if cfg.on_error == E2eErrorPolicy::Reply && !profile.accepted() {
         if ff {
             return ServerRxOutcome::Drop;
@@ -1234,9 +1474,23 @@ pub(super) fn verify_notification(
         let Some(p) =
             validate_ordinary_prefix(wire_prefix, service.major, message_type::NOTIFICATION)
         else {
+            if let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_EVENT_CHECK) {
+                app_log::emit(
+                    Level::Warn,
+                    "sdk.e2e",
+                    format_args!(
+                        "event=notification_check_failed reason=invalid_prefix svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} sub={subscription_handle} profile={:?}{}",
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        cfg.protection.profile,
+                        Suppressed(suppressed)
+                    ),
+                );
+            }
             let status = state
                 .lock()
-                .step_event_error(subscription_handle, event, cfg);
+                .step_event_error(service, subscription_handle, event, cfg);
             return (Payload::new(), Some(status));
         };
         Some(p)
@@ -1251,7 +1505,24 @@ pub(super) fn verify_notification(
         };
     let status = state
         .lock()
-        .step_event_rx(subscription_handle, event, cfg, stamp_res);
+        .step_event_rx(service, subscription_handle, event, cfg, stamp_res);
+    if !status.profile.accepted()
+        && let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_EVENT_CHECK)
+    {
+        app_log::emit(
+            Level::Warn,
+            "sdk.e2e",
+            format_args!(
+                "event=notification_check_failed svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} sub={subscription_handle} profile={:?} check={:?}{}",
+                service.service_id,
+                service.instance_id,
+                service.major,
+                cfg.protection.profile,
+                status.profile,
+                Suppressed(suppressed)
+            ),
+        );
+    }
     (body, Some(status))
 }
 

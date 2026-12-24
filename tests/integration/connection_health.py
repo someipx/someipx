@@ -62,7 +62,7 @@ id=1
 transport="udp"
 '''
         (out/'config.toml').write_text(config);path=str(pathlib.Path(tmp)/'ipc');log=(out/'console.log').open('w')
-        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',path]+(['--log-console','--log-level','debug'] if args.blocked_log else ['--log-file',str(out/'daemon.log')]),stdout=log,stderr=subprocess.PIPE if args.blocked_log else log);snapshots={};seq=0
+        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',path]+([ '--log-level','debug'] if args.blocked_log else ['--log-file',str(out/'daemon.log')]),stdout=log,stderr=subprocess.PIPE if args.blocked_log else log);snapshots={};seq=0
         try:
             app=connect(path,daemon);sockets.append(app);session=request(app,None,1,{'Attach':{'name':'diagnostic-client','config':config}})['Attached']['session'];seq=1
             def command(value):
@@ -173,7 +173,7 @@ transport="udp"
             for listener in listeners:listener.close()
             for t in threads:t.join(1)
             with (out/'restart-daemon.log').open('w') as restart_log:
-                restarted=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',path],stdout=restart_log,stderr=restart_log)
+                restarted=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',path],stdout=restart_log,stderr=restart_log)
                 try:
                     observer=connect(path,restarted)
                     rs=request(observer,None,1,{'Attach':{'name':'restart-observer','config':''}})['Attached']['session']

@@ -26,11 +26,8 @@ def verify(package, cargo):
         work = Path(temporary)
         socket = work / 'sdk.sock'
         config = work / 'example.toml'
-        env = dict(os.environ, CARGO_HOME=str(work / 'cargo'), XDG_CONFIG_HOME=str(work / 'config'))
+        env = dict(os.environ, CARGO_HOME=str(work / 'cargo'))
         env.pop('CARGO_TARGET_DIR', None)
-        logging = work / 'config/someipx/logging.toml'
-        logging.parent.mkdir(parents=True)
-        logging.write_text(f'[logging]\ndirectory="{work / "logs"}"\n')
 
         def run(command, cwd=package):
             subprocess.run(command, cwd=cwd, env=env, check=True, timeout=180)

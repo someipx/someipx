@@ -45,13 +45,8 @@ python3 -m unittest discover -s tests/interop -p 'test_*.py'
 python3 -m unittest discover -s tests/performance -p 'test_*.py'
 python3 -m unittest discover -s tests/acceptance -p 'test_*.py'
 "$task_cargo" build --workspace --all-targets --locked
-# The test applications use automatic product logging too. Keep their rotations
-# separate from installed services and preserve the files if a regression fails.
 test_logs=$(mktemp -d /tmp/sx-test-logs-XXXXXX)
 trap 'if [ "$?" = 0 ]; then rm -rf "$test_logs"; else echo "Test logs: $test_logs" >&2; fi' EXIT
-export XDG_CONFIG_HOME="$test_logs/config"
-mkdir -p "$XDG_CONFIG_HOME/someipx"
-printf '[logging]\ndirectory="%s"\n' "$test_logs" >"$XDG_CONFIG_HOME/someipx/logging.toml"
 "$task_cargo" test --workspace --locked
 python3 tests/tc8/ets/run_ets.py
 "$task_cargo" test --locked -p someipx-sdk --example network_acceptance

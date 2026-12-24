@@ -62,7 +62,6 @@ def main():
                     '--lock-platform-config',
                     '--config', str(platform_cfg),
                     '--workers', '2',
-                    '--log-console',
                 ],
                 stdout=log, stderr=log,
             )

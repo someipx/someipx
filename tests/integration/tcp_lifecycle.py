@@ -35,7 +35,7 @@ transport="tcp"
 '''
     socket_path = root / 'ipc.sock'
     log = (root / 'daemon.log').open('w+')
-    daemon = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--log-console', '--socket', str(socket_path)],
+    daemon = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket', str(socket_path)],
                               stdout=log, stderr=log)
     app = stream = None
     try:

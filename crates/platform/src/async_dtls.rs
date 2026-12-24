@@ -100,9 +100,19 @@ impl Session {
                 failed: Cell::new(false),
             }),
         };
-        session
+        if let Err(err) = session
             .perform(timeout, |ssl| unsafe { ffi::SSL_do_handshake(ssl) })
-            .await?;
+            .await
+        {
+            let verify = session.inner.ssl.borrow().verify_result();
+            if let Some(reason) = crate::security_material::format_verify_error(verify) {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{err} (verify={reason})"),
+                ));
+            }
+            return Err(err);
+        }
         Ok(session)
     }
     async fn perform(

@@ -74,7 +74,7 @@ fn invoke_thread_start_hook(
         }))
         .is_err()
     {
-        someipx_observability::application::warn(
+        someipx_observability::warn(
             "sdk.thread",
             format_args!("reason=thread_start_hook_panic role={role:?} index={index}"),
         );
@@ -358,7 +358,7 @@ impl ThreadCallbacks {
                             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
                                 .is_err()
                             {
-                                someipx_observability::application::warn(
+                                someipx_observability::warn(
                                     "sdk.callback",
                                     format_args!("reason=panic worker={kind}"),
                                 );
@@ -375,7 +375,7 @@ impl ThreadCallbacks {
                                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(after))
                                     .is_err()
                             {
-                                someipx_observability::application::warn(
+                                someipx_observability::warn(
                                     "sdk.callback",
                                     format_args!("reason=panic worker={kind}"),
                                 );
@@ -990,7 +990,10 @@ impl Drop for CallbackGuard {
 }
 
 pub(super) async fn flush_file() {
-    let _ = tokio::task::spawn_blocking(someipx_observability::application::flush).await;
+    let _ = tokio::task::spawn_blocking(|| {
+        someipx_observability::flush(someipx_observability::FLUSH_TIMEOUT)
+    })
+    .await;
 }
 
 #[cfg(test)]

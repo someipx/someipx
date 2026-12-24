@@ -121,6 +121,9 @@ pub struct SxThreadStartInfo {
 #[repr(C)]
 pub struct SxLogRecord {
     pub level: u32,
+    pub wall_unix_ms: u64,
+    pub mono_ms: u64,
+    pub pid: u32,
     pub has_thread_id: u8,
     pub thread_id: u64,
     pub truncated: u8,

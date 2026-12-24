@@ -399,9 +399,9 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-053 Logging and Fault Correlation
 
-**Requirement**: Write automatically named rotating log files per daemon and application process by default with unified directory/size/retention config, including wall-clock time, monotonic elapsed ms, level, target, PID, and TID, plus level/module filters and console/file/UDP outputs.
+**Requirement**: Provide a single lightweight, pluggable logging pipeline shared by `someipxd` and SDK applications: default output goes directly to `stderr` without implicitly creating local files or background log threads; explicit bounded rotating file output, external log callbacks (Rust/C), and host log-facade bridging (such as `ara::log`, DLT, QNX `slog2`, host tools, or third-party loggers) are first-class backends. Every record includes wall-clock time, node-wide monotonic milliseconds, level, target, PID, and originating OS TID, with dynamic level/target-prefix filtering (via `SOMEIPX_LOG`, SDK APIs, and live `someipxctl` commands without restarting `someipxd`).
 
-**Acceptance**: Diagnose faults at default log level using device log files alone across centralized and direct paths without pre-enabling sampling.
+**Acceptance**: Verify default `stderr` output (zero files or sink threads), explicit rotating files, external callbacks (with sanitization, truncation, and pre-format level filtering), environment/runtime filter changes with timed auto-revert, cross-process call correlation across centralized and direct paths, and uninterrupted traffic under log I/O failures.
 
 #### PR-054 Status and Diagnostics
 

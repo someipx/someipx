@@ -110,16 +110,11 @@ transport = "tls"
 ## Node-Wide Logging Configuration
 <a id="node-wide-logging-configuration"></a>
 
-Node-wide logging uses a separate file at `/etc/someipx/logging.toml` (or `~/.config/someipx/logging.toml` for local dev). Both `someipxd` and SDK applications load it automatically on startup:
+someipx does not use a hidden standalone logging config file. Both `someipxd` and Rust/C SDKs emit single-line structured logs to `stderr` by default without implicitly creating local files or background log threads:
 
-```toml
-[logging]
-directory = "/var/log/someipx"    # Log output directory
-max_file_bytes = 16777216         # Per-file rotation threshold (16 MiB), minimum 64 KiB
-keep_files = 3                    # Total rotated files to keep (including active file)
-```
-
-- When the active file reaches `max_file_bytes`, it rotates (`someipxd.log.1`, `someipxd.log.2`, ...) and deletes older files beyond `keep_files`.
+- **Environment filtering**: Set `SOMEIPX_LOG` (for example `SOMEIPX_LOG=warn,network.sd=debug,sdk.call=trace`); defaults to `info` when unset.
+- **Explicit daemon file rotation**: Pass `--log-file <PATH>` to `someipxd` (optionally with `--log-max-bytes` and `--log-keep-files`, defaulting to 16 MiB and 3 files). Adjust verbosity live without restart via `someipxctl log level` / `log reset`.
+- **Application log integration**: Use `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter` in Rust, or `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` in C to connect `ara::log`, DLT, QNX `slog2`, host tool UIs, or an explicit rotating file (see [Application API](api.md#embedding-hooks-rust-and-c)).
 - See [Logs and Diagnostics](runtime.md#logs-and-diagnostics) for log format and tracing guidance.
 
 ---

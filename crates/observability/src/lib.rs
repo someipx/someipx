@@ -1,29 +1,50 @@
-//! Bounded metadata logging. Callers must never include payloads, keys or credentials.
-//! Producers never wait for a sink. A permanently blocked sink's worker is detached,
-//! not joined on Drop. Explicit flush waits for a FIFO barrier with a deadline.
-pub mod application;
+//! Bounded metadata logging with a single pluggable pipeline.
+//!
+//! Callers must never include payloads, keys or credentials.
+//! Default output writes directly to `stderr` with zero background threads or
+//! local files. Explicit rotating files and `someipxd` use a bounded async
+//! worker so producers never block on disk or pipe I/O.
+pub mod filter;
+mod rate_limit;
 mod record;
 pub mod resource;
-pub use log::Level;
+
+pub use filter::{
+    FilterConfig, FilterSnapshot, LOG_ENV, MAX_FILTERS, MAX_TARGET_BYTES, level_filter_name,
+    parse_level_filter,
+};
+pub use log::{Level, LevelFilter};
+pub use rate_limit::{KeyedRateLimiter, RateLimiter, Suppressed};
+pub use record::{LogRecord, current_thread_id, monotonic_ms, wall_unix_ms};
+
+use filter::DynamicFilter;
 use log::Log;
-use record::LineFormat;
-pub use record::current_thread_id;
-mod storage;
+use record::{LineFormat, with_sanitized};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    cell::Cell,
+    collections::VecDeque,
+    fmt,
     fs::{File, OpenOptions},
-    io::{self, Write},
-    net::{SocketAddr, UdpSocket},
-    path::Path,
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
-pub use storage::FilePolicy;
+
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MIN_MAX_FILE_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_KEEP_FILES: u8 = 3;
+pub const MAX_KEEP_FILES: u8 = 64;
+pub const FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+
+const PRIORITY_CAPACITY: usize = 64;
+const FILE_BUF_CAPACITY: usize = 8 * 1024;
+const DEFAULT_MAX_TEXT_BYTES: usize = 2048;
 
 static SINK_THREADS_SPAWNED: AtomicUsize = AtomicUsize::new(0);
 
@@ -32,29 +53,33 @@ pub fn sink_threads_spawned() -> usize {
     SINK_THREADS_SPAWNED.load(Ordering::Relaxed)
 }
 
-const PRIORITY_CAPACITY: usize = 64;
+/// Process-wide external log callback receiving sanitized metadata records.
+pub type LogHandler = Arc<dyn Fn(&LogRecord<'_>) + Send + Sync + 'static>;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub level: Level,
+    pub filter: FilterConfig,
     pub capacity: usize,
     pub max_text_bytes: usize,
-    /// Longest matching target prefix overrides the global level.
-    pub target_levels: BTreeMap<String, Level>,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            level: Level::Info,
+            filter: FilterConfig::default(),
             capacity: 1024,
-            max_text_bytes: 2048,
-            target_levels: BTreeMap::new(),
+            max_text_bytes: DEFAULT_MAX_TEXT_BYTES,
         }
     }
 }
+
 pub trait Sink: Send + 'static {
     fn write(&mut self, line: &[u8]) -> io::Result<()>;
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
+
 pub struct ConsoleSink;
 impl Sink for ConsoleSink {
     fn write(&mut self, line: &[u8]) -> io::Result<()> {
@@ -63,153 +88,126 @@ impl Sink for ConsoleSink {
         out.flush()
     }
 }
+
 pub struct FileSink {
-    file: Option<File>,
-    path: std::path::PathBuf,
+    writer: Option<BufWriter<File>>,
+    path: PathBuf,
     max_bytes: u64,
     keep_files: u8,
-    name_lock: Option<File>,
+    is_regular: bool,
+    written_bytes: u64,
 }
+
 impl FileSink {
-    fn open(path: &Path, max_bytes: u64, keep_files: u8, lock: Option<File>) -> io::Result<Self> {
-        let automatic = lock.is_some();
-        let file = Self::open_append(path, automatic).map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-        })?;
-        let sink = Self {
-            file: Some(file),
-            // Automatic names are absolute and opened without following symlinks.
-            // Do not resolve the file again: rotation must stay under this name.
-            path: if automatic {
-                path.to_owned()
-            } else {
-                path.canonicalize()?
-            },
+    pub fn open(path: &Path, max_bytes: u64, keep_files: u8) -> io::Result<Self> {
+        if max_bytes == 0 || !(1..=MAX_KEEP_FILES).contains(&keep_files) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("log file requires max_bytes > 0 and keep_files 1..={MAX_KEEP_FILES}"),
+            ));
+        }
+        let mut sink = Self {
+            writer: None,
+            path: path.to_owned(),
             max_bytes,
             keep_files,
-            name_lock: lock,
+            is_regular: false,
+            written_bytes: 0,
         };
-        // When the configured retention shrinks, remove this writer's surplus
-        // generations even if it does not fill another file before the next reboot.
-        if automatic {
-            for index in keep_files..storage::MAX_FILES {
-                match std::fs::remove_file(sink.path.with_added_extension(index.to_string())) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        sink.reopen()?;
+        sink.path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         Ok(sink)
     }
-    fn open_append(path: &Path, automatic: bool) -> io::Result<File> {
+
+    fn reopen(&mut self) -> io::Result<()> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
-        // A FIFO without a reader would otherwise block startup before the
-        // asynchronous logging worker exists. Check the opened descriptor,
-        // not the path, so symlinks and path replacement cannot bypass this.
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options
-                .custom_flags(
-                    libc::O_NONBLOCK
-                        | libc::O_CLOEXEC
-                        | if automatic { libc::O_NOFOLLOW } else { 0 },
-                )
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
                 .mode(0o600);
         }
-        let file = options.open(path)?;
+        let file = options
+            .open(&self.path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))?;
+        let meta = file.metadata()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt;
-            if file.metadata()?.file_type().is_fifo() {
+            if meta.file_type().is_fifo() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "log file must not be a FIFO",
+                    format!("{}: log file must not be a FIFO", self.path.display()),
                 ));
             }
         }
-        if automatic && !file.metadata()?.is_file() {
-            return Err(io::Error::other(
-                "automatic log destination must be a regular file",
-            ));
+        self.is_regular = meta.is_file();
+        self.written_bytes = if self.is_regular { meta.len() } else { 0 };
+        self.writer = Some(BufWriter::with_capacity(FILE_BUF_CAPACITY, file));
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.flush()?;
+        if self.keep_files == 1 {
+            if let Some(w) = &self.writer {
+                w.get_ref().set_len(0)?;
+            }
+            self.written_bytes = 0;
+            return Ok(());
         }
-        Ok(file)
+        // Stop at the first vacant archive slot so interrupted renames do not discard history.
+        let mut last = 0;
+        for i in 1..self.keep_files - 1 {
+            let archive = self.path.with_added_extension(i.to_string());
+            match archive.symlink_metadata() {
+                Ok(m) if m.is_file() => last = i,
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "{}: expected regular archive",
+                        archive.display()
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+        self.writer = None;
+        for i in (1..=last).rev() {
+            std::fs::rename(
+                self.path.with_added_extension(i.to_string()),
+                self.path.with_added_extension((i + 1).to_string()),
+            )?;
+        }
+        std::fs::rename(&self.path, self.path.with_added_extension("1"))?;
+        self.reopen()
     }
 }
+
 impl Sink for FileSink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() as u64 > self.max_bytes {
             return Err(io::Error::other("record exceeds log file limit"));
         }
-        // After a successful rename but failed reopen, retry only the reopen.
-        // Never overwrite the last complete archive with an empty file.
-        if self.file.is_none() {
-            self.file = Some(Self::open_append(&self.path, self.name_lock.is_some())?);
+        if self.writer.is_none() {
+            self.reopen()?;
         }
-        let meta = self.file.as_ref().unwrap().metadata()?;
-        if meta.is_file() && meta.len().saturating_add(bytes.len() as u64) > self.max_bytes {
-            if self.keep_files == 1 {
-                self.file.as_ref().unwrap().set_len(0)?;
-            } else {
-                // Stop at the first vacant generation. A previous run can have
-                // stopped between renames; shifting entries beyond that gap would
-                // discard history even though the archive isn't full.
-                let mut last = 0;
-                for index in 1..self.keep_files - 1 {
-                    let path = self.path.with_added_extension(index.to_string());
-                    match path.symlink_metadata() {
-                        Ok(meta) if meta.is_file() => last = index,
-                        Ok(_) => {
-                            return Err(io::Error::other(format!(
-                                "{}: expected regular archive",
-                                path.display()
-                            )));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-                for index in (1..=last).rev() {
-                    std::fs::rename(
-                        self.path.with_added_extension(index.to_string()),
-                        self.path.with_added_extension((index + 1).to_string()),
-                    )?;
-                }
-                std::fs::rename(&self.path, self.path.with_added_extension("1"))?;
-                self.file = None;
-                self.file = Some(Self::open_append(&self.path, self.name_lock.is_some())?);
-            }
+        if self.is_regular && self.written_bytes.saturating_add(bytes.len() as u64) > self.max_bytes
+        {
+            self.rotate()?;
         }
-        let file = self.file.as_mut().unwrap();
-        file.write_all(bytes)?;
-        file.flush()
+        self.writer.as_mut().unwrap().write_all(bytes)?;
+        self.written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.as_mut().map_or(Ok(()), BufWriter::flush)
     }
 }
-pub struct UdpSink {
-    socket: UdpSocket,
-    destination: SocketAddr,
-}
-impl UdpSink {
-    pub fn new(destination: SocketAddr) -> io::Result<Self> {
-        let socket = UdpSocket::bind(if destination.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        })?;
-        socket.set_nonblocking(true)?;
-        Ok(Self {
-            socket,
-            destination,
-        })
-    }
-}
-impl Sink for UdpSink {
-    fn write(&mut self, line: &[u8]) -> io::Result<()> {
-        self.socket.send_to(line, self.destination).map(|_| ())
-    }
-}
+
 #[derive(Default)]
 struct Counters {
     accepted: AtomicU64,
@@ -221,6 +219,7 @@ struct Counters {
     io_errors: AtomicU64,
     queued: AtomicU64,
 }
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Stats {
     pub accepted: u64,
@@ -232,29 +231,28 @@ pub struct Stats {
     pub io_errors: u64,
     pub queued: u64,
 }
+
 enum Message {
-    Line(Vec<u8>),
+    Line { bytes: Vec<u8>, urgent: bool },
     Barrier(mpsc::Sender<bool>),
 }
-enum TryPushError {
-    Full(Message),
-    Closed,
-}
+
 struct QueueState {
     priority: VecDeque<Vec<u8>>,
     normal: VecDeque<Message>,
     closed: bool,
 }
-struct SharedQueue {
+
+struct BoundedQueue {
     state: Mutex<QueueState>,
     notify: Condvar,
-    normal_capacity: usize,
-    priority_capacity: usize,
+    normal_cap: usize,
     normal_len: AtomicUsize,
     closed: AtomicBool,
 }
-impl SharedQueue {
-    fn new(normal_capacity: usize, priority_capacity: usize) -> Self {
+
+impl BoundedQueue {
+    fn new(normal_cap: usize) -> Self {
         Self {
             state: Mutex::new(QueueState {
                 priority: VecDeque::new(),
@@ -262,304 +260,214 @@ impl SharedQueue {
                 closed: false,
             }),
             notify: Condvar::new(),
-            normal_capacity,
-            priority_capacity,
+            normal_cap,
             normal_len: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
         }
     }
-    fn normal_appears_full_or_closed(&self) -> bool {
+
+    fn normal_full_or_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
-            || self.normal_len.load(Ordering::Relaxed) >= self.normal_capacity
+            || self.normal_len.load(Ordering::Relaxed) >= self.normal_cap
     }
-    fn try_send_normal_line(&self, line: Vec<u8>, stats: &Counters) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.normal.len() >= self.normal_capacity {
-            drop(state);
+
+    fn push_line(&self, bytes: Vec<u8>, urgent: bool, priority: bool, stats: &Counters) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let full = s.closed
+            || if priority {
+                s.priority.len() >= PRIORITY_CAPACITY
+            } else {
+                s.normal.len() >= self.normal_cap
+            };
+        if full {
+            drop(s);
+            if priority {
+                stats.priority_dropped.fetch_add(1, Ordering::Relaxed);
+            }
             stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        state.normal.push_back(Message::Line(line));
-        self.normal_len.store(state.normal.len(), Ordering::Relaxed);
+        if priority {
+            s.priority.push_back(bytes);
+        } else {
+            s.normal.push_back(Message::Line { bytes, urgent });
+            self.normal_len.store(s.normal.len(), Ordering::Relaxed);
+        }
         stats.queued.fetch_add(1, Ordering::Relaxed);
         stats.accepted.fetch_add(1, Ordering::Relaxed);
-        drop(state);
+        drop(s);
         self.notify.notify_one();
     }
-    fn try_send_priority(&self, line: Vec<u8>, stats: &Counters) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.priority.len() >= self.priority_capacity {
-            drop(state);
-            stats.priority_dropped.fetch_add(1, Ordering::Relaxed);
-            stats.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+
+    fn push_barrier(&self, tx: mpsc::Sender<bool>) -> Result<(), Option<mpsc::Sender<bool>>> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return Err(None);
         }
-        state.priority.push_back(line);
-        stats.queued.fetch_add(1, Ordering::Relaxed);
-        stats.accepted.fetch_add(1, Ordering::Relaxed);
-        drop(state);
-        self.notify.notify_one();
-    }
-    fn try_send_barrier(&self, barrier: Message) -> Result<(), TryPushError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed {
-            return Err(TryPushError::Closed);
+        if s.normal.len() >= self.normal_cap {
+            return Err(Some(tx));
         }
-        if state.normal.len() >= self.normal_capacity {
-            return Err(TryPushError::Full(barrier));
-        }
-        state.normal.push_back(barrier);
-        self.normal_len.store(state.normal.len(), Ordering::Relaxed);
-        drop(state);
+        s.normal.push_back(Message::Barrier(tx));
+        self.normal_len.store(s.normal.len(), Ordering::Relaxed);
+        drop(s);
         self.notify.notify_one();
         Ok(())
     }
-    fn recv(&self, stats: &Counters) -> Option<Message> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+
+    fn pop(&self, stats: &Counters) -> Option<(Message, bool)> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            // Drain the reserved emergency queue before ordinary traffic so a
-            // saturated normal queue cannot starve fault-triggered diagnostics.
-            if let Some(line) = state.priority.pop_front() {
+            if let Some(bytes) = s.priority.pop_front() {
                 stats.queued.fetch_sub(1, Ordering::Relaxed);
-                return Some(Message::Line(line));
+                return Some((
+                    Message::Line {
+                        bytes,
+                        urgent: true,
+                    },
+                    !s.priority.is_empty() || !s.normal.is_empty(),
+                ));
             }
-            if let Some(message) = state.normal.pop_front() {
-                self.normal_len.store(state.normal.len(), Ordering::Relaxed);
-                if matches!(message, Message::Line(_)) {
+            if let Some(msg) = s.normal.pop_front() {
+                self.normal_len.store(s.normal.len(), Ordering::Relaxed);
+                if matches!(msg, Message::Line { .. }) {
                     stats.queued.fetch_sub(1, Ordering::Relaxed);
                 }
-                return Some(message);
+                return Some((msg, !s.priority.is_empty() || !s.normal.is_empty()));
             }
-            if state.closed {
+            if s.closed {
                 return None;
             }
-            state = self.notify.wait(state).unwrap_or_else(|e| e.into_inner());
+            s = self.notify.wait(s).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
-struct QueueCloser(Arc<SharedQueue>);
+
+struct QueueCloser(Arc<BoundedQueue>);
 impl Drop for QueueCloser {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.closed = true;
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
         self.0.closed.store(true, Ordering::Relaxed);
-        drop(state);
         self.0.notify.notify_all();
     }
 }
+
 #[derive(Clone)]
 pub struct Logger {
-    backend: Arc<env_logger::Logger>,
-    queue: Arc<SharedQueue>,
+    filter: Arc<DynamicFilter>,
+    queue: Arc<BoundedQueue>,
     _closer: Arc<QueueCloser>,
     format: Arc<LineFormat>,
     max_text_bytes: usize,
     stats: Arc<Counters>,
 }
-/// Truncate at a UTF-8 boundary without ever allocating a full formatted record.
-fn prefix(s: &str, max: usize) -> &str {
-    let mut n = s.len().min(max);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    &s[..n]
-}
-struct LimitedText {
-    text: String,
-    limit: usize,
-}
-impl std::fmt::Write for LimitedText {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let part = prefix(s, self.limit - self.text.len());
-        self.text.push_str(part);
-        if part.len() == s.len() {
-            Ok(())
-        } else {
-            Err(std::fmt::Error)
-        }
-    }
-}
-// env_logger delivers one complete, already formatted event to this pipe.
-// The caller never writes to the device or waits for the disk worker.
-struct QueueWriter {
-    queue: Arc<SharedQueue>,
-    stats: Arc<Counters>,
-}
-impl Write for QueueWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.queue.try_send_normal_line(bytes.to_vec(), &self.stats);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+
 impl Logger {
-    pub fn new(config: Config, mut sink: Box<dyn Sink>) -> io::Result<Self> {
-        if !(1..=65536).contains(&config.capacity)
-            || !(1..=4096).contains(&config.max_text_bytes)
-            || config.target_levels.len() > 128
-        {
+    pub fn new(config: Config, sink: Box<dyn Sink>) -> io::Result<Self> {
+        if !(1..=65536).contains(&config.capacity) || !(1..=4096).contains(&config.max_text_bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "logging limits: capacity 1..65536, text 1..4096 bytes, filters <=128",
+                "logging limits: capacity 1..65536, text 1..4096 bytes",
             ));
         }
-        let queue = Arc::new(SharedQueue::new(config.capacity, PRIORITY_CAPACITY));
+        config.filter.validate()?;
+        Self::with_filter(
+            Arc::new(DynamicFilter::new(config.filter)),
+            config.capacity,
+            config.max_text_bytes,
+            sink,
+        )
+    }
+
+    fn with_filter(
+        filter: Arc<DynamicFilter>,
+        capacity: usize,
+        max_text_bytes: usize,
+        mut sink: Box<dyn Sink>,
+    ) -> io::Result<Self> {
+        let queue = Arc::new(BoundedQueue::new(capacity));
         let closer = Arc::new(QueueCloser(queue.clone()));
-        let worker_queue = queue.clone();
         let stats = Arc::new(Counters::default());
-        let worker_stats = stats.clone();
         let format = Arc::new(LineFormat::new());
-        let loss_format = format.clone();
-        let worker_format = format.clone();
+        let (wq, ws, wf) = (queue.clone(), stats.clone(), format.clone());
         std::thread::Builder::new()
             .name("someipx-log-sink".into())
-            .spawn(move || {
-                let mut reported = (0, 0, 0);
-                let mut last_report = None;
-                // Write loss summaries from the sink thread, never back into its
-                // own full queue. Retry on recovery; rate-limit a sustained flood.
-                let mut report_loss = |sink: &mut dyn Sink, force: bool| {
-                    let totals = (
-                        worker_stats.dropped.load(Ordering::Relaxed),
-                        worker_stats.io_errors.load(Ordering::Relaxed),
-                        worker_stats.priority_dropped.load(Ordering::Relaxed),
-                    );
-                    if totals == reported
-                        || (!force
-                            && last_report
-                                .is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(1)))
-                    {
-                        return;
-                    }
-                    last_report = Some(Instant::now());
-                    let mut text = format!(
-                        "records_missing queue_full={} write_errors={} cumulative_queue_full={} cumulative_write_errors={}",
-                        totals.0 - reported.0,
-                        totals.1 - reported.1,
-                        totals.0,
-                        totals.1
-                    );
-                    if totals.2 > reported.2 {
-                        text.push_str(&format!(
-                            " priority_queue_full={} cumulative_priority_queue_full={}",
-                            totals.2 - reported.2,
-                            totals.2
-                        ));
-                    }
-                    let mut line = Vec::new();
-                    let result =
-                        loss_format.write(&mut line, Level::Warn, "logging.loss", &text, false);
-                    if result.and_then(|()| sink.write(&line)).is_ok() {
-                        reported = totals;
-                    }
-                };
-                while let Some(message) = worker_queue.recv(&worker_stats) {
-                    match message {
-                        Message::Line(line) => {
-                            if sink.write(&line).is_ok() {
-                                worker_stats.written.fetch_add(1, Ordering::Relaxed);
-                                report_loss(&mut *sink,false);
-                            } else {
-                                worker_stats.io_errors.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Message::Barrier(reply) => {
-                            report_loss(&mut *sink,true);
-                            let _ = reply.send(worker_stats.io_errors.load(Ordering::Relaxed) == 0);
-                        }
-                    }
-                }
-            })?;
+            .spawn(move || run_worker(wq, ws, wf, &mut *sink))?;
         SINK_THREADS_SPAWNED.fetch_add(1, Ordering::Relaxed);
-        let mut builder = env_logger::Builder::new();
-        builder.filter_level(config.level.to_level_filter());
-        for (prefix, level) in config.target_levels {
-            builder.filter_module(&prefix, level.to_level_filter());
-        }
-        let format_stats = stats.clone();
-        builder.format(move |buf, rec| {
-            let mut output = LimitedText {
-                text: String::new(),
-                limit: config.max_text_bytes,
-            };
-            let truncated =
-                std::fmt::write(&mut output, *rec.args()).is_err() || rec.target().len() > 128;
-            if truncated {
-                format_stats.truncated.fetch_add(1, Ordering::Relaxed);
-            }
-            worker_format.write(
-                buf,
-                rec.level(),
-                prefix(rec.target(), 128),
-                &output.text,
-                truncated,
-            )
-        });
-        builder.target(env_logger::Target::Pipe(Box::new(QueueWriter {
-            queue: queue.clone(),
-            stats: stats.clone(),
-        })));
         Ok(Self {
-            backend: Arc::new(builder.build()),
+            filter,
             queue,
             _closer: closer,
             format,
-            max_text_bytes: config.max_text_bytes,
+            max_text_bytes,
             stats,
         })
     }
-    fn emit(&self, level: Level, target: &str, args: std::fmt::Arguments<'_>) {
-        self.log(
-            &log::Record::builder()
-                .level(level)
-                .target(target)
-                .args(args)
-                .build(),
-        );
+
+    pub fn enabled_for(&self, level: Level, target: &str) -> bool {
+        self.filter.enabled(level, target)
     }
-    /// Enqueue a fault-triggered diagnostic record on the reserved priority queue,
-    /// bypassing level filters and ordinary queue saturation without blocking.
-    pub fn emit_priority(&self, level: Level, target: &str, args: std::fmt::Arguments<'_>) {
-        let mut output = LimitedText {
-            text: String::new(),
-            limit: self.max_text_bytes,
-        };
-        let truncated = std::fmt::write(&mut output, args).is_err() || target.len() > 128;
-        if truncated {
-            self.stats.truncated.fetch_add(1, Ordering::Relaxed);
-        }
-        let mut line = Vec::new();
-        if self
-            .format
-            .write(
-                &mut line,
-                level,
-                prefix(target, 128),
-                &output.text,
-                truncated,
-            )
-            .is_err()
-        {
-            self.stats.io_errors.fetch_add(1, Ordering::Relaxed);
+
+    pub fn set_filter(&self, filter: FilterConfig) -> io::Result<LevelFilter> {
+        filter.validate()?;
+        Ok(self.filter.update(filter))
+    }
+
+    pub fn filter_snapshot(&self) -> FilterSnapshot {
+        self.filter.snapshot()
+    }
+
+    pub fn max_level(&self) -> LevelFilter {
+        self.filter.max_level()
+    }
+
+    pub fn emit(&self, level: Level, target: &str, args: fmt::Arguments<'_>) {
+        if !self.filter.enabled(level, target) {
+            self.stats.filtered.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.queue.try_send_priority(line, &self.stats);
+        if self.queue.normal_full_or_closed() {
+            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.enqueue(level, target, args, false);
     }
-    /// Wait for records preceding this barrier, including an in-progress sink write.
-    /// Returns false on any sink error or deadline; never joins a blocked sink.
+
+    pub fn emit_priority(&self, level: Level, target: &str, args: fmt::Arguments<'_>) {
+        self.enqueue(level, target, args, true);
+    }
+
+    fn enqueue(&self, level: Level, target: &str, args: fmt::Arguments<'_>, priority: bool) {
+        match self
+            .format
+            .format_args(level, target, args, self.max_text_bytes)
+        {
+            Ok((line, truncated)) => {
+                if truncated {
+                    self.stats.truncated.fetch_add(1, Ordering::Relaxed);
+                }
+                let urgent = priority || matches!(level, Level::Error | Level::Warn);
+                self.queue.push_line(line, urgent, priority, &self.stats);
+            }
+            Err(_) => {
+                self.stats.io_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub fn flush(&self, timeout: Duration) -> bool {
         let Some(deadline) = Instant::now().checked_add(timeout) else {
             return false;
         };
-        let (tx, rx) = mpsc::channel();
-        let mut barrier = Message::Barrier(tx);
+        let (mut tx, rx) = mpsc::channel();
         loop {
-            match self.queue.try_send_barrier(barrier) {
+            match self.queue.push_barrier(tx) {
                 Ok(()) => break,
-                Err(TryPushError::Closed) => return false,
-                Err(TryPushError::Full(message)) => barrier = message,
+                Err(None) => return false,
+                Err(Some(returned)) => tx = returned,
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -570,10 +478,7 @@ impl Logger {
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(false)
     }
-    /// Highest log level accepted by the configured global and per-target filters.
-    pub fn max_level(&self) -> log::LevelFilter {
-        self.backend.filter()
-    }
+
     pub fn stats(&self) -> Stats {
         let s = &self.stats;
         Stats {
@@ -588,56 +493,365 @@ impl Logger {
         }
     }
 }
-impl log::Log for Logger {
+
+fn run_worker(
+    queue: Arc<BoundedQueue>,
+    stats: Arc<Counters>,
+    format: Arc<LineFormat>,
+    sink: &mut dyn Sink,
+) {
+    let mut reported = (0, 0, 0);
+    let mut last_report: Option<Instant> = None;
+    let mut report_loss = |sink: &mut dyn Sink, force: bool| {
+        let totals = (
+            stats.dropped.load(Ordering::Relaxed),
+            stats.io_errors.load(Ordering::Relaxed),
+            stats.priority_dropped.load(Ordering::Relaxed),
+        );
+        if totals == reported
+            || (!force && last_report.is_some_and(|t| t.elapsed() < Duration::from_secs(1)))
+        {
+            return;
+        }
+        last_report = Some(Instant::now());
+        let mut text = format!(
+            "records_missing queue_full={} write_errors={} cumulative_queue_full={} cumulative_write_errors={}",
+            totals.0 - reported.0,
+            totals.1 - reported.1,
+            totals.0,
+            totals.1
+        );
+        if totals.2 > reported.2 {
+            text.push_str(&format!(
+                " priority_queue_full={} cumulative_priority_queue_full={}",
+                totals.2 - reported.2,
+                totals.2
+            ));
+        }
+        let mut line = Vec::new();
+        if format
+            .write(&mut line, Level::Warn, "logging.loss", &text, false)
+            .and_then(|()| sink.write(&line))
+            .and_then(|()| sink.flush())
+            .is_ok()
+        {
+            reported = totals;
+        }
+    };
+
+    let mut buffered: u64 = 0;
+    while let Some((msg, more)) = queue.pop(&stats) {
+        match msg {
+            Message::Line { bytes, urgent } => {
+                if sink.write(&bytes).is_err() {
+                    stats.io_errors.fetch_add(buffered + 1, Ordering::Relaxed);
+                    buffered = 0;
+                    continue;
+                }
+                buffered += 1;
+                if urgent || !more {
+                    if sink.flush().is_ok() {
+                        stats.written.fetch_add(buffered, Ordering::Relaxed);
+                        buffered = 0;
+                        report_loss(sink, false);
+                    } else {
+                        stats.io_errors.fetch_add(buffered, Ordering::Relaxed);
+                        buffered = 0;
+                    }
+                }
+            }
+            Message::Barrier(reply) => {
+                if sink.flush().is_ok() {
+                    stats.written.fetch_add(buffered, Ordering::Relaxed);
+                } else {
+                    stats
+                        .io_errors
+                        .fetch_add(buffered.max(1), Ordering::Relaxed);
+                }
+                buffered = 0;
+                report_loss(sink, true);
+                let _ = reply.send(stats.io_errors.load(Ordering::Relaxed) == 0);
+            }
+        }
+    }
+    if sink.flush().is_ok() && buffered > 0 {
+        stats.written.fetch_add(buffered, Ordering::Relaxed);
+    }
+}
+
+impl Log for Logger {
     fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
-        self.backend.enabled(meta)
+        self.filter.enabled(meta.level(), meta.target())
     }
     fn log(&self, record: &log::Record<'_>) {
-        if !self.backend.enabled(record.metadata()) {
-            self.stats.filtered.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        // Avoid formatting and buffer allocations when the normal queue already
-        // appears full; `try_send_normal_line` re-checks under the queue lock.
-        if self.queue.normal_appears_full_or_closed() {
-            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        self.backend.log(record);
+        self.emit(record.level(), record.target(), *record.args());
     }
     fn flush(&self) {
         self.flush(Duration::from_secs(1));
     }
 }
-static GLOBAL: OnceLock<Logger> = OnceLock::new();
-pub fn install_global(logger: Logger) -> io::Result<()> {
-    let max_level = logger.max_level();
-    GLOBAL
-        .set(logger)
-        .map_err(|_| io::Error::other("logger already installed"))?;
-    log::set_logger(GLOBAL.get().unwrap())
-        .map_err(|_| io::Error::other("global log facade already installed"))?;
-    log::set_max_level(max_level);
+
+// ---------------------------------------------------------------------------
+// Unified process-wide dispatcher (shared by daemon, runtime, and SDKs)
+// ---------------------------------------------------------------------------
+
+enum Backend {
+    Console,
+    Async(Logger),
+    External(LogHandler),
+    RustLogFacade,
+}
+
+struct Dispatch {
+    filter: Arc<DynamicFilter>,
+    format: LineFormat,
+    backend: RwLock<Arc<Backend>>,
+    owns_log_facade: AtomicBool,
+}
+
+static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
+thread_local! { static IN_CALLBACK: Cell<bool> = const { Cell::new(false) }; }
+
+fn dispatch() -> &'static Dispatch {
+    DISPATCH.get_or_init(|| Dispatch {
+        filter: Arc::new(DynamicFilter::new(FilterConfig::from_env())),
+        format: LineFormat::new(),
+        backend: RwLock::new(Arc::new(Backend::Console)),
+        owns_log_facade: AtomicBool::new(false),
+    })
+}
+
+fn backend() -> Arc<Backend> {
+    dispatch()
+        .backend
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn swap_backend(next: Backend) {
+    *dispatch()
+        .backend
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+}
+
+fn run_guarded(f: impl FnOnce()) {
+    if IN_CALLBACK.get() {
+        return;
+    }
+    let prev = IN_CALLBACK.replace(true);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    IN_CALLBACK.set(prev);
+}
+
+struct FacadeAdapter;
+impl Log for FacadeAdapter {
+    fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+        enabled(meta.level(), meta.target())
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        emit(record.level(), record.target(), *record.args());
+    }
+    fn flush(&self) {
+        let _ = flush(Duration::from_secs(1));
+    }
+}
+static FACADE_ADAPTER: FacadeAdapter = FacadeAdapter;
+
+fn emit_inner(level: Level, target: &str, args: fmt::Arguments<'_>, priority: bool) {
+    let d = dispatch();
+    match &*backend() {
+        Backend::Async(logger) if priority => logger.emit_priority(level, target, args),
+        Backend::Async(logger) => logger.emit(level, target, args),
+        Backend::Console => {
+            if !priority && !d.filter.enabled(level, target) {
+                return;
+            }
+            if let Ok((line, _)) = d
+                .format
+                .format_args(level, target, args, DEFAULT_MAX_TEXT_BYTES)
+            {
+                let mut out = io::stderr().lock();
+                let _ = out.write_all(&line).and_then(|()| out.flush());
+            }
+        }
+        Backend::External(handler) => {
+            if !priority && !d.filter.enabled(level, target) {
+                return;
+            }
+            run_guarded(|| {
+                with_sanitized(level, target, args, DEFAULT_MAX_TEXT_BYTES, |rec| {
+                    handler(rec)
+                })
+            });
+        }
+        Backend::RustLogFacade => {
+            if !priority && !d.filter.enabled(level, target) {
+                return;
+            }
+            run_guarded(|| {
+                with_sanitized(level, target, args, DEFAULT_MAX_TEXT_BYTES, |rec| {
+                    if rec.truncated {
+                        log::log!(target: rec.target, rec.level, "truncated=true {}", rec.message);
+                    } else {
+                        log::log!(target: rec.target, rec.level, "{}", rec.message);
+                    }
+                })
+            });
+        }
+    }
+}
+
+pub fn enabled(level: Level, target: &str) -> bool {
+    match &*backend() {
+        Backend::Async(logger) => logger.enabled_for(level, target),
+        Backend::RustLogFacade => {
+            dispatch().filter.enabled(level, target)
+                && log::logger()
+                    .enabled(&log::Metadata::builder().level(level).target(target).build())
+        }
+        Backend::Console | Backend::External(_) => dispatch().filter.enabled(level, target),
+    }
+}
+
+pub fn emit(level: Level, target: &str, args: fmt::Arguments<'_>) {
+    emit_inner(level, target, args, false);
+}
+pub fn emit_priority(level: Level, target: &str, args: fmt::Arguments<'_>) {
+    emit_inner(level, target, args, true);
+}
+pub fn error(target: &str, args: fmt::Arguments<'_>) {
+    emit(Level::Error, target, args);
+}
+pub fn warn(target: &str, args: fmt::Arguments<'_>) {
+    emit(Level::Warn, target, args);
+}
+pub fn info(target: &str, args: fmt::Arguments<'_>) {
+    emit(Level::Info, target, args);
+}
+pub fn debug(target: &str, args: fmt::Arguments<'_>) {
+    emit(Level::Debug, target, args);
+}
+pub fn trace(target: &str, args: fmt::Arguments<'_>) {
+    emit(Level::Trace, target, args);
+}
+
+pub fn set_filter(filter: FilterConfig) -> io::Result<()> {
+    filter.validate()?;
+    let d = dispatch();
+    let max = d.filter.update(filter.clone());
+    if let Backend::Async(logger) = &*backend() {
+        let _ = logger.set_filter(filter);
+    }
+    if d.owns_log_facade.load(Ordering::Acquire) {
+        log::set_max_level(max);
+    }
     Ok(())
 }
+
+pub fn set_level(level: LevelFilter) {
+    let _ = set_filter(FilterConfig::with_level(level));
+}
+pub fn set_filter_spec(spec: &str) -> io::Result<()> {
+    set_filter(FilterConfig::parse_spec(spec)?)
+}
+pub fn filter_snapshot() -> FilterSnapshot {
+    match &*backend() {
+        Backend::Async(logger) => logger.filter_snapshot(),
+        _ => dispatch().filter.snapshot(),
+    }
+}
+
+pub fn set_external_handler(handler: LogHandler) {
+    swap_backend(Backend::External(handler));
+}
+pub fn clear_external_handler() {
+    swap_backend(Backend::Console);
+}
+pub fn use_rust_log_facade() -> io::Result<()> {
+    if dispatch().owns_log_facade.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot bridge to Rust log facade while someipx owns the global log logger",
+        ));
+    }
+    swap_backend(Backend::RustLogFacade);
+    Ok(())
+}
+
+pub fn set_file_sink(path: &Path, max_bytes: u64, keep_files: u8) -> io::Result<()> {
+    if max_bytes < MIN_MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("log max_bytes must be at least {MIN_MAX_FILE_BYTES}"),
+        ));
+    }
+    let sink = FileSink::open(path, max_bytes, keep_files)?;
+    let defaults = Config::default();
+    let logger = Logger::with_filter(
+        Arc::clone(&dispatch().filter),
+        defaults.capacity,
+        defaults.max_text_bytes,
+        Box::new(sink),
+    )?;
+    swap_backend(Backend::Async(logger));
+    Ok(())
+}
+
+/// Bind the Rust `log` crate facade to the unified process dispatcher.
+pub fn install_log_facade() -> io::Result<()> {
+    let d = dispatch();
+    if d.owns_log_facade
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(io::Error::other("global log facade already installed"));
+    }
+    if log::set_logger(&FACADE_ADAPTER).is_err() {
+        d.owns_log_facade.store(false, Ordering::Release);
+        return Err(io::Error::other("global log facade already installed"));
+    }
+    log::set_max_level(d.filter.max_level());
+    Ok(())
+}
+
+/// Install an async `Logger` as the active backend and bind the Rust `log` facade.
+pub fn install_global(logger: Logger) -> io::Result<()> {
+    let filter_cfg = logger.filter.clone_config();
+    install_log_facade()?;
+    let max = dispatch().filter.update(filter_cfg);
+    swap_backend(Backend::Async(logger));
+    log::set_max_level(max);
+    Ok(())
+}
+
 pub fn flush(timeout: Duration) -> bool {
-    GLOBAL.get().is_none_or(|logger| logger.flush(timeout))
+    match &*backend() {
+        Backend::Async(logger) => logger.flush(timeout),
+        Backend::Console => io::stderr().flush().is_ok(),
+        Backend::External(_) => true,
+        Backend::RustLogFacade => {
+            log::logger().flush();
+            true
+        }
+    }
 }
+
 pub fn stats() -> Option<Stats> {
-    GLOBAL.get().map(Logger::stats)
-}
-pub fn resource_rejected(args: std::fmt::Arguments<'_>) {
-    if let Some(logger) = GLOBAL.get() {
-        logger.emit_priority(Level::Warn, resource::RESOURCE_TARGET, args);
+    match &*backend() {
+        Backend::Async(logger) => Some(logger.stats()),
+        _ => None,
     }
-    application::resource_rejected(args);
 }
-pub fn resource_recovered(args: std::fmt::Arguments<'_>) {
-    if let Some(logger) = GLOBAL.get() {
-        logger.emit_priority(Level::Info, resource::RESOURCE_TARGET, args);
-    }
-    application::resource_recovered(args);
+
+pub fn resource_rejected(args: fmt::Arguments<'_>) {
+    emit_priority(Level::Warn, resource::RESOURCE_TARGET, args);
 }
+pub fn resource_recovered(args: fmt::Arguments<'_>) {
+    emit_priority(Level::Info, resource::RESOURCE_TARGET, args);
+}
+
 #[cfg(test)]
 #[path = "internal_tests/observability_tests.rs"]
 mod tests;

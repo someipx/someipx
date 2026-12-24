@@ -135,15 +135,11 @@ def measure(directory, case, workers, completion, log_mode='console-error'):
         env = dict(os.environ)
         log_dir = work / 'logs'
         log_dir.mkdir()
-        xdg = work / 'xdg'
-        (xdg / 'someipx').mkdir(parents=True)
-        (xdg / 'someipx/logging.toml').write_text(
-            f'[logging]\ndirectory={json.dumps(str(log_dir))}\n')
-        env.update(XDG_CONFIG_HOME=str(xdg), XDG_STATE_HOME=str(work / 'state'))
         if log_mode == 'default-file':
-            daemon = [directory / 'someipxd', '--socket', sock, '--allow-unconfigured']
+            daemon = [directory / 'someipxd', '--socket', sock, '--allow-unconfigured',
+                      '--log-file', log_dir / 'someipxd.log']
         else:
-            daemon = [directory / 'someipxd', '--log-console', '--socket', sock,
+            daemon = [directory / 'someipxd', '--socket', sock,
                       '--allow-unconfigured', '--log-level', 'error']
         if workers is not None:
             daemon += ['--workers', str(workers)]

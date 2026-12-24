@@ -311,7 +311,36 @@ impl Application {
             .await
             .map_err(|_| err(ErrorCode::Disconnected, "discovery task stopped"))?;
         drop(guard);
-        result.inspect_err(|e|self.inner.client().inner.warn("sdk.discovery",format_args!("action=resolve service={} instance={:?} major={} minor={:?} timeout_ms={} error={:?}",query.service_id,query.instance,query.major,query.minor,timeout.as_millis(),e.code)))
+        result.inspect_err(|e| {
+            let mut msg = format!(
+                "action=resolve svc=0x{:04x} major={}",
+                query.service_id, query.major
+            );
+            match query.instance {
+                Instance::Exact(inst) => {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut msg, format_args!(" inst=0x{inst:04x}"));
+                }
+                Instance::Any => msg.push_str(" inst=any"),
+            }
+            match query.minor {
+                MinorMatch::Exact(minor) => {
+                    let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" minor={minor}"));
+                }
+                MinorMatch::AtLeast(minor) => {
+                    let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" minor>={minor}"));
+                }
+                MinorMatch::Any => msg.push_str(" minor=any"),
+            }
+            self.inner.client().inner.warn(
+                "sdk.discovery",
+                format_args!(
+                    "{msg} timeout_ms={} error={:?}",
+                    timeout.as_millis(),
+                    e.code
+                ),
+            );
+        })
     }
     pub fn resolve_service_blocking(
         &self,

@@ -135,8 +135,6 @@ class Run:
             finally:
                 host.run(['rm', '-r', str(node.work)])
         self.stack.callback(collect)
-        node.write('logging/someipx/logging.toml',
-                   f'[logging]\ndirectory="{node.work}/logs"\nmax_file_bytes=1048576\nkeep_files=2\n')
         return node
 
     def spawn(self, node, args, name, *, stdin=None):
@@ -148,8 +146,7 @@ class Run:
             self.streams[key] = self.stack.enter_context((self.output/(node.label+'-'+name+'.log')).open('ab'))
         stream = self.streams[key]
         pid = node.work/(name+'.pid')
-        process = node.host.start(['env', 'XDG_CONFIG_HOME='+str(node.work/'logging'),
-                                  *map(str, args)], pid, stream, stdin=stdin)
+        process = node.host.start([*map(str, args)], pid, stream, stdin=stdin)
         first = name not in node.processes
         node.processes[name] = (process, pid)
         if first:
@@ -163,7 +160,7 @@ class Run:
         node.write('config.toml', config)
         (self.output/(node.label+'.toml')).write_text(config)
         p = self.spawn(node, [node.binary('someipxd'), '--socket', node.work/'sdk',
-            '--workers', '2', '--log-console', '--log-level', log_level], 'daemon')
+            '--workers', '2', '--log-level', log_level], 'daemon')
         wait_socket(node.host, node.work/'sdk', p)
         return p
 

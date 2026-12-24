@@ -638,18 +638,46 @@ async fn write_datagram_job(
 }
 // The same error policy applies to an immediate write and the queued writer.
 // A failed peer must not retire the endpoint used by other peers.
-fn continue_after_datagram_error(target: SocketAddr, error: &io::Error) -> bool {
+static UDP_SEND_RATE: someipx_observability::KeyedRateLimiter<8> =
+    someipx_observability::KeyedRateLimiter::new(1);
+
+fn continue_after_datagram_error_with(
+    rate: &someipx_observability::KeyedRateLimiter<8>,
+    target: SocketAddr,
+    error: &io::Error,
+) -> bool {
     if !matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     ) {
-        log::warn!("UDP send failed: target={target} kind={:?}", error.kind());
+        let slot = match error.kind() {
+            io::ErrorKind::NetworkUnreachable => 0,
+            io::ErrorKind::HostUnreachable => 1,
+            io::ErrorKind::ConnectionRefused => 2,
+            io::ErrorKind::TimedOut => 3,
+            io::ErrorKind::PermissionDenied => 4,
+            io::ErrorKind::AddrNotAvailable => 5,
+            io::ErrorKind::InvalidInput => 6,
+            _ => 7,
+        };
+        if let Some(suppressed) = rate.check(slot) {
+            log::warn!(
+                target: "network.egress",
+                "event=udp_send_failed target={target} kind={:?}{}",
+                error.kind(),
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
     }
     peer_unreachable(error)
         || matches!(
             error.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
         )
+}
+
+fn continue_after_datagram_error(target: SocketAddr, error: &io::Error) -> bool {
+    continue_after_datagram_error_with(&UDP_SEND_RATE, target, error)
 }
 
 async fn datagram_writer(
@@ -659,13 +687,15 @@ async fn datagram_writer(
 ) {
     let _association = AssociationGuard(active);
     let mut scratch = Vec::with_capacity(1416);
+    let send_rate: someipx_observability::KeyedRateLimiter<8> =
+        someipx_observability::KeyedRateLimiter::new(1);
     while let Some(mut job) = writes.recv().await {
         job.scope.writing();
         if let Err(error) = write_datagram_job(socket, &mut job, &mut scratch).await {
             if !job.binding.is_valid() && error.kind() == io::ErrorKind::ConnectionAborted {
                 return;
             }
-            if !continue_after_datagram_error(job.target, &error) {
+            if !continue_after_datagram_error_with(&send_rate, job.target, &error) {
                 return;
             }
         } else {
@@ -1162,18 +1192,55 @@ fn configured_silent(service: Option<&EffectiveProvidedService>, method: u16) ->
                 .any(|m| m.id == method && m.fire_and_forget)
     })
 }
+static INGRESS_RATE: someipx_observability::KeyedRateLimiter<13> =
+    someipx_observability::KeyedRateLimiter::new(1);
+const INGRESS_RATE_LOOKUP: usize = 10;
+const INGRESS_RATE_PEER_CAP: usize = 11;
+const INGRESS_RATE_ROUTE_CAP: usize = 12;
+
+fn decode_error_slot(error: &someipx_wire::Error) -> usize {
+    match error {
+        someipx_wire::Error::Truncated => 0,
+        someipx_wire::Error::Length => 1,
+        someipx_wire::Error::TooLarge => 2,
+        someipx_wire::Error::Version => 3,
+        someipx_wire::Error::MessageType => 4,
+        someipx_wire::Error::ReturnCode => 5,
+        someipx_wire::Error::Configuration => 6,
+        someipx_wire::Error::ResourceExhausted => 7,
+        someipx_wire::Error::InvalidSegment => 8,
+        someipx_wire::Error::InvalidOption => 9,
+    }
+}
+
 fn log_decode_error(
     transport: &Transport,
     peer: SocketAddr,
     header: &[u8],
     error: &someipx_wire::Error,
 ) {
+    let Some(suppressed) = INGRESS_RATE.check(decode_error_slot(error)) else {
+        return;
+    };
+    let transport = crate::execution::transport(transport);
     if header.len() < 16 {
-        log::warn!(target:"network.ingress","stage=decode transport={transport:?} peer={peer} reason={error:?} complete_header=false");
+        log::warn!(
+            target: "network.ingress",
+            "stage=decode transport={transport} peer={peer} reason={error:?} complete_header=false{}",
+            someipx_observability::Suppressed(suppressed)
+        );
         return;
     }
     let word = |at| u16::from_be_bytes([header[at], header[at + 1]]);
-    log::warn!(target:"network.ingress","stage=decode transport={transport:?} peer={peer} reason={error:?} service={} method={} client_id={} session_id={}",word(0),word(2),word(8),word(10));
+    log::warn!(
+        target: "network.ingress",
+        "stage=decode transport={transport} peer={peer} reason={error:?} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x}{}",
+        word(0),
+        word(2),
+        word(8),
+        word(10),
+        someipx_observability::Suppressed(suppressed)
+    );
 }
 fn reply_allowed_for_raw(services: &[EffectiveProvidedService], raw: &[u8]) -> bool {
     if raw.len() < 16 {
@@ -1469,7 +1536,9 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         Err(error) => {
             log::warn!(
                 target: "network.connection",
-                "inbound session attach failed peer={peer} transport={transport:?} error={error:?}"
+                "event=inbound_session_attach_failed peer={peer} transport={} error={:?}",
+                crate::execution::transport(&transport),
+                error.code
             );
             return;
         }
@@ -1597,7 +1666,20 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                         scope,
                     )
                 {
-                    log::warn!(target:"network.egress","response rejected peer={target} service={} method={} client_id={} session_id={} reason={:?}", original.service_id,original.method_id,original.client_id,original.session_id,failure.kind());
+                    static RESP_REJECT_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::new(1);
+                    if let Some(suppressed) = RESP_REJECT_RATE.check() {
+                        log::warn!(
+                            target: "network.egress",
+                            "event=response_rejected peer={target} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={:?}{}",
+                            original.service_id,
+                            original.method_id,
+                            original.client_id,
+                            original.session_id,
+                            failure.kind(),
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
                     if responder_writer.tx.is_closed() {
                         break;
                     }
@@ -1718,7 +1800,19 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                         _ => None,
                     };
                     if let Some(code) = code {
-                        log::warn!(target:"network.ingress","stage=lookup transport={transport:?} peer={source} service={} method={} client_id={} session_id={} interface_version={} return_code={code}", m.service_id,m.method_id,m.client_id,m.session_id,m.interface_version);
+                        if let Some(suppressed) = INGRESS_RATE.check(INGRESS_RATE_LOOKUP) {
+                            log::warn!(
+                                target: "network.ingress",
+                                "stage=lookup transport={} peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} iface_ver={} rc=0x{code:02x}{}",
+                                crate::execution::transport(&transport),
+                                m.service_id,
+                                m.method_id,
+                                m.client_id,
+                                m.session_id,
+                                m.interface_version,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
                         if !configured_silent(service, m.method_id) {
                             let rejected_req = if let Some(slice) = borrowed_payload {
                                 Message {
@@ -1745,7 +1839,17 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                     if !peers.contains_key(&source) && peers.len() >= UDP_PEERS {
                         peers.retain(|_, seen| now.saturating_sub(*seen) < tp_timeout_ms);
                         if peers.len() >= UDP_PEERS {
-                            log::warn!(target:"network.ingress","stage=peer_capacity peer={source} service={} method={} client_id={} session_id={} limit={UDP_PEERS}",m.service_id,m.method_id,m.client_id,m.session_id);
+                            if let Some(suppressed) = INGRESS_RATE.check(INGRESS_RATE_PEER_CAP) {
+                                log::warn!(
+                                    target: "network.ingress",
+                                    "stage=peer_capacity peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} limit={UDP_PEERS}{}",
+                                    m.service_id,
+                                    m.method_id,
+                                    m.client_id,
+                                    m.session_id,
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
                             let rejected_req = if let Some(slice) = borrowed_payload {
                                 Message {
                                     payload: bytes::Bytes::copy_from_slice(slice),
@@ -1780,7 +1884,17 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                     if m.message_type == message_type::REQUEST
                         && routes.borrow().len() >= UDP_PENDING_ROUTES
                     {
-                        log::warn!(target:"network.ingress","stage=route_capacity peer={source} service={} method={} client_id={} session_id={} limit={UDP_PENDING_ROUTES}",m.service_id,m.method_id,m.client_id,m.session_id);
+                        if let Some(suppressed) = INGRESS_RATE.check(INGRESS_RATE_ROUTE_CAP) {
+                            log::warn!(
+                                target: "network.ingress",
+                                "stage=route_capacity peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} limit={UDP_PENDING_ROUTES}{}",
+                                m.service_id,
+                                m.method_id,
+                                m.client_id,
+                                m.session_id,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
                         if let Some(response) = reject(&m, return_code::NOT_READY) {
                             let _ = writer.send(
                                 vec![response.encode().unwrap_or_default()],
@@ -2392,7 +2506,15 @@ async fn endpoint_work(
                             Err(error) => match classify_accept_error(&error) {
                                 AcceptErrorAction::Retry => continue,
                                 AcceptErrorAction::Backoff => {
-                                    log::warn!(target: "network.listener", "TCP accept backoff addr={addr} error={error}");
+                                    static ACCEPT_BACKOFF_RATE: someipx_observability::RateLimiter =
+                                        someipx_observability::RateLimiter::new(1);
+                                    if let Some(suppressed) = ACCEPT_BACKOFF_RATE.check() {
+                                        log::warn!(
+                                            target: "network.listener",
+                                            "event=tcp_accept_backoff addr={addr} error={error}{}",
+                                            someipx_observability::Suppressed(suppressed)
+                                        );
+                                    }
                                     tokio::select! {
                                         biased;
                                         _ = binding.wait_invalidated() => break,
@@ -2423,7 +2545,19 @@ async fn endpoint_work(
                                 if let Some(acceptor)=c.and_then(|c|c.tls_server) {
                                     match someipx_platform::async_security::tls_accept(&acceptor,stream,someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos),Duration::from_millis(p.unwrap().handshake_timeout_ms)).await {
                                         Ok(tls)=>stream_connection(tls,peer,table,child_ctx,child_stop,t,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
-                                        Err(error)=>connection.failed(error.kind()),
+                                        Err(error)=>{
+                                            connection.failed(error.kind());
+                                            static TLS_ACCEPT_RATE: someipx_observability::RateLimiter =
+                                                someipx_observability::RateLimiter::new(1);
+                                            if let Some(suppressed) = TLS_ACCEPT_RATE.check() {
+                                                log::warn!(
+                                                    target: "network.connection",
+                                                    "event=handshake_failed role=inbound transport=tls local={addr} peer={peer} kind={:?} detail={error}{}",
+                                                    error.kind(),
+                                                    someipx_observability::Suppressed(suppressed)
+                                                );
+                                            }
+                                        }
                                     }
                                 } else {connection.failed(io::ErrorKind::InvalidInput);}
                             } else if let Err(error) = someipx_platform::configure_async_tcp_stream(&stream, someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos)) {
@@ -2484,7 +2618,19 @@ async fn endpoint_work(
                             children.spawn_local(async move {
                                 match someipx_platform::async_dtls::Session::accept_with_context(raw,peer,&context,timeout,budget as u32).await {
                                     Ok(session)=>dtls_connection(session,peer,table,child_ctx,child_stop,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
-                                    Err(error)=>connection.failed(error.kind()),
+                                    Err(error)=>{
+                                        connection.failed(error.kind());
+                                        static DTLS_ACCEPT_RATE: someipx_observability::RateLimiter =
+                                            someipx_observability::RateLimiter::new(1);
+                                        if let Some(suppressed) = DTLS_ACCEPT_RATE.check() {
+                                            log::warn!(
+                                                target: "network.connection",
+                                                "event=handshake_failed role=inbound transport=dtls local={addr} peer={peer} kind={:?} detail={error}{}",
+                                                error.kind(),
+                                                someipx_observability::Suppressed(suppressed)
+                                            );
+                                        }
+                                    }
                                 }
                                 peers.borrow_mut().remove(&peer);
                             });

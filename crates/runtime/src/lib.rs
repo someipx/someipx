@@ -491,7 +491,7 @@ impl Runtime {
         if let Some(a) = &removed {
             log::info!(
                 target: "runtime.session",
-                "application disconnected session={app_id} name={:?} boot={}",
+                "application disconnected session={app_id} name={} boot={}",
                 a.name,
                 self.global.boot
             );
@@ -513,6 +513,7 @@ impl Runtime {
             resource_total += shard.resources.len();
         }
         log::info!(
+            target: "runtime.lifecycle",
             "shutdown started applications={app_count} pending_calls={pending_total} resources={resource_total}"
         );
         // Deliver direct revocations and pending call terminals before closing

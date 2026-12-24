@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix='someipx-security-') as tmp:
  def rejected(label,text,reason,raw_path=None):
   config_path=raw_path or tmp/(label+'.toml')
   if raw_path is None:config_path.write_text(text)
-  path=tmp/(label+'.sock');child=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(path),'--config',str(config_path)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  path=tmp/(label+'.sock');child=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(path),'--config',str(config_path)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
   try:
    child.wait(timeout=8);stdout,stderr=child.communicate(timeout=1)
   except subprocess.TimeoutExpired:
@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory(prefix='someipx-security-') as tmp:
  # still charge their original weight when an unrelated profile is added.
  quota_config=tmp/'quota.toml';quota_config.write_text('schema_version=1\n'+''.join(f'[[security_profiles]]\nname="budget{i}"\ntrust_file="{padded}"\n' for i in range(8)))
  quota_ipc=tmp/'quota.sock';quota_log=open(tmp/'quota.log','w+')
- quota_daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(quota_ipc),'--config',str(quota_config)],stdout=quota_log,stderr=quota_log)
+ quota_daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(quota_ipc),'--config',str(quota_config)],stdout=quota_log,stderr=quota_log)
  try:
   deadline=time.monotonic()+8
   while not quota_ipc.exists():
@@ -119,7 +119,7 @@ transport="{transport}"
 '''
  cfg=tmp/'config.toml';cfg.write_text(config)
  log=open(tmp/'daemon.log','w+')
- daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(ipc)],stdout=log,stderr=log,env=dict(os.environ,SSL_CERT_FILE=str(fifo)))
+ daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(ipc)],stdout=log,stderr=log,env=dict(os.environ,SSL_CERT_FILE=str(fifo)))
  provider=None;consumer=None;consumer_daemon=None;clients=[]
  try:
   for _ in range(200):
@@ -228,7 +228,7 @@ transport="tcp"
   remote_config=config.replace('[[services]]','[[remote_services]]\naddress="127.0.0.1"').replace('[[services.methods]]','[[remote_services.methods]]')
   remote_config=remote_config.replace(f'tp_reassembly_timeout_ms={TP_TIMEOUT_TEST_MS}',f'tp_reassembly_timeout_ms={TP_TIMEOUT_TEST_MS}\nclient_id_prefix={{value=42,bits=8}}')
   remote_path=tmp/'remote.toml';remote_path.write_text(remote_config);remote_ipc=tmp/'consumer.sock'
-  consumer_daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(remote_ipc),'--config',str(remote_path)],stdout=log,stderr=log)
+  consumer_daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(remote_ipc),'--config',str(remote_path)],stdout=log,stderr=log)
   for _ in range(200):
    if remote_ipc.exists():break
    if consumer_daemon.poll() is not None:raise RuntimeError('consumer daemon failed')

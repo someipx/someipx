@@ -252,7 +252,7 @@ groups=[1]
         finally:
             p.send_signal(signal.SIGINT);p.wait(timeout=5);stopped.set();udp.close();tcp.close()
         rejected=[r['text'] for r in map(parse_record,(pathlib.Path(temp)/'device.log').read_text().splitlines()) if r['target']=='network.response']
-        assert any('reason=client_id ' in r and 'service=4660 method=1' in r and 'session_id=' in r for r in rejected),rejected
-        assert any('reason=decode error=Truncated' in r and 'transport=Some("udp")' in r for r in rejected),rejected
+        assert any('reason=client_id ' in r and 'svc=0x1234 method=0x0001' in r and 'ses=0x' in r for r in rejected),rejected
+        assert any('reason=decode error=Truncated' in r and 'transport=udp' in r for r in rejected),rejected
     print(f'PASS independent static UDP/TP/TCP 0..65536 bytes; SD RR + UDP/TCP events / one shared reconnect with UDP=127.0.0.1 TCP={tcp_address}')
 if __name__=='__main__':main()

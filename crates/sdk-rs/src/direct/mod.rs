@@ -138,7 +138,7 @@ use someipx_ipc::{
     ResourceCause, SdkReplyFailure, Session,
 };
 #[cfg(unix)]
-use someipx_observability::application as app_log;
+use someipx_observability as app_log;
 #[cfg(unix)]
 use someipx_observability::resource::{RejectionTracker, ResourceKind};
 #[cfg(unix)]

@@ -152,7 +152,7 @@ def run_multicast_family(tmp, tx_pid, label, addrs, sd_target, sd_port, mc_endpo
             cfg.write_text(cfg_text)
             log = open(tmp / f"{label}-{name}.log", "w+")
             logs.append(log)
-            cmd = [daemon_bin, "--log-console", "--socket", str(sock), "--config", str(cfg)]
+            cmd = [daemon_bin, "--socket", str(sock), "--config", str(cfg)]
             if in_tx_ns:
                 cmd = ["nsenter", "-t", str(tx_pid), "-n", *cmd]
             p = subprocess.Popen(cmd, stdout=log, stderr=log)
@@ -273,7 +273,7 @@ transport="udp"
     cfg.write_text(cfg_text)
     log = open(tmp / "unicast-rx.log", "w+")
     proc = subprocess.Popen(
-        [daemon_bin, "--log-console", "--socket", str(sock), "--config", str(cfg)],
+        [daemon_bin, "--socket", str(sock), "--config", str(cfg)],
         stdout=log,
         stderr=log,
     )

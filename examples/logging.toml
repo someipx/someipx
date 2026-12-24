@@ -1,5 +1,0 @@
-# Install as /etc/someipx/logging.toml on the device.
-[logging]
-directory = "/var/log/someipx"
-max_file_bytes = 16777216
-keep_files = 2 # current file plus one archive

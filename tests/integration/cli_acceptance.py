@@ -100,7 +100,7 @@ transport="udp"
 groups=[1]
 '''
         with open(pathlib.Path(directory) / 'log', 'w+') as log:
-            process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', path, '--workers', '2'], stdout=log, stderr=log)
+            process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path, '--workers', '2'], stdout=log, stderr=log)
             apps = []
             try:
                 provider = connect(path, process)
@@ -253,7 +253,7 @@ groups=[1]
         # Fill the actual business session limit on an otherwise idle daemon.
         # Keep every control/data pair alive and inspect from a separate process.
         with open(pathlib.Path(directory) / 'capacity.log','w') as output:
-            process=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',path,
+            process=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',path,
                                       '--workers','1'],stdout=output,stderr=output)
             held=[]
             try:
@@ -288,7 +288,7 @@ groups=[1]
         # The old process no longer owns this pathname after it is replaced.
         replacement_path = str(pathlib.Path(directory) / 'replaced-ipc')
         with open(pathlib.Path(directory) / 'replacement.log', 'w+') as log:
-            process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket',
+            process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket',
                 replacement_path, '--workers', '1'], stdout=log, stderr=log)
             replacement = None
             try:

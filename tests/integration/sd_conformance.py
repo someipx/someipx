@@ -194,7 +194,7 @@ groups=[1]
         results.append(dict(case=name, expected=expected, actual=actual, passed=expected == actual))
 
     with tempfile.TemporaryDirectory(prefix='sx-sd-audit-') as tmp, (output/'daemon.log').open('w') as log:
-        process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--log-console', '--socket', tmp+'/ipc'], stdout=log, stderr=log)
+        process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket', tmp+'/ipc'], stdout=log, stderr=log)
         apps = []
         stop = threading.Event()
         thread = None

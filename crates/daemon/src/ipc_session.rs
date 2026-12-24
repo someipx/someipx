@@ -327,9 +327,95 @@ async fn dual(
     }
 }
 #[derive(Clone, Debug)]
+pub struct LogControl {
+    startup_filter: Arc<someipx_observability::FilterConfig>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl LogControl {
+    pub fn new(startup_filter: someipx_observability::FilterConfig) -> Self {
+        Self {
+            startup_filter: Arc::new(startup_filter),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    pub fn apply(
+        &self,
+        spec: Option<String>,
+        duration_secs: Option<u32>,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+        match spec {
+            None => {
+                if duration_secs.is_some() {
+                    return Err(error(
+                        ErrorCode::InvalidConfig,
+                        "log reset does not accept a duration",
+                    ));
+                }
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                someipx_observability::set_filter((*self.startup_filter).clone())
+                    .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+                log::info!(
+                    target: "runtime.admin",
+                    "log filter reset to startup configuration"
+                );
+                Ok(())
+            }
+            Some(spec_str) => {
+                if let Some(secs) = duration_secs
+                    && !(1..=3600).contains(&secs)
+                {
+                    return Err(error(
+                        ErrorCode::InvalidConfig,
+                        "log override duration must be 1..=3600 seconds",
+                    ));
+                }
+                let parsed = someipx_observability::FilterConfig::parse_spec(&spec_str)
+                    .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+                let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                someipx_observability::set_filter(parsed)
+                    .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+                log::info!(
+                    target: "runtime.admin",
+                    "log filter updated spec={spec_str} duration_secs={duration_secs:?}"
+                );
+                if let Some(secs) = duration_secs {
+                    let startup = Arc::clone(&self.startup_filter);
+                    let current_gen = Arc::clone(&self.generation);
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = stop.changed() => return,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(secs.into())) => {}
+                        }
+                        if current_gen.load(Ordering::SeqCst) == generation {
+                            let _ = someipx_observability::set_filter((*startup).clone());
+                            log::info!(
+                                target: "runtime.admin",
+                                "temporary log filter expired; restored startup configuration"
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Default for LogControl {
+    fn default() -> Self {
+        Self::new(someipx_observability::FilterConfig::default())
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct AdminPolicy {
     pub allowed_uids: std::collections::BTreeSet<u32>,
     pub require_admin_socket: bool,
+    pub log_control: LogControl,
 }
 impl AdminPolicy {
     #[cfg(test)]
@@ -340,6 +426,7 @@ impl AdminPolicy {
         Self {
             allowed_uids,
             require_admin_socket: false,
+            log_control: LogControl::default(),
         }
     }
 }
@@ -360,7 +447,10 @@ fn is_admin(frame: &Frame<Request>) -> bool {
         && frame.value.id != 0
         && matches!(
             frame.value.command,
-            Command::ReloadSecurity | Command::PauseDomain { .. } | Command::ResumeDomain { .. }
+            Command::ReloadSecurity
+                | Command::PauseDomain { .. }
+                | Command::ResumeDomain { .. }
+                | Command::SetLogFilter { .. }
         )
 }
 
@@ -447,6 +537,15 @@ async fn reply_admin(
                     let pair = plan.socket_pair();
                     runtime.finish_direct_attachment(plan, pair);
                 }
+                Ok(Reply::Accepted)
+            }
+            Command::SetLogFilter {
+                spec,
+                duration_secs,
+            } => {
+                admin_policy
+                    .log_control
+                    .apply(spec, duration_secs, stop.clone())?;
                 Ok(Reply::Accepted)
             }
             _ => Err(error(ErrorCode::NotOwner, "unsupported admin command")),

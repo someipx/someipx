@@ -809,7 +809,7 @@ impl DirectAttachment {
             for fd in [&pair.0, &pair.1] {
                 fd.set_nonblocking(true)?;
                 if let Err(e) = someipx_ipc::tune_data_socket(fd) {
-                    log::warn!("direct socket buffer: {e}");
+                    log::warn!(target: "runtime.direct", "event=socket_buffer_tune_failed error={e}");
                 }
             }
             Ok(Some(pair))

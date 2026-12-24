@@ -93,7 +93,7 @@ groups=[1]
     with tempfile.TemporaryDirectory(prefix='sx-token-', dir='/tmp') as directory:
         path = str(pathlib.Path(directory) / 'sdk')
         log = open(pathlib.Path(directory) / 'daemon.log', 'w+')
-        daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', path], stdout=log, stderr=log)
+        daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path], stdout=log, stderr=log)
         peers = []
         try:
             for _ in range(300):

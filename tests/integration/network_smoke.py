@@ -39,7 +39,7 @@ def main():
     key={'domain':'loopback','service_id':0x1234,'instance_id':1,'major':1}
     with tempfile.TemporaryDirectory(prefix='someipx-network-') as temp:
         path=str(pathlib.Path(temp)/'sdk.sock');log=open(pathlib.Path(temp)/'daemon.log','w+')
-        process=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',path],stdout=log,stderr=log)
+        process=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',path],stdout=log,stderr=log)
         try:
             # A bound Unix socket path can appear before listen() is ready.
             # Wait for the actual connection, keeping process/deadline failures visible.

@@ -334,7 +334,7 @@ fn ffi(operation: &'static str, f: impl FnOnce() -> Result<(), i32>) -> i32 {
     let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_or(SX_INTERNAL, |r| r.err().unwrap_or(0));
     if status != 0 {
-        someipx_observability::application::warn(
+        someipx_observability::warn(
             "sdk.c",
             format_args!("operation={operation} status={status}"),
         );
@@ -442,15 +442,6 @@ pub unsafe extern "C" fn sx_app_connect(
         }
         unsafe { *out = ptr::null_mut() };
         blocking()?;
-        someipx_observability::application::init().map_err(|e| {
-            // No file logger exists yet, and the C ABI returns only a status code.
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "someipx: cannot initialize application log: {e}"
-            );
-            SX_INVALID_CONFIG
-        })?;
         let p = unsafe { input(path, path_len) }.map_err(|_| SX_INVALID_ARGUMENT)?;
         let n = unsafe { input(name, name_len) }.map_err(|_| SX_INVALID_ARGUMENT)?;
         let c = unsafe { input(config, config_len) }.map_err(|_| SX_INVALID_ARGUMENT)?;
@@ -470,7 +461,7 @@ pub unsafe extern "C" fn sx_app_connect(
         Ok(())
     });
     if status != 0 && !IN_CALLBACK.get() {
-        someipx_observability::application::flush();
+        let _ = someipx_observability::flush(someipx_observability::FLUSH_TIMEOUT);
     }
     status
 }
@@ -1493,14 +1484,15 @@ pub unsafe extern "C" fn sx_set_thread_start_hook(
 }
 
 /// # Safety
-/// `handler` and `user` must remain valid and thread-safe for the remainder of
-/// the process. Must be called before any `sx_app_connect`.
+/// When non-null, `handler` and `user` must remain valid and thread-safe while
+/// installed. Passing `NULL` restores the default `stderr` log destination.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sx_set_log_handler(handler: Option<LogHandler>, user: *mut c_void) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         blocking()?;
         let Some(cb) = handler else {
-            return Err(SX_INVALID_ARGUMENT);
+            someipx_sdk::clear_log_handler();
+            return Ok(());
         };
         let user_addr = user as usize;
         someipx_sdk::set_log_handler(move |record| {
@@ -1517,6 +1509,9 @@ pub unsafe extern "C" fn sx_set_log_handler(handler: Option<LogHandler>, user: *
             };
             let raw = SxLogRecord {
                 level: record.level as u32,
+                wall_unix_ms: record.wall_unix_ms,
+                mono_ms: record.mono_ms,
+                pid: record.pid,
                 has_thread_id: u8::from(record.thread_id.is_some()),
                 thread_id: record.thread_id.unwrap_or(0),
                 truncated: u8::from(record.truncated),
@@ -1528,10 +1523,56 @@ pub unsafe extern "C" fn sx_set_log_handler(handler: Option<LogHandler>, user: *
                 message_len: record.message.len(),
             };
             unsafe { cb(user_addr as *mut c_void, &raw) };
-        })
-        .map_err(status)
+        });
+        Ok(())
     }));
     result.map_or(SX_INTERNAL, |r| r.err().unwrap_or(0))
+}
+
+/// # Safety
+/// `path` must point to `path_len` readable UTF-8 bytes. Not callable from a callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sx_set_log_file(
+    path: *const u8,
+    path_len: usize,
+    max_bytes: u64,
+    keep_files: u8,
+) -> i32 {
+    ffi("sx_set_log_file", || {
+        blocking()?;
+        let path_str = unsafe { input(path, path_len) }.map_err(|_| SX_INVALID_ARGUMENT)?;
+        if path_str.is_empty() {
+            return Err(SX_INVALID_ARGUMENT);
+        }
+        someipx_sdk::set_log_file(path_str, max_bytes, keep_files).map_err(status)
+    })
+}
+
+/// # Safety
+/// `level` must be a valid `sx_log_level` value (`0..=5`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sx_set_log_level(level: u32) -> i32 {
+    let parsed = match level {
+        0 => someipx_sdk::LogLevel::Off,
+        1 => someipx_sdk::LogLevel::Error,
+        2 => someipx_sdk::LogLevel::Warn,
+        3 => someipx_sdk::LogLevel::Info,
+        4 => someipx_sdk::LogLevel::Debug,
+        5 => someipx_sdk::LogLevel::Trace,
+        _ => return SX_INVALID_ARGUMENT,
+    };
+    someipx_sdk::set_log_level(parsed);
+    0
+}
+
+/// # Safety
+/// `spec` must point to `spec_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sx_set_log_filter(spec: *const u8, spec_len: usize) -> i32 {
+    ffi("sx_set_log_filter", || {
+        let spec_str = unsafe { input(spec, spec_len) }.map_err(|_| SX_INVALID_ARGUMENT)?;
+        someipx_sdk::set_log_filter(spec_str).map_err(status)
+    })
 }
 
 #[cfg(test)]

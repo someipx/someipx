@@ -517,6 +517,20 @@ fn every_variant_roundtrip_and_truncation() {
                 domain: "dom_a".into(),
             },
         ),
+        (
+            92,
+            Command::SetLogFilter {
+                spec: Some("warn,network.sd=debug".into()),
+                duration_secs: Some(60),
+            },
+        ),
+        (
+            93,
+            Command::SetLogFilter {
+                spec: None,
+                duration_secs: None,
+            },
+        ),
     ] {
         check(Request {
             id,

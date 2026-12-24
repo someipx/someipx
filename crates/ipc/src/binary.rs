@@ -823,6 +823,24 @@ fn encode_command(v: &Command, e: &mut Encoder) {
             e.u8(&32);
             e.str(domain);
         }
+        Command::SetLogFilter {
+            spec,
+            duration_secs,
+        } => {
+            e.u8(&33);
+            if let Some(spec) = spec {
+                e.bool(&true);
+                e.str(spec);
+            } else {
+                e.bool(&false);
+            }
+            if let Some(secs) = duration_secs {
+                e.bool(&true);
+                e.u32(secs);
+            } else {
+                e.bool(&false);
+            }
+        }
         Command::BindData {
             session,
             credential,
@@ -955,6 +973,14 @@ fn decode_command(d: &mut Decoder<'_>) -> io::Result<Command> {
         30 => Command::ReloadSecurity,
         31 => Command::PauseDomain { domain: d.str()? },
         32 => Command::ResumeDomain { domain: d.str()? },
+        33 => {
+            let spec = if d.bool()? { Some(d.str()?) } else { None };
+            let duration_secs = if d.bool()? { Some(d.u32()?) } else { None };
+            Command::SetLogFilter {
+                spec,
+                duration_secs,
+            }
+        }
         18 => Command::BindData {
             session: d.session()?,
             credential: d.str()?,

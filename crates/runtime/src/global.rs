@@ -343,7 +343,7 @@ pub(crate) struct GlobalState {
     pub(crate) registry_rejections: RejectionTracker,
     pub(crate) calls_rejections: RejectionTracker,
     pub(crate) discovered_count: AtomicUsize,
-    pub(crate) last_publish_remaining_warn_ns: AtomicU64,
+    pub(crate) publish_remaining_rate: someipx_observability::RateLimiter,
     pub(crate) request_trace: request_trace::RequestTrace,
     pub(crate) health: Mutex<health::CoreHealth>,
     pub(crate) connections: connections::Monitor,
@@ -374,7 +374,7 @@ impl GlobalState {
             registry_rejections: RejectionTracker::new(),
             calls_rejections: RejectionTracker::new(),
             discovered_count: AtomicUsize::new(0),
-            last_publish_remaining_warn_ns: AtomicU64::new(0),
+            publish_remaining_rate: someipx_observability::RateLimiter::new(1),
             request_trace: Default::default(),
             health: Mutex::new(health::CoreHealth::default()),
             connections: connections::Monitor::default(),
@@ -632,10 +632,11 @@ impl GlobalState {
         table.apps.insert(id, Arc::clone(&record));
         log::info!(
             target: "runtime.session",
-            "application attached session={} applications={} name={:?} role={role:?} boot={}",
+            "application attached session={} applications={} name={} role={} boot={}",
             session.id,
             table.apps.len(),
             record.name,
+            file_diagnostics::app_role_str(role),
             self.boot
         );
         Ok(SessionHandle(record))
@@ -840,8 +841,9 @@ impl GlobalState {
         if let Event::Subscription { handle, state } = &e {
             log::info!(
                 target: "runtime.subscription",
-                "boot={} app={app} handle={handle} state={state:?}",
-                self.boot
+                "boot={} app={app} handle={handle} state={}",
+                self.boot,
+                file_diagnostics::subscription_state_str(*state)
             );
         }
         let send_result = {
@@ -879,6 +881,7 @@ impl GlobalState {
         details: serde_json::Value,
     ) {
         self.metrics.inc_shard(metric_shard, kind);
+        let formatted = file_diagnostics::fmt_failure_kv(self.boot, kind, &details);
         let event = serde_json::json!({
             "unix_millis": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -888,7 +891,7 @@ impl GlobalState {
             "kind": kind,
             "details": details,
         });
-        log::warn!(target: "runtime.failure", "{event}");
+        log::warn!(target: "runtime.failure", "{formatted}");
         let mut history = self.recent_failures.lock();
         if history.len() == 64 {
             history.pop_front();
@@ -957,11 +960,23 @@ impl GlobalState {
                             }
                             self.record_failure_on_shard(metric_shard, "call_failures", details);
                         } else {
-                            log::warn!(
-                                target: "runtime.result",
-                                "boot={} app={app} operation={id} stage={stage} error={code:?} return_code={response:?}",
+                            let mut msg = format!(
+                                "boot={} app={app} operation={id} stage={stage}",
                                 self.boot
                             );
+                            if let Some(c) = &code {
+                                let _ = std::fmt::Write::write_fmt(
+                                    &mut msg,
+                                    format_args!(" error={c:?}"),
+                                );
+                            }
+                            if let Some(rc) = response {
+                                let _ = std::fmt::Write::write_fmt(
+                                    &mut msg,
+                                    format_args!(" rc=0x{rc:02x}"),
+                                );
+                            }
+                            log::warn!(target: "runtime.result", "{msg}");
                         }
                     } else {
                         log::debug!(
@@ -1031,20 +1046,14 @@ impl GlobalState {
     ) {
         self.metrics
             .inc_shard(metric_shard, "publish_remaining_rejected");
-        let now = monotonic_ns();
-        let last = self.last_publish_remaining_warn_ns.load(Ordering::Relaxed);
-        if (last == 0 || now.saturating_sub(last) >= 1_000_000_000)
-            && self
-                .last_publish_remaining_warn_ns
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
+        if let Some(suppressed) = self.publish_remaining_rate.check() {
             log::warn!(
                 target: "runtime.event",
-                "boot={} app={app} handle={handle} kind=publish_remaining reason=rejected error={:?} message={}",
+                "boot={} app={app} handle={handle} kind=publish_remaining reason=rejected error={:?} message={}{}",
                 self.boot,
                 err.code,
-                err.message
+                err.message,
+                someipx_observability::Suppressed(suppressed)
             );
         }
     }

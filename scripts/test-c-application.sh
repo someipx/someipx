@@ -47,14 +47,11 @@ discovery=re.sub(r'\[\[services.events\]\]\nid = 32770\ntransport = "udp"\ngroup
 service=discovery.split('[[services]]',1)[1]
 pathlib.Path(sys.argv[2]).write_text(discovery+'\n[[services]]'+service.replace('service_id = 4660','service_id = 4661'))
 PY
-export XDG_CONFIG_HOME="$work/config"
-mkdir -p "$XDG_CONFIG_HOME/someipx"
-printf '[logging]\ndirectory = "%s"\n' "$work" >"$XDG_CONFIG_HOME/someipx/logging.toml"
-target/debug/someipxd --socket "$work/socket" >"$work/console.log" 2>&1 &
+target/debug/someipxd --socket "$work/socket" --log-file "$work/someipxd.log" >"$work/console.log" 2>&1 &
 daemon=$!
 i=0
 while [ ! -S "$work/socket" ]; do
-  i=$((i+1)); [ "$i" -lt 100 ] || { cat "$work/someipxd.log"; exit 1; }
+  i=$((i+1)); [ "$i" -lt 100 ] || { cat "$work/someipxd.log" "$work/console.log"; exit 1; }
   sleep 0.05
 done
 if ! python3 - "$work/discovery-probe" "$work/probe" "$work/socket" "$work/config.toml" "$work/discovery.toml" "$work/contract-probe" "$work/contract.toml" "$work/typed-codec-probe" "$work/probe-config.toml" "$work/embed-hooks-probe" "$work/min-workers.toml" <<'PY'
@@ -63,27 +60,35 @@ from ipc import send as ipc_send, recv as ipc_recv
 from log_record import parse_record
 from concurrent.futures import ThreadPoolExecutor
 directory=pathlib.Path(sys.argv[3]).parent
-bad=directory/'invalid-config'/'someipx'/'logging.toml'
-bad.parent.mkdir(parents=True)
-bad.write_text('[logging]\nkeep_files=0\n')
-failed=subprocess.run([sys.argv[1],sys.argv[3],sys.argv[5]],capture_output=True,text=True,timeout=20,
-                      env=dict(os.environ,XDG_CONFIG_HOME=str(bad.parents[1])))
-assert failed.returncode!=0 and str(bad) in failed.stderr and 'keep_files' in failed.stderr,failed
-# Call the C ABI from a foreign thread, before any daemon session exists.
+def parse_stderr(text):
+    records = []
+    for line in text.splitlines():
+        try:
+            records.append(parse_record(line))
+        except ValueError:
+            pass
+    return records
+
+# Call the C ABI from a foreign thread with explicit rotating file logging via sx_set_log_file.
 ext = 'dylib' if sys.platform == 'darwin' else 'so'
-connect = ctypes.CDLL(f'./target/debug/libsomeipx_sdk_c.{ext}').sx_app_connect
+lib = ctypes.CDLL(f'./target/debug/libsomeipx_sdk_c.{ext}')
+set_file = lib.sx_set_log_file
+set_file.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint8]
+connect = lib.sx_app_connect
 connect.argtypes = [ctypes.c_char_p, ctypes.c_size_t] * 3 + [ctypes.POINTER(ctypes.c_void_p)]
+foreign_log = directory / 'foreign.log'
+assert set_file(str(foreign_log).encode(), len(str(foreign_log)), 65536, 2) == 0
 def fail_connect():
     out = ctypes.c_void_p()
     assert connect(b'/missing', 8, b'probe', 5, b'[', 1, ctypes.byref(out)) != 0
     return threading.get_native_id()
 with ThreadPoolExecutor(max_workers=1) as pool:
     caller_tid = pool.submit(fail_connect).result()
-foreign_log, = directory.glob('app-*.log')
 foreign = list(map(parse_record, foreign_log.read_text().splitlines()))
 assert any(r['target'] == 'sdk.c' and 'operation=sx_app_connect ' in r['text'] for r in foreign)
 assert all((r['pid'], r['tid']) == (os.getpid(), caller_tid) for r in foreign), foreign
-subprocess.run([sys.argv[1],sys.argv[3],sys.argv[5]],check=True,timeout=20)
+
+disc = subprocess.run([sys.argv[1],sys.argv[3],sys.argv[5]],check=True,timeout=20,capture_output=True,text=True)
 def hold_collab(sock_path, cfg_path):
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(10)
@@ -102,12 +107,13 @@ def hold_collab(sock_path, cfg_path):
     return s
 collab = hold_collab(sys.argv[3], sys.argv[9])
 try:
-    probe = subprocess.run([sys.argv[2],sys.argv[3],sys.argv[9]],check=True,timeout=20,stdout=subprocess.PIPE,text=True)
+    probe = subprocess.run([sys.argv[2],sys.argv[3],sys.argv[9]],check=True,timeout=20,capture_output=True,text=True)
 finally:
     collab.close()
 print(probe.stdout,end='')
+(directory / 'probe.stderr.log').write_text(probe.stderr)
 trace, = [line.split('=',1)[1] for line in probe.stdout.splitlines() if line.startswith('blocked_callback_trace=')]
-app = list(map(parse_record,(directory/'app-probe.log').read_text().splitlines()))
+app = parse_stderr(probe.stderr)
 worker_tid, = {r['tid'] for r in app if r['target']=='sdk.c' and 'operation=sx_app_is_connected ' in r['text']}
 observed = []
 for r in app:
@@ -120,34 +126,27 @@ for r in app:
     else:
         assert 'callback_tid' not in fields, r
 assert observed and set(observed) == {worker_tid}, (trace,observed,worker_tid)
-subprocess.run([sys.argv[6],sys.argv[3],sys.argv[7]],check=True,timeout=20)
+contract = subprocess.run([sys.argv[6],sys.argv[3],sys.argv[7]],check=True,timeout=20,capture_output=True,text=True)
 subprocess.run([sys.argv[8],sys.argv[3],sys.argv[4],'both'],check=True,timeout=20)
 subprocess.run([sys.argv[10],'threads',sys.argv[3],sys.argv[11]],check=True,timeout=20)
-ext_log_dir = directory/'ext-log-only'
-ext_xdg = ext_log_dir/'xdg'
-(ext_xdg/'someipx').mkdir(parents=True)
-(ext_xdg/'someipx'/'logging.toml').write_text(f'[logging]\ndirectory = "{ext_log_dir}"\n')
-subprocess.run([sys.argv[10],'log',sys.argv[3],sys.argv[11]],check=True,timeout=20,
-               env=dict(os.environ,XDG_CONFIG_HOME=str(ext_xdg)))
-assert not list(ext_log_dir.glob('app-*.log')), list(ext_log_dir.glob('app-*.log'))
-records=[parse_record(line) for name in ['probe','contract-probe','discovery-probe']
-         for line in (directory/f'app-{name}.log').read_text().splitlines()]
+subprocess.run([sys.argv[10],'log',sys.argv[3],sys.argv[11]],check=True,timeout=20)
+records = app + parse_stderr(contract.stderr) + parse_stderr(disc.stderr)
 def logs(target):
     return [r['text'] for r in records if r['target']==target]
 assert any('operation=sx_app_call_with' in t and 'status=' in t for t in logs('sdk.c')),logs('sdk.c')
-assert any('stage=local_admission' in t and 'method=65535' in t and 'reason=reserved_method' in t
+assert any('stage=local_admission' in t and 'method=0xffff' in t and 'reason=reserved_method' in t
            for t in logs('sdk.call')),logs('sdk.call')
-assert any('return_code=85' in t and 'fallback=None' in t for t in logs('sdk.reply')),logs('sdk.reply')
-assert any('fallback=Some(Unanswered)' in t for t in logs('sdk.reply')),logs('sdk.reply')
+assert any('rc=0x55' in t and 'fallback=none' in t for t in logs('sdk.reply')),logs('sdk.reply')
+assert any('fallback=unanswered' in t for t in logs('sdk.reply')),logs('sdk.reply')
 assert any('stage=result' in t and 'error=Timeout' in t for t in logs('sdk.call')),logs('sdk.call')
 assert all(any('observed='+stage in t and 'trace_id=' in t for t in logs('sdk.callback'))
            for stage in ['Queued','Running','Deferred']),logs('sdk.callback')
 assert any(r['target']=='sdk.loss' and 'reason=event_callback_capacity' in r['text']
-           for r in map(parse_record,(directory/'app-probe~2.log').read_text().splitlines()))
-print('PASS C application files: ABI rejection, error reply, timeout and callback state, overloaded subscriber')
+           for r in app), [r for r in app if r['target']=='sdk.loss']
+print('PASS C application logs: ABI rejection, sx_set_log_file, external handler, error reply, timeout and callback state, overloaded subscriber')
 PY
 then
-  for log in "$work"/app-*.log "$work/someipxd.log"; do
+  for log in "$work"/probe.stderr.log "$work/someipxd.log" "$work/console.log"; do
     if [ -f "$log" ]; then echo "Last records from $log:" >&2; tail -n 50 "$log" >&2; fi
   done
   exit 1
@@ -155,16 +154,16 @@ fi
 # The C probe leaves one network request unanswered; the local SDK fallback
 # and an explicit business response must remain distinguishable on device.
 kill -INT "$daemon"; wait "$daemon"; daemon=""
-python3 - "$work/someipxd.log" "$work/app-probe.log" <<'PYLOG'
+python3 - "$work/someipxd.log" "$work/probe.stderr.log" <<'PYLOG'
 import json,re,sys
-from log_record import parse_record
+from log_record import parse_kv, parse_record
 with open(sys.argv[1]) as f:
     records=list(map(parse_record,f))
-    entries=[json.loads(r["text"])["details"] for r in records if r["target"]=="runtime.failure" and not r.get("truncated")]
-assert any(d.get("return_code")==1 and (d.get("call") or {}).get("sdk_failure")=="unanswered" for d in entries)
-assert any(d.get("return_code")==0x55 and "sdk_failure" not in d["call"] for d in entries)
-observations=[dict(field.split("=",1) for field in r["text"].split()) for r in records if r["target"]=="runtime.callback"]
-waits={(str(d["call"]["trace_id"]),str(d["call"]["handler_session"])) for d in entries if d.get("error")=="Timeout" and d.get("call")}
+    entries=[parse_kv(r["text"]) for r in records if r["target"]=="runtime.failure" and not r.get("truncated")]
+assert any(d.get("rc")=="0x01" and d.get("sdk_failure")=="unanswered" for d in entries), entries
+assert any(d.get("rc")=="0x55" and "sdk_failure" not in d for d in entries), entries
+observations=[parse_kv(r["text"]) for r in records if r["target"]=="runtime.callback"]
+waits={(d["trace_id"],d["handler_session"]) for d in entries if d.get("error")=="Timeout" and "trace_id" in d and "handler_session" in d}
 assert {"Running","Queued","Deferred"} <= {o["observation"] for o in observations if (o["trace_id"],o["handler_session"]) in waits}, observations
 # Join on identifiers, not on neighboring timestamps or identical Method IDs.
 with open(sys.argv[2]) as f:
@@ -175,11 +174,10 @@ provider={(v['boot'],v['session'],v['trace_id'],v['observed']) for r in app
           if r['target']=='sdk.callback' and 'observed=' in r['text'] and (v:=ids(r['text']))}
 caller={(v['boot'],v['session'],v['operation']) for r in app
         if r['target']=='sdk.call' and 'error=Timeout' in r['text'] and (v:=ids(r['text']))}
-timeouts=[v for r in records if r['target']=='runtime.failure' and not r.get('truncated')
-          and (v:=json.loads(r['text']))['details'].get('error')=='Timeout']
-joined={o['observation'] for o in observations for v in timeouts
-        if (d:=v['details']).get('call') and o['trace_id']==str(d['call']['trace_id'])
-        and (str(v['boot']),str(d['app']),str(d['operation'])) in caller
+timeouts=[d for d in entries if d.get('error')=='Timeout' and 'trace_id' in d]
+joined={o['observation'] for o in observations for d in timeouts
+        if o['trace_id']==d['trace_id']
+        and (d['boot'],d['app'],d['operation']) in caller
         and (o['boot'],o['handler_session'],o['trace_id'],o['observation']) in provider}
 assert {'Queued','Running','Deferred'} <= joined, joined
 print('PASS: application and daemon files join caller and provider sessions for three timed-out calls')

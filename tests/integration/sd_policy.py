@@ -56,7 +56,7 @@ groups=[1]
 """
         path = str(Path(temp) / 'sdk.sock')
         with (Path(temp) / 'daemon.log').open('w+') as log:
-            daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', path], stdout=log, stderr=log)
+            daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path], stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + 5
                 while not os.path.exists(path):
@@ -149,7 +149,7 @@ transport='udp'
 '''
             path = str(Path(temp) / 'sdk.sock')
             with (Path(temp) / 'daemon.log').open('w+') as log:
-                daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', path], stdout=log, stderr=log)
+                daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path], stdout=log, stderr=log)
                 try:
                     deadline = time.monotonic() + 5
                     while not os.path.exists(path):

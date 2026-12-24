@@ -12,7 +12,7 @@ Run the commands below from the SDK package root; tools live in `bin/` and do no
 
 ## Starting and Managing the Daemon
 
-`someipxd` is the resident process owning node network I/O and protocol state. Configure a single node-wide [logging configuration](configuration.md#node-wide-logging-configuration) and `someipxd` will automatically create and rotate log files.
+`someipxd` is the resident process owning node network I/O and protocol state. Structured logs go to `stderr` by default (ideal for system log collectors and foreground debugging); pass `--log-file` for bounded local file rotation (see [logging configuration](configuration.md#node-wide-logging-configuration)).
 
 ```sh
 # Basic startup command
@@ -30,16 +30,16 @@ On Linux, change `interface = "lo0"` to `"lo"` in the example config or use the 
 | `--socket-mode MODE` | Octal permissions for the Unix socket (`0600..0777`, preserving owner rw) | `0600` |
 | `--socket-group GROUP` | Unix group (numeric GID or name) for the socket to allow cross-UID access | Unchanged |
 | `--admin-socket PATH` | Optional dedicated admin Unix socket (fixed `0600` for `root` or same-UID admin processes); when set, admin writes are rejected on `--socket`; delegate to non-root different-UID processes via `--socket` + `--admin-uid` | Disabled; must differ from `--socket` |
-| `--admin-uid UID` | Allowed caller UID for `security reload` and `domain pause/resume` (repeatable) | Daemon effective UID only |
+| `--admin-uid UID` | Allowed caller UID for `security reload`, `domain pause/resume`, and `log level/reset` (repeatable) | Daemon effective UID only |
 | `--lock-platform-config` | Lock platform-level config: `domains` and `security_profiles` may only come from startup `--config`; apps may still submit `services`/`remote_services` referencing preloaded names | Off by default |
 | `--config FILE` | TOML config file to load (repeatable; merged atomically) | Repeatable; any validation failure rejects the whole load |
 | `--workers N` | Network I/O and protocol worker thread count | `min(CPU cores, 4)`, range 1–16 |
 | `--allow-unconfigured` | Allow applications without pre-declared config (local dev/debug only) | Off by default; unconfigured apps may only run diagnostics |
-| `--log-level LEVEL` | Global default log level | `info` (`error`, `warn`, `info`, `debug`, `trace`) |
-| `--log-filter PREFIX=LEVEL` | Override log level by module target prefix (e.g., `network=debug`) | Repeatable; longest prefix wins |
-| `--log-console` | Write logs to `stderr` for foreground debugging | Mutually exclusive with `--log-file` and `--log-udp` |
-| `--log-file FILE` | Explicitly specify a log output file path | Uses host logging config by default |
-| `--log-udp IP:PORT` | Forward logs over UDP to an external log sink | Useful for bench debugging or external logging; unencrypted |
+| `--log-level LEVEL` | Global default log level | Reads `SOMEIPX_LOG` if unset, otherwise `info` (`off`, `error`, `warn`, `info`, `debug`, `trace`) |
+| `--log-filter PREFIX=LEVEL` | Override log level by module target prefix (e.g., `network.sd=debug`) | Repeatable; longest prefix wins |
+| `--log-file FILE` | Explicitly enable bounded rotating file output | Defaults to `stderr` (via bounded async queue) |
+| `--log-max-bytes BYTES` | Per-file rotation size limit (requires `--log-file`) | Default 16 MiB, minimum 64 KiB |
+| `--log-keep-files N` | Total rotated files to keep including active file (requires `--log-file`) | Default `3`, range `1..64` |
 
 ### Local Direct Transport for Methods and Events
 <a id="local-direct-transport-for-methods-and-events"></a>
@@ -146,31 +146,32 @@ When any pool reaches capacity, the SDK immediately returns `ResourceExhausted` 
 ## Logs and Diagnostics
 <a id="logs-and-diagnostics"></a>
 
-### Log Files and Naming
-Logs are written under `/var/log/someipx/` (or `~/.local/state/someipx/log/` for non-root users):
-- **`someipxd.log`**: Core daemon log (network I/O, SD discovery, route changes);
-- **`app-<process-name>.log`**: Per-application SDK log (e.g., `app-consumer.log`, `app-provider.log`). Multiple instances of the same executable receive numeric suffixes (`~2`, `~3`).
+### Log Destinations and Runtime Level Control
+- **Default `stderr` output**: Both `someipxd` and Rust/C SDKs emit single-line structured logs to `stderr` by default without implicitly creating local files. SDK applications spawn zero background log threads and honor `SOMEIPX_LOG` (e.g. `SOMEIPX_LOG=warn,sdk.call=debug`).
+- **Explicit rotating files**: Pass `--log-file <PATH>` (optionally `--log-max-bytes` and `--log-keep-files`) to `someipxd`, or call `set_log_file` / `sx_set_log_file` from an application.
+- **External logging frameworks**: Register `set_log_handler` / `use_rust_log_facade` / `sx_set_log_handler` to forward sanitized records directly into `ara::log`, DLT, QNX `slog2`, host tool UIs, or third-party loggers.
+- **Live level changes without restart**: Use `someipxctl log level <SPEC> [--duration SECONDS]` and `someipxctl log reset` to adjust daemon verbosity dynamically (see [CLI Reference](cli.md)).
 
 ### Reading a Log Line
 
 Both daemon and Rust/C applications emit single-line structured text logs:
 
 ```text
-2026-11-15 16:19:50.240+08:00 WARN pid=20892 tid=12332606 sdk.c elapsed_ms=18 - operation=sx_app_connect status=-5
+2026-11-15 16:19:50.240+08:00 WARN pid=20892 tid=12332606 sdk.c mono_ms=1849201 - operation=sx_app_connect status=-5
 ```
 
-- **Timestamp**: Wall-clock timestamp with timezone (millisecond precision) plus `elapsed_ms`, a monotonic millisecond counter since log initialization useful even across clock jumps.
+- **Dual timestamps**: Wall-clock timestamp with timezone (millisecond precision for multi-day history) plus `mono_ms`, a node-wide monotonic millisecond clock (Linux `CLOCK_BOOTTIME`, macOS/QNX `CLOCK_MONOTONIC`) for exact cross-process ordering even across clock jumps.
 - **Origin**: `pid` and OS `tid` (`tid=-` if unavailable; optional `thread=<name>` when named).
-- **Content**: Level, module target, and message after ` - `. Overlong fields carry `truncated=true`; dropped records due to full queues or I/O errors are summarized under `logging.loss`.
+- **Content**: Level, module target, and uniform `key=value` message after ` - `. All SOME/IP identifiers use zero-padded hex (`svc=0x1234`, `inst=0x0001`, `method=0x0001`, `event=0x8001`, `eg=0x0001`, `cli=0x0101`, `ses=0x0001`, `rc=0x55`). High-frequency network and protocol fault paths (`network.ingress`, `network.response`, `network.tp`, `network.sd`, `network.connection`, `network.event`, `sdk.e2e`) enforce per-reason 1-second lock-free rate limiting and append `suppressed=N` on the next emitted record when events were suppressed. Overlong fields carry `truncated=true`; dropped records due to full async queues or I/O errors are summarized under `logging.loss`.
 
 ### Tracing a Failed Method Call Across Processes
 
 Because a call crosses client, daemon, and provider threads, **correlate by IDs first and thread IDs second** rather than guessing by timestamp:
 
-1. **Locate the failed operation in the client log**: Search `app-<client>.log` for `sdk.call` and note `boot` (daemon boot ID), `session` (client session ID), and `operation`. If `stage=local_admission` is present, the call was rejected locally by the SDK—read the error on that same line.
-2. **Determine centralized vs. direct path**: Steps 3–5 apply to centralized calls routed through `someipxd` (remote calls, Fields, collaborative services, or local calls before direct attach). If the method uses **local direct transport** (check `direct` in `someipxctl status` or `method_path` / `sx_app_method_path`), `someipxd.log` will have no `runtime.failure` entry, `someipxctl trace` will not sample it, and no daemon-triggered `sdk.callback` probe will appear on the provider; correlate `sdk.direct` and `sdk.call` directly across client and provider logs using `boot`, `session`, `peer`, `grant_id`, `generation`, and `operation` (provider `trace_id`).
-3. **Check last confirmed step in `someipxd.log` (centralized path)**: Match `runtime.failure` by `boot`, `details.app`, and `details.operation`. Read `details.call.trace_id` and `last_confirmed` (e.g., `transport_write_complete` means local network write succeeded, not that the peer received it).
-4. **Distinguish unregistered method vs. unready service (centralized path)**: For `no_handler`, check `registered_handler`: present with `providing=false` means the method is registered but the service is not yet all-or-nothing ready; `null` means no handler was registered—check `runtime.registration` for `registered`, `released`, or `session_ended`.
+1. **Locate the failed operation in the client log**: Search the client application log for `sdk.call` and note `boot` (daemon boot ID), `session` (client session ID), and `operation`. If `stage=local_admission` is present, the call was rejected locally by the SDK—read the error on that same line.
+2. **Determine centralized vs. direct path**: Steps 3–5 apply to centralized calls routed through `someipxd` (remote calls, Fields, collaborative services, or local calls before direct attach). If the method uses **local direct transport** (check `direct` in `someipxctl status` or `method_path` / `sx_app_method_path`), the daemon log will have no `runtime.failure` entry, `someipxctl trace` will not sample it, and no daemon-triggered `sdk.callback` probe will appear on the provider; correlate `sdk.direct` and `sdk.call` directly across client and provider logs using `boot`, `session`, `peer`, `grant_id`, `generation`, and `operation` (provider `trace_id`).
+3. **Check last confirmed step in the daemon log (centralized path)**: Match `runtime.failure` by `boot`, `app`, and `operation`. Read `trace_id` and `last_confirmed` (e.g., `transport_write_complete` means local network write succeeded, not that the peer received it).
+4. **Distinguish unregistered method vs. unready service (centralized path)**: For `no_handler`, check `registered_session` and `registered_providing`: present with `registered_providing=false` means the method is registered but the service is not yet all-or-nothing ready; absent means no handler was registered—check `runtime.registration` for `registered`, `released`, or `session_ended`.
 5. **Check provider log when delivered locally but timed out (centralized path)**: Search the provider log for `sdk.callback` matching `boot`, provider session, and `trace_id`:
    - `Queued`: Still waiting in the SDK callback queue;
    - `Running`: Actively executing—inspect the business thread identified by `callback_tid` (the leading `tid` is the SDK probe thread);

@@ -37,6 +37,18 @@ impl SdDiagnostics {
         if self.last == Some((status, deferred_instances)) {
             return;
         }
+        if let Some((prev, _)) = self.last
+            && prev.receive_paused != status.receive_paused
+        {
+            log::warn!(
+                target: "network.sd",
+                "event=receive_paused domain={} paused={} pending_replies={} queued_packets={}",
+                self.domain,
+                status.receive_paused,
+                status.pending_replies,
+                status.queued_packets
+            );
+        }
         self.runtime.set_sd_diagnostics(
             &self.domain,
             Some(serde_json::json!({
@@ -183,8 +195,33 @@ fn reconcile_offers(
         .map(|(key, _)| key.clone())
         .collect();
     for key in changed {
-        if engine.withdraw(wire(&key)).is_ok() {
-            offered.remove(&key);
+        match engine.withdraw(wire(&key)) {
+            Ok(()) => {
+                log::info!(
+                    target: "network.sd",
+                    "event=offer_withdrawn domain={} svc=0x{:04x} inst=0x{:04x} major={}",
+                    domain.name,
+                    key.service_id,
+                    key.instance_id,
+                    key.major
+                );
+                offered.remove(&key);
+            }
+            Err(error) => {
+                static WITHDRAW_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::new(1);
+                if let Some(suppressed) = WITHDRAW_RATE.check() {
+                    log::warn!(
+                        target: "network.sd",
+                        "event=offer_withdraw_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
+                        domain.name,
+                        key.service_id,
+                        key.instance_id,
+                        key.major,
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
+            }
         }
     }
     for (key, instance) in desired {
@@ -209,7 +246,11 @@ fn reconcile_offers(
         ) {
             Ok(delay) => delay,
             Err(error) => {
-                log::warn!("SD initial delay unavailable: {error}");
+                log::warn!(
+                    target: "network.sd",
+                    "event=initial_delay_unavailable domain={} error={error}",
+                    domain.name
+                );
                 continue;
             }
         };
@@ -221,31 +262,48 @@ fn reconcile_offers(
         };
         // While an earlier Stop is queued or failed, provide refuses reuse of
         // its slot. The new Initial Wait begins only after actual Stop delivery.
-        if engine
-            .provide(
-                wire(key),
-                service.minor,
-                service.ttl_seconds,
-                endpoints,
-                service.groups.clone().unwrap_or_default(),
-                someipx_transport::discovery::OfferConfig {
-                    schedule: timing,
-                    response_min_ms: policy.request_response_min_ms,
-                    response_max_ms: policy.request_response_max_ms,
-                },
-            )
-            .is_ok()
-        {
-            log::info!(
-                "SD Offer policy domain={} service={} instance={} major={} incarnation={} timing={:?}",
-                domain.name,
-                key.service_id,
-                key.instance_id,
-                key.major,
-                instance.incarnation,
-                policy
-            );
-            offered.insert(key.clone(), instance.clone());
+        match engine.provide(
+            wire(key),
+            service.minor,
+            service.ttl_seconds,
+            endpoints,
+            service.groups.clone().unwrap_or_default(),
+            someipx_transport::discovery::OfferConfig {
+                schedule: timing,
+                response_min_ms: policy.request_response_min_ms,
+                response_max_ms: policy.request_response_max_ms,
+            },
+        ) {
+            Ok(()) => {
+                log::info!(
+                    target: "network.sd",
+                    "event=offer_started domain={} svc=0x{:04x} inst=0x{:04x} major={} minor={} ttl={} incarnation={} cyclic_ms={}",
+                    domain.name,
+                    key.service_id,
+                    key.instance_id,
+                    key.major,
+                    service.minor,
+                    service.ttl_seconds,
+                    instance.incarnation,
+                    policy.cyclic_offer_ms
+                );
+                offered.insert(key.clone(), instance.clone());
+            }
+            Err(error) => {
+                static PROVIDE_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::new(1);
+                if let Some(suppressed) = PROVIDE_RATE.check() {
+                    log::warn!(
+                        target: "network.sd",
+                        "event=offer_start_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
+                        domain.name,
+                        key.service_id,
+                        key.instance_id,
+                        key.major,
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
+            }
         }
     }
 }
@@ -368,10 +426,21 @@ async fn run(
     if ctx.host().generation(&domain) != Some(network_generation) {
         return;
     }
-    let Ok(local_bind) =
-        someipx_platform::scope_socket_addr(SocketAddr::new(domain.address, 0), &domain.interface)
-    else {
-        return;
+    let local_bind = match someipx_platform::scope_socket_addr(
+        SocketAddr::new(domain.address, 0),
+        &domain.interface,
+    ) {
+        Ok(addr) => addr,
+        Err(error) => {
+            log::warn!(
+                target: "network.sd",
+                "event=bind_scope_failed domain={} addr={} interface={} error={error}",
+                domain.name,
+                domain.address,
+                domain.interface
+            );
+            return;
+        }
     };
     let publications = runtime.network_publication_wakeup(&domain.name);
     let mut control_changes = runtime.control_changes_for_shard(domain_shard);
@@ -398,6 +467,11 @@ async fn run(
         ) {
             Ok(engine) => engine,
             Err(error) => {
+                log::warn!(
+                    target: "network.sd",
+                    "event=static_bind_failed domain={} local={local_bind} error={error}",
+                    domain.name
+                );
                 diagnostic.failed(match error {
                     someipx_transport::Error::Io(error) => error.kind(),
                     _ => std::io::ErrorKind::Other,
@@ -464,8 +538,18 @@ async fn run(
     let mut sd_diagnostics = SdDiagnostics::new(Arc::clone(&runtime), domain.name.clone());
     let mut local = local_bind;
     local.set_port(sd.bind_port());
-    let Ok(sd_target) = someipx_platform::scope_socket_addr(sd.target, &domain.interface) else {
-        return;
+    let sd_target = match someipx_platform::scope_socket_addr(sd.target, &domain.interface) {
+        Ok(addr) => addr,
+        Err(error) => {
+            log::warn!(
+                target: "network.sd",
+                "event=target_scope_failed domain={} target={} interface={} error={error}",
+                domain.name,
+                sd.target,
+                domain.interface
+            );
+            return;
+        }
     };
     let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
         domain: domain.name.clone(),
@@ -485,7 +569,11 @@ async fn run(
         Ok(e) => e,
         Err(e) => {
             diagnostic.failed(std::io::ErrorKind::AddrNotAvailable);
-            log::warn!("SD domain {} bind failed: {e}", domain.name);
+            log::warn!(
+                target: "network.sd",
+                "event=bind_failed domain={} local={local} error={e}",
+                domain.name
+            );
             return;
         }
     };
@@ -495,7 +583,11 @@ async fn run(
             == someipx_config::FindWithoutUnicastFlag::MulticastReply,
     );
     if let Err(error) = engine.enable_async() {
-        log::warn!("async SD setup: {error}");
+        log::warn!(
+            target: "network.sd",
+            "event=async_setup_failed domain={} error={error}",
+            domain.name
+        );
         return;
     }
     diagnostic.ready(engine.local_addr().ok(), Some(sd_target));
@@ -510,7 +602,7 @@ async fn run(
         let effective = configs.effective();
         let key = key(&offer_domain, remote);
         let template = effective.remote_contract(&key);
-        match template {
+        let accepted = match template {
             Some(template) => {
                 offered_route(template, offer_address, template.minor, options).is_some()
             }
@@ -521,7 +613,24 @@ async fn run(
                     .endpoint()
                     .is_ok_and(|(ip, _, _)| ip.is_ipv4() == offer_address.is_ipv4())
             }),
+        };
+        if !accepted {
+            static OFFER_VAL_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::new(1);
+            if let Some(suppressed) = OFFER_VAL_RATE.check() {
+                log::warn!(
+                    target: "network.sd",
+                    "event=offer_rejected reason=unusable_endpoint domain={} svc=0x{:04x} inst=0x{:04x} major={} options={}{}",
+                    offer_domain,
+                    remote.service,
+                    remote.instance,
+                    remote.major,
+                    options.len(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
         }
+        accepted
     }));
     let validator_domain = domain.name.clone();
     let validator_address = domain.address;
@@ -623,6 +732,22 @@ async fn run(
                         true
                     })
             });
+        if !valid {
+            static SUB_VAL_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::new(1);
+            if let Some(suppressed) = SUB_VAL_RATE.check() {
+                log::warn!(
+                    target: "network.sd",
+                    "event=subscription_validation_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} options={}{}",
+                    validator_domain,
+                    remote.service,
+                    remote.instance,
+                    remote.major,
+                    options.len(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+        }
         valid.then(|| {
             Box::new(move || lifetimes.iter().all(|valid| valid()))
                 as someipx_transport::discovery::SubscriptionLifetime
@@ -642,11 +767,13 @@ async fn run(
         )
     }));
     log::info!(
-        "SD policy domain={} default_offer={:?} find={:?} subscription={:?}",
+        target: "network.sd",
+        "event=policy_configured domain={} offer_cyclic_ms={} find_enabled={} retry_delay_ms={} retry_max={}",
         domain.name,
-        sd.offer,
-        sd.find,
-        sd.subscription
+        sd.offer.cyclic_offer_ms,
+        sd.find.is_some(),
+        sd.subscription.retry_delay_ms,
+        sd.subscription.retry_max
     );
     let mut offered: BTreeMap<ServiceKey, OfferedInstance> = BTreeMap::new();
     let mut queries = BTreeSet::new();
@@ -844,7 +971,11 @@ async fn run(
                 if let someipx_transport::Error::Io(error) = &e {
                     diagnostic.failed(error.kind());
                 }
-                log::warn!("SD domain {}: {e}", domain.name);
+                log::warn!(
+                    target: "network.sd",
+                    "event=poll_failed domain={} error={e}",
+                    domain.name
+                );
                 last_error = std::time::Instant::now();
             }
             // A new observation may arrive while poll_step handles its bounded
@@ -875,7 +1006,8 @@ async fn run(
                     if runtime.discovered(api(&k), remote.minor, true).is_err() {
                         if pending_discovery.insert(remote.key) {
                             log::warn!(
-                                "SD discovery cache full domain={} service={:#06x} instance={:#06x} major={}; deferring live Offer",
+                                target: "network.sd",
+                                "event=discovery_cache_full domain={} svc=0x{:04x} inst=0x{:04x} major={} action=defer_offer",
                                 domain.name,
                                 remote.key.service,
                                 remote.key.instance,
@@ -904,7 +1036,22 @@ async fn run(
                         let template = effective.remote_contract(&k);
                         let Some(template) = template else { continue };
                         if remote.minor < template.minor {
-                            log::warn!(target:"network.sd","route rejected service={k:?} peer={} reason=minor_version required={} offered={}",remote.peer,template.minor,remote.minor);
+                            static ROUTE_REJECT_RATE: someipx_observability::KeyedRateLimiter<2> =
+                                someipx_observability::KeyedRateLimiter::new(1);
+                            if let Some(suppressed) = ROUTE_REJECT_RATE.check(0) {
+                                log::warn!(
+                                    target: "network.sd",
+                                    "event=route_rejected domain={} svc=0x{:04x} inst=0x{:04x} major={} peer={} reason=minor_version required={} offered={}{}",
+                                    k.domain,
+                                    k.service_id,
+                                    k.instance_id,
+                                    k.major,
+                                    remote.peer,
+                                    template.minor,
+                                    remote.minor,
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
                             runtime.discovery_status(api(&k), false);
                             continue;
                         }
@@ -912,7 +1059,23 @@ async fn run(
                             offered_route(template, domain.address, remote.minor, &remote.endpoints)
                         {
                             if routes.borrow().get(&k) != Some(&route) {
-                                log::info!(target:"network.sd","route selected service={k:?} peer={} udp={:?} tcp={:?}",remote.peer,route.udp,route.tcp);
+                                let mut msg = format!(
+                                    "event=route_selected domain={} svc=0x{:04x} inst=0x{:04x} major={} peer={}",
+                                    k.domain, k.service_id, k.instance_id, k.major, remote.peer
+                                );
+                                if let Some(udp) = route.udp {
+                                    let _ = std::fmt::Write::write_fmt(
+                                        &mut msg,
+                                        format_args!(" udp={udp}"),
+                                    );
+                                }
+                                if let Some(tcp) = route.tcp {
+                                    let _ = std::fmt::Write::write_fmt(
+                                        &mut msg,
+                                        format_args!(" tcp={tcp}"),
+                                    );
+                                }
+                                log::info!(target: "network.sd", "{msg}");
                             }
                             routes.borrow_mut().insert(k.clone(), route.clone());
                             routes_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -920,7 +1083,20 @@ async fn run(
                             discovered.insert(k.clone());
                             runtime.discovery_status(api(&k), true);
                         } else {
-                            log::warn!(target:"network.sd","route rejected service={k:?} peer={} reason=no_usable_endpoint",remote.peer);
+                            static ROUTE_REJECT_RATE: someipx_observability::KeyedRateLimiter<2> =
+                                someipx_observability::KeyedRateLimiter::new(1);
+                            if let Some(suppressed) = ROUTE_REJECT_RATE.check(1) {
+                                log::warn!(
+                                    target: "network.sd",
+                                    "event=route_rejected domain={} svc=0x{:04x} inst=0x{:04x} major={} peer={} reason=no_usable_endpoint{}",
+                                    k.domain,
+                                    k.service_id,
+                                    k.instance_id,
+                                    k.major,
+                                    remote.peer,
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
                         }
                     }
                     Event::Unavailable {
@@ -928,7 +1104,20 @@ async fn run(
                         peer,
                         cause,
                     } => {
-                        log::info!(target:"network.sd","offer lost domain={:?} service={} instance={} major={} peer={peer} cause={cause:?}", domain.name,remote.service,remote.instance,remote.major);
+                        let cause_str = match cause {
+                            someipx_transport::discovery::RemoteLoss::Withdrawn => "withdrawn",
+                            someipx_transport::discovery::RemoteLoss::Expired => "expired",
+                            someipx_transport::discovery::RemoteLoss::Rebooted => "rebooted",
+                            someipx_transport::discovery::RemoteLoss::Released => "released",
+                        };
+                        log::info!(
+                            target: "network.sd",
+                            "event=offer_lost domain={} svc=0x{:04x} inst=0x{:04x} major={} peer={peer} cause={cause_str}",
+                            domain.name,
+                            remote.service,
+                            remote.instance,
+                            remote.major
+                        );
                         pending_discovery.remove(&remote);
                         let k = key(&domain.name, remote);
                         if let Some(minor) = known_minor.remove(&k) {
@@ -942,7 +1131,107 @@ async fn run(
                         discovered.remove(&k);
                         runtime.discovery_status(api(&k), false);
                     }
-                    _ => {}
+                    Event::Subscribed {
+                        registration,
+                        initial,
+                        ..
+                    } => {
+                        log::info!(
+                            target: "network.sd",
+                            "event=subscriber_added domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x} peer={} counter={} initial={initial}",
+                            domain.name,
+                            registration.key.service,
+                            registration.key.instance,
+                            registration.key.major,
+                            registration.group,
+                            registration.peer,
+                            registration.counter
+                        );
+                    }
+                    Event::Unsubscribed {
+                        key: remote,
+                        group,
+                        peer,
+                    } => {
+                        log::info!(
+                            target: "network.sd",
+                            "event=subscriber_removed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} peer={peer}",
+                            domain.name,
+                            remote.service,
+                            remote.instance,
+                            remote.major
+                        );
+                    }
+                    Event::Subscription {
+                        key: remote,
+                        group,
+                        state,
+                    } => {
+                        let state_str = match state {
+                            someipx_transport::discovery::SubscriptionState::Pending => "pending",
+                            someipx_transport::discovery::SubscriptionState::Active => "active",
+                            someipx_transport::discovery::SubscriptionState::Rejected(
+                                someipx_transport::discovery::SubscriptionRejection::PeerNack,
+                            ) => "rejected_peer_nack",
+                            someipx_transport::discovery::SubscriptionState::Rejected(
+                                someipx_transport::discovery::SubscriptionRejection::InvalidAck,
+                            ) => "rejected_invalid_ack",
+                            someipx_transport::discovery::SubscriptionState::Rejected(
+                                someipx_transport::discovery::SubscriptionRejection::LocalEventCapacity,
+                            ) => "rejected_local_capacity",
+                            someipx_transport::discovery::SubscriptionState::Expired => "expired",
+                            someipx_transport::discovery::SubscriptionState::Recovering => {
+                                "recovering"
+                            }
+                            someipx_transport::discovery::SubscriptionState::Closed => "closed",
+                        };
+                        if matches!(
+                            state,
+                            someipx_transport::discovery::SubscriptionState::Rejected(_)
+                                | someipx_transport::discovery::SubscriptionState::Expired
+                        ) {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=subscription_state domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} state={state_str}",
+                                domain.name,
+                                remote.service,
+                                remote.instance,
+                                remote.major
+                            );
+                        } else {
+                            log::info!(
+                                target: "network.sd",
+                                "event=subscription_state domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} state={state_str}",
+                                domain.name,
+                                remote.service,
+                                remote.instance,
+                                remote.major
+                            );
+                        }
+                    }
+                    Event::MulticastEndpoint {
+                        key: remote,
+                        group,
+                        endpoint,
+                    } => match endpoint {
+                        Some(ep) => log::info!(
+                            target: "network.sd",
+                            "event=multicast_endpoint domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} endpoint={ep}",
+                            domain.name,
+                            remote.service,
+                            remote.instance,
+                            remote.major
+                        ),
+                        None => log::info!(
+                            target: "network.sd",
+                            "event=multicast_endpoint domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} endpoint=none",
+                            domain.name,
+                            remote.service,
+                            remote.instance,
+                            remote.major
+                        ),
+                    },
+                    Event::PeerRestarted(_) | Event::InitialValueRetry { .. } => {}
                 }
             }
             sd_diagnostics.update(engine.status(), pending_discovery.len());
@@ -1004,12 +1293,14 @@ async fn run(
     }
     if let Err(error) = engine.close_async(SD_CLOSE_TIMEOUT).await {
         log::warn!(
-            "SD shutdown flush failed domain={} error={error}",
+            target: "network.sd",
+            "event=shutdown_flush_failed domain={} error={error}",
             domain.name
         );
     } else {
         log::info!(
-            "SD stopped domain={} stop_offer_and_subscriptions_flushed=true",
+            target: "network.sd",
+            "event=stopped domain={} stop_offer_and_subscriptions_flushed=true",
             domain.name
         );
     }

@@ -8,6 +8,8 @@ fn run(path: &str, command: someipx_ipc::Command) -> Result<(), Box<dyn std::err
         Command::ReloadSecurity => ("security reload", 0),
         Command::PauseDomain { .. } => ("domain pause", 0),
         Command::ResumeDomain { .. } => ("domain resume", 0),
+        Command::SetLogFilter { spec: Some(_), .. } => ("log level", 0),
+        Command::SetLogFilter { spec: None, .. } => ("log reset", 0),
         _ => ("status", 0),
     };
     let read_timeout = match &command {
@@ -92,6 +94,67 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
                     _ => return Err("domain requires subcommand: pause | resume".into()),
                 });
                 cursor += 2;
+            }
+            "log" if command.is_none() => {
+                let sub = args
+                    .get(cursor + 1)
+                    .map(String::as_str)
+                    .ok_or("log requires subcommand: level | reset")?;
+                match sub {
+                    "reset" => {
+                        command = Some(Command::SetLogFilter {
+                            spec: None,
+                            duration_secs: None,
+                        });
+                        cursor += 1;
+                    }
+                    "level" => {
+                        let base = args
+                            .get(cursor + 2)
+                            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                            .ok_or("log level requires LEVEL or SPEC (e.g. debug or warn,network.sd=debug)")?;
+                        let mut parts = vec![base.clone()];
+                        let mut duration_secs = None;
+                        cursor += 2;
+                        while let Some(next) = args.get(cursor + 1).map(String::as_str) {
+                            match next {
+                                "--filter" => {
+                                    let rule = args
+                                        .get(cursor + 2)
+                                        .filter(|v| v.contains('=') && !v.starts_with("--"))
+                                        .ok_or("--filter requires TARGET=LEVEL")?;
+                                    parts.push(rule.clone());
+                                    cursor += 2;
+                                }
+                                "--duration" => {
+                                    if duration_secs.is_some() {
+                                        return Err("duplicate --duration".into());
+                                    }
+                                    let raw = args
+                                        .get(cursor + 2)
+                                        .ok_or("--duration requires 1..3600 seconds")?;
+                                    let secs = raw
+                                        .parse::<u32>()
+                                        .map_err(|_| "invalid --duration (expected 1..3600)")?;
+                                    if !(1..=3600).contains(&secs) {
+                                        return Err("invalid --duration (expected 1..3600)".into());
+                                    }
+                                    duration_secs = Some(secs);
+                                    cursor += 2;
+                                }
+                                _ => break,
+                            }
+                        }
+                        let spec = parts.join(",");
+                        someipx_observability::FilterConfig::parse_spec(&spec)
+                            .map_err(|e| e.to_string())?;
+                        command = Some(Command::SetLogFilter {
+                            spec: Some(spec),
+                            duration_secs,
+                        });
+                    }
+                    _ => return Err("log requires subcommand: level | reset".into()),
+                }
             }
             "trace" if command.is_none() => {
                 let get = |i| {
@@ -285,7 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((path, command)) => run(&path, command),
         None => {
             println!(
-                "someipxctl [--socket PATH] [status | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN]\nsomeipxctl config check FILE..."
+                "someipxctl [--socket PATH] [status | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN | log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600] | log reset]\nsomeipxctl config check FILE..."
             );
             Ok(())
         }
@@ -394,6 +457,34 @@ mod tests {
                 .1,
             someipx_ipc::Command::ResumeDomain { domain } if domain == "dom_a"
         ));
+        assert!(matches!(
+            arguments(&[
+                "log".into(),
+                "level".into(),
+                "warn".into(),
+                "--filter".into(),
+                "network.sd=debug".into(),
+                "--duration".into(),
+                "30".into()
+            ])
+            .unwrap()
+            .unwrap()
+            .1,
+            someipx_ipc::Command::SetLogFilter {
+                spec: Some(spec),
+                duration_secs: Some(30),
+            } if spec == "warn,network.sd=debug"
+        ));
+        assert!(matches!(
+            arguments(&["log".into(), "reset".into()])
+                .unwrap()
+                .unwrap()
+                .1,
+            someipx_ipc::Command::SetLogFilter {
+                spec: None,
+                duration_secs: None,
+            }
+        ));
         for bad in [
             vec!["security"],
             vec!["security", "other"],
@@ -401,6 +492,14 @@ mod tests {
             vec!["domain", "pause"],
             vec!["domain", "stop", "dom_a"],
             vec!["domain", "pause", "--socket"],
+            vec!["log"],
+            vec!["log", "other"],
+            vec!["log", "level"],
+            vec!["log", "level", "bogus"],
+            vec!["log", "level", "debug", "--duration", "0"],
+            vec!["log", "level", "debug", "--duration", "3601"],
+            vec!["log", "level", "debug", "--filter", "missing_eq"],
+            vec!["log", "reset", "--duration", "10"],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }

@@ -1,8 +1,19 @@
 //! Stateful SD service discovery over real UDP. Network ownership and application delivery stay in runtime.
 //! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Service Discovery Protocol.
 use crate::Error;
+use someipx_observability::{KeyedRateLimiter, Suppressed};
 #[cfg(test)]
 use someipx_wire::Message;
+
+static SD_RATE: KeyedRateLimiter<8> = KeyedRateLimiter::new(1);
+const RATE_ACK_DOWNGRADE: usize = 0;
+const RATE_TRANSMIT: usize = 1;
+const RATE_DECODE: usize = 2;
+const RATE_PEER_CAP: usize = 3;
+const RATE_OFFER: usize = 4;
+const RATE_SUBSCRIBE_NACK: usize = 5;
+const RATE_ACK_REJECT: usize = 6;
+const RATE_ENTRY_DROP: usize = 7;
 use someipx_wire::protocol::ip_protocol;
 use someipx_wire::sd::{
     DecodeError, Entry, Lease, OfferScheduler, OfferTiming, OfferTrigger, OptionValue, Packet,
@@ -1078,6 +1089,19 @@ impl DiscoveryEngine {
                         Some(registration.registration) == expected && registration.valid(now)
                     });
                     if !valid {
+                        if let Some(suppressed) = SD_RATE.check(RATE_ACK_DOWNGRADE) {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=ack_downgraded_to_nack peer={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x} counter={}{}",
+                                pending.target,
+                                key.service,
+                                key.instance,
+                                key.major,
+                                entry.group(),
+                                entry.counter(),
+                                Suppressed(suppressed)
+                            );
+                        }
                         if let Some(registration) = self.provided.get_mut(&identity)
                             && Some(registration.registration) == expected
                         {
@@ -1172,9 +1196,17 @@ impl DiscoveryEngine {
                 Err(Error::Timeout) if self.nonblocking => break,
                 Err(error) => {
                     self.send_errors = self.send_errors.saturating_add(1);
+                    let is_reply = self.outbound.get(index).is_some_and(|packet| packet.reply);
+                    if let Some(suppressed) = SD_RATE.check(RATE_TRANSMIT) {
+                        log::warn!(
+                            target: "network.sd",
+                            "event=transmit_failed peer={target} reply={is_reply} error={error}{}",
+                            Suppressed(suppressed)
+                        );
+                    }
                     // A reply is an obligation of an already admitted request.
                     // Keep its content, order, and Session ID across IO failure.
-                    if self.outbound.get(index).is_some_and(|packet| packet.reply) {
+                    if is_reply {
                         let at = self.now().saturating_add(50);
                         self.peers.get_mut(&target).unwrap().send.retry_at = Some(at);
                         first_error.get_or_insert(error);
@@ -1882,7 +1914,18 @@ impl DiscoveryEngine {
                     array_bytes / someipx_wire::sd::ENTRY_BYTES,
                     array_bytes / 3,
                 ) {
-                    Err(DecodeError::Discard(error)) => Err(error.into()),
+                    Err(DecodeError::Discard(error)) => {
+                        if let Some(suppressed) = SD_RATE.check(RATE_DECODE) {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=decode_discard peer={} ses=0x{:04x} error={error:?}{}",
+                                d.source,
+                                m.session_id,
+                                Suppressed(suppressed)
+                            );
+                        }
+                        Err(error.into())
+                    }
                     Ok(packet) => {
                         // PRS_SOMEIPSD_00462/00463: a new Offer can cause a
                         // second Stop/Subscribe while the previous ACK is still
@@ -1908,7 +1951,26 @@ impl DiscoveryEngine {
                         self.reserve_subscribe_replies(replies.len())?;
                         if !self.admit_peer(d.source) {
                             self.peer_capacity_drops = self.peer_capacity_drops.saturating_add(1);
+                            if let Some(suppressed) = SD_RATE.check(RATE_PEER_CAP) {
+                                log::warn!(
+                                    target: "network.sd",
+                                    "event=peer_capacity_drop peer={} peers={} limit={}{}",
+                                    d.source,
+                                    self.peers.len(),
+                                    self.max_objects,
+                                    Suppressed(suppressed)
+                                );
+                            }
                             return Ok(());
+                        }
+                        if let Some(suppressed) = SD_RATE.check(RATE_DECODE) {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=malformed_subscribe_nack peer={} count={}{}",
+                                d.source,
+                                replies.len(),
+                                Suppressed(suppressed)
+                            );
                         }
                         for nack in replies {
                             self.queue_packet(vec![nack], vec![], d.source, true)?;
@@ -2614,6 +2676,15 @@ impl DiscoveryEngine {
         // after accepting a known peer's Subscribe (product PR-021/059).
         if !self.admit_peer(source) {
             self.peer_capacity_drops = self.peer_capacity_drops.saturating_add(1);
+            if let Some(suppressed) = SD_RATE.check(RATE_PEER_CAP) {
+                log::warn!(
+                    target: "network.sd",
+                    "event=peer_capacity_drop peer={source} multicast={multicast} peers={} limit={}{}",
+                    self.peers.len(),
+                    self.max_objects,
+                    Suppressed(suppressed)
+                );
+            }
             return Ok(());
         }
         let peer = self.peers.get_mut(&source).unwrap();
@@ -2632,6 +2703,7 @@ impl DiscoveryEngine {
                 .filter(|(_, r)| r.peer == source)
                 .map(|(k, _)| *k)
                 .collect();
+            let gone_count = gone.len();
             // PRS_SOMEIPSD_00449: reboot has the same recovery effects as
             // StopOffer before any Entries from the new boot are processed.
             for key in gone {
@@ -2639,14 +2711,20 @@ impl DiscoveryEngine {
                     first_error.get_or_insert(error);
                 }
             }
+            let mut revoked_subs = 0usize;
             self.provided.retain(|(_, _, peer, _), subscription| {
                 if *peer == source {
                     subscription.validity.fail();
+                    revoked_subs += 1;
                     false
                 } else {
                     true
                 }
             });
+            log::info!(
+                target: "network.sd",
+                "event=peer_rebooted peer={source} multicast={multicast} ses=0x{session:04x} lost_offers={gone_count} revoked_subs={revoked_subs}"
+            );
             self.provider_subscription_revision =
                 self.provider_subscription_revision.wrapping_add(1);
             if let Err(error) = self.emit(Event::PeerRestarted(source)) {
@@ -2687,6 +2765,18 @@ impl DiscoveryEngine {
                 entry_type::SUBSCRIBE_EVENTGROUP | entry_type::SUBSCRIBE_EVENTGROUP_ACK
             )
         {
+            if let Some(suppressed) = SD_RATE.check(RATE_ENTRY_DROP) {
+                log::debug!(
+                    target: "network.sd",
+                    "event=entry_ignored reason=multicast_subscription peer={source} kind=0x{:02x} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x}{}",
+                    e.kind,
+                    e.service,
+                    e.instance,
+                    e.major,
+                    e.group(),
+                    Suppressed(suppressed)
+                );
+            }
             return Ok(());
         }
         let options = Self::entry_options(packet, e);
@@ -2769,9 +2859,31 @@ impl DiscoveryEngine {
                     return Ok(());
                 }
                 if !self.remote.contains_key(&key) && self.remote.len() >= self.max_objects {
+                    if let Some(suppressed) = SD_RATE.check(RATE_OFFER) {
+                        log::warn!(
+                            target: "network.sd",
+                            "event=offer_rejected reason=remote_capacity peer={source} svc=0x{:04x} inst=0x{:04x} major={} limit={}{}",
+                            key.service,
+                            key.instance,
+                            key.major,
+                            self.max_objects,
+                            Suppressed(suppressed)
+                        );
+                    }
                     return Err(Error::ResourceExhausted);
                 }
-                if self.remote.get(&key).is_some_and(|r| r.peer != source) {
+                if let Some(existing) = self.remote.get(&key).filter(|r| r.peer != source) {
+                    if let Some(suppressed) = SD_RATE.check(RATE_OFFER) {
+                        log::warn!(
+                            target: "network.sd",
+                            "event=offer_rejected reason=peer_conflict peer={source} existing_peer={} svc=0x{:04x} inst=0x{:04x} major={}{}",
+                            existing.peer,
+                            key.service,
+                            key.instance,
+                            key.major,
+                            Suppressed(suppressed)
+                        );
+                    }
                     return Err(WireError::Configuration.into());
                 }
                 let r = RemoteService {
@@ -2858,23 +2970,30 @@ impl DiscoveryEngine {
                                 && self.allowed_subscriber_addresses.contains(&ip))
                     })
                 });
-                let valid = options_valid && trusted
-                    && self
-                        .offered
-                        .get(&key)
-                        .is_some_and(|o| !o.withdrawing && o.groups.contains(&group))
-                    // A fixed server multicast group can be subscribed to
-                    // without a client unicast endpoint. Field initial values
-                    // and TCP/security readiness are checked by the validator.
-                    && match self.offered.get(&key).and_then(|o| o.multicast.get(&group)) {
+                let offered = self
+                    .offered
+                    .get(&key)
+                    .is_some_and(|o| !o.withdrawing && o.groups.contains(&group));
+                let has_endpoint =
+                    match self.offered.get(&key).and_then(|o| o.multicast.get(&group)) {
                         Some(policy) if policy.threshold == 1 => true,
-                        Some(_) => opts.iter().any(|option| matches!(option.kind,
-                            option_type::IPV4_ENDPOINT | option_type::IPV6_ENDPOINT)
-                            && option.endpoint().is_ok_and(|(_,_,protocol)| protocol == 17)),
-                        None => opts.iter().any(|option| matches!(option.kind,
-                            option_type::IPV4_ENDPOINT | option_type::IPV6_ENDPOINT)),
+                        Some(_) => opts.iter().any(|option| {
+                            matches!(
+                                option.kind,
+                                option_type::IPV4_ENDPOINT | option_type::IPV6_ENDPOINT
+                            ) && option
+                                .endpoint()
+                                .is_ok_and(|(_, _, protocol)| protocol == 17)
+                        }),
+                        None => opts.iter().any(|option| {
+                            matches!(
+                                option.kind,
+                                option_type::IPV4_ENDPOINT | option_type::IPV6_ENDPOINT
+                            )
+                        }),
                     };
-                let lifetime = valid
+                let pre_valid = options_valid && trusted && offered && has_endpoint;
+                let lifetime = pre_valid
                     .then(|| match &self.subscription_validator {
                         Some(check) => check(key, group, &opts).filter(|valid| valid()).map(Some),
                         None => Some(None),
@@ -2904,6 +3023,31 @@ impl DiscoveryEngine {
                     || self.provided.len() < self.max_objects)
                     && self.events.len() + self.deferred_events() < self.max_objects
                     && registration.is_some();
+                if !(valid && capacity)
+                    && let Some(suppressed) = SD_RATE.check(RATE_SUBSCRIBE_NACK)
+                {
+                    let reason = if !options_valid {
+                        "invalid_options"
+                    } else if !trusted {
+                        "untrusted_peer"
+                    } else if !offered {
+                        "service_or_group_unavailable"
+                    } else if !has_endpoint {
+                        "missing_endpoint"
+                    } else if !valid {
+                        "validator_rejected"
+                    } else {
+                        "capacity_exhausted"
+                    };
+                    log::warn!(
+                        target: "network.sd",
+                        "event=subscribe_nack reason={reason} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={counter}{}",
+                        key.service,
+                        key.instance,
+                        key.major,
+                        Suppressed(suppressed)
+                    );
+                }
                 // PRS_SOMEIPSD_00462: one ACK/NACK for each positive Subscribe.
                 let mut ack = Entry::eventgroup(
                     entry_type::SUBSCRIBE_EVENTGROUP_ACK,
@@ -3077,6 +3221,24 @@ impl DiscoveryEngine {
                 } else {
                     None
                 };
+                if let Some(reason) = rejection
+                    && let Some(suppressed) = SD_RATE.check(RATE_ACK_REJECT)
+                {
+                    let reason_str = match reason {
+                        SubscriptionRejection::PeerNack => "peer_nack",
+                        SubscriptionRejection::InvalidAck => "invalid_ack",
+                        SubscriptionRejection::LocalEventCapacity => "local_event_capacity",
+                    };
+                    log::warn!(
+                        target: "network.sd",
+                        "event=subscribe_rejected reason={reason_str} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={}{}",
+                        key.service,
+                        key.instance,
+                        key.major,
+                        e.counter(),
+                        Suppressed(suppressed)
+                    );
+                }
                 let usable = rejection.is_none();
                 self.cancel_queued_subscription(key, group, e.counter(), source);
                 if let Some(s) = self.wanted.get_mut(&(key, group)) {

@@ -383,8 +383,8 @@ notifier=32770
                 (out/(name+'.json')).write_text(json.dumps(value,indent=2)+'\n')
             assert daemon.returncode==0,daemon.returncode
     records=list(map(parse_record,(out/'daemon.log').read_text().splitlines()))
-    assert any(r['target']=='network.sd' and 'cause=Withdrawn' in r['text'] for r in records)
-    assert any(r['target']=='runtime.subscription' and 'state=Active' in r['text'] for r in records)
+    assert any(r['target']=='network.sd' and 'cause=withdrawn' in r['text'] for r in records)
+    assert any(r['target']=='runtime.subscription' and 'state=active' in r['text'] for r in records)
     assert any(r['target']=='runtime.failure' and 'PeerNack' in r['text'] for r in records)
     print(f'PASS {len(results)} SD subscription cells retry_max={retry_max}, retry_delay_ms={delay}; local independent bytes')
 

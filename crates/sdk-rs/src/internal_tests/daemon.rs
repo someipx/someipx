@@ -444,7 +444,7 @@ fn logging_daemon(file: Option<&std::path::Path>) -> Daemon {
         ]);
     } else {
         process
-            .args(["--log-console", "--log-level", "debug"])
+            .args(["--log-level", "debug"])
             .stderr(std::process::Stdio::piped());
     }
     let child = process.spawn().unwrap();
@@ -515,7 +515,7 @@ fn daemon_file_log_filter_excludes_business_payload() {
     assert!(!contents.contains(secret));
     for line in contents.lines() {
         let (header, event) = line.split_once(" - ").unwrap();
-        assert!(header.contains(" runtime.call elapsed_ms="));
+        assert!(header.contains(" runtime.call mono_ms="));
         assert!(event.contains("kind=call"));
     }
     drop(client);

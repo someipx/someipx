@@ -9,7 +9,7 @@ use someipx_config::{ConfigDocument, ServiceContract};
 use someipx_ipc::protocol::message_type;
 use someipx_ipc::protocol::return_code;
 use someipx_ipc::{ResourceCause, Session};
-use someipx_observability::application as app_log;
+use someipx_observability as app_log;
 use someipx_observability::resource::ResourceKind;
 pub use someipx_wire::e2e::{E2eStatus, ProfileCheckStatus, SmState};
 use std::{
@@ -35,10 +35,11 @@ pub use pools::{SdkThreadRole, ThreadStartHook, ThreadStartInfo, set_thread_star
 mod types;
 pub use types::*;
 
-/// Severity level delivered to an external SDK log handler.
+/// Severity level for SDK log filtering and external log handler records.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogLevel {
+    Off = 0,
     Error = 1,
     Warn = 2,
     Info = 3,
@@ -50,45 +51,78 @@ pub enum LogLevel {
 #[derive(Debug, Clone, Copy)]
 pub struct LogRecord<'a> {
     pub level: LogLevel,
-    pub target: &'a str,
+    pub wall_unix_ms: u64,
+    pub mono_ms: u64,
+    pub pid: u32,
     pub thread_id: Option<u64>,
+    pub target: &'a str,
     pub thread_name: Option<&'a str>,
     pub message: &'a str,
     pub truncated: bool,
 }
 
-/// Register a process-wide external log callback before any SDK configuration
-/// parsing or daemon connection. When installed, no rotating file sink thread
-/// (`someipx-log-sink`) is started and no local log file is created.
-pub fn set_log_handler(
-    handler: impl Fn(&LogRecord<'_>) + Send + Sync + 'static,
-) -> Result<(), Error> {
-    let adapter: someipx_observability::application::ExternalLogHandler = Arc::new(
-        move |record: &someipx_observability::application::ExternalLogRecord<'_>| {
-            let level = match record.level {
-                someipx_observability::Level::Error => LogLevel::Error,
-                someipx_observability::Level::Warn => LogLevel::Warn,
-                someipx_observability::Level::Info => LogLevel::Info,
-                someipx_observability::Level::Debug => LogLevel::Debug,
-                someipx_observability::Level::Trace => LogLevel::Trace,
-            };
-            handler(&LogRecord {
-                level,
-                target: record.target,
-                thread_id: record.thread_id,
-                thread_name: record.thread_name,
-                message: record.message,
-                truncated: record.truncated,
-            });
-        },
-    );
-    someipx_observability::application::set_external_handler(adapter).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            err(ErrorCode::Conflict, "log handler already initialized")
-        } else {
-            err(ErrorCode::InvalidConfig, &e.to_string())
-        }
-    })
+fn to_level_filter(level: LogLevel) -> app_log::LevelFilter {
+    match level {
+        LogLevel::Off => app_log::LevelFilter::Off,
+        LogLevel::Error => app_log::LevelFilter::Error,
+        LogLevel::Warn => app_log::LevelFilter::Warn,
+        LogLevel::Info => app_log::LevelFilter::Info,
+        LogLevel::Debug => app_log::LevelFilter::Debug,
+        LogLevel::Trace => app_log::LevelFilter::Trace,
+    }
+}
+
+/// Register a process-wide external log callback (replaces the active sink).
+/// No local rotating log file or `someipx-log-sink` thread is created.
+pub fn set_log_handler(handler: impl Fn(&LogRecord<'_>) + Send + Sync + 'static) {
+    let adapter: app_log::LogHandler = Arc::new(move |record: &app_log::LogRecord<'_>| {
+        let level = match record.level {
+            app_log::Level::Error => LogLevel::Error,
+            app_log::Level::Warn => LogLevel::Warn,
+            app_log::Level::Info => LogLevel::Info,
+            app_log::Level::Debug => LogLevel::Debug,
+            app_log::Level::Trace => LogLevel::Trace,
+        };
+        handler(&LogRecord {
+            level,
+            wall_unix_ms: record.wall_unix_ms,
+            mono_ms: record.mono_ms,
+            pid: record.pid,
+            thread_id: record.thread_id,
+            target: record.target,
+            thread_name: record.thread_name,
+            message: record.message,
+            truncated: record.truncated,
+        });
+    });
+    app_log::set_external_handler(adapter);
+}
+
+/// Clear any installed external log handler or file sink and restore default `stderr` logging.
+pub fn clear_log_handler() {
+    app_log::clear_external_handler();
+}
+
+/// Route SDK log output to an explicit bounded rotating log file.
+pub fn set_log_file(path: impl AsRef<Path>, max_bytes: u64, keep_files: u8) -> Result<(), Error> {
+    app_log::set_file_sink(path.as_ref(), max_bytes, keep_files)
+        .map_err(|e| err(ErrorCode::InvalidConfig, &e.to_string()))
+}
+
+/// Update the global SDK log level at runtime (clears per-target overrides).
+pub fn set_log_level(level: LogLevel) {
+    app_log::set_level(to_level_filter(level));
+}
+
+/// Parse and apply a compact SDK log filter specification at runtime
+/// (for example `"warn,sdk.call=debug"`).
+pub fn set_log_filter(spec: &str) -> Result<(), Error> {
+    app_log::set_filter_spec(spec).map_err(|e| err(ErrorCode::InvalidConfig, &e.to_string()))
+}
+
+/// Forward SDK log records directly to the host process's installed Rust `log` crate facade.
+pub fn use_rust_log_facade() -> Result<(), Error> {
+    app_log::use_rust_log_facade().map_err(|e| err(ErrorCode::Conflict, &e.to_string()))
 }
 
 #[path = "e2e.rs"]
@@ -937,7 +971,10 @@ impl Application {
             self.inner.client().inner.warn(
                 "sdk.registration",
                 format_args!(
-                    "action=register service={service:?} method={selector:?} error={:?} reason={}",
+                    "action=register svc=0x{:04x} inst=0x{:04x} major={} selector={selector:?} error={:?} reason={}",
+                    service.service_id,
+                    service.instance_id,
+                    service.major,
                     e.code,
                     local_cause(e)
                 ),
@@ -1025,7 +1062,13 @@ impl Application {
                 .clone();
             let route = book.requests.get_mut(&(service, method)).unwrap();
             route.1 = selected;
-            client.inner.info("sdk.registration",format_args!("action=registered service={service:?} method={method} handle={} selector={selector:?}",route.0));
+            client.inner.info(
+                "sdk.registration",
+                format_args!(
+                    "action=registered svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} handle={}",
+                    service.service_id, service.instance_id, service.major, route.0
+                ),
+            );
         }
         Ok(())
     }
@@ -1120,7 +1163,10 @@ impl Application {
         book.request_handlers.remove(&(service, selector));
         self.inner.client().inner.info(
             "sdk.registration",
-            format_args!("action=unregistered service={service:?} selector={selector:?}"),
+            format_args!(
+                "action=unregistered svc=0x{:04x} inst=0x{:04x} major={} selector={selector:?}",
+                service.service_id, service.instance_id, service.major
+            ),
         );
         for (method, fallback) in fallbacks {
             if let Some(request) = book.requests.get_mut(&(service, method)) {
@@ -1163,7 +1209,10 @@ impl Application {
         drop(book);
         self.inner.client().inner.info(
             "sdk.service",
-            format_args!("action=offer service={service:?} handle={handle}"),
+            format_args!(
+                "action=offer svc=0x{:04x} inst=0x{:04x} major={} handle={handle}",
+                service.service_id, service.instance_id, service.major
+            ),
         );
         Ok(())
     }
@@ -1198,7 +1247,10 @@ impl Application {
             drop(book);
             self.inner.client().inner.info(
                 "sdk.service",
-                format_args!("action=stop_offer_offline service={service:?}"),
+                format_args!(
+                    "action=stop_offer_offline svc=0x{:04x} inst=0x{:04x} major={}",
+                    service.service_id, service.instance_id, service.major
+                ),
             );
             return Ok(());
         }
@@ -1214,10 +1266,23 @@ impl Application {
         let mut book = self.inner.book.lock();
         book.offers.remove(&service);
         drop(book);
-        self.inner.client().inner.info(
-            "sdk.service",
-            format_args!("action=stop_offer service={service:?} handle={offer:?}"),
-        );
+        if let Some(offer) = offer {
+            self.inner.client().inner.info(
+                "sdk.service",
+                format_args!(
+                    "action=stop_offer svc=0x{:04x} inst=0x{:04x} major={} handle={offer}",
+                    service.service_id, service.instance_id, service.major
+                ),
+            );
+        } else {
+            self.inner.client().inner.info(
+                "sdk.service",
+                format_args!(
+                    "action=stop_offer svc=0x{:04x} inst=0x{:04x} major={}",
+                    service.service_id, service.instance_id, service.major
+                ),
+            );
+        }
         Ok(())
     }
     /// Register continuous discovery without waiting for any service or daemon response.
@@ -1466,11 +1531,14 @@ impl Application {
         .inspect_err(|e| self.log_call_rejection(token, method, e))
     }
     fn log_call_rejection(&self, token: &ServiceToken, method: u16, e: &Error) {
+        let svc = token.service();
         self.inner.client().inner.warn(
             "sdk.call",
             format_args!(
-                "stage=local_admission service={:?} method={method} handle={} error={:?} reason={}",
-                token.service(),
+                "stage=local_admission svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} handle={} error={:?} reason={}",
+                svc.service_id,
+                svc.instance_id,
+                svc.major,
                 token.0.handle,
                 e.code,
                 local_cause(e)
@@ -1673,15 +1741,26 @@ impl Application {
                 RequestOutcome::Failed(e) => app_log::warn(
                     "sdk.call",
                     format_args!(
-                        "boot={} session={} operation={request_id} service={service:?} method={method} stage=result error={:?} reason={}",
-                        session.boot, session.id, e.code, local_cause(e)
+                        "boot={} session={} operation={request_id} svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} stage=result error={:?} reason={}",
+                        session.boot,
+                        session.id,
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        e.code,
+                        local_cause(e)
                     ),
                 ),
                 RequestOutcome::Response(r) if r.wire_return_code() != 0 => app_log::warn(
                     "sdk.call",
                     format_args!(
-                        "boot={} session={} operation={request_id} service={service:?} method={method} stage=response return_code={}",
-                        session.boot, session.id, r.wire_return_code()
+                        "boot={} session={} operation={request_id} svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} stage=response rc=0x{:02x}",
+                        session.boot,
+                        session.id,
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        r.wire_return_code()
                     ),
                 ),
                 _ => {}
@@ -1718,10 +1797,19 @@ impl Application {
     ) -> Result<Subscription, Error> {
         self.submit_subscription(token, event, on_event, on_state)
             .inspect_err(|e| {
-                self.inner.client().inner.warn("sdk.subscription", format_args!(
-                "stage=local_admission service={:?} event={event} token={} error={:?} reason={}",
-                token.service(), token.0.handle, e.code, local_cause(e)
-            ));
+                let svc = token.service();
+                self.inner.client().inner.warn(
+                    "sdk.subscription",
+                    format_args!(
+                        "stage=local_admission svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} token={} error={:?} reason={}",
+                        svc.service_id,
+                        svc.instance_id,
+                        svc.major,
+                        token.0.handle,
+                        e.code,
+                        local_cause(e)
+                    ),
+                );
             })
     }
     fn submit_subscription(
@@ -1839,11 +1927,14 @@ impl Application {
                     book.subscription_handlers.remove(&(owner, event));
                     drop(book);
                     if present {
+                        let svc = token.service();
                         client.inner.warn(
                             "sdk.subscription",
                             format_args!(
-                                "stage=create service={:?} event={event} token={daemon_token} error={:?}",
-                                token.service(),
+                                "stage=create svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} token={daemon_token} error={:?}",
+                                svc.service_id,
+                                svc.instance_id,
+                                svc.major,
                                 error.code
                             ),
                         );
@@ -2677,14 +2768,23 @@ impl Inner {
         value: ServiceAvailability,
     ) {
         match &value {
-            ServiceAvailability::Available(t) => self.client().inner.info(
+            ServiceAvailability::Available(t) => {
+                let s = t.service();
+                self.client().inner.info(
+                    "sdk.discovery",
+                    format_args!(
+                        "available svc=0x{:04x} inst=0x{:04x} major={} handle={}",
+                        s.service_id, s.instance_id, s.major, t.0.handle
+                    ),
+                );
+            }
+            ServiceAvailability::Unavailable(s) => self.client().inner.info(
                 "sdk.discovery",
-                format_args!("available service={:?} handle={}", t.service(), t.0.handle),
+                format_args!(
+                    "unavailable svc=0x{:04x} inst=0x{:04x} major={}",
+                    s.service_id, s.instance_id, s.major
+                ),
             ),
-            ServiceAvailability::Unavailable(s) => self
-                .client()
-                .inner
-                .info("sdk.discovery", format_args!("unavailable service={s:?}")),
             ServiceAvailability::Failed(e) => self.client().inner.warn(
                 "sdk.discovery",
                 format_args!("discovery_failed error={:?}", e.code),
@@ -2866,7 +2966,10 @@ impl Inner {
             let client = self.client();
             client.inner.warn(
                 "sdk.discovery",
-                format_args!("service={service:?} watch={serial} error={:?}", error.code),
+                format_args!(
+                    "svc=0x{:04x} inst=0x{:04x} major={} watch={serial} error={:?}",
+                    service.service_id, service.instance_id, service.major, error.code
+                ),
             );
             if let Some(token) = watch.token {
                 self.retire_token(&token);
@@ -3354,7 +3457,8 @@ impl Inner {
                     self.report_loss(
                         1,
                         format_args!(
-                            "reason={reason} service={service:?} method={method} trace_id={token}"
+                            "reason={reason} domain={} svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} trace_id={token}",
+                            service.domain, service.service_id, service.instance_id, service.major
                         ),
                     );
                 }
@@ -3385,7 +3489,13 @@ impl Inner {
                             >= 8
                         {
                             drop(book);
-                            self.report_loss(1, format_args!("reason=early_notification_limit subscription={handle} service={service:?} event={event}"));
+                            self.report_loss(
+                                1,
+                                format_args!(
+                                    "reason=early_notification_limit subscription={handle} domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x}",
+                                    service.domain, service.service_id, service.instance_id, service.major
+                                ),
+                            );
                             return;
                         }
                         book.early_notifications.entry(handle).or_default().push(
@@ -3461,7 +3571,23 @@ impl Inner {
                             },
                         );
                     } else {
-                        self.report_loss(1, format_args!("reason=event_callback_capacity subscription={subscription:?} service={service:?} event={event}"));
+                        if let Some(sub) = subscription {
+                            self.report_loss(
+                                1,
+                                format_args!(
+                                    "reason=event_callback_capacity subscription={sub} domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x}",
+                                    service.domain, service.service_id, service.instance_id, service.major
+                                ),
+                            );
+                        } else {
+                            self.report_loss(
+                                1,
+                                format_args!(
+                                    "reason=event_callback_capacity domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x}",
+                                    service.domain, service.service_id, service.instance_id, service.major
+                                ),
+                            );
+                        }
                     }
                 }
             }

@@ -414,13 +414,32 @@ impl Connection {
         }
     }
     pub fn decode_failure(&self, error: &someipx_wire::Error) {
+        static RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::new(1);
+        let Some(suppressed) = RATE.check() else {
+            return;
+        };
         let book = self.0.monitor.0.lock();
         let identity = self
             .0
             .id
             .and_then(|id| book.entries.get(&id))
             .map(|entry| &entry.identity);
-        log::warn!(target:"network.response","ignored reason=decode error={error:?} connection={:?} domain={:?} peer={:?} transport={:?}",self.0.id,identity.map(|i|&i.domain),identity.and_then(|i|i.peer),identity.map(|i|i.transport));
+        let conn = self.0.id.unwrap_or(0);
+        let domain = identity.map_or("-", |i| i.domain.as_str());
+        let transport = identity.map_or("-", |i| i.transport);
+        match identity.and_then(|i| i.peer) {
+            Some(peer) => log::warn!(
+                target: "network.response",
+                "ignored reason=decode error={error:?} conn={conn} domain={domain} peer={peer} transport={transport}{}",
+                someipx_observability::Suppressed(suppressed)
+            ),
+            None => log::warn!(
+                target: "network.response",
+                "ignored reason=decode error={error:?} conn={conn} domain={domain} transport={transport}{}",
+                someipx_observability::Suppressed(suppressed)
+            ),
+        }
     }
     pub fn reassembly_failure(
         &self,
@@ -428,6 +447,8 @@ impl Connection {
         id: someipx_wire::tp::FragmentId,
         failure: someipx_wire::tp::ReassemblyFailure,
     ) {
+        static RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::new(1);
         use someipx_wire::tp::ReassemblyFailure;
         let mut book = self.0.monitor.0.lock();
         let mut superseded_by = None;
@@ -451,11 +472,37 @@ impl Connection {
             }
         };
         let entry = self.0.id.and_then(|k| book.entries.get(&k));
+        let peer = source.or_else(|| entry.and_then(|e| e.identity.peer));
+        let domain = entry.map_or("-", |e| e.identity.domain.as_str());
+        let role = entry.map_or("-", |e| e.identity.role);
         let event = serde_json::json!({"unix_millis":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             "connection_id":self.0.id,"domain":entry.map(|e|&e.identity.domain),"role":entry.map(|e|e.identity.role),
-            "peer":source.or_else(||entry.and_then(|e|e.identity.peer)),"service":id.service,"method":id.method,
+            "peer":peer,"service":id.service,"method":id.method,
             "client_id":id.client,"session_id":id.session,"reason":reason,"superseded_by_session":superseded_by});
-        log::warn!(target:"network.tp","{event}");
+        if let Some(suppressed) = RATE.check() {
+            let conn = self.0.id.unwrap_or(0);
+            let mut msg =
+                format!("event=reassembly_failed conn={conn} domain={domain} role={role}");
+            if let Some(peer) = peer {
+                let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut msg,
+                format_args!(
+                    " svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={reason}",
+                    id.service, id.method, id.client, id.session
+                ),
+            );
+            if let Some(by) = superseded_by {
+                let _ =
+                    std::fmt::Write::write_fmt(&mut msg, format_args!(" superseded_by=0x{by:04x}"));
+            }
+            log::warn!(
+                target: "network.tp",
+                "{msg}{}",
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
         if book.recent_tp_failures.len() == 64 {
             book.recent_tp_failures.pop_front();
         }
@@ -558,7 +605,25 @@ impl Connection {
         if let Some(f) = b.faults.remove(&key) {
             b.fault_bytes = b.fault_bytes.saturating_sub(f.weight);
             let ms = f.since.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            log::info!(target:"network.connection","recovered id={:?} failed_id={:?} domain={:?} role={} transport={} local={:?} peer={:?} elapsed_ms={ms} prior_error={}", self.0.id, f.connection_id, f.domain, f.role, f.transport, f.local, f.peer, f.error);
+            let mut msg = format!(
+                "recovered id={} failed_id={} domain={} role={} transport={}",
+                self.0.id.unwrap_or(0),
+                f.connection_id.unwrap_or(0),
+                f.domain,
+                f.role,
+                f.transport
+            );
+            if let Some(local) = f.local {
+                let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" local={local}"));
+            }
+            if let Some(peer) = f.peer {
+                let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
+            }
+            log::info!(
+                target: "network.connection",
+                "{msg} elapsed_ms={ms} prior_error={}",
+                f.error
+            );
             b.metrics.recoveries = b.metrics.recoveries.saturating_add(1);
             b.metrics.recovery_total_ms = b.metrics.recovery_total_ms.saturating_add(ms);
             b.metrics.recovery_max_ms = b.metrics.recovery_max_ms.max(ms);
@@ -572,7 +637,43 @@ impl Connection {
         if e.state == State::Failed {
             return;
         }
-        log::warn!(target:"network.connection","failed id={:?} session={:?} domain={:?} role={} transport={} local={:?} peer={:?} previous={:?} error={kind:?} services={:?} service_count={}",self.0.id,e.session,e.identity.domain,e.identity.role,e.identity.transport,e.identity.local,e.identity.peer,e.state,&e.identity.services[..e.identity.services.len().min(4)],e.identity.services.len());
+        let mut msg = format!(
+            "failed id={} domain={} role={} transport={}",
+            self.0.id.unwrap_or(0),
+            e.identity.domain,
+            e.identity.role,
+            e.identity.transport
+        );
+        if let Some(session) = e.session {
+            let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" session={session}"));
+        }
+        if let Some(local) = e.identity.local {
+            let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" local={local}"));
+        }
+        if let Some(peer) = e.identity.peer {
+            let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut msg,
+            format_args!(
+                " previous={:?} error={kind:?} service_count={}",
+                e.state,
+                e.identity.services.len()
+            ),
+        );
+        if !e.identity.services.is_empty() {
+            msg.push_str(" services=");
+            for (idx, s) in e.identity.services.iter().take(4).enumerate() {
+                if idx > 0 {
+                    msg.push(',');
+                }
+                let _ = std::fmt::Write::write_fmt(
+                    &mut msg,
+                    format_args!("0x{:04x}:0x{:04x}", s.service_id, s.instance_id),
+                );
+            }
+        }
+        log::warn!(target: "network.connection", "{msg}");
         let handshake = e.state == State::Handshaking;
         e.state = State::Failed;
         e.since = Instant::now();

@@ -213,7 +213,7 @@ fn run_daemon() -> std::io::Result<()> {
         .collect::<std::io::Result<_>>()?;
     if args.iter().any(|x| x == "--help") {
         println!(
-            "someipxd [--socket PATH] [--socket-mode MODE] [--socket-group GROUP] [--admin-socket PATH] [--admin-uid UID ...] [--lock-platform-config] [--config FILE ...] [--log-level LEVEL] [--log-console | --log-file FILE | --log-udp IP:PORT] [--log-filter TARGET=LEVEL] [--allow-unconfigured] [--workers 1..16]\nSee doc/progress.md for implementation status."
+            "someipxd [--socket PATH] [--socket-mode MODE] [--socket-group GROUP] [--admin-socket PATH] [--admin-uid UID ...] [--lock-platform-config] [--config FILE ...] [--log-level LEVEL] [--log-filter TARGET=LEVEL ...] [--log-file FILE [--log-max-bytes BYTES] [--log-keep-files 1..64]] [--allow-unconfigured] [--workers 1..16]\nSee doc/progress.md for implementation status."
         );
         return Ok(());
     }
@@ -221,10 +221,10 @@ fn run_daemon() -> std::io::Result<()> {
     let mut config_files = 0;
     while cursor < args.len() {
         match args[cursor].as_str() {
-            "--allow-unconfigured" | "--log-console" | "--lock-platform-config" => cursor += 1,
+            "--allow-unconfigured" | "--lock-platform-config" => cursor += 1,
             "--socket" | "--socket-mode" | "--socket-group" | "--admin-socket" | "--admin-uid"
-            | "--config" | "--log-level" | "--log-file" | "--log-udp" | "--log-filter"
-            | "--workers" => {
+            | "--config" | "--log-level" | "--log-file" | "--log-max-bytes"
+            | "--log-keep-files" | "--log-filter" | "--workers" => {
                 if args.get(cursor + 1).is_none_or(|v| v.starts_with("--")) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -260,51 +260,71 @@ fn run_daemon() -> std::io::Result<()> {
             .map(|a| a[1].as_str())
     };
     let mut log_config = logging::Config::default();
-    if let Some(level) = value("--log-level") {
-        log_config.level = level
-            .parse()
-            .map_err(|_| std::io::Error::other("invalid log level"))?;
+    let cli_level = value("--log-level");
+    let cli_filters: Vec<_> = args
+        .windows(2)
+        .filter(|a| a[0] == "--log-filter")
+        .map(|a| a[1].as_str())
+        .collect();
+    if cli_level.is_none() && cli_filters.is_empty() {
+        log_config.filter = logging::FilterConfig::from_env();
+    } else {
+        if let Some(level) = cli_level {
+            log_config.filter.level = logging::parse_level_filter(level)?;
+        }
+        for filter in cli_filters {
+            let (target, level) = filter.split_once('=').ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "log filter requires target=level",
+                )
+            })?;
+            log_config
+                .filter
+                .target_levels
+                .insert(target.into(), logging::parse_level_filter(level)?);
+        }
     }
-    for filter in args.windows(2).filter(|a| a[0] == "--log-filter") {
-        let (target, level) = filter[1].split_once('=').ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "log filter requires target=level",
-            )
-        })?;
-        log_config.target_levels.insert(
-            target.into(),
-            level
-                .parse()
-                .map_err(|_| std::io::Error::other("invalid log filter level"))?,
-        );
-    }
-    let console = args.iter().any(|x| x == "--log-console");
-    if [
-        console,
-        value("--log-file").is_some(),
-        value("--log-udp").is_some(),
-    ]
-    .into_iter()
-    .filter(|yes| *yes)
-    .count()
-        > 1
-    {
+    let startup_log_filter = log_config.filter.clone();
+    let max_bytes_arg = value("--log-max-bytes");
+    let keep_files_arg = value("--log-keep-files");
+    if value("--log-file").is_none() && (max_bytes_arg.is_some() || keep_files_arg.is_some()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "choose one log destination",
+            "--log-max-bytes and --log-keep-files require --log-file",
         ));
     }
     let sink: Box<dyn logging::Sink> = if let Some(path) = value("--log-file") {
-        Box::new(logging::FilePolicy::load()?.at(std::path::Path::new(path))?)
-    } else if let Some(addr) = value("--log-udp") {
-        Box::new(logging::UdpSink::new(addr.parse().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid log UDP address")
-        })?)?)
-    } else if console {
-        Box::new(logging::ConsoleSink)
+        let max_bytes = max_bytes_arg
+            .map(str::parse::<u64>)
+            .transpose()
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid --log-max-bytes")
+            })?
+            .unwrap_or(logging::DEFAULT_MAX_FILE_BYTES);
+        if max_bytes < logging::MIN_MAX_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "--log-max-bytes must be at least {}",
+                    logging::MIN_MAX_FILE_BYTES
+                ),
+            ));
+        }
+        let keep_files = keep_files_arg
+            .map(str::parse::<u8>)
+            .transpose()
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid --log-keep-files")
+            })?
+            .unwrap_or(logging::DEFAULT_KEEP_FILES);
+        Box::new(logging::FileSink::open(
+            std::path::Path::new(path),
+            max_bytes,
+            keep_files,
+        )?)
     } else {
-        Box::new(logging::FilePolicy::load()?.daemon()?)
+        Box::new(logging::ConsoleSink)
     };
     logging::install_global(logging::Logger::new(log_config, sink)?)?;
     let allow_unconfigured = args.iter().any(|a| a == "--allow-unconfigured");
@@ -357,6 +377,7 @@ fn run_daemon() -> std::io::Result<()> {
     let admin_policy = ipc_session::AdminPolicy {
         allowed_uids: admin_uids,
         require_admin_socket: admin_socket_arg.is_some(),
+        log_control: ipc_session::LogControl::new(startup_log_filter),
     };
     let boot = generate_boot_id()?;
     let runtime = std::sync::Arc::new(someipx_runtime::Runtime::with_shards(boot, worker_count));
@@ -466,7 +487,10 @@ fn run_daemon() -> std::io::Result<()> {
                 }
             })
         };
-        log::info!("someipxd async runtime ready: {path}; workers={worker_count} boot={boot}");
+        log::info!(
+            target: "runtime.lifecycle",
+            "someipxd async runtime ready: {path}; workers={worker_count} boot={boot}"
+        );
         loop {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -594,17 +618,24 @@ fn run_daemon() -> std::io::Result<()> {
     let joined = pool.join();
     drop(configuration);
     let config_joined = config_worker.join();
-    log::info!("reactor lock metrics: {}", runtime.runtime_lock_metrics());
+    log::info!(
+        target: "runtime.lifecycle",
+        "reactor lock metrics: {}",
+        runtime.runtime_lock_metrics()
+    );
     drop(sighup_pipe);
     let removed = socket_path.remove();
     let admin_removed = admin_socket_path.map_or(Ok(()), BoundSocketPath::remove);
     if let Err(error) = &removed {
-        log::warn!("IPC socket path cleanup failed: {error}");
+        log::warn!(target: "runtime.lifecycle", "IPC socket path cleanup failed: {error}");
     }
     if let Err(error) = &admin_removed {
-        log::warn!("admin IPC socket path cleanup failed: {error}");
+        log::warn!(target: "runtime.lifecycle", "admin IPC socket path cleanup failed: {error}");
     }
-    log::info!("daemon stopped resources_released=true");
+    log::info!(
+        target: "runtime.lifecycle",
+        "daemon stopped resources_released=true"
+    );
     if !someipx_observability::flush(LOG_FLUSH_TIMEOUT) {
         // The sink itself may be blocked. Reporting synchronously to stderr
         // would bypass the deadline and can prevent process termination.

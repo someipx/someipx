@@ -59,7 +59,7 @@ groups=[1]
     def check(name,expected,actual):results.append(dict(case=name,expected=expected,actual=actual,passed=expected==actual))
     def kinds(rows):return [b[24] for b in rows if len(b)>=40 and b[:4]==b'\xff\xff\x81\0']
     with tempfile.TemporaryDirectory(prefix='sx-sd6-') as tmp,(out/'daemon.log').open('w') as log:
-        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',tmp+'/ipc'],stdout=log,stderr=log)
+        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',tmp+'/ipc'],stdout=log,stderr=log)
         app=None
         try:
             app=connect(tmp+'/ipc',daemon);session=request(app,None,1,{'Attach':dict(name='identity-provider',config=config)})['Attached']['session']

@@ -1,8 +1,10 @@
 use super::*;
 use std::{
+    collections::BTreeMap,
     sync::{Mutex, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
 struct Blocked {
     entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
@@ -14,6 +16,7 @@ impl Sink for Blocked {
         Ok(())
     }
 }
+
 #[test]
 fn rotation_keeps_two_bounded_files_and_latest_records() {
     let path = std::env::temp_dir().join(format!(
@@ -26,16 +29,13 @@ fn rotation_keeps_two_bounded_files_and_latest_records() {
     ));
     let logger = Logger::new(
         Config::default(),
-        Box::new(FileSink::open(&path, 360, 2, None).unwrap()),
+        Box::new(FileSink::open(&path, 360, 2).unwrap()),
     )
     .unwrap();
     for i in 0..10 {
         logger.emit(Level::Warn, "runtime", format_args!("bounded record {i}"));
     }
-    wait_until(|| {
-        let s = logger.stats();
-        s.written + s.io_errors == 10
-    });
+    assert!(logger.flush(Duration::from_secs(2)));
     assert_eq!(logger.stats().written, 10);
     assert_eq!(logger.stats().io_errors, 0);
     let archive = path.with_added_extension("1");
@@ -61,22 +61,25 @@ fn rotation_keeps_two_bounded_files_and_latest_records() {
     std::fs::remove_file(archive).unwrap();
     assert!(std::fs::metadata(&path).unwrap().len() <= 360);
     for line in std::fs::read_to_string(&path).unwrap().lines() {
-        assert!(line.contains(" runtime elapsed_ms=") && line.contains(" - bounded record "));
+        assert!(line.contains(" runtime mono_ms=") && line.contains(" - bounded record "));
     }
     drop(logger);
     std::fs::remove_file(path).unwrap();
 }
+
 #[test]
 fn rotation_after_interrupted_renames_fills_gap_before_evicting_history() {
     let dir = std::env::temp_dir().join(format!("sx-rotate-gap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("app.log");
     std::fs::write(&path, [b'A'; 256]).unwrap();
     // The old .1 has already moved. Neither .2 nor .3 needs to shift again.
     std::fs::write(path.with_added_extension("2"), b"older").unwrap();
     std::fs::write(path.with_added_extension("3"), b"oldest").unwrap();
-    let mut sink = FileSink::open(&path, 256, 4, None).unwrap();
+    let mut sink = FileSink::open(&path, 256, 4).unwrap();
     sink.write(b"new record\n").unwrap();
+    sink.flush().unwrap();
     assert_eq!(
         std::fs::read(path.with_added_extension("1")).unwrap(),
         [b'A'; 256]
@@ -92,8 +95,9 @@ fn rotation_after_interrupted_renames_fills_gap_before_evicting_history() {
     drop(sink);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
 #[test]
-fn file_sink_appends_complete_lines_with_producer_metadata() {
+fn file_sink_appends_complete_lines_with_dual_timestamps_and_producer_metadata() {
     let path = std::env::temp_dir().join(format!(
         "sx-log-{}-{}.log",
         std::process::id(),
@@ -104,14 +108,11 @@ fn file_sink_appends_complete_lines_with_producer_metadata() {
     ));
     let logger = Logger::new(
         Config::default(),
-        Box::new(FilePolicy::default().at(&path).unwrap()),
+        Box::new(FileSink::open(&path, DEFAULT_MAX_FILE_BYTES, DEFAULT_KEEP_FILES).unwrap()),
     )
     .unwrap();
-    // One named and one unnamed producer share an asynchronous file sink.
-    let before = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
+    let before_wall = wall_unix_ms();
+    let before_mono = monotonic_ms();
     let producer = logger.clone();
     std::thread::Builder::new()
         .name("callback-1".into())
@@ -126,35 +127,34 @@ fn file_sink_appends_complete_lines_with_producer_metadata() {
         .join()
         .unwrap();
     assert!(logger.flush(Duration::from_secs(1)));
-    let after = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
+    let after_wall = wall_unix_ms();
+    let after_mono = monotonic_ms();
     let text = std::fs::read_to_string(&path).unwrap();
     let rows: Vec<_> = text.lines().collect();
     assert_eq!(rows.len(), 2);
-    let mut elapsed = Vec::new();
+    let mut monos = Vec::new();
     for row in &rows {
         let tokens: Vec<_> = row.split_whitespace().collect();
         let time: jiff::Timestamp = format!("{}T{}", tokens[0], tokens[1]).parse().unwrap();
-        assert!((before..=after).contains(&(time.as_millisecond() as u128)));
+        assert!((before_wall..=after_wall).contains(&(time.as_millisecond() as u64)));
         assert_eq!(tokens[3], format!("pid={}", std::process::id()));
         assert!(tokens[4].starts_with("tid="));
-        elapsed.push(
-            tokens[6]
-                .strip_prefix("elapsed_ms=")
-                .unwrap()
-                .parse::<u64>()
-                .unwrap(),
-        );
+        let mono = tokens[6]
+            .strip_prefix("mono_ms=")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((before_mono..=after_mono).contains(&mono));
+        monos.push(mono);
     }
-    assert!(elapsed[0] <= elapsed[1]);
+    assert!(monos[0] <= monos[1]);
     assert!(rows[0].contains(" WARN ") && rows[0].ends_with(" thread=callback-1 - first"));
     assert!(rows[1].contains(" ERROR ") && rows[1].ends_with(" - second"));
     assert!(!rows[1].contains(" thread="));
     drop(logger);
     std::fs::remove_file(path).unwrap();
 }
+
 #[test]
 fn blocked_sink_does_not_block_producers() {
     let (et, er) = mpsc::channel();
@@ -183,12 +183,14 @@ fn blocked_sink_does_not_block_producers() {
     assert_eq!(logger.stats().queued, 1);
     drop(rt);
 }
+
 struct Broken;
 impl Sink for Broken {
     fn write(&mut self, _: &[u8]) -> io::Result<()> {
         Err(io::Error::other("injected"))
     }
 }
+
 fn wait_until(f: impl Fn() -> bool) {
     let until = Instant::now() + Duration::from_secs(2);
     while !f() {
@@ -196,6 +198,7 @@ fn wait_until(f: impl Fn() -> bool) {
         std::thread::yield_now();
     }
 }
+
 #[test]
 fn flush_observes_writes_errors_and_blocked_sink_deadline() {
     let records = Arc::new(Mutex::new(vec![]));
@@ -226,6 +229,7 @@ fn flush_observes_writes_errors_and_blocked_sink_deadline() {
     drop(release);
     assert!(logger.flush(Duration::from_secs(1)));
 }
+
 #[test]
 fn errors_are_counted_without_recursive_logging() {
     let l = Logger::new(Config::default(), Box::new(Broken)).unwrap();
@@ -233,6 +237,7 @@ fn errors_are_counted_without_recursive_logging() {
     wait_until(|| l.stats().io_errors == 1);
     assert_eq!(l.stats().written, 0);
 }
+
 struct Capture(Arc<Mutex<Vec<String>>>);
 impl Sink for Capture {
     fn write(&mut self, r: &[u8]) -> io::Result<()> {
@@ -243,6 +248,7 @@ impl Sink for Capture {
         Ok(())
     }
 }
+
 #[test]
 fn device_file_reports_queue_loss_and_failed_writes_after_recovery() {
     struct Recover {
@@ -261,6 +267,9 @@ fn device_file_reports_queue_loss_and_failed_writes_after_recovery() {
             } else {
                 self.file.write(r)
             }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
         }
     }
     let path = std::env::temp_dir().join(format!(
@@ -281,7 +290,7 @@ fn device_file_reports_queue_loss_and_failed_writes_after_recovery() {
         Box::new(Recover {
             entered: enter,
             resume: paused,
-            file: FilePolicy::default().at(&path).unwrap(),
+            file: FileSink::open(&path, DEFAULT_MAX_FILE_BYTES, DEFAULT_KEEP_FILES).unwrap(),
             first: true,
         }),
     )
@@ -301,53 +310,51 @@ fn device_file_reports_queue_loss_and_failed_writes_after_recovery() {
     );
     let loss = output
         .lines()
-        .find(|line| line.contains(" logging.loss elapsed_ms="))
+        .find(|line| line.contains(" logging.loss mono_ms="))
         .unwrap();
     assert!(loss.contains(" thread=someipx-log-sink - "));
     assert!(loss.contains(&format!(" pid={} ", std::process::id())));
     std::fs::remove_file(path).unwrap();
 }
+
 #[test]
-fn filtering_and_utf8_bounds() {
+fn filtering_dynamic_updates_and_utf8_bounds() {
     let records = Arc::new(Mutex::new(vec![]));
     let l = Logger::new(
         Config {
-            level: Level::Warn,
+            filter: FilterConfig {
+                level: LevelFilter::Warn,
+                target_levels: BTreeMap::from([("network".into(), LevelFilter::Debug)]),
+            },
             max_text_bytes: 5,
-            target_levels: BTreeMap::from([("network".into(), Level::Debug)]),
             ..Config::default()
         },
         Box::new(Capture(records.clone())),
     )
     .unwrap();
     l.emit(Level::Info, "other", format_args!("hidden"));
-    l.emit(Level::Debug, "network::tcp", format_args!("你好世界"));
-    wait_until(|| l.stats().written == 1);
-    let r = records.lock().unwrap();
-    assert_eq!(r.len(), 1);
-    assert!(r[0].ends_with(" truncated=true - 你\n"));
-    assert_eq!(l.stats().filtered, 1);
+    l.emit(Level::Debug, "network.sd", format_args!("你好世界"));
+    l.emit(Level::Debug, "networking", format_args!("prefix-no-match"));
+    assert!(l.flush(Duration::from_secs(1)));
+    {
+        let r = records.lock().unwrap();
+        assert_eq!(r.len(), 1);
+        assert!(r[0].ends_with(" truncated=true - 你\n"));
+    }
+    assert_eq!(l.stats().filtered, 2);
     assert_eq!(l.stats().truncated, 1);
-}
-#[test]
-fn udp_sink_emits_one_formatted_line() {
-    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-    receiver
-        .set_read_timeout(Some(Duration::from_secs(1)))
+
+    // Dynamic filter update takes effect immediately.
+    l.set_filter(FilterConfig::parse_spec("debug,network.sd=off").unwrap())
         .unwrap();
-    let logger = Logger::new(
-        Config::default(),
-        Box::new(UdpSink::new(receiver.local_addr().unwrap()).unwrap()),
-    )
-    .unwrap();
-    logger.emit(Level::Info, "runtime", format_args!("session attached"));
-    let mut bytes = [0; 4096];
-    let (n, _) = receiver.recv_from(&mut bytes).unwrap();
-    let line = std::str::from_utf8(&bytes[..n]).unwrap();
-    assert!(line.contains(" INFO ") && line.contains(" runtime elapsed_ms="));
-    assert!(line.ends_with(" - session attached\n") && line.lines().count() == 1);
-    assert!(!line.contains("payload"));
+    l.emit(Level::Debug, "other", format_args!("now"));
+    l.emit(Level::Error, "network.sd", format_args!("muted"));
+    assert!(l.flush(Duration::from_secs(1)));
+    let r = records.lock().unwrap();
+    assert_eq!(r.len(), 2);
+    assert!(r[1].ends_with(" - now\n"));
 }
+
 #[test]
 fn priority_channel_never_blocks_and_reports_queue_and_write_loss() {
     struct FailOnceThenCapture {
@@ -419,32 +426,36 @@ fn priority_channel_never_blocks_and_reports_queue_and_write_loss() {
             && line.contains("priority_queue_full=20 cumulative_priority_queue_full=20")
     }));
 }
+
 #[test]
 fn max_level_reflects_global_and_target_filters() {
     let cases = [
-        (Level::Error, BTreeMap::new(), log::LevelFilter::Error),
-        (Level::Info, BTreeMap::new(), log::LevelFilter::Info),
+        (LevelFilter::Off, BTreeMap::new(), LevelFilter::Off),
+        (LevelFilter::Error, BTreeMap::new(), LevelFilter::Error),
+        (LevelFilter::Info, BTreeMap::new(), LevelFilter::Info),
         (
-            Level::Warn,
-            BTreeMap::from([("network".into(), Level::Debug)]),
-            log::LevelFilter::Debug,
+            LevelFilter::Warn,
+            BTreeMap::from([("network".into(), LevelFilter::Debug)]),
+            LevelFilter::Debug,
         ),
         (
-            Level::Info,
-            BTreeMap::from([("noisy".into(), Level::Error)]),
-            log::LevelFilter::Info,
+            LevelFilter::Info,
+            BTreeMap::from([("noisy".into(), LevelFilter::Error)]),
+            LevelFilter::Info,
         ),
         (
-            Level::Error,
-            BTreeMap::from([("trace_mod".into(), Level::Trace)]),
-            log::LevelFilter::Trace,
+            LevelFilter::Error,
+            BTreeMap::from([("trace_mod".into(), LevelFilter::Trace)]),
+            LevelFilter::Trace,
         ),
     ];
     for (level, target_levels, expected) in cases {
         let logger = Logger::new(
             Config {
-                level,
-                target_levels,
+                filter: FilterConfig {
+                    level,
+                    target_levels,
+                },
                 ..Config::default()
             },
             Box::new(Capture(Arc::new(Mutex::new(Vec::new())))),
@@ -453,11 +464,58 @@ fn max_level_reflects_global_and_target_filters() {
         assert_eq!(logger.max_level(), expected);
     }
 }
+
+#[test]
+fn filter_spec_parsing_handles_valid_and_invalid_inputs() {
+    let parsed = FilterConfig::parse_spec("warn, network.sd=debug, sdk.call = trace").unwrap();
+    assert_eq!(parsed.level, LevelFilter::Warn);
+    assert_eq!(parsed.target_levels["network.sd"], LevelFilter::Debug);
+    assert_eq!(parsed.target_levels["sdk.call"], LevelFilter::Trace);
+    assert!(parsed.matches(Level::Debug, "network.sd"));
+    assert!(parsed.matches(Level::Debug, "network.sd.offer"));
+    assert!(!parsed.matches(Level::Info, "other"));
+
+    for bad in [
+        "",
+        "   ",
+        "warn,info",
+        "bogus",
+        "a=",
+        "=info",
+        "a=bad",
+        "info,",
+    ] {
+        assert!(
+            FilterConfig::parse_spec(bad).is_err(),
+            "expected err for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn rate_limiter_suppresses_within_window_and_reports_count() {
+    let limiter = RateLimiter::with_millis(1000);
+    assert_eq!(limiter.check_at(0), Some(0));
+    assert_eq!(limiter.check_at(100), None);
+    assert_eq!(limiter.check_at(999), None);
+    assert_eq!(limiter.check_at(1000), Some(2));
+    assert_eq!(limiter.check_at(2500), Some(0));
+    assert_eq!(Suppressed(0).to_string(), "");
+    assert_eq!(Suppressed(7).to_string(), " suppressed=7");
+
+    let keyed: KeyedRateLimiter<3> = KeyedRateLimiter::new(1);
+    assert_eq!(keyed.check_at(0, 100), Some(0));
+    assert_eq!(keyed.check_at(1, 100), Some(0));
+    assert_eq!(keyed.check_at(0, 200), None);
+    assert_eq!(keyed.check_at(99, 200), Some(0)); // out-of-range clamps to last slot
+    assert_eq!(keyed.check_at(0, 1100), Some(1));
+}
+
 #[test]
 fn full_queue_skips_formatting_and_counts_drops_independently_of_priority_queue() {
     struct CountingDisplay(Arc<AtomicUsize>);
-    impl std::fmt::Display for CountingDisplay {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    impl fmt::Display for CountingDisplay {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             self.0.fetch_add(1, Ordering::Relaxed);
             f.write_str("expensive-record")
         }
@@ -478,13 +536,11 @@ fn full_queue_skips_formatting_and_counts_drops_independently_of_priority_queue(
     )
     .unwrap();
 
-    // Occupy the sink worker and fill the single normal queue slot.
     logger.emit(Level::Info, "test", format_args!("in-sink"));
     entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     logger.emit(Level::Info, "test", format_args!("queued"));
     assert_eq!(logger.stats().accepted, 2);
 
-    // While the normal queue is full, enabled records must drop before formatting.
     let format_calls = Arc::new(AtomicUsize::new(0));
     let payload = CountingDisplay(format_calls.clone());
     for _ in 0..16 {
@@ -494,7 +550,6 @@ fn full_queue_skips_formatting_and_counts_drops_independently_of_priority_queue(
     assert_eq!(logger.stats().dropped, 16);
     assert_eq!(logger.stats().truncated, 0);
 
-    // Unblock and drain; once capacity is available, formatting resumes normally.
     drop(release_tx);
     assert!(logger.flush(Duration::from_secs(1)));
     logger.emit(Level::Warn, "test", format_args!("{payload}"));
@@ -503,7 +558,6 @@ fn full_queue_skips_formatting_and_counts_drops_independently_of_priority_queue(
     assert_eq!(logger.stats().accepted, 3);
     assert_eq!(logger.stats().truncated, 1);
 
-    // A full priority queue must not falsely mark the normal queue full.
     let (entered_tx2, entered_rx2) = mpsc::channel();
     let (release_tx2, release_rx2) = mpsc::channel();
     let logger2 = Logger::new(

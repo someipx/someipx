@@ -12,7 +12,7 @@
 
 ## 启动与管理通信守护进程（daemon）
 
-`someipxd` 是负责本节点网络收发与协议状态管理的常驻进程。每个节点只需配置一份[日志配置](configuration.md#节点日志配置)，`someipxd` 会自动创建并维护轮转日志。
+`someipxd` 是负责本节点网络收发与协议状态管理的常驻进程。默认将结构化日志输出到 `stderr`（便于系统日志采集或前台调试），需要本地轮转文件时传入 `--log-file` 即可（详见[日志配置](configuration.md#节点日志配置)）。
 
 ```sh
 # 基础启动命令
@@ -30,16 +30,16 @@ Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速�
 | `--socket-mode MODE` | Unix 套接字八进制权限位（须保留属主读写，范围 `0600..0777`） | 默认 `0600` |
 | `--socket-group GROUP` | Unix 套接字属组（数字 GID 或系统组名），用于异 UID 进程接入 | 默认不修改 |
 | `--admin-socket PATH` | 可选专用控制 Unix 套接字（固定 `0600`，供 `root` 或同 UID 的系统管理进程使用）；指定后拒绝在主套接字执行写控制命令；需要放行非 root 异 UID 进程时请复用主 `--socket` 与 `--admin-uid` | 默认不启用；须与 `--socket` 不同 |
-| `--admin-uid UID` | 允许执行 `security reload` 与 `domain pause/resume` 的内核 UID（可重复） | 默认仅允许守护进程自身有效 UID |
+| `--admin-uid UID` | 允许执行 `security reload`、`domain pause/resume` 与 `log level/reset` 的内核 UID（可重复） | 默认仅允许守护进程自身有效 UID |
 | `--lock-platform-config` | 锁定平台级配置：`domains` 与 `security_profiles` 仅允许由启动 `--config` 加载，应用仍可独立提交 `services`/`remote_services` 引用预加载名称 | 默认关闭 |
 | `--config FILE` | 加载的 TOML 配置文件路径（可重复传入多个文件整体合并） | 可重复；任一配置校验失败则全部不生效 |
 | `--workers N` | 网络收发与协议处理工作线程数 | 默认 `min(可用CPU核心数, 4)`，范围 1～16 |
 | `--allow-unconfigured` | 允许应用在未配置声明的情况下接入（仅供本地开发调试使用） | 默认关闭；未配置的应用默认仅允许状态诊断 |
-| `--log-level LEVEL` | 默认全局日志输出级别 | `info`；可选 `error`、`warn`、`info`、`debug`、`trace` |
-| `--log-filter PREFIX=LEVEL`| 按模块 Target 前缀覆盖日志级别（如 `network=debug`） | 可重复指定；按最长前缀匹配 |
-| `--log-console` | 临时将日志直接输出到标准错误（stderr），便于前台交互调试 | 与 `--log-file`、`--log-udp` 互斥 |
-| `--log-file FILE` | 显式指定日志输出文件路径 | 默认使用系统全局日志配置 |
-| `--log-udp IP:PORT` | 向远程网络端点发送 UDP 格式日志 | 适用于台架调试或转发至外部日志系统，不保证加密 |
+| `--log-level LEVEL` | 默认全局日志输出级别 | 未传参时读取 `SOMEIPX_LOG`，否则默认 `info`；可选 `off`、`error`、`warn`、`info`、`debug`、`trace` |
+| `--log-filter PREFIX=LEVEL` | 按模块 Target 前缀覆盖日志级别（如 `network.sd=debug`） | 可重复指定；按最长前缀匹配 |
+| `--log-file FILE` | 显式启用有界轮转日志文件输出 | 默认输出到 `stderr`（经有界异步队列） |
+| `--log-max-bytes BYTES` | 单个日志文件轮转上限（须配合 `--log-file`） | 默认 16 MiB，最小 64 KiB |
+| `--log-keep-files N` | 保留的轮转文件总数，含当前文件（须配合 `--log-file`） | 默认 `3`，范围 `1..64` |
 
 ### 本机方法和事件直连
 
@@ -147,31 +147,32 @@ ss -u -a -m -p
 ## 日志与故障定位分析
 <a id="日志与故障信息"></a>
 
-### 日志文件分布与命名
-系统默认在 `/var/log/someipx/`（或当前用户的 `~/.local/state/someipx/log/`）下输出日志：
-- **`someipxd.log`**：守护进程的核心日志（网络收发、SD 服务发现、路由变更）；
-- **`app-<进程名>.log`**：各应用程序的 SDK 日志（如 `app-consumer.log`、`app-provider.log`）。如果同一程序多实例运行，后续进程会自动追加后缀（如 `~2`、`~3`）。
+### 日志输出目标与动态调级
+- **默认输出到 `stderr`**：`someipxd` 与 Rust/C 应用默认直接输出结构化单行日志到 `stderr`，不隐式创建本地日志文件；应用侧无需任何额外后台日志线程，也支持通过环境变量 `SOMEIPX_LOG`（如 `SOMEIPX_LOG=warn,sdk.call=debug`）控制级别。
+- **显式本地轮转文件**：守护进程通过 `--log-file <路径>`（可选 `--log-max-bytes`、`--log-keep-files`）落盘，应用侧通过 `set_log_file` / `sx_set_log_file` 显式开启有界轮转文件。
+- **接入外部日志框架**：应用侧通过 `set_log_handler` / `use_rust_log_facade` / `sx_set_log_handler` 将脱敏日志直接送入 `ara::log`、DLT、QNX `slog2`、上位机界面或第三方日志库。
+- **运行期免重启调级**：守护进程支持通过 `someipxctl log level <SPEC> [--duration SECONDS]` 临时或持久调整级别与模块过滤，并通过 `someipxctl log reset` 恢复启动配置（详见[命令行工具](cli.md)）。
 
 ### 一行日志怎么看？
 
 daemon 与 Rust/C 应用均输出单行文本日志，例如：
 
 ```text
-2026-11-15 16:19:50.240+08:00 WARN pid=20892 tid=12332606 sdk.c elapsed_ms=18 - operation=sx_app_connect status=-5
+2026-11-15 16:19:50.240+08:00 WARN pid=20892 tid=12332606 sdk.c mono_ms=1849201 - operation=sx_app_connect status=-5
 ```
 
-- **发生时间**：行首为带时区的系统时间（精确到毫秒）；`elapsed_ms` 为该进程自初始化日志以来的单调毫秒数，即使系统校时也可用来对比同一进程内的事件间隔。
+- **双时间戳**：行首为带时区的系统壁钟时间（精确到毫秒，便于追溯多日历史记录）；`mono_ms` 为全节点共享的单调毫秒计时（Linux 为 `CLOCK_BOOTTIME`，macOS 与 QNX 为 `CLOCK_MONOTONIC`），即使冷启动对时跳变也可精确对齐同一节点上 daemon 与各应用的事件间隔。
 - **产生位置**：`pid` 与 `tid` 分别为进程号和产生事件的操作系统线程号（若当前平台无法获取线程号，则显示 `tid=-`；有线程名时另附 `thread=名称`）。
-- **事件内容**：关注日志级别、模块名和 ` - ` 之后的正文（上例表示 C SDK 连接调用返回配置错误）。正文过长或模块名过长时会有 `truncated=true` 标记；若队列满或写入失败导致丢日志，系统会通过 `logging.loss` 汇总丢失条数。
+- **事件内容**：关注日志级别、模块名和 ` - ` 之后的统一 `key=value` 正文（上例表示 C SDK 连接调用返回配置错误）。所有 SOME/IP 协议标识统一以十六进制输出（如 `svc=0x1234`、`inst=0x0001`、`method=0x0001`、`event=0x8001`、`eg=0x0001`、`cli=0x0101`、`ses=0x0001`、`rc=0x55`）。高频网络/协议异常路径（`network.ingress`、`network.response`、`network.tp`、`network.sd`、`network.connection`、`network.event`、`sdk.e2e`）均内置按原因分槽的 1 秒无锁限流，风暴期间会在下一条放行日志末尾附带 `suppressed=N` 统计抑制条数。正文或模块名过长时会有 `truncated=true` 标记；异步队列满或写入失败导致丢日志时，系统会通过 `logging.loss` 汇总丢失条数。
 
 ### 如何快速追踪一次失败的方法调用？
 
 一次调用会经过客户端应用、守护进程和提供端应用等多个线程，因此排查时应**先按编号追踪调用链路，再对照线程号**，不要仅凭同一毫秒内的线程日志猜测。
 
-1. **在客户端日志定位失败操作**：在 `app-<客户端进程名>.log` 中搜索 `sdk.call`，记下 `boot`（守护进程启动编号）、`session`（客户端会话编号）与 `operation`（操作编号）。若记录包含 `stage=local_admission`，说明请求在本地 SDK 内即被拒绝，直接查看同一行的错误原因即可。
-2. **确认调用走的是集中通道还是本机直连**：下面第 3～5 步适用于经 `someipxd` 集中转发的调用（远端调用、Field、协作服务或尚未建立直连的本机调用）。如果该方法走的是**本机直连**（可通过 `someipxctl status` 的 `direct` 字段或 `method_path` / `sx_app_method_path` 确认），请求不经过守护进程，因此 `someipxd.log` 中不会出现该次调用的 `runtime.failure` 记录，`someipxctl trace` 也不会采样该调用，提供端也不会产生守护进程发起的 `sdk.callback` 状态探测记录；此时请直接对比调用端与提供端应用日志中的 `sdk.direct` 和 `sdk.call` 条目，用 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端 `trace_id`）串联排查。
-3. **在守护进程日志核对最后确认的步骤（集中路径）**：在 `someipxd.log` 的 `runtime.failure` 记录中，按相同的 `boot`、`details.app`（客户端会话）和 `details.operation` 匹配条目，查看 `details.call.trace_id`（追踪编号）与 `last_confirmed`（最后确认经过的步骤，例如 `transport_write_complete` 仅表示本机已完成网络写入，不能据此认定对端已经收到）。
-4. **区分“未注册方法”与“服务未就绪”（集中路径）**：若失败原因为 `no_handler`，先查看 `registered_handler` 字段——有记录但 `providing=false` 表示已有应用注册了该方法，但服务尚未满足整体就绪条件；若为 `null` 则说明当时没有匹配的处理函数，可进一步按服务、方法与 `boot` 在 `runtime.registration` 日志中查看 `registered`、`released` 或 `session_ended` 记录。
+1. **在客户端日志定位失败操作**：在客户端应用日志中搜索 `sdk.call`，记下 `boot`（守护进程启动编号）、`session`（客户端会话编号）与 `operation`（操作编号）。若记录包含 `stage=local_admission`，说明请求在本地 SDK 内即被拒绝，直接查看同一行的错误原因即可。
+2. **确认调用走的是集中通道还是本机直连**：下面第 3～5 步适用于经 `someipxd` 集中转发的调用（远端调用、Field、协作服务或尚未建立直连的本机调用）。如果该方法走的是**本机直连**（可通过 `someipxctl status` 的 `direct` 字段或 `method_path` / `sx_app_method_path` 确认），请求不经过守护进程，因此守护进程日志中不会出现该次调用的 `runtime.failure` 记录，`someipxctl trace` 也不会采样该调用，提供端也不会产生守护进程发起的 `sdk.callback` 状态探测记录；此时请直接对比调用端与提供端应用日志中的 `sdk.direct` 和 `sdk.call` 条目，用 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端 `trace_id`）串联排查。
+3. **在守护进程日志核对最后确认的步骤（集中路径）**：在守护进程日志的 `runtime.failure` 记录中，按相同的 `boot`、`app`（客户端会话）和 `operation` 匹配条目，查看 `trace_id`（追踪编号）与 `last_confirmed`（最后确认经过的步骤，例如 `transport_write_complete` 仅表示本机已完成网络写入，不能据此认定对端已经收到）。
+4. **区分“未注册方法”与“服务未就绪”（集中路径）**：若失败原因为 `no_handler`，先查看 `registered_session` 与 `registered_providing` 字段——有记录但 `registered_providing=false` 表示已有应用注册了该方法，但服务尚未满足整体就绪条件；若无此类字段则说明当时没有匹配的处理函数，可进一步按 `svc`、`inst`、`method` 与 `boot` 在 `runtime.registration` 日志中查看 `registered`、`released` 或 `session_ended` 记录。
 5. **已交付本机提供端却超时，检查提供端日志（集中路径）**：按 `boot`、提供端会话和 `trace_id` 在提供端应用日志中查找 `sdk.callback`：
    - `Queued`：检查时刻回调仍在队列中等待；
    - `Running`：回调正在执行，此时应重点排查详情中 `callback_tid` 指向的业务线程（行首的 `tid` 属于执行状态检查的 SDK 线程）；

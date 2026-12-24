@@ -15,7 +15,7 @@ pub async fn connect(path: &Path) -> Result<Stream, Error> {
     let stream = Stream::connect(path)
         .await
         .inspect_err(|e| {
-            someipx_observability::application::warn(
+            someipx_observability::warn(
                 "sdk.ipc",
                 format_args!("stage=connect endpoint={path:?} io={:?}", e.kind()),
             )

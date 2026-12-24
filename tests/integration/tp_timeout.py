@@ -4,7 +4,7 @@
 --output keeps deployed configurations, daemon logs, raw sent bytes with monotonic
 send times and observed results. This is a local protocol test, not two-host acceptance.
 """
-from log_record import parse_record
+from log_record import parse_kv, parse_record
 import argparse
 import json
 import os
@@ -244,11 +244,11 @@ groups=[1]
             assert process.returncode == 0, process.returncode
     if not expected:
         records=[parse_record(line) for line in (directory/'daemon.log').read_text().splitlines()]
-        detail=next(f['details'] for f in (json.loads(r['text']) for r in records if r['target']=='runtime.failure')
-                    if f['kind']=='call_failures' and f['details']['operation']==seq+2)
-        assert detail['call']['last_confirmed']=='transport_write_complete',detail
-        assert any(t['client_id']==client_id and t['session_id']==session_id and t['reason']=='inactivity_timeout'
-                   for t in (json.loads(r['text']) for r in records if r['target']=='network.tp') if t['role']=='outbound')
+        detail=next(f for f in (parse_kv(r['text']) for r in records if r['target']=='runtime.failure')
+                    if f.get('kind')=='call_failures' and f.get('operation')==str(seq+2))
+        assert detail.get('last_confirmed')=='transport_write_complete',detail
+        assert any(t.get('cli')==f'0x{client_id:04x}' and t.get('ses')==f'0x{session_id:04x}' and t.get('reason')=='inactivity_timeout'
+                   for t in (parse_kv(r['text']) for r in records if r['target']=='network.tp') if t.get('role')=='outbound')
     print(f'PASS TP timeout={timeout_ms}ms: independent request/response/event target gap={target_gap_ms}ms; recovery; effective config')
 
 

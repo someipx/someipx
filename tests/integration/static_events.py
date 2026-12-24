@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix='someipx-static-') as tmp:
  try:
   for i,config in enumerate([provider_config,consumer_config]):
    cfg=tmp/f'{i}.toml';cfg.write_text(config);path=tmp/f'{i}.sock';log=open(tmp/f'{i}.log','w+');logs.append(log)
-   p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log);processes.append(p)
+   p=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log);processes.append(p)
    for _ in range(200):
     if path.exists():break
     assert p.poll() is None;time.sleep(.01)
@@ -137,7 +137,7 @@ target="239.255.43.74:{sd_port}"
   return struct.pack('!HHIHHBBBB',4660,32769,len(payload)+8,0,1,1,1,2,0)+payload
  with tempfile.TemporaryDirectory(prefix='someipx-static-dynamic-') as tmp:
   tmp=pathlib.Path(tmp);cfg=tmp/'config.toml';cfg.write_text(config);path=tmp/'sdk.sock';log=open(tmp/'daemon.log','w+');app=None
-  p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log)
+  p=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log)
   try:
    from lifecycle_health import connect
    app=connect(str(path),p);app.settimeout(5)
@@ -290,7 +290,7 @@ groups=[1]
     # Keep the Unix socket path short independently of the log destination.
     with tempfile.TemporaryDirectory(prefix='sx-bs-') as ipc_temp, (output / 'daemon.log').open('w+') as log:
         ipc_path = str(pathlib.Path(ipc_temp)/'s')
-        process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--log-console', '--socket', ipc_path],
+        process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket', ipc_path],
                                    stdout=log, stderr=log)
         base = provider = None
         try:

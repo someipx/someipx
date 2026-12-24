@@ -461,6 +461,10 @@ pub enum Command {
     ResumeDomain {
         domain: String,
     },
+    SetLogFilter {
+        spec: Option<String>,
+        duration_secs: Option<u32>,
+    },
     Snapshot,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

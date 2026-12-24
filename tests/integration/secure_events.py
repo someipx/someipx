@@ -92,7 +92,7 @@ class Native:
     def __init__(self, directory, config):
         self.path = directory/'ipc.sock'; cfg = directory/'config.toml'; cfg.write_text(config)
         self.log = (directory/'daemon.log').open('w+')
-        self.process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--log-console', '--socket', str(self.path), '--config', str(cfg)], stdout=self.log, stderr=self.log)
+        self.process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket', str(self.path), '--config', str(cfg)], stdout=self.log, stderr=self.log)
         self.app = connect(str(self.path), self.process); self.app.settimeout(12)
         self.session = request(self.app, None, 1, {'Attach': {'name': 'application', 'config': config}})['Attached']['session']
         self.sequence = 1

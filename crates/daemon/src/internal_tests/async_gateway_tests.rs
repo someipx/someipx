@@ -504,7 +504,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         assert!(record.contains(" WARN "));
         assert_eq!(
             record.trim_end().split_once(" - ").unwrap().1,
-            format!("UDP send failed: target={target} kind={kind:?}")
+            format!("event=udp_send_failed target={target} kind={kind:?}")
         );
     }
     assert!(

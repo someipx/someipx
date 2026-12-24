@@ -288,8 +288,9 @@ impl DomainShard {
     ) {
         log::info!(
             target: "network.sd",
-            "boot={} discovery service={service:?} minor={minor} available={available}",
-            global.boot
+            "boot={} event=discovery {} minor={minor} available={available}",
+            global.boot,
+            crate::file_diagnostics::FmtService(service)
         );
         let shard_idx = self.shard_index();
         let mut owners = HashSet::new();
@@ -490,12 +491,10 @@ impl DomainShard {
         if previous != Some(discovered) {
             self.notify_control();
             log::info!(
-                "discovery changed service={} instance={} major={} available={discovered} domain={:?} boot={}",
-                service.service_id,
-                service.instance_id,
-                service.major,
-                service.domain,
-                global.boot
+                target: "network.sd",
+                "boot={} event=discovery_changed {} available={discovered}",
+                global.boot,
+                crate::file_diagnostics::FmtService(&service)
             );
         }
         if previous == Some(true)
@@ -1138,12 +1137,10 @@ impl DomainShard {
         let up = self.available(s) && !self.domain_effectively_offline(&s.domain);
         let ready = self.ready(global, s);
         log::info!(
-            "service state service={} instance={} major={} available={up} transport_ready={ready} domain={:?} boot={}",
-            s.service_id,
-            s.instance_id,
-            s.major,
-            s.domain,
-            global.boot
+            target: "runtime.service",
+            "boot={} event=service_state {} available={up} transport_ready={ready}",
+            global.boot,
+            crate::file_diagnostics::FmtService(s)
         );
         self.emit_service_state(global, s, up);
         let local = self.local_available(s);
@@ -1261,13 +1258,19 @@ impl DomainShard {
             has_sibling_domain,
         );
         if !pushed {
-            log::warn!(
-                target: "runtime.delivery",
-                "boot={} stage=publication_queue service={s:?} event={event} handle={publisher} queued_items={} queued_bytes={} reason=capacity",
-                global.boot,
-                self.network_publications.items,
-                self.network_publications.bytes
-            );
+            static PUB_QUEUE_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::new(1);
+            if let Some(suppressed) = PUB_QUEUE_RATE.check() {
+                log::warn!(
+                    target: "runtime.delivery",
+                    "boot={} stage=publication_queue {} event=0x{event:04x} handle={publisher} queued_items={} queued_bytes={} reason=capacity{}",
+                    global.boot,
+                    crate::file_diagnostics::FmtService(s),
+                    self.network_publications.items,
+                    self.network_publications.bytes,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             // Scope Event::Gap strictly to the overflowing publisher so a flooded
             // domain never disconnects healthy sessions in sibling services or domains.
             if let Some(owned) = self.resources.get(&publisher) {

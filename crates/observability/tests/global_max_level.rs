@@ -1,5 +1,7 @@
-use log::{Level, LevelFilter};
-use someipx_observability::{Config, Logger, Sink, flush, install_global, stats};
+use log::LevelFilter;
+use someipx_observability::{
+    Config, FilterConfig, Logger, Sink, flush, install_global, set_filter_spec, stats,
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -22,7 +24,7 @@ impl Sink for Capture {
 }
 
 #[test]
-fn install_global_sets_max_level_from_configured_filter() {
+fn install_global_sets_and_dynamically_updates_max_level() {
     struct CountingDisplay(Arc<AtomicUsize>);
     impl std::fmt::Display for CountingDisplay {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,8 +36,10 @@ fn install_global_sets_max_level_from_configured_filter() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let logger = Logger::new(
         Config {
-            level: Level::Warn,
-            target_levels: BTreeMap::from([("special".into(), Level::Debug)]),
+            filter: FilterConfig {
+                level: LevelFilter::Warn,
+                target_levels: BTreeMap::from([("special".into(), LevelFilter::Debug)]),
+            },
             ..Config::default()
         },
         Box::new(Capture(lines.clone())),
@@ -46,8 +50,7 @@ fn install_global_sets_max_level_from_configured_filter() {
     // Facade max_level must match the highest configured filter (Debug), not Trace.
     assert_eq!(log::max_level(), LevelFilter::Debug);
 
-    // Trace is above max_level: log facade short-circuits before evaluating args
-    // or reaching Logger::log (so filtered counter stays 0).
+    // Trace is above max_level: log facade short-circuits before evaluating args.
     let trace_evals = Arc::new(AtomicUsize::new(0));
     let trace_arg = CountingDisplay(trace_evals.clone());
     log::trace!(target: "special", "never formatted {trace_arg}");
@@ -61,7 +64,14 @@ fn install_global_sets_max_level_from_configured_filter() {
     // Debug on the allowed target is accepted and written.
     log::debug!(target: "special::sub", "accepted debug");
     assert!(flush(Duration::from_secs(1)));
-    let captured = lines.lock().unwrap();
-    assert_eq!(captured.len(), 1);
-    assert!(captured[0].contains(" DEBUG ") && captured[0].contains("accepted debug"));
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    assert!(lines.lock().unwrap()[0].contains(" DEBUG "));
+
+    // Runtime filter update adjusts both backend and Rust log::max_level().
+    set_filter_spec("trace").unwrap();
+    assert_eq!(log::max_level(), LevelFilter::Trace);
+    log::trace!(target: "special", "now traced");
+    assert!(flush(Duration::from_secs(1)));
+    assert_eq!(lines.lock().unwrap().len(), 2);
+    assert!(lines.lock().unwrap()[1].contains(" TRACE "));
 }

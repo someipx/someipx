@@ -193,7 +193,11 @@ async fn service_worker(
         Err(err) => {
             log::warn!(
                 target: "runtime.remote",
-                "remote proxy attach failed service={service:?} code={:?}; backing off",
+                "event=proxy_attach_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={:?}",
+                service.domain,
+                service.service_id,
+                service.instance_id,
+                service.major,
                 err.code
             );
             wait_retry_backoff(&mut stop, REMOTE_REGISTER_RETRY_BACKOFF).await;
@@ -221,7 +225,11 @@ async fn service_worker(
         {
             log::warn!(
                 target: "runtime.remote",
-                "remote proxy register method failed service={service:?} method={} code={code:?}; backing off",
+                "event=proxy_register_method_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} method=0x{:04x} error={code:?}",
+                service.domain,
+                service.service_id,
+                service.instance_id,
+                service.major,
                 method.id
             );
             drop(registration);
@@ -243,7 +251,11 @@ async fn service_worker(
     {
         log::warn!(
             target: "runtime.remote",
-            "remote proxy provide failed service={service:?} code={code:?}; backing off",
+            "event=proxy_provide_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={code:?}",
+            service.domain,
+            service.service_id,
+            service.instance_id,
+            service.major
         );
         drop(registration);
         wait_retry_backoff(&mut stop, REMOTE_REGISTER_RETRY_BACKOFF).await;

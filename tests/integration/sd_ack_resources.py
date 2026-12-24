@@ -59,7 +59,7 @@ groups=[1,2]
         control.sendto(b,('127.0.0.1',sd));wire.append(dict(direction='sent',monotonic_ns=time.monotonic_ns(),hex=b.hex()))
     def check(name,expected,actual):results.append(dict(case=name,expected=expected,actual=actual,passed=expected==actual))
     with tempfile.TemporaryDirectory(prefix='sx-ack-resource-') as tmp,(out/'daemon.log').open('w') as log:
-        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',tmp+'/ipc'],stdout=log,stderr=log)
+        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',tmp+'/ipc'],stdout=log,stderr=log)
         app=None;stop=threading.Event();thread=None
         try:
             app=connect(tmp+'/ipc',daemon);s=request(app,None,1,{'Attach':dict(name='resource-consumer',config=config)})['Attached']['session']

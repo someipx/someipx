@@ -1123,7 +1123,19 @@ impl TransportBridge {
                 )
             };
             if let Err(e) = result {
-                log::warn!("notification send failed for {:?}/{event}: {e}", service);
+                static EVENT_SEND_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::new(1);
+                if let Some(suppressed) = EVENT_SEND_RATE.check() {
+                    log::warn!(
+                        target: "network.event",
+                        "event=notification_send_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} targets={target_count} error={e}{}",
+                        service.domain,
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
             }
             return target_count;
         }
@@ -1271,7 +1283,19 @@ impl TransportBridge {
             )
         };
         if let Err(e) = result {
-            log::warn!("notification send failed for {:?}/{event}: {e}", service);
+            static EVENT_SEND_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::new(1);
+            if let Some(suppressed) = EVENT_SEND_RATE.check() {
+                log::warn!(
+                    target: "network.event",
+                    "event=notification_send_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} targets={target_count} error={e}{}",
+                    service.domain,
+                    service.service_id,
+                    service.instance_id,
+                    service.major,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
         }
         target_count
     }
@@ -1774,7 +1798,20 @@ impl TransportBridge {
                     };
                     if let Err(e) = result {
                         failed.insert(event);
-                        log::warn!("Field initial send failed: {e}");
+                        static INITIAL_SEND_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::new(1);
+                        if let Some(suppressed) = INITIAL_SEND_RATE.check() {
+                            log::warn!(
+                                target: "network.event",
+                                "event=field_initial_send_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} peer={} error={e}{}",
+                                service.domain,
+                                service.service_id,
+                                service.instance_id,
+                                service.major,
+                                registration.peer,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
                     }
                 }
                 if !failed.is_empty() {

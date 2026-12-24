@@ -132,7 +132,7 @@ def main():
         if os.geteuid() != 0:
             s_uid = str(tmp / 'uid.sock')
             p_uid = subprocess.Popen(
-                [daemon, '--socket', s_uid, '--admin-uid', '0', '--workers', '1', '--log-console'],
+                [daemon, '--socket', s_uid, '--admin-uid', '0', '--workers', '1'],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
@@ -224,7 +224,7 @@ transport = "udp"
 ''')
         log = (tmp / 'd1.log').open('w+')
         proc = subprocess.Popen(
-            [daemon, '--socket', sock, '--admin-socket', admin_sock, '--config', str(cfg), '--workers', '2', '--log-console'],
+            [daemon, '--socket', sock, '--admin-socket', admin_sock, '--config', str(cfg), '--workers', '2'],
             stdout=log, stderr=log,
         )
         app = adm = None

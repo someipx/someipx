@@ -126,7 +126,7 @@ transport="tcp"
     with tempfile.TemporaryDirectory(prefix='sx-load-') as tmp:
         path = str(pathlib.Path(tmp) / 'sdk.sock'); cfg = pathlib.Path(tmp) / 'config.toml'; cfg.write_text(config)
         with (pathlib.Path(tmp) / 'daemon.log').open('w+') as log:
-            process = subprocess.Popen([str(args.daemon), '--log-console', '--socket', path, '--config', str(cfg)], stdout=log, stderr=log)
+            process = subprocess.Popen([str(args.daemon), '--socket', path, '--config', str(cfg)], stdout=log, stderr=log)
             def connect(name, key=None):
                 stream = connect_ready(path, process); stream.settimeout(10); clients.append(stream)
                 session = request(stream, None, 1, {'Attach': {'name': name, 'config': config if key else ''}})['Attached']['session']

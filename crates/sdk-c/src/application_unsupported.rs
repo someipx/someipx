@@ -514,3 +514,35 @@ pub unsafe extern "C" fn sx_set_log_handler(handler: Option<LogHandler>, user: *
 
     SX_UNSUPPORTED
 }
+
+/// # Safety
+/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
+#[cfg_attr(not(unix), unsafe(no_mangle))]
+pub unsafe extern "C" fn sx_set_log_file(
+    path: *const u8,
+    path_len: usize,
+    max_bytes: u64,
+    keep_files: u8,
+) -> i32 {
+    let _ = (path, path_len, max_bytes, keep_files);
+
+    SX_UNSUPPORTED
+}
+
+/// # Safety
+/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
+#[cfg_attr(not(unix), unsafe(no_mangle))]
+pub unsafe extern "C" fn sx_set_log_level(level: u32) -> i32 {
+    let _ = (level,);
+
+    SX_UNSUPPORTED
+}
+
+/// # Safety
+/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
+#[cfg_attr(not(unix), unsafe(no_mangle))]
+pub unsafe extern "C" fn sx_set_log_filter(spec: *const u8, spec_len: usize) -> i32 {
+    let _ = (spec, spec_len);
+
+    SX_UNSUPPORTED
+}

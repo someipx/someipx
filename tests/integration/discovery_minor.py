@@ -66,7 +66,7 @@ transport="udp"
         lib.sx_app_call_with.argtypes=[C.c_void_p,C.c_void_p,C.c_uint16,C.c_char_p,C.c_size_t,C.c_uint64,C.c_uint64,C.c_void_p,C.c_void_p,C.POINTER(C.c_uint64)]
         app=C.c_void_p();callbacks=[];events=[];tokens=[];watches=[];wire=[];lock=threading.Lock();errors=[]
         path=str(pathlib.Path(tmp)/'ipc');log=(out/'daemon.log').open('w')
-        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--log-console', '--socket',path],stdout=log,stderr=log)
+        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket',path],stdout=log,stderr=log)
         try:
             for _ in range(300):
                 assert daemon.poll() is None

@@ -148,7 +148,7 @@ class DUT:
             if self.daemon is None:
                 self.daemon_number += 1
                 self.socket_path = self.work / f'ipc-{self.daemon_number}'
-                self.daemon = self.spawn([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', str(self.socket_path)], directory / 'daemon.log')
+                self.daemon = self.spawn([str(ROOT / 'target/debug/someipxd'), '--socket', str(self.socket_path)], directory / 'daemon.log')
                 deadline = time.monotonic() + 5
                 while True:
                     if self.daemon.poll() is not None or time.monotonic() > deadline:

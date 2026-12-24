@@ -31,7 +31,7 @@ REQUIRED_FILES = [
     'doc/en/diagrams/workspace-layers.drawio.svg',
     'doc/en/diagrams/thread-model.drawio.svg',
     'rust/examples/sdk-example.toml',
-    'examples/logging.toml', 'rust/.cargo/config.toml',
+    'rust/.cargo/config.toml',
     'examples/idl/profiles.toml', 'examples/idl/vehicle.sidl', 'examples/idl/vehicle.override.toml',
     'examples/idl/ets.sidl', 'examples/idl/ets.override.toml',
     'examples/idl/generated/vehicle.rs', 'examples/idl/generated/vehicle.h', 'examples/idl/generated/vehicle.c',

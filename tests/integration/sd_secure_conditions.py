@@ -75,7 +75,7 @@ groups=[1]
     with (tmp / f'{transport}.log').open('w+') as log:
         # Keep the daemon's ports reserved until every independent peer is bound.
         data_lease.close()
-        daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--log-console', '--socket', str(ipc),
+        daemon = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', str(ipc),
                                    '--config', str(cfg)], stdout=log, stderr=log)
         try:
             app = connect(str(ipc), daemon)

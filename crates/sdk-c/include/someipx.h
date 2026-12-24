@@ -171,10 +171,13 @@ typedef void (*sx_thread_start_handler)(void *user,const sx_thread_start_info *i
 int32_t sx_set_thread_start_hook(sx_thread_start_handler handler,void *user);
 
 typedef enum {
- SX_LOG_ERROR=1, SX_LOG_WARN=2, SX_LOG_INFO=3, SX_LOG_DEBUG=4, SX_LOG_TRACE=5
+ SX_LOG_OFF=0, SX_LOG_ERROR=1, SX_LOG_WARN=2, SX_LOG_INFO=3, SX_LOG_DEBUG=4, SX_LOG_TRACE=5
 } sx_log_level;
 typedef struct {
  sx_log_level level;
+ uint64_t wall_unix_ms;
+ uint64_t mono_ms;
+ uint32_t pid;
  uint8_t has_thread_id;
  uint64_t thread_id;
  uint8_t truncated;
@@ -186,10 +189,17 @@ typedef struct {
  size_t message_len;
 } sx_log_record;
 typedef void (*sx_log_handler)(void *user,const sx_log_record *record);
-/* Register a process-wide external log callback BEFORE any sx_app_connect call.
- * Skips creating local rotating log files and spawning the log sink thread.
- * Returns SX_CONFLICT if the log destination was already initialized. */
+/* Install or clear (handler == NULL) the process-wide external log callback.
+ * When cleared, logging restores the default stderr output with no local files
+ * or background sink thread. Not callable from a callback. */
 int32_t sx_set_log_handler(sx_log_handler handler,void *user);
+/* Route SDK logs to an explicit bounded rotating file sink (max_bytes >= 65536,
+ * keep_files 1..=64). Not callable from a callback. */
+int32_t sx_set_log_file(const uint8_t *path,size_t path_len,uint64_t max_bytes,uint8_t keep_files);
+/* Update the global SDK log level at runtime (clears target prefix overrides). */
+int32_t sx_set_log_level(sx_log_level level);
+/* Parse and apply a compact SDK log filter spec at runtime (e.g. "warn,sdk.call=debug"). */
+int32_t sx_set_log_filter(const uint8_t *spec,size_t spec_len);
 #ifdef __cplusplus
 }
 #endif

@@ -7,6 +7,12 @@ pub type TlsStream = tokio_openssl::SslStream<tokio::net::TcpStream>;
 fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
+fn handshake_error(stream: &TlsStream, e: impl std::fmt::Display) -> io::Error {
+    match crate::security_material::format_verify_error(stream.ssl().verify_result()) {
+        Some(verify) => io::Error::other(format!("{e} (verify={verify})")),
+        None => io::Error::other(e.to_string()),
+    }
+}
 pub fn client_context(
     trust: &crate::security_material::TrustMaterial,
     identity: Option<&crate::security_material::IdentityMaterial>,
@@ -30,10 +36,12 @@ pub async fn tls_connect_bound_with_context(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS connect deadline"))??;
     crate::configure_async_tcp_stream(&socket, tuning)?;
     let mut stream = TlsStream::new(ssl, socket).map_err(error)?;
-    tokio::time::timeout_at(deadline, Pin::new(&mut stream).connect())
+    let connect_result = tokio::time::timeout_at(deadline, Pin::new(&mut stream).connect())
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake deadline"))?
-        .map_err(error)?;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake deadline"))?;
+    if let Err(e) = connect_result {
+        return Err(handshake_error(&stream, e));
+    }
     Ok(stream)
 }
 pub async fn tls_accept(
@@ -45,9 +53,11 @@ pub async fn tls_accept(
     crate::configure_async_tcp_stream(&socket, tuning)?;
     let ssl = Ssl::new(acceptor.context()).map_err(error)?;
     let mut stream = TlsStream::new(ssl, socket).map_err(error)?;
-    tokio::time::timeout(timeout, Pin::new(&mut stream).accept())
+    let accept_result = tokio::time::timeout(timeout, Pin::new(&mut stream).accept())
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake deadline"))?
-        .map_err(error)?;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake deadline"))?;
+    if let Err(e) = accept_result {
+        return Err(handshake_error(&stream, e));
+    }
     Ok(stream)
 }

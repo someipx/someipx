@@ -154,8 +154,6 @@ def run_case(name, provider, consumer, output, scenario, *, packages=False, capt
             work = Path(host.run(['mktemp','-d','/tmp/sx-two-host-XXXXXX'], capture_output=True,
                                  text=True).stdout.strip())
             host.write(work / 'config.toml', configuration(host, role == 'provider'))
-            host.write(work/'logging/someipx/logging.toml',
-                       f'[logging]\ndirectory="{work}/logs"\nmax_file_bytes=1048576\nkeep_files=2\n')
             paths = {key: work / key for key in ['sdk.sock','daemon.pid','app.pid','capture.pid','stop','result.json','wire.pcap','daemon.log']}
             details[role] = (host, paths, work)
             (case / (role + '.toml')).write_text(configuration(host, role == 'provider'))
@@ -175,13 +173,13 @@ def run_case(name, provider, consumer, output, scenario, *, packages=False, capt
         host, paths, work = details['consumer']
         log = open(case / 'consumer-application.log','wb'); handles.append(log)
         app_args = [str(Path(host.root)/app_path),'consumer',str(paths['sdk.sock']),str(work/'config.toml'),str(paths['result.json']),str(paths['stop']),scenario]
-        consumer_app = host.start(['env','XDG_CONFIG_HOME='+str(work/'logging'),*app_args],paths['app.pid'],log)
+        consumer_app = host.start(app_args,paths['app.pid'],log)
         resources.append((host,consumer_app,paths['app.pid'],False))
         time.sleep(1.2)
         host, paths, work = details['provider']
         log = open(case / 'provider-application.log','wb'); handles.append(log)
         app_args = [str(Path(host.root)/app_path),'provider',str(paths['sdk.sock']),str(work/'config.toml'),str(paths['result.json']),str(paths['stop']),scenario]
-        provider_app = host.start(['env','XDG_CONFIG_HOME='+str(work/'logging'),*app_args],paths['app.pid'],log)
+        provider_app = host.start(app_args,paths['app.pid'],log)
         resources.append((host,provider_app,paths['app.pid'],False))
         consumer_host, consumer_paths, _ = details['consumer']
         def wait_marker(suffix):

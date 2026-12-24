@@ -162,6 +162,7 @@ typedef struct {
   atomic_int saw_sdk_c;
   atomic_int saw_sdk_call;
   atomic_int saw_tid;
+  atomic_int saw_timestamps;
   atomic_int empty_fields;
   atomic_int leaked_payload;
   atomic_int blocking_forbidden;
@@ -179,6 +180,9 @@ static void on_log(void *user, const sx_log_record *record) {
     return;
   }
   atomic_fetch_add(&stats->total, 1);
+  if (record->wall_unix_ms > 0 && record->pid != 0) {
+    atomic_fetch_add(&stats->saw_timestamps, 1);
+  }
   if (record->has_thread_id && record->thread_id != 0) {
     atomic_fetch_add(&stats->saw_tid, 1);
   }
@@ -213,8 +217,15 @@ static void run_log_mode(const char *sock, const char *config_path) {
   memset(&stats, 0, sizeof(stats));
 
   check(sx_set_log_handler(on_log, &stats) == SX_OK, "install log handler");
-  check(sx_set_log_handler(on_log, &stats) == SX_CONFLICT,
-        "second log handler must return SX_CONFLICT");
+  check(sx_set_log_level(SX_LOG_INFO) == SX_OK, "set log level");
+  check(sx_set_log_level((sx_log_level)99) == SX_INVALID_ARGUMENT,
+        "invalid log level rejected");
+  const char *bad_spec = "not-a-level";
+  check(sx_set_log_filter((const uint8_t *)bad_spec, strlen(bad_spec)) == SX_INVALID_CONFIG,
+        "invalid log filter rejected");
+  const char *filter_spec = "warn,sdk.c=warn,sdk.call=warn";
+  check(sx_set_log_filter((const uint8_t *)filter_spec, strlen(filter_spec)) == SX_OK,
+        "set log filter");
 
   sx_app *app = NULL;
   check(sx_app_connect((const uint8_t *)sock, strlen(sock),
@@ -237,18 +248,32 @@ static void run_log_mode(const char *sock, const char *config_path) {
                                 (const uint8_t *)secret, strlen(secret),
                                 500, 0, on_dummy_result, NULL, &req_id);
   check(rc == SX_INVALID_CONFIG, "reserved method call rejected");
+
+  /* Raising level to ERROR must suppress further WARN callbacks. */
+  int before_mute = atomic_load(&stats.total);
+  check(sx_set_log_level(SX_LOG_ERROR) == SX_OK, "mute warn via level");
+  rc = sx_app_call_with(app, token, 65535,
+                        (const uint8_t *)secret, strlen(secret),
+                        500, 0, on_dummy_result, NULL, &req_id);
+  check(rc == SX_INVALID_CONFIG, "reserved method call rejected while muted");
+  check(atomic_load(&stats.total) == before_mute, "level filter suppressed warn");
+
+  check(sx_set_log_level(SX_LOG_INFO) == SX_OK, "restore info level");
+  check(sx_set_log_handler(NULL, NULL) == SX_OK, "clear external log handler");
   check(sx_app_release_service(app, token) == SX_OK, "release token");
   check(sx_app_deinit(app) == SX_OK, "deinit");
 
   check(atomic_load(&stats.total) > 0, "callback received log records");
   check(atomic_load(&stats.blocking_forbidden) == atomic_load(&stats.total),
         "sx_app_deinit inside log callback must return SX_CALLBACK_FORBIDDEN");
+  check(atomic_load(&stats.saw_timestamps) == atomic_load(&stats.total),
+        "all records carry wall_unix_ms and pid");
   check(atomic_load(&stats.saw_sdk_c) > 0, "saw sdk.c log");
   check(atomic_load(&stats.saw_sdk_call) > 0, "saw sdk.call log");
   check(atomic_load(&stats.saw_tid) > 0, "saw nonzero thread_id");
   check(!atomic_load(&stats.empty_fields), "no empty target or message");
   check(!atomic_load(&stats.leaked_payload), "no payload leaked in logs");
-  puts("PASS C external log handler: sanitized callbacks and no duplicate registration");
+  puts("PASS C external log handler: sanitized callbacks, dual timestamps, dynamic filtering and clear");
 }
 
 int main(int argc, char **argv) {

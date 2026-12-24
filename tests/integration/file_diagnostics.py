@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reconstruct local method lifetimes and distinct failures from retained default-level files alone."""
-from log_record import parse_record
+from log_record import parse_kv, parse_record
 import json
 import pathlib
 import signal
@@ -111,23 +111,23 @@ def run(directory):
     def has(seq,*words):
         return any(all(w in r for w in words) for r in seq)
     boot=ps["boot"]
-    assert has(lines("runtime.session"),f'boot={boot}',f'session={ps["id"]} ', 'name="provider"')
+    assert has(lines("runtime.session"),f'boot={boot}',f'session={ps["id"]} ', 'name=provider')
     for handle,action in [(h,"registered"),(h,"released"),(h2,"registered"),(h2,"session_ended")]:
-        assert has(regs,f"boot={boot} ",f'app={ps["id"]} ',f"handle={handle} ",f"change={action} ","kind=method method=7 "),regs
-    assert not has(regs,"kind=method method=99 ")
-    assert has(lines("runtime.operation"),"kind=register_method","member=7 ","reason=method_already_owned")
-    faults={f["details"]["operation"]:f["details"] for f in map(json.loads,lines("runtime.failure"))
-            if f["kind"]=="call_failures" and f["boot"]==boot}
+        assert has(regs,f"boot={boot} ",f'app={ps["id"]} ',f"handle={handle} ",f"change={action} ","kind=method method=0x0007 "),regs
+    assert not has(regs,"kind=method method=0x0063 ")
+    assert has(lines("runtime.operation"),"kind=register_method","member=0x0007 ","reason=method_already_owned")
+    faults={int(f["operation"]):f for f in map(parse_kv,lines("runtime.failure"))
+            if f.get("kind")=="call_failures" and f.get("boot")==str(boot)}
     for seq in [4,7]:
-        assert faults[seq]["reason"]=="no_handler" and faults[seq]["registered_handler"] is None and faults[seq]["call"]["handler_session"] is None, faults[seq]
-    assert faults[8]["registered_handler"]=={"session":idle_session["id"],"handle":idle_handle,"providing":False}
+        assert faults[seq].get("reason")=="no_handler" and "registered_session" not in faults[seq] and "handler_session" not in faults[seq], faults[seq]
+    assert (faults[8].get("registered_session"),faults[8].get("registered_handle"),faults[8].get("registered_providing"))==(str(idle_session["id"]),str(idle_handle),"false"), faults[8]
     for seq,inv,handle,stage in [(5,timeout_inv,h,"handler_ipc_write_complete"),
                                 (6,fallback_inv,h,"handler_reply"),(11,lost_inv,h2,"handler_ipc_write_complete")]:
-        call_info=faults[seq]["call"]
-        assert (call_info["trace_id"],call_info["handler_session"],call_info["handler_handle"],call_info["last_confirmed"])==(inv["token"],ps["id"],handle,stage),call_info
-    assert faults[6]["call"]["sdk_failure"]=="callback_capacity"
-    assert faults[9]["reason"]=="caller_deadline" and faults[9]["call"]["trace_id"]==cancelled_inv["token"]
-    assert faults[11]["reason"]=="handler_disconnected"
+        f=faults[seq]
+        assert (f.get("trace_id"),f.get("handler_session"),f.get("handler_handle"),f.get("last_confirmed"))==(str(inv["token"]),str(ps["id"]),str(handle),stage),f
+    assert faults[6].get("sdk_failure")=="callback_capacity"
+    assert faults[9].get("reason")=="caller_deadline" and faults[9].get("trace_id")==str(cancelled_inv["token"])
+    assert faults[11].get("reason")=="handler_disconnected"
     assert len({r["text"].rsplit("boot=",1)[1] for r in records if "async runtime ready:" in r["text"]})==2
     print("PASS files alone: real rotation/restart, registration conflict, never registered vs released, callback capacity, timeout after IPC write, provider disconnect and payload privacy")
 

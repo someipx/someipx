@@ -2,7 +2,7 @@
 
 use super::{Error, ErrorCode, ThreadStartHook, ThreadStartInfo, WAIT, WorkerCounts, err};
 use someipx_config::ConfigDocument;
-use someipx_observability::application as app_log;
+use someipx_observability as app_log;
 use std::{path::Path, sync::Arc, time::Duration};
 
 /// Remove only SDK syntax, retaining every original byte offset for daemon errors.
@@ -107,23 +107,14 @@ impl Config {
     pub fn from_toml(text: impl Into<String>) -> Result<Self, Error> {
         Self::parse_source("<config>", text.into())
     }
-    fn init_log() -> Result<(), Error> {
-        app_log::init().map_err(|e| {
-            err(
-                ErrorCode::InvalidConfig,
-                &format!("cannot initialize application log: {e}"),
-            )
-        })
-    }
     fn parse_source(source: &str, text: String) -> Result<Self, Error> {
-        Self::init_log()?;
         Self::parse_toml(text).inspect_err(|e| {
             // This parser uses sanitized field/byte diagnostics; never log the input document.
             app_log::warn(
                 "sdk.config",
                 format_args!("source={source:?} stage=validate reason={}", e.message),
             );
-            app_log::flush();
+            let _ = app_log::flush(app_log::FLUSH_TIMEOUT);
         })
     }
     fn parse_toml(text: String) -> Result<Self, Error> {
@@ -214,14 +205,13 @@ impl Config {
     /// Read and validate a TOML configuration file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
-        Self::init_log()?;
         let text = someipx_config::read_config_file(path)
             .inspect_err(|e| {
                 app_log::warn(
                     "sdk.config",
                     format_args!("source={path:?} stage=read io={:?}", e.kind()),
                 );
-                app_log::flush();
+                let _ = app_log::flush(app_log::FLUSH_TIMEOUT);
             })
             .map_err(|e| Error::new(ErrorCode::InvalidConfig, e.to_string()))?;
         Self::parse_source(&path.to_string_lossy(), text).map_err(|error| {

@@ -58,7 +58,7 @@ transport="tcp"
     with tempfile.TemporaryDirectory(prefix='sx-async-') as tmp:
         path = str(pathlib.Path(tmp)/'sdk.sock'); cfg = pathlib.Path(tmp)/'config.toml'; cfg.write_text(config)
         log = open(pathlib.Path(tmp)/'daemon.log', 'w+')
-        process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--log-console', '--socket', path, '--config', str(cfg)], stderr=log, stdout=log)
+        process = subprocess.Popen([str(ROOT/'target/debug/someipxd'), '--socket', path, '--config', str(cfg)], stderr=log, stdout=log)
         clients = []
         def connect(name, text=''):
             stream = socket.socket(socket.AF_UNIX); stream.settimeout(5); stream.connect(path); clients.append(stream)

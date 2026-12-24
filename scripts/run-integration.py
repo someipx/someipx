@@ -39,10 +39,7 @@ def build_env(log_root, label):
     env = dict(os.environ)
     if log_root is not None:
         base = log_root / safe_dir_name(label)
-        config_dir = base / "config" / "someipx"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        (config_dir / "logging.toml").write_text(f'[logging]\ndirectory="{base}"\n')
-        env["XDG_CONFIG_HOME"] = str(base / "config")
+        base.mkdir(parents=True, exist_ok=True)
     return env
 
 

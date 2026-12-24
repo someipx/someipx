@@ -17,7 +17,7 @@ def main():
     remote=a.remote_root+'/'+a.output.name;vm=VM(a.ssh,remote);vm.run('mkdir -p '+shlex.quote(remote))
     binaries=a.remote_source+'/target/release';ipc=remote+'/ipc.sock'
     daemon_log=open(a.output/'daemon.log','w');tool_log=open(a.output/'capacity.ndjson','w');watch_log=open(a.output/'resources.ndjson','w')
-    daemon=vm.start(shlex.quote(binaries+'/someipxd')+' --log-console --socket '+shlex.quote(ipc),remote+'/daemon.pid',daemon_log)
+    daemon=vm.start(shlex.quote(binaries+'/someipxd')+' --socket '+shlex.quote(ipc),remote+'/daemon.pid',daemon_log)
     tool=None;watch=None
     try:
         deadline=time.monotonic()+15

@@ -109,16 +109,11 @@ transport = "tls"
 
 ## 节点日志配置
 
-节点日志采用单独的配置文件，默认安装在 `/etc/someipx/logging.toml`（本地开发时也可放置在 `~/.config/someipx/logging.toml`）。daemon 和所有应用在初始化时会自动读取它，无需在应用代码中单独配置日志。
+someipx 不使用单独的隐藏日志配置文件。`someipxd` 与 Rust/C SDK 默认将结构化单行日志直接输出到标准错误（`stderr`），不隐式创建本地日志文件或后台日志线程：
 
-```toml
-[logging]
-directory = "/var/log/someipx"    # 日志输出目录
-max_file_bytes = 16777216         # 单个文件大小上限（16 MiB），最小 64 KiB
-keep_files = 3                    # 保留的历史轮转文件总数（含当前文件）
-```
-
-- 当单个文件写满时，系统会自动重命名并生成新文件（例如 `someipxd.log.1`、`someipxd.log.2`），旧日志超出保留数量后自动删除。
+- **环境变量调级**：通过 `SOMEIPX_LOG` 设置默认级别与模块前缀过滤（如 `SOMEIPX_LOG=warn,network.sd=debug,sdk.call=trace`）；未设置时默认为 `info`。
+- **守护进程显式落盘**：启动 `someipxd` 时传入 `--log-file <路径>`（可选配合 `--log-max-bytes` 与 `--log-keep-files`，默认单文件 16 MiB、保留 3 份）开启有界轮转文件输出；运行期间可通过 `someipxctl log level` / `log reset` 免重启调级。
+- **应用侧自定义接入**：Rust 应用通过 `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter`，C 应用通过 `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` 自由接入 `ara::log`、DLT、QNX `slog2`、上位机界面或显式轮转文件（见[应用 API](api.md#嵌入式钩子接口rust-与-c)）。
 - 更多日志格式与排查步骤请参阅[运行与故障排查](runtime.md#日志与故障信息)。
 
 ---
