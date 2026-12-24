@@ -549,6 +549,7 @@ fn multi_domain_app_concurrent_call_cancel_and_disconnect_uphold_single_outcome_
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn concurrent_set_authorizer_revokes_inflight_unlocked_direct_attachment_without_leaking_fds() {
     struct ToggleDirectPolicy(Arc<AtomicBool>);

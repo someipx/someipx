@@ -15,11 +15,15 @@ use someipx_ipc::{
     ControlResourceRef, DirectGrant, DirectPeerRef, DirectRole, Error, ErrorCode, Event, GrantKey,
     ServerMessage, ServiceKey, TerminationReason,
 };
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     io,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// Upper bound for holding a sent SCM_RIGHTS endpoint open in the daemon while
