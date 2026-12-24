@@ -138,7 +138,9 @@ notifier=32770
             check(name+'-ACK-before-initial',True,kinds.index('ACK')<kinds.index('Field'))
     key=dict(domain='renewal',service_id=4660,instance_id=1,major=1)
     with tempfile.TemporaryDirectory(prefix='sx-renewal-') as tmp,(out/'console.log').open('w') as log:
-        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',tmp+'/ipc','--log-file',str(out/'daemon.log')],stdout=log,stderr=log)
+        log_cfg=pathlib.Path(tmp)/'daemon-log.toml'
+        log_cfg.write_text(f'schema_version = 1\n[logging]\nfile = "{out/"daemon.log"}"\n')
+        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',tmp+'/ipc','--config',str(log_cfg)],stdout=log,stderr=log)
         apps=[];stop=threading.Event();thread=None
         try:
             app=connect(tmp+'/ipc',daemon);apps.append(app)
@@ -205,8 +207,19 @@ notifier=32770
             def restart(multicast=True,ttl=10):
                 emit(entry(1,service=4661,count=1,ttl=0),ep);collect(.12)
                 return offer(multicast,ttl)
+            retry_quiet=max(.22,(delay/1000.0)*1.6)
+            retry_budget=max(.6,(retry_max+1)*(delay/1000.0)*2.5+.4)
+            def collect_retries(expected,initial=None):
+                rows=[initial] if initial is not None else []
+                deadline=time.monotonic()+retry_budget
+                while len(rows)<expected and time.monotonic()<deadline:
+                    row=read(min(.05,deadline-time.monotonic()))
+                    if row and any(e['kind']==6 and e['service']==4661 for e in row.get('entries',[])):
+                        rows.append(row)
+                rows.extend(subscriptions(collect(retry_quiet)))
+                return rows
             index=len(messages);sent=restart()
-            rows=subscriptions(collect(.55))
+            rows=collect_retries(1+retry_max)
             check('configured-retry-count',1+retry_max,len(rows))
             check('multicast-loss-retry-pair',[[1]]+[[0,1]]*retry_max,shape(rows))
             check('retry-counter-stable',True,len({e['counter'] for row in rows for e in row['entries'] if e['kind']==6})==1)
@@ -239,8 +252,8 @@ notifier=32770
             check('late-pure-Event-shares-existing-Active-once',1,late_states.count('Active'))
             check('late-pure-Event-no-network-resubscribe',[],shape(collect(.05)))
             late_event.close()
-            offer();renew=first();check('ACKed-renewal-no-stop',[[1]],shape([renew]));ack(counter);collect(.05)
-            offer();missing=first();unacknowledged=[missing]+subscriptions(collect(.36))
+            offer();renew=first();check('ACKed-renewal-no-stop',[[1]],shape([renew]));ack(counter,ttl=2);collect(.05)
+            offer();missing=first();unacknowledged=collect_retries(1+retry_max,missing)
             check('active-renewal-loss-recovery',[[1]]+[[0,1]]*retry_max,shape(unacknowledged))
             current=[m['message']['Event']['Subscription']['state'] for m in messages if m['message'].get('Event',{}).get('Subscription',{}).get('handle')==pure_subscription]
             check('unacknowledged-renewal-retains-live-lease','Active',current[-1] if current else None)
@@ -249,7 +262,7 @@ notifier=32770
             check('unicast-to-first-multicast-exception',[[1],[1],[0,1]],shape([one,two,three]))
             counter=three['entries'][-1]['counter'];ack(counter);collect(.05)
             # A unicast-triggered retry does not request Field initials.
-            restart(False);plain=subscriptions(collect(.5))
+            restart(False);plain=collect_retries(1+retry_max)
             check('unicast-loss-retry-exception',[[1]]*(1+retry_max),shape(plain))
             counter=plain[0]['entries'][-1]['counter'];ack(counter,ttl=0);collect(.08)
             check('NACK-stops-retries',[],shape(collect(.25)))

@@ -55,22 +55,18 @@ def main():
         with config_path.open('wb') as file:
             file.write(b'schema_version=1\n#')
             file.truncate(8 * 1024 * 1024)
-        startup_log = pathlib.Path(directory) / 'startup.log'
         for content, marker in [(None, '1 MiB'), (b'\xff', 'UTF-8'),
                 (b'schema_version=1\n[[security_profiles]]\nprivate_key_file="PRIVATE_CONFIGURATION_SECRET" trailing\n', 'byte '),
                 (b"schema_version=1\n[[security_profiles]]\nname='s'\ntrust_file='ca.pem'\nhandshake_timeout_ms='PRIVATE_CONFIGURATION_SECRET'\n", 'expected'),
                 (b"schema_version=1\n[[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\n[[services.methods]]\nid=1\ntransport='PRIVATE_CONFIGURATION_SECRET'\n", 'expected')]:
-            startup_log.write_bytes(b'')  # Inspect only this invocation, including its lifecycle records.
             if content is not None:
                 config_path.write_bytes(content)
             result = subprocess.run([str(ROOT / 'target/debug/someipxd'), '--socket', path,
-                '--config', str(config_path), '--log-file', str(startup_log)], capture_output=True, text=True, timeout=8)
+                '--config', str(config_path)], capture_output=True, text=True, timeout=8)
             assert result.returncode != 0 and not pathlib.Path(path).exists(), result
             assert marker in result.stderr and str(config_path) in result.stderr, result.stderr
             assert 'PRIVATE_CONFIGURATION_SECRET' not in result.stderr, result.stderr
-            logged=startup_log.read_text()
-            assert 'PRIVATE_CONFIGURATION_SECRET' not in logged
-            records=[parse_record(line) for line in logged.splitlines()]
+            records=[parse_record(line) for line in result.stderr.splitlines() if ' - ' in line]
             assert any(r['target']=='runtime.config' and str(config_path) in r['text']
                        and marker in r['text'] for r in records), records
             cases.append(dict(arguments=['someipxd', '--config', str(config_path)],

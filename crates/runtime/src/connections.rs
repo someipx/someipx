@@ -415,7 +415,7 @@ impl Connection {
     }
     pub fn decode_failure(&self, error: &someipx_wire::Error) {
         static RATE: someipx_observability::KeyedRateLimiter<4> =
-            someipx_observability::KeyedRateLimiter::new(1);
+            someipx_observability::KeyedRateLimiter::data_path();
         let book = self.0.monitor.0.lock();
         let identity = self
             .0
@@ -456,7 +456,7 @@ impl Connection {
         // Rate-limit independently per (role, reason) so inbound/outbound/event
         // TP failures or distinct failure causes never mask one another.
         static RATE: someipx_observability::KeyedRateLimiter<16> =
-            someipx_observability::KeyedRateLimiter::new(1);
+            someipx_observability::KeyedRateLimiter::protocol();
         use someipx_wire::tp::ReassemblyFailure;
         let mut book = self.0.monitor.0.lock();
         let mut superseded_by = None;

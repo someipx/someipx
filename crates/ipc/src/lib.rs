@@ -463,6 +463,7 @@ pub enum Command {
     },
     SetLogFilter {
         spec: Option<String>,
+        rate_limit: Option<String>,
         duration_secs: Option<u32>,
     },
     Snapshot,

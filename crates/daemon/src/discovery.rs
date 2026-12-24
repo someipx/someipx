@@ -209,7 +209,7 @@ fn reconcile_offers(
             }
             Err(error) => {
                 static WITHDRAW_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::new(1);
+                    someipx_observability::RateLimiter::protocol();
                 if let Some(suppressed) = WITHDRAW_RATE.check() {
                     log::warn!(
                         target: "network.sd",
@@ -291,7 +291,7 @@ fn reconcile_offers(
             }
             Err(error) => {
                 static PROVIDE_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::new(1);
+                    someipx_observability::RateLimiter::protocol();
                 if let Some(suppressed) = PROVIDE_RATE.check() {
                     log::warn!(
                         target: "network.sd",
@@ -616,7 +616,7 @@ async fn run(
         };
         if !accepted {
             static OFFER_VAL_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::new(1);
+                someipx_observability::RateLimiter::protocol();
             if let Some(suppressed) = OFFER_VAL_RATE.check() {
                 log::warn!(
                     target: "network.sd",
@@ -734,7 +734,7 @@ async fn run(
             });
         if !valid {
             static SUB_VAL_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::new(1);
+                someipx_observability::RateLimiter::protocol();
             if let Some(suppressed) = SUB_VAL_RATE.check() {
                 log::warn!(
                     target: "network.sd",
@@ -1037,7 +1037,7 @@ async fn run(
                         let Some(template) = template else { continue };
                         if remote.minor < template.minor {
                             static ROUTE_REJECT_RATE: someipx_observability::KeyedRateLimiter<2> =
-                                someipx_observability::KeyedRateLimiter::new(1);
+                                someipx_observability::KeyedRateLimiter::protocol();
                             if let Some(suppressed) = ROUTE_REJECT_RATE.check(0) {
                                 log::warn!(
                                     target: "network.sd",
@@ -1084,7 +1084,7 @@ async fn run(
                             runtime.discovery_status(api(&k), true);
                         } else {
                             static ROUTE_REJECT_RATE: someipx_observability::KeyedRateLimiter<2> =
-                                someipx_observability::KeyedRateLimiter::new(1);
+                                someipx_observability::KeyedRateLimiter::protocol();
                             if let Some(suppressed) = ROUTE_REJECT_RATE.check(1) {
                                 log::warn!(
                                     target: "network.sd",

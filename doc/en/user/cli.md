@@ -23,6 +23,7 @@ someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
 someipxctl [--socket PATH] domain resume DOMAIN
 someipxctl [--socket PATH] log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600]
+someipxctl [--socket PATH] log rate-limit SPEC [--duration 1..3600]
 someipxctl [--socket PATH] log reset
 someipxctl --help
 ```
@@ -36,7 +37,8 @@ someipxctl --help
 | `domain pause <DOMAIN>` | Pause SD and business traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Checked against `--admin-uid` / `--admin-socket`; leaves sibling domains and NIC state unchanged |
 | `domain resume <DOMAIN>` | Resume a previously paused domain to re-discover, re-offer, and re-subscribe | Checked against `--admin-uid` / `--admin-socket`; stays offline if the physical interface is down |
 | `log level <SPEC> [--filter TARGET=LEVEL ...] [--duration SECONDS]` | Update daemon log level and target prefix filters live without restart | Checked against `--admin-uid` / `--admin-socket`; optional `--duration` (1–3600 s) auto-reverts to startup filters |
-| `log reset` | Cancel any temporary override and restore startup daemon log filters | Checked against `--admin-uid` / `--admin-socket` |
+| `log rate-limit <SPEC> [--duration SECONDS]` | Update high-frequency fault log token-bucket rate limits live (e.g., `off`, `default`, `20/500ms`, `protocol=30/250ms,data=10/1s`) | Checked against `--admin-uid` / `--admin-socket`; optional `--duration` (1–3600 s) auto-reverts to startup limits |
+| `log reset` | Cancel any temporary override and restore startup daemon log filters and rate limits | Checked against `--admin-uid` / `--admin-socket` |
 | `--socket PATH` | Daemon local Unix socket (or `--admin-socket`) path | Default `/tmp/someipxd.sock`; place in a restricted directory (e.g. `0750`/`0700`) |
 | `--help` | Print CLI usage help | Exits after printing |
 

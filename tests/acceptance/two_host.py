@@ -153,8 +153,8 @@ def run_case(name, provider, consumer, output, scenario, *, packages=False, capt
         for role, host in [('provider',provider),('consumer',consumer)]:
             work = Path(host.run(['mktemp','-d','/tmp/sx-two-host-XXXXXX'], capture_output=True,
                                  text=True).stdout.strip())
-            host.write(work / 'config.toml', configuration(host, role == 'provider'))
             paths = {key: work / key for key in ['sdk.sock','daemon.pid','app.pid','capture.pid','stop','result.json','wire.pcap','daemon.log']}
+            host.write(work / 'config.toml', configuration(host, role == 'provider') + f'\n[logging]\nfile = "{paths["daemon.log"]}"\n')
             details[role] = (host, paths, work)
             (case / (role + '.toml')).write_text(configuration(host, role == 'provider'))
             if capture:
@@ -164,7 +164,7 @@ def run_case(name, provider, consumer, output, scenario, *, packages=False, capt
                 recorder = host.start(capture_args, paths['capture.pid'], capture_log, sudo=host.remote)
                 resources.append((host,recorder,paths['capture.pid'],host.remote))
             log = open(case / (role + '-daemon-console.log'),'wb'); handles.append(log)
-            daemon = host.start([str(Path(host.root)/daemon_path),'--socket',str(paths['sdk.sock']),'--workers','2','--config',str(work/'config.toml'),'--log-file',str(paths['daemon.log'])], paths['daemon.pid'],log)
+            daemon = host.start([str(Path(host.root)/daemon_path),'--socket',str(paths['sdk.sock']),'--workers','2','--config',str(work/'config.toml')], paths['daemon.pid'],log)
             resources.append((host,daemon,paths['daemon.pid'],False))
             wait_socket(host,paths['sdk.sock'],daemon)
         # Both daemon configurations have joined SD before the first Find.

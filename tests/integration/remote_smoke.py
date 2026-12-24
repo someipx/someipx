@@ -122,8 +122,8 @@ id=2
 transport="tcp"
 '''
     with tempfile.TemporaryDirectory(prefix='someipx-remote-') as temp:
-        path=str(pathlib.Path(temp)/'sdk.sock');cfg=pathlib.Path(temp)/'config.toml';cfg.write_text(config)
-        log=open(pathlib.Path(temp)/'log','w+');p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',path,'--config',str(cfg),'--log-file',str(pathlib.Path(temp)/'device.log')],stdout=log,stderr=log)
+        path=str(pathlib.Path(temp)/'sdk.sock');cfg=pathlib.Path(temp)/'config.toml';cfg.write_text(config+f'\n[logging]\nfile = "{pathlib.Path(temp)/"device.log"}"\n')
+        log=open(pathlib.Path(temp)/'log','w+');p=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',path,'--config',str(cfg)],stdout=log,stderr=log)
         try:
             for _ in range(200):
                 if os.path.exists(path):break

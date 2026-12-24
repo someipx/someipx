@@ -61,8 +61,8 @@ id=32770
 transport="tls"
 groups=[1]
 '''
- cfg=tmp/'config.toml';cfg.write_text(config);path=tmp/'ipc.sock';log=open(tmp/'log','w+')
- process=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',str(path),'--config',str(cfg),'--log-file',str(tmp/'device.log')],stdout=log,stderr=log)
+ cfg=tmp/'config.toml';cfg.write_text(config+f'\n[logging]\nfile = "{tmp/"device.log"}"\n');path=tmp/'ipc.sock';log=open(tmp/'log','w+')
+ process=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log)
  app=None;accepted=None
  try:
   for _ in range(300):

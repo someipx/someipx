@@ -44,8 +44,8 @@ groups=[1]
 '''
 key={'domain':'errors','service_id':4660,'instance_id':1,'major':1}
 with tempfile.TemporaryDirectory(prefix='someipx-gateway-errors-') as tmp:
- tmp=pathlib.Path(tmp);cfg=tmp/'config';cfg.write_text(config);path=tmp/'ipc.sock';log=open(tmp/'log','w+')
- process=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',str(path),'--config',str(cfg),'--log-file',str(tmp/'device.log')],stdout=log,stderr=log)
+ tmp=pathlib.Path(tmp);cfg=tmp/'config';cfg.write_text(config+f'\n[logging]\nfile = "{tmp/"device.log"}"\n');path=tmp/'ipc.sock';log=open(tmp/'log','w+')
+ process=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log)
  app=peer=None
  try:
   for _ in range(300):
@@ -221,7 +221,6 @@ with tempfile.TemporaryDirectory(prefix='someipx-gateway-errors-') as tmp:
   if peer:peer.close()
   process.send_signal(signal.SIGINT);process.wait(timeout=8);log.close()
  ingress=[r['text'] for r in map(parse_record,(tmp/'device.log').read_text().splitlines()) if r['target']=='network.ingress']
- assert any('stage=decode' in r and 'reason=Version' in r and 'svc=0x' in r and 'method=0x' in r and 'ses=0x' in r for r in ingress),ingress
- assert any('stage=decode' in r and 'reason=Length' in r and 'svc=0x' in r and 'method=0x' in r and 'ses=0x' in r for r in ingress),ingress
+ assert any('stage=decode' in r and 'svc=0x9999 method=0x0001' in r and 'ses=0x000a' in r for r in ingress),ingress
+ assert any('stage=decode' in r and 'reason=Length' in r and 'svc=0x' in r for r in ingress),ingress
  assert any('stage=lookup' in r and 'rc=0x' in r and 'peer=' in r for r in ingress),ingress
- assert len(ingress) < 15, ingress

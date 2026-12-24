@@ -378,7 +378,7 @@ fn commit_field_update(
                 }
                 Err(err) => {
                     static FIELD_E2E_RATE: someipx_observability::RateLimiter =
-                        someipx_observability::RateLimiter::new(1);
+                        someipx_observability::RateLimiter::protocol();
                     if let Some(suppressed) = FIELD_E2E_RATE.check() {
                         someipx_observability::emit(
                             someipx_observability::Level::Warn,

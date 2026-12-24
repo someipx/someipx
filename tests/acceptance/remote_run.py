@@ -159,8 +159,8 @@ class Run:
     def daemon(self, node, config, *, log_level='warn'):
         node.write('config.toml', config)
         (self.output/(node.label+'.toml')).write_text(config)
-        p = self.spawn(node, [node.binary('someipxd'), '--socket', node.work/'sdk',
-            '--workers', '2', '--log-level', log_level], 'daemon')
+        p = self.spawn(node, ['env', f'SOMEIPX_LOG={log_level}', node.binary('someipxd'), '--socket', node.work/'sdk',
+            '--workers', '2'], 'daemon')
         wait_socket(node.host, node.work/'sdk', p)
         return p
 

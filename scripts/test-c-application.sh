@@ -47,7 +47,12 @@ discovery=re.sub(r'\[\[services.events\]\]\nid = 32770\ntransport = "udp"\ngroup
 service=discovery.split('[[services]]',1)[1]
 pathlib.Path(sys.argv[2]).write_text(discovery+'\n[[services]]'+service.replace('service_id = 4660','service_id = 4661'))
 PY
-target/debug/someipxd --socket "$work/socket" --log-file "$work/someipxd.log" >"$work/console.log" 2>&1 &
+cat >"$work/daemon-log.toml" <<EOF
+schema_version = 1
+[logging]
+file = "$work/someipxd.log"
+EOF
+target/debug/someipxd --socket "$work/socket" --config "$work/daemon-log.toml" >"$work/console.log" 2>&1 &
 daemon=$!
 i=0
 while [ ! -S "$work/socket" ]; do

@@ -12,7 +12,7 @@ Run the commands below from the SDK package root; tools live in `bin/` and do no
 
 ## Starting and Managing the Daemon
 
-`someipxd` is the resident process owning node network I/O and protocol state. Structured logs go to `stderr` by default (ideal for system log collectors and foreground debugging); pass `--log-file` for bounded local file rotation (see [logging configuration](configuration.md#node-wide-logging-configuration)).
+`someipxd` is the resident process owning node network I/O and protocol state. Structured logs go to `stderr` by default (ideal for system log collectors and foreground debugging); configure `[logging]` in the unified deployment TOML for file rotation, filtering, or custom rate limits (see [logging configuration](configuration.md#node-wide-logging-configuration)).
 
 ```sh
 # Basic startup command
@@ -35,11 +35,6 @@ On Linux, change `interface = "lo0"` to `"lo"` in the example config or use the 
 | `--config FILE` | TOML config file to load (repeatable; merged atomically) | Repeatable; any validation failure rejects the whole load |
 | `--workers N` | Network I/O and protocol worker thread count | `min(CPU cores, 4)`, range 1–16 |
 | `--allow-unconfigured` | Allow applications without pre-declared config (local dev/debug only) | Off by default; unconfigured apps may only run diagnostics |
-| `--log-level LEVEL` | Global default log level | Reads `SOMEIPX_LOG` if unset, otherwise `info` (`off`, `error`, `warn`, `info`, `debug`, `trace`) |
-| `--log-filter PREFIX=LEVEL` | Override log level by module target prefix (e.g., `network.sd=debug`) | Repeatable; longest prefix wins |
-| `--log-file FILE` | Explicitly enable bounded rotating file output | Defaults to `stderr` (via bounded async queue) |
-| `--log-max-bytes BYTES` | Per-file rotation size limit (requires `--log-file`) | Default 16 MiB, minimum 64 KiB |
-| `--log-keep-files N` | Total rotated files to keep including active file (requires `--log-file`) | Default `3`, range `1..64` |
 
 ### Local Direct Transport for Methods and Events
 <a id="local-direct-transport-for-methods-and-events"></a>
@@ -148,7 +143,7 @@ When any pool reaches capacity, the SDK immediately returns `ResourceExhausted` 
 
 ### Log Destinations and Runtime Level Control
 - **Default `stderr` output**: Both `someipxd` and Rust/C SDKs emit single-line structured logs to `stderr` by default without implicitly creating local files. SDK applications spawn zero background log threads and honor `SOMEIPX_LOG` (e.g. `SOMEIPX_LOG=warn,sdk.call=debug`).
-- **Explicit rotating files**: Pass `--log-file <PATH>` (optionally `--log-max-bytes` and `--log-keep-files`) to `someipxd`, or call `set_log_file` / `sx_set_log_file` from an application.
+- **Explicit rotating files**: Set `[logging].file` (with optional `max_bytes` and `keep_files`) in the daemon's deployment TOML, or use `[sdk.logging]` / `set_log_file` / `sx_set_log_file` in an application.
 - **External logging frameworks**: Register `set_log_handler` / `use_rust_log_facade` / `sx_set_log_handler` to forward sanitized records directly into `ara::log`, DLT, QNX `slog2`, host tool UIs, or third-party loggers.
 - **Live level changes without restart**: Use `someipxctl log level <SPEC> [--duration SECONDS]` and `someipxctl log reset` to adjust daemon verbosity dynamically (see [CLI Reference](cli.md)).
 
@@ -162,7 +157,7 @@ Both daemon and Rust/C applications emit single-line structured text logs:
 
 - **Dual timestamps**: Wall-clock timestamp with timezone (millisecond precision for multi-day history) plus `mono_ms`, a node-wide monotonic millisecond clock (Linux `CLOCK_BOOTTIME`, macOS/QNX `CLOCK_MONOTONIC`) for exact cross-process ordering even across clock jumps.
 - **Origin**: `pid` and OS `tid` (`tid=-` if unavailable; optional `thread=<name>` when named).
-- **Content**: Level, module target, and uniform `key=value` message after ` - `. All SOME/IP identifiers use zero-padded hex (`svc=0x1234`, `inst=0x0001`, `method=0x0001`, `event=0x8001`, `eg=0x0001`, `cli=0x0101`, `ses=0x0001`, `rc=0x55`). High-frequency network and protocol fault paths (`network.ingress`, `network.response`, `network.tp`, `network.sd`, `network.connection`, `network.event`, `sdk.e2e`) enforce per-reason 1-second lock-free rate limiting and append `suppressed=N` on the next emitted record when events were suppressed. Overlong fields carry `truncated=true`; dropped records due to full async queues or I/O errors are summarized under `logging.loss`.
+- **Content**: Level, module target, and uniform `key=value` message after ` - `. All SOME/IP identifiers use zero-padded hex (`svc=0x1234`, `inst=0x0001`, `method=0x0001`, `event=0x8001`, `eg=0x0001`, `cli=0x0101`, `ses=0x0001`, `rc=0x55`). High-frequency fault paths use configurable lock-free token-bucket rate limiters in two profiles: `protocol` (`network.sd`, `network.connection`, `network.tp`, `network.listener`, `sdk.e2e`, default `20/500ms`: 20-event burst, 2/s steady) and `data` (`network.ingress`, `network.egress`, `network.response`, `network.event`, `runtime.delivery`, `runtime.event`, default `10/1000ms`: 10-event burst, 1/s steady), appending `suppressed=N` on the next emitted record during storms. Override or disable (`off`) via `[logging].rate_limit` / `[sdk.logging].rate_limit`, `SOMEIPX_LOG_RATE_LIMIT`, `someipxctl log rate-limit`, or `set_log_rate_limit` / `sx_set_log_rate_limit`. Overlong fields carry `truncated=true`; dropped records due to full async queues or I/O errors are summarized under `logging.loss`.
 
 ### Tracing a Failed Method Call Across Processes
 

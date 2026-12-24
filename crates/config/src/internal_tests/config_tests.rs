@@ -1657,3 +1657,84 @@ allowed_client_names = ["b.ecu.local", "a.ecu.local", "b.ecu.local"]
         );
     }
 }
+
+#[test]
+fn deployment_logging_merges_validates_and_isolates_application_overrides() {
+    let deploy_a = ConfigDocument::parse(
+        "deploy-a.toml",
+        r#"
+schema_version = 1
+[logging]
+level = "warn"
+file = "/tmp/someipxd.log"
+max_bytes = 65536
+keep_files = 4
+rate_limit = "protocol=30/250ms,data=10/1s"
+[logging.filters]
+"network.sd" = "debug"
+"#,
+    )
+    .unwrap();
+    let app_doc = ConfigDocument::parse(
+        "app.toml",
+        r#"
+schema_version = 1
+[logging]
+level = "off"
+file = "/tmp/hijack.log"
+"#,
+    )
+    .unwrap();
+
+    let mut store = ConfigStore::new();
+    store
+        .attach(ConfigOwner::Deployment, vec![deploy_a.clone()])
+        .unwrap();
+    // An application sharing or supplying its own top-level [logging] must not alter daemon logging.
+    store.attach("app-1", vec![app_doc]).unwrap();
+    let effective = store.effective().logging.as_ref().unwrap();
+    assert_eq!(effective.level.as_deref(), Some("warn"));
+    assert_eq!(effective.file.as_deref(), Some("/tmp/someipxd.log"));
+    assert_eq!(effective.max_bytes, Some(65536));
+    assert_eq!(effective.keep_files, Some(4));
+    assert_eq!(
+        effective.rate_limit.as_deref(),
+        Some("protocol=30/250ms,data=10/1s")
+    );
+    assert_eq!(
+        effective.filters.get("network.sd").map(String::as_str),
+        Some("debug")
+    );
+
+    // Conflicting deployment [logging] is rejected atomically.
+    let deploy_b = ConfigDocument::parse(
+        "deploy-b.toml",
+        "schema_version = 1\n[logging]\nlevel = 'debug'\n",
+    )
+    .unwrap();
+    let mut conflict = ConfigStore::new();
+    assert!(
+        conflict
+            .attach(ConfigOwner::Deployment, vec![deploy_a, deploy_b])
+            .is_err()
+    );
+
+    // Invalid [logging] options fail validation.
+    for bad in [
+        "schema_version = 1\n[logging]\nlevel = 'bogus'\n",
+        "schema_version = 1\n[logging]\nmax_bytes = 65536\n",
+        "schema_version = 1\n[logging]\nkeep_files = 2\n",
+        "schema_version = 1\n[logging]\nfile = '/tmp/a.log'\nmax_bytes = 1024\n",
+        "schema_version = 1\n[logging]\nfile = '/tmp/a.log'\nkeep_files = 0\n",
+        "schema_version = 1\n[logging]\nrate_limit = '0/500ms'\n",
+        "schema_version = 1\n[logging]\nunknown_key = 1\n",
+    ] {
+        let mut s = ConfigStore::new();
+        assert!(
+            ConfigDocument::parse("bad-log.toml", bad)
+                .and_then(|d| s.attach(ConfigOwner::Deployment, vec![d]).map(|_| ()))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+}

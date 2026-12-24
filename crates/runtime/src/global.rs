@@ -374,7 +374,7 @@ impl GlobalState {
             registry_rejections: RejectionTracker::new(),
             calls_rejections: RejectionTracker::new(),
             discovered_count: AtomicUsize::new(0),
-            publish_remaining_rate: someipx_observability::RateLimiter::new(1),
+            publish_remaining_rate: someipx_observability::RateLimiter::data_path(),
             request_trace: Default::default(),
             health: Mutex::new(health::CoreHealth::default()),
             connections: connections::Monitor::default(),

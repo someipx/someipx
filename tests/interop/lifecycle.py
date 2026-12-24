@@ -97,8 +97,10 @@ class Run:
         stop=work/f'{name}-{generation}.stop'
         if name=='daemon':
             self.socket=self.work/f'd{generation}.sock'
+            log_cfg=self.output/f'daemon-{generation}-log.toml'
+            log_cfg.write_text(f'schema_version = 1\n[logging]\nfile = "{self.output/f"daemon-{generation}.log"}"\n')
             command=[str(self.args.binary_dir/'someipxd'),'--socket',str(self.socket),'--workers','2',
-                     '--config',str(self.output/'config.toml'),'--log-file',str(self.output/f'daemon-{generation}.log')]
+                     '--config',str(self.output/'config.toml'),'--config',str(log_cfg)]
         elif name=='sdk':
             role='consumer' if self.provider_is_vsomeip else 'provider'
             command=[str(self.args.binary_dir/'network_acceptance'),role,str(self.socket),

@@ -825,12 +825,19 @@ fn encode_command(v: &Command, e: &mut Encoder) {
         }
         Command::SetLogFilter {
             spec,
+            rate_limit,
             duration_secs,
         } => {
             e.u8(&33);
             if let Some(spec) = spec {
                 e.bool(&true);
                 e.str(spec);
+            } else {
+                e.bool(&false);
+            }
+            if let Some(rate_limit) = rate_limit {
+                e.bool(&true);
+                e.str(rate_limit);
             } else {
                 e.bool(&false);
             }
@@ -975,9 +982,11 @@ fn decode_command(d: &mut Decoder<'_>) -> io::Result<Command> {
         32 => Command::ResumeDomain { domain: d.str()? },
         33 => {
             let spec = if d.bool()? { Some(d.str()?) } else { None };
+            let rate_limit = if d.bool()? { Some(d.str()?) } else { None };
             let duration_secs = if d.bool()? { Some(d.u32()?) } else { None };
             Command::SetLogFilter {
                 spec,
+                rate_limit,
                 duration_secs,
             }
         }

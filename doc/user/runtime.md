@@ -12,7 +12,7 @@
 
 ## 启动与管理通信守护进程（daemon）
 
-`someipxd` 是负责本节点网络收发与协议状态管理的常驻进程。默认将结构化日志输出到 `stderr`（便于系统日志采集或前台调试），需要本地轮转文件时传入 `--log-file` 即可（详见[日志配置](configuration.md#节点日志配置)）。
+`someipxd` 是负责本节点网络收发与协议状态管理的常驻进程。默认将结构化日志输出到 `stderr`（便于系统日志采集或前台调试），需要调整级别、限流或开启本地轮转文件时，直接在统一的部署配置文件的 `[logging]` 节中声明即可（详见[日志配置](configuration.md#节点日志配置)）。
 
 ```sh
 # 基础启动命令
@@ -35,11 +35,6 @@ Linux 上应先把示例配置的接口 `lo0` 改为 `lo`，也可使用[快速�
 | `--config FILE` | 加载的 TOML 配置文件路径（可重复传入多个文件整体合并） | 可重复；任一配置校验失败则全部不生效 |
 | `--workers N` | 网络收发与协议处理工作线程数 | 默认 `min(可用CPU核心数, 4)`，范围 1～16 |
 | `--allow-unconfigured` | 允许应用在未配置声明的情况下接入（仅供本地开发调试使用） | 默认关闭；未配置的应用默认仅允许状态诊断 |
-| `--log-level LEVEL` | 默认全局日志输出级别 | 未传参时读取 `SOMEIPX_LOG`，否则默认 `info`；可选 `off`、`error`、`warn`、`info`、`debug`、`trace` |
-| `--log-filter PREFIX=LEVEL` | 按模块 Target 前缀覆盖日志级别（如 `network.sd=debug`） | 可重复指定；按最长前缀匹配 |
-| `--log-file FILE` | 显式启用有界轮转日志文件输出 | 默认输出到 `stderr`（经有界异步队列） |
-| `--log-max-bytes BYTES` | 单个日志文件轮转上限（须配合 `--log-file`） | 默认 16 MiB，最小 64 KiB |
-| `--log-keep-files N` | 保留的轮转文件总数，含当前文件（须配合 `--log-file`） | 默认 `3`，范围 `1..64` |
 
 ### 本机方法和事件直连
 
@@ -149,7 +144,7 @@ ss -u -a -m -p
 
 ### 日志输出目标与动态调级
 - **默认输出到 `stderr`**：`someipxd` 与 Rust/C 应用默认直接输出结构化单行日志到 `stderr`，不隐式创建本地日志文件；应用侧无需任何额外后台日志线程，也支持通过环境变量 `SOMEIPX_LOG`（如 `SOMEIPX_LOG=warn,sdk.call=debug`）控制级别。
-- **显式本地轮转文件**：守护进程通过 `--log-file <路径>`（可选 `--log-max-bytes`、`--log-keep-files`）落盘，应用侧通过 `set_log_file` / `sx_set_log_file` 显式开启有界轮转文件。
+- **显式本地轮转文件**：守护进程在统一配置文件 `[logging]` 中设置 `file`（可选 `max_bytes`、`keep_files`）落盘，应用侧通过 `[sdk.logging]` 或 `set_log_file` / `sx_set_log_file` 显式开启有界轮转文件。
 - **接入外部日志框架**：应用侧通过 `set_log_handler` / `use_rust_log_facade` / `sx_set_log_handler` 将脱敏日志直接送入 `ara::log`、DLT、QNX `slog2`、上位机界面或第三方日志库。
 - **运行期免重启调级**：守护进程支持通过 `someipxctl log level <SPEC> [--duration SECONDS]` 临时或持久调整级别与模块过滤，并通过 `someipxctl log reset` 恢复启动配置（详见[命令行工具](cli.md)）。
 
@@ -163,7 +158,7 @@ daemon 与 Rust/C 应用均输出单行文本日志，例如：
 
 - **双时间戳**：行首为带时区的系统壁钟时间（精确到毫秒，便于追溯多日历史记录）；`mono_ms` 为全节点共享的单调毫秒计时（Linux 为 `CLOCK_BOOTTIME`，macOS 与 QNX 为 `CLOCK_MONOTONIC`），即使冷启动对时跳变也可精确对齐同一节点上 daemon 与各应用的事件间隔。
 - **产生位置**：`pid` 与 `tid` 分别为进程号和产生事件的操作系统线程号（若当前平台无法获取线程号，则显示 `tid=-`；有线程名时另附 `thread=名称`）。
-- **事件内容**：关注日志级别、模块名和 ` - ` 之后的统一 `key=value` 正文（上例表示 C SDK 连接调用返回配置错误）。所有 SOME/IP 协议标识统一以十六进制输出（如 `svc=0x1234`、`inst=0x0001`、`method=0x0001`、`event=0x8001`、`eg=0x0001`、`cli=0x0101`、`ses=0x0001`、`rc=0x55`）。高频网络/协议异常路径（`network.ingress`、`network.response`、`network.tp`、`network.sd`、`network.connection`、`network.event`、`sdk.e2e`）均内置按原因分槽的 1 秒无锁限流，风暴期间会在下一条放行日志末尾附带 `suppressed=N` 统计抑制条数。正文或模块名过长时会有 `truncated=true` 标记；异步队列满或写入失败导致丢日志时，系统会通过 `logging.loss` 汇总丢失条数。
+- **事件内容**：关注日志级别、模块名和 ` - ` 之后的统一 `key=value` 正文（上例表示 C SDK 连接调用返回配置错误）。所有 SOME/IP 协议标识统一以十六进制输出（如 `svc=0x1234`、`inst=0x0001`、`method=0x0001`、`event=0x8001`、`eg=0x0001`、`cli=0x0101`、`ses=0x0001`、`rc=0x55`）。高频网络/协议异常路径内置两档可配置无锁令牌桶限流：控制/协议档（`network.sd`、`network.connection`、`network.tp`、`network.listener`、`sdk.e2e`）默认 `20/500ms`（20 条突发全量放行、稳态 2 条/秒），数据面热路径档（`network.ingress`、`network.egress`、`network.response`、`network.event`、`runtime.delivery`、`runtime.event`）默认 `10/1000ms`（10 条突发、稳态 1 条/秒），风暴期间在下一条放行日志末尾附带 `suppressed=N`；可通过 `[logging].rate_limit` / `[sdk.logging].rate_limit`、`SOMEIPX_LOG_RATE_LIMIT`、`someipxctl log rate-limit` 或 SDK `set_log_rate_limit` / `sx_set_log_rate_limit` 调整或设为 `off`。正文或模块名过长时会有 `truncated=true` 标记；异步队列满或写入失败导致丢日志时，系统会通过 `logging.loss` 汇总丢失条数。
 
 ### 如何快速追踪一次失败的方法调用？
 

@@ -434,17 +434,19 @@ fn logging_daemon(file: Option<&std::path::Path>) -> Daemon {
     let mut process = Process::new(exe);
     process.args(["--socket", path.to_str().unwrap(), "--allow-unconfigured"]);
     if let Some(file) = file {
-        process.args([
-            "--log-file",
-            file.to_str().unwrap(),
-            "--log-level",
-            "error",
-            "--log-filter",
-            "runtime.call=debug",
-        ]);
+        let cfg_path = unique_path("sx-log-cfg", "toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "schema_version = 1\n[logging]\nfile = {:?}\nlevel = \"error\"\n[logging.filters]\n\"runtime.call\" = \"debug\"\n",
+                file.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        process.args(["--config", cfg_path.to_str().unwrap()]);
     } else {
         process
-            .args(["--log-level", "debug"])
+            .env("SOMEIPX_LOG", "debug")
             .stderr(std::process::Stdio::piped());
     }
     let child = process.spawn().unwrap();

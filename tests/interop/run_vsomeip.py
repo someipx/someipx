@@ -107,9 +107,11 @@ def run_case(args, provider_is_vsomeip, local, remote):
         time.sleep(.3)
         if capture.poll() is not None:
             raise RuntimeError('tcpdump could not start; see capture.log')
+        log_cfg = local_work / 'daemon-log.toml'
+        log_cfg.write_text(f'schema_version = 1\n[logging]\nfile = "{local_work / "daemon.log"}"\n')
         daemon = start(local, [str(ROOT / 'target/debug/someipxd'), '--socket', str(local_work / 'sdk.sock'),
                        '--workers', '2', '--config', str(local_work / 'config.toml'),
-                       '--log-file', str(local_work / 'daemon.log')],
+                       '--config', str(log_cfg)],
                        local_work / 'daemon.pid', case / 'daemon-console.log')
         wait_socket(local, local_work / 'sdk.sock', daemon)
         roles = {}

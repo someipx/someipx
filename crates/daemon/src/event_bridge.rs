@@ -1124,7 +1124,7 @@ impl TransportBridge {
             };
             if let Err(e) = result {
                 static EVENT_SEND_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::new(1);
+                    someipx_observability::RateLimiter::data_path();
                 if let Some(suppressed) = EVENT_SEND_RATE.check() {
                     log::warn!(
                         target: "network.event",
@@ -1284,7 +1284,7 @@ impl TransportBridge {
         };
         if let Err(e) = result {
             static EVENT_SEND_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::new(1);
+                someipx_observability::RateLimiter::data_path();
             if let Some(suppressed) = EVENT_SEND_RATE.check() {
                 log::warn!(
                     target: "network.event",
@@ -1799,7 +1799,7 @@ impl TransportBridge {
                     if let Err(e) = result {
                         failed.insert(event);
                         static INITIAL_SEND_RATE: someipx_observability::RateLimiter =
-                            someipx_observability::RateLimiter::new(1);
+                            someipx_observability::RateLimiter::data_path();
                         if let Some(suppressed) = INITIAL_SEND_RATE.check() {
                             log::warn!(
                                 target: "network.event",

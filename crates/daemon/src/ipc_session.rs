@@ -329,85 +329,136 @@ async fn dual(
 #[derive(Clone, Debug)]
 pub struct LogControl {
     startup_filter: Arc<someipx_observability::FilterConfig>,
-    generation: Arc<std::sync::atomic::AtomicU64>,
+    startup_rate_limit: someipx_observability::RateLimitConfig,
+    filter_generation: Arc<std::sync::atomic::AtomicU64>,
+    rate_limit_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LogControl {
-    pub fn new(startup_filter: someipx_observability::FilterConfig) -> Self {
+    pub fn new(
+        startup_filter: someipx_observability::FilterConfig,
+        startup_rate_limit: someipx_observability::RateLimitConfig,
+    ) -> Self {
         Self {
             startup_filter: Arc::new(startup_filter),
-            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            startup_rate_limit,
+            filter_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            rate_limit_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
     pub fn apply(
         &self,
         spec: Option<String>,
+        rate_limit: Option<String>,
         duration_secs: Option<u32>,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
-        match spec {
-            None => {
-                if duration_secs.is_some() {
-                    return Err(error(
-                        ErrorCode::InvalidConfig,
-                        "log reset does not accept a duration",
-                    ));
-                }
-                self.generation.fetch_add(1, Ordering::SeqCst);
-                someipx_observability::set_filter((*self.startup_filter).clone())
-                    .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
-                log::info!(
-                    target: "runtime.admin",
-                    "log filter reset to startup configuration"
-                );
-                Ok(())
+        if spec.is_none() && rate_limit.is_none() {
+            if duration_secs.is_some() {
+                return Err(error(
+                    ErrorCode::InvalidConfig,
+                    "log reset does not accept a duration",
+                ));
             }
-            Some(spec_str) => {
-                if let Some(secs) = duration_secs
-                    && !(1..=3600).contains(&secs)
-                {
-                    return Err(error(
-                        ErrorCode::InvalidConfig,
-                        "log override duration must be 1..=3600 seconds",
-                    ));
-                }
-                let parsed = someipx_observability::FilterConfig::parse_spec(&spec_str)
-                    .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
-                let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                someipx_observability::set_filter(parsed)
-                    .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
-                log::info!(
-                    target: "runtime.admin",
-                    "log filter updated spec={spec_str} duration_secs={duration_secs:?}"
-                );
-                if let Some(secs) = duration_secs {
-                    let startup = Arc::clone(&self.startup_filter);
-                    let current_gen = Arc::clone(&self.generation);
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = stop.changed() => return,
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(secs.into())) => {}
-                        }
-                        if current_gen.load(Ordering::SeqCst) == generation {
-                            let _ = someipx_observability::set_filter((*startup).clone());
-                            log::info!(
-                                target: "runtime.admin",
-                                "temporary log filter expired; restored startup configuration"
-                            );
-                        }
-                    });
-                }
-                Ok(())
-            }
+            self.filter_generation.fetch_add(1, Ordering::SeqCst);
+            self.rate_limit_generation.fetch_add(1, Ordering::SeqCst);
+            someipx_observability::set_filter((*self.startup_filter).clone())
+                .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+            someipx_observability::set_rate_limit(self.startup_rate_limit)
+                .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+            log::info!(
+                target: "runtime.admin",
+                "log configuration reset to startup defaults"
+            );
+            return Ok(());
         }
+        if let Some(secs) = duration_secs
+            && !(1..=3600).contains(&secs)
+        {
+            return Err(error(
+                ErrorCode::InvalidConfig,
+                "log override duration must be 1..=3600 seconds",
+            ));
+        }
+        let parsed_filter = spec
+            .as_deref()
+            .map(someipx_observability::FilterConfig::parse_spec)
+            .transpose()
+            .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+        let parsed_rate = rate_limit
+            .as_deref()
+            .map(someipx_observability::RateLimitConfig::parse_spec)
+            .transpose()
+            .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+
+        let filter_gen = parsed_filter
+            .as_ref()
+            .map(|_| self.filter_generation.fetch_add(1, Ordering::SeqCst) + 1);
+        let rate_gen = parsed_rate
+            .as_ref()
+            .map(|_| self.rate_limit_generation.fetch_add(1, Ordering::SeqCst) + 1);
+
+        if let Some(parsed) = parsed_filter {
+            someipx_observability::set_filter(parsed)
+                .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+            log::info!(
+                target: "runtime.admin",
+                "log filter updated spec={} duration_secs={}",
+                spec.as_deref().unwrap_or("-"),
+                duration_secs.unwrap_or(0)
+            );
+        }
+        if let Some(parsed) = parsed_rate {
+            someipx_observability::set_rate_limit(parsed)
+                .map_err(|e| error(ErrorCode::InvalidConfig, &e.to_string()))?;
+            log::info!(
+                target: "runtime.admin",
+                "log rate limit updated rate_limit={parsed} duration_secs={}",
+                duration_secs.unwrap_or(0)
+            );
+        }
+        if let Some(secs) = duration_secs {
+            let startup_filter = Arc::clone(&self.startup_filter);
+            let startup_rate = self.startup_rate_limit;
+            let current_filter_gen = Arc::clone(&self.filter_generation);
+            let current_rate_gen = Arc::clone(&self.rate_limit_generation);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(secs.into())) => {}
+                }
+                if let Some(g) = filter_gen
+                    && current_filter_gen.load(Ordering::SeqCst) == g
+                {
+                    let _ = someipx_observability::set_filter((*startup_filter).clone());
+                    log::info!(
+                        target: "runtime.admin",
+                        "temporary log filter expired; restored startup configuration"
+                    );
+                }
+                if let Some(g) = rate_gen
+                    && current_rate_gen.load(Ordering::SeqCst) == g
+                {
+                    let _ = someipx_observability::set_rate_limit(startup_rate);
+                    log::info!(
+                        target: "runtime.admin",
+                        "temporary log rate limit expired; restored startup configuration"
+                    );
+                }
+            });
+        }
+        Ok(())
     }
 }
 
 impl Default for LogControl {
     fn default() -> Self {
-        Self::new(someipx_observability::FilterConfig::default())
+        Self::new(
+            someipx_observability::FilterConfig::default(),
+            someipx_observability::RateLimitConfig::default(),
+        )
     }
 }
 
@@ -541,11 +592,12 @@ async fn reply_admin(
             }
             Command::SetLogFilter {
                 spec,
+                rate_limit,
                 duration_secs,
             } => {
                 admin_policy
                     .log_control
-                    .apply(spec, duration_secs, stop.clone())?;
+                    .apply(spec, rate_limit, duration_secs, stop.clone())?;
                 Ok(Reply::Accepted)
             }
             _ => Err(error(ErrorCode::NotOwner, "unsupported admin command")),

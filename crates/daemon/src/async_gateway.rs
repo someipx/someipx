@@ -639,7 +639,7 @@ async fn write_datagram_job(
 // The same error policy applies to an immediate write and the queued writer.
 // A failed peer must not retire the endpoint used by other peers.
 static UDP_SEND_RATE: someipx_observability::KeyedRateLimiter<8> =
-    someipx_observability::KeyedRateLimiter::new(1);
+    someipx_observability::KeyedRateLimiter::data_path();
 
 fn continue_after_datagram_error_with(
     rate: &someipx_observability::KeyedRateLimiter<8>,
@@ -688,7 +688,7 @@ async fn datagram_writer(
     let _association = AssociationGuard(active);
     let mut scratch = Vec::with_capacity(1416);
     let send_rate: someipx_observability::KeyedRateLimiter<8> =
-        someipx_observability::KeyedRateLimiter::new(1);
+        someipx_observability::KeyedRateLimiter::data_path();
     while let Some(mut job) = writes.recv().await {
         job.scope.writing();
         if let Err(error) = write_datagram_job(socket, &mut job, &mut scratch).await {
@@ -1193,7 +1193,7 @@ fn configured_silent(service: Option<&EffectiveProvidedService>, method: u16) ->
     })
 }
 static INGRESS_RATE: someipx_observability::KeyedRateLimiter<13> =
-    someipx_observability::KeyedRateLimiter::new(1);
+    someipx_observability::KeyedRateLimiter::data_path();
 const INGRESS_RATE_LOOKUP: usize = 10;
 const INGRESS_RATE_PEER_CAP: usize = 11;
 const INGRESS_RATE_ROUTE_CAP: usize = 12;
@@ -1667,7 +1667,7 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                     )
                 {
                     static RESP_REJECT_RATE: someipx_observability::RateLimiter =
-                        someipx_observability::RateLimiter::new(1);
+                        someipx_observability::RateLimiter::data_path();
                     if let Some(suppressed) = RESP_REJECT_RATE.check() {
                         log::warn!(
                             target: "network.egress",
@@ -2507,7 +2507,7 @@ async fn endpoint_work(
                                 AcceptErrorAction::Retry => continue,
                                 AcceptErrorAction::Backoff => {
                                     static ACCEPT_BACKOFF_RATE: someipx_observability::RateLimiter =
-                                        someipx_observability::RateLimiter::new(1);
+                                        someipx_observability::RateLimiter::protocol();
                                     if let Some(suppressed) = ACCEPT_BACKOFF_RATE.check() {
                                         log::warn!(
                                             target: "network.listener",
@@ -2548,7 +2548,7 @@ async fn endpoint_work(
                                         Err(error)=>{
                                             connection.failed(error.kind());
                                             static TLS_ACCEPT_RATE: someipx_observability::RateLimiter =
-                                                someipx_observability::RateLimiter::new(1);
+                                                someipx_observability::RateLimiter::protocol();
                                             if let Some(suppressed) = TLS_ACCEPT_RATE.check() {
                                                 log::warn!(
                                                     target: "network.connection",
@@ -2621,7 +2621,7 @@ async fn endpoint_work(
                                     Err(error)=>{
                                         connection.failed(error.kind());
                                         static DTLS_ACCEPT_RATE: someipx_observability::RateLimiter =
-                                            someipx_observability::RateLimiter::new(1);
+                                            someipx_observability::RateLimiter::protocol();
                                         if let Some(suppressed) = DTLS_ACCEPT_RATE.check() {
                                             log::warn!(
                                                 target: "network.connection",

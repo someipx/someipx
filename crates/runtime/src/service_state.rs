@@ -1259,7 +1259,7 @@ impl DomainShard {
         );
         if !pushed {
             static PUB_QUEUE_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::new(1);
+                someipx_observability::RateLimiter::data_path();
             if let Some(suppressed) = PUB_QUEUE_RATE.check() {
                 log::warn!(
                     target: "runtime.delivery",

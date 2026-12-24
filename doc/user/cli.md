@@ -23,6 +23,7 @@ someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
 someipxctl [--socket PATH] domain resume DOMAIN
 someipxctl [--socket PATH] log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600]
+someipxctl [--socket PATH] log rate-limit SPEC [--duration 1..3600]
 someipxctl [--socket PATH] log reset
 someipxctl --help
 ```
@@ -36,7 +37,8 @@ someipxctl --help
 | `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与业务通信（发出 `StopOffer`/`StopSubscribe`） | 需通过 `--admin-uid` / `--admin-socket` 校验；不影响其他域与物理网卡状态 |
 | `domain resume <DOMAIN>` | 恢复先前暂停的网络域，重新进入发现、通告与订阅流程 | 需通过 `--admin-uid` / `--admin-socket` 校验；若物理网卡离线则仍等待网卡就绪 |
 | `log level <SPEC> [--filter TARGET=LEVEL ...] [--duration SECONDS]` | 运行期免重启调整守护进程日志级别与模块前缀过滤 | 需通过 `--admin-uid` / `--admin-socket` 校验；可选 `--duration`（1～3600 秒）到期后自动恢复启动配置 |
-| `log reset` | 取消临时覆盖并将守护进程日志过滤恢复为启动配置 | 需通过 `--admin-uid` / `--admin-socket` 校验 |
+| `log rate-limit <SPEC> [--duration SECONDS]` | 运行期免重启调整高频异常日志令牌桶限流（如 `off`、`default`、`20/500ms`、`protocol=30/250ms,data=10/1s`） | 需通过 `--admin-uid` / `--admin-socket` 校验；可选 `--duration`（1～3600 秒）到期后自动恢复启动配置 |
+| `log reset` | 取消临时覆盖并将守护进程日志级别与限流恢复为启动配置 | 需通过 `--admin-uid` / `--admin-socket` 校验 |
 | `--socket PATH` | 指定守护进程的本地 UNIX Socket（或 `--admin-socket`）路径 | 默认 `/tmp/someipxd.sock`；建议置于受控权限目录（如 `0750`/`0700`） |
 | `--help` | 显示命令行帮助信息 | 打印后退出 |
 

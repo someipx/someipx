@@ -110,11 +110,23 @@ transport = "tls"
 ## Node-Wide Logging Configuration
 <a id="node-wide-logging-configuration"></a>
 
-someipx does not use a hidden standalone logging config file. Both `someipxd` and Rust/C SDKs emit single-line structured logs to `stderr` by default without implicitly creating local files or background log threads:
+someipx does not use a hidden standalone logging file or separate daemon `--log-*` CLI flags. Startup logging lives directly in the unified deployment TOML (`schema_version = 1`) and is validated offline by `someipxctl config check`. When omitted, both `someipxd` and Rust/C SDKs emit single-line structured logs to `stderr` with zero local files or SDK background threads:
 
-- **Environment filtering**: Set `SOMEIPX_LOG` (for example `SOMEIPX_LOG=warn,network.sd=debug,sdk.call=trace`); defaults to `info` when unset.
-- **Explicit daemon file rotation**: Pass `--log-file <PATH>` to `someipxd` (optionally with `--log-max-bytes` and `--log-keep-files`, defaulting to 16 MiB and 3 files). Adjust verbosity live without restart via `someipxctl log level` / `log reset`.
-- **Application log integration**: Use `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter` in Rust, or `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` in C to connect `ara::log`, DLT, QNX `slog2`, host tool UIs, or an explicit rotating file (see [Application API](api.md#embedding-hooks-rust-and-c)).
+- **Daemon logging (`[logging]`)**: Placed in any TOML file loaded via `someipxd --config <FILE>` (applies to daemon deployment files only; top-level `[logging]` in an application-attached config is ignored by `someipxd` so daemon and apps can safely share one TOML):
+
+```toml
+[logging]
+level = "info"                              # off | error | warn | info | debug | trace
+filters = { "network.sd" = "debug" }        # Per-target prefix overrides
+file = "/var/log/someipx/someipxd.log"      # Optional; defaults to stderr
+max_bytes = 16777216                        # Optional; per-file limit (>= 64 KiB, requires file)
+keep_files = 3                              # Optional; rotated file count 1..64 (requires file)
+rate_limit = "protocol=20/500ms,data=10/1s" # Optional; supports off / default / BURST/INTERVAL
+```
+
+- **Application logging (`[sdk.logging]`)**: Placed under `[sdk]` in an application TOML using the same keys; parsed locally by the SDK and stripped before attaching to `someipxd`. If an external log handler is already installed, `[sdk.logging].file` does not override it.
+- **Environment overrides**: `SOMEIPX_LOG` (e.g. `SOMEIPX_LOG=warn,network.sd=debug,sdk.call=trace`) and `SOMEIPX_LOG_RATE_LIMIT` (e.g. `off` or `protocol=30/250ms,data=10/1s`) take precedence over config files for quick troubleshooting.
+- **Live control and external frameworks**: Adjust daemon verbosity and rate limits live via `someipxctl log level` / `log rate-limit` / `log reset`. Use `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter` / `set_log_rate_limit` in Rust, or `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` / `sx_set_log_rate_limit` in C to connect `ara::log`, DLT, QNX `slog2`, host tool UIs, or an explicit rotating file (see [Application API](api.md#embedding-hooks-rust-and-c)).
 - See [Logs and Diagnostics](runtime.md#logs-and-diagnostics) for log format and tracing guidance.
 
 ---

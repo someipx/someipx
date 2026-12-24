@@ -521,6 +521,7 @@ fn every_variant_roundtrip_and_truncation() {
             92,
             Command::SetLogFilter {
                 spec: Some("warn,network.sd=debug".into()),
+                rate_limit: None,
                 duration_secs: Some(60),
             },
         ),
@@ -528,6 +529,15 @@ fn every_variant_roundtrip_and_truncation() {
             93,
             Command::SetLogFilter {
                 spec: None,
+                rate_limit: Some("off".into()),
+                duration_secs: Some(30),
+            },
+        ),
+        (
+            94,
+            Command::SetLogFilter {
+                spec: None,
+                rate_limit: None,
                 duration_secs: None,
             },
         ),

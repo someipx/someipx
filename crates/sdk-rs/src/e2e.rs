@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 const MAX_SERVER_RX_STREAMS: usize = 4096;
 
-static E2E_RATE: KeyedRateLimiter<5> = KeyedRateLimiter::new(1);
+static E2E_RATE: KeyedRateLimiter<5> = KeyedRateLimiter::protocol();
 const RATE_SERVER_RX_CHECK: usize = 0;
 const RATE_SERVER_RX_CAP: usize = 1;
 const RATE_CLIENT_REPLY_CHECK: usize = 2;

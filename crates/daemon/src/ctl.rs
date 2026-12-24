@@ -9,7 +9,16 @@ fn run(path: &str, command: someipx_ipc::Command) -> Result<(), Box<dyn std::err
         Command::PauseDomain { .. } => ("domain pause", 0),
         Command::ResumeDomain { .. } => ("domain resume", 0),
         Command::SetLogFilter { spec: Some(_), .. } => ("log level", 0),
-        Command::SetLogFilter { spec: None, .. } => ("log reset", 0),
+        Command::SetLogFilter {
+            spec: None,
+            rate_limit: Some(_),
+            ..
+        } => ("log rate-limit", 0),
+        Command::SetLogFilter {
+            spec: None,
+            rate_limit: None,
+            ..
+        } => ("log reset", 0),
         _ => ("status", 0),
     };
     let read_timeout = match &command {
@@ -99,11 +108,12 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
                 let sub = args
                     .get(cursor + 1)
                     .map(String::as_str)
-                    .ok_or("log requires subcommand: level | reset")?;
+                    .ok_or("log requires subcommand: level | rate-limit | reset")?;
                 match sub {
                     "reset" => {
                         command = Some(Command::SetLogFilter {
                             spec: None,
+                            rate_limit: None,
                             duration_secs: None,
                         });
                         cursor += 1;
@@ -150,10 +160,47 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
                             .map_err(|e| e.to_string())?;
                         command = Some(Command::SetLogFilter {
                             spec: Some(spec),
+                            rate_limit: None,
                             duration_secs,
                         });
                     }
-                    _ => return Err("log requires subcommand: level | reset".into()),
+                    "rate-limit" => {
+                        let spec = args
+                            .get(cursor + 2)
+                            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                            .ok_or("log rate-limit requires SPEC (e.g. off, default, 20/500ms, protocol=30/250ms,data=10/1s)")?
+                            .clone();
+                        let mut duration_secs = None;
+                        cursor += 2;
+                        while let Some(next) = args.get(cursor + 1).map(String::as_str) {
+                            if next == "--duration" {
+                                if duration_secs.is_some() {
+                                    return Err("duplicate --duration".into());
+                                }
+                                let raw = args
+                                    .get(cursor + 2)
+                                    .ok_or("--duration requires 1..3600 seconds")?;
+                                let secs = raw
+                                    .parse::<u32>()
+                                    .map_err(|_| "invalid --duration (expected 1..3600)")?;
+                                if !(1..=3600).contains(&secs) {
+                                    return Err("invalid --duration (expected 1..3600)".into());
+                                }
+                                duration_secs = Some(secs);
+                                cursor += 2;
+                            } else {
+                                break;
+                            }
+                        }
+                        someipx_observability::RateLimitConfig::parse_spec(&spec)
+                            .map_err(|e| e.to_string())?;
+                        command = Some(Command::SetLogFilter {
+                            spec: None,
+                            rate_limit: Some(spec),
+                            duration_secs,
+                        });
+                    }
+                    _ => return Err("log requires subcommand: level | rate-limit | reset".into()),
                 }
             }
             "trace" if command.is_none() => {
@@ -327,7 +374,11 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
             })
         })
         .collect();
-    json!({"domains": domains, "services": providers, "remote_services": consumers, "security_profiles": security_profiles, "warnings": warnings})
+    let mut report = json!({"domains": domains, "services": providers, "remote_services": consumers, "security_profiles": security_profiles, "warnings": warnings});
+    if let Some(logging) = &config.logging {
+        report["logging"] = json!(logging);
+    }
+    report
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args_os()
@@ -348,7 +399,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((path, command)) => run(&path, command),
         None => {
             println!(
-                "someipxctl [--socket PATH] [status | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN | log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600] | log reset]\nsomeipxctl config check FILE..."
+                "someipxctl [--socket PATH] [status | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN | log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600] | log rate-limit SPEC [--duration 1..3600] | log reset]\nsomeipxctl config check FILE..."
             );
             Ok(())
         }
@@ -472,8 +523,26 @@ mod tests {
             .1,
             someipx_ipc::Command::SetLogFilter {
                 spec: Some(spec),
+                rate_limit: None,
                 duration_secs: Some(30),
             } if spec == "warn,network.sd=debug"
+        ));
+        assert!(matches!(
+            arguments(&[
+                "log".into(),
+                "rate-limit".into(),
+                "off".into(),
+                "--duration".into(),
+                "60".into()
+            ])
+            .unwrap()
+            .unwrap()
+            .1,
+            someipx_ipc::Command::SetLogFilter {
+                spec: None,
+                rate_limit: Some(rl),
+                duration_secs: Some(60),
+            } if rl == "off"
         ));
         assert!(matches!(
             arguments(&["log".into(), "reset".into()])
@@ -482,6 +551,7 @@ mod tests {
                 .1,
             someipx_ipc::Command::SetLogFilter {
                 spec: None,
+                rate_limit: None,
                 duration_secs: None,
             }
         ));

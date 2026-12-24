@@ -120,6 +120,14 @@ pub fn set_log_filter(spec: &str) -> Result<(), Error> {
     app_log::set_filter_spec(spec).map_err(|e| err(ErrorCode::InvalidConfig, &e.to_string()))
 }
 
+/// Parse and apply a process-wide log rate-limit specification at runtime
+/// (for example `"off"`, `"default"`, `"20/500ms"`, or `"protocol=30/250ms,data=10/1s"`).
+pub fn set_log_rate_limit(spec: &str) -> Result<(), Error> {
+    app_log::set_rate_limit_spec(spec)
+        .map(|_| ())
+        .map_err(|e| err(ErrorCode::InvalidConfig, &e.to_string()))
+}
+
 /// Forward SDK log records directly to the host process's installed Rust `log` crate facade.
 pub fn use_rust_log_facade() -> Result<(), Error> {
     app_log::use_rust_log_facade().map_err(|e| err(ErrorCode::Conflict, &e.to_string()))
@@ -376,6 +384,7 @@ impl Application {
         name: impl Into<String>,
         config: Config,
     ) -> Result<Self, Error> {
+        config.apply_logging()?;
         let endpoint = endpoint.as_ref().to_owned();
         let name = name.into();
         let timeout = config.control_timeout;

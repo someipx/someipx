@@ -62,7 +62,15 @@ id=1
 transport="udp"
 '''
         (out/'config.toml').write_text(config);path=str(pathlib.Path(tmp)/'ipc');log=(out/'console.log').open('w')
-        daemon=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',path]+([ '--log-level','debug'] if args.blocked_log else ['--log-file',str(out/'daemon.log')]),stdout=log,stderr=subprocess.PIPE if args.blocked_log else log);snapshots={};seq=0
+        env=dict(os.environ)
+        if args.blocked_log:
+            env['SOMEIPX_LOG']='debug'
+            daemon_args=[str(ROOT/'target/debug/someipxd'),'--socket',path]
+        else:
+            log_cfg=out/'daemon-log.toml'
+            log_cfg.write_text(f'schema_version = 1\n[logging]\nfile = "{out/"daemon.log"}"\n')
+            daemon_args=[str(ROOT/'target/debug/someipxd'),'--socket',path,'--config',str(log_cfg)]
+        daemon=subprocess.Popen(daemon_args,stdout=log,stderr=subprocess.PIPE if args.blocked_log else log,env=env);snapshots={};seq=0
         try:
             app=connect(path,daemon);sockets.append(app);session=request(app,None,1,{'Attach':{'name':'diagnostic-client','config':config}})['Attached']['session'];seq=1
             def command(value):

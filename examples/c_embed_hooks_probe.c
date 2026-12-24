@@ -226,6 +226,15 @@ static void run_log_mode(const char *sock, const char *config_path) {
   const char *filter_spec = "warn,sdk.c=warn,sdk.call=warn";
   check(sx_set_log_filter((const uint8_t *)filter_spec, strlen(filter_spec)) == SX_OK,
         "set log filter");
+  const char *bad_rate = "0/500ms";
+  check(sx_set_log_rate_limit((const uint8_t *)bad_rate, strlen(bad_rate)) == SX_INVALID_CONFIG,
+        "invalid log rate limit rejected");
+  const char *rate_off = "off";
+  check(sx_set_log_rate_limit((const uint8_t *)rate_off, strlen(rate_off)) == SX_OK,
+        "set log rate limit off");
+  const char *rate_default = "default";
+  check(sx_set_log_rate_limit((const uint8_t *)rate_default, strlen(rate_default)) == SX_OK,
+        "restore default log rate limit");
 
   sx_app *app = NULL;
   check(sx_app_connect((const uint8_t *)sock, strlen(sock),

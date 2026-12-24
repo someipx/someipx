@@ -506,6 +506,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
+ "someipx-observability",
  "someipx-wire",
  "thiserror",
  "toml",

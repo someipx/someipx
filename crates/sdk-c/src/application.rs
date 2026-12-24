@@ -1575,6 +1575,16 @@ pub unsafe extern "C" fn sx_set_log_filter(spec: *const u8, spec_len: usize) -> 
     })
 }
 
+/// # Safety
+/// `spec` must point to `spec_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sx_set_log_rate_limit(spec: *const u8, spec_len: usize) -> i32 {
+    ffi("sx_set_log_rate_limit", || {
+        let spec_str = unsafe { input(spec, spec_len) }.map_err(|_| SX_INVALID_ARGUMENT)?;
+        someipx_sdk::set_log_rate_limit(spec_str).map_err(status)
+    })
+}
+
 #[cfg(test)]
 #[path = "internal_tests/application_tests.rs"]
 mod tests;

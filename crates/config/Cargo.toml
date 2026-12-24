@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 [dependencies]
+someipx-observability = { path = "../observability" }
 someipx-wire = { path = "../wire" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"

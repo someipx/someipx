@@ -200,6 +200,9 @@ int32_t sx_set_log_file(const uint8_t *path,size_t path_len,uint64_t max_bytes,u
 int32_t sx_set_log_level(sx_log_level level);
 /* Parse and apply a compact SDK log filter spec at runtime (e.g. "warn,sdk.call=debug"). */
 int32_t sx_set_log_filter(const uint8_t *spec,size_t spec_len);
+/* Parse and apply a process-wide log rate-limit spec at runtime
+ * (e.g. "off", "default", "20/500ms", or "protocol=30/250ms,data=10/1s"). */
+int32_t sx_set_log_rate_limit(const uint8_t *spec,size_t spec_len);
 #ifdef __cplusplus
 }
 #endif

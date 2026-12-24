@@ -493,22 +493,86 @@ fn filter_spec_parsing_handles_valid_and_invalid_inputs() {
 }
 
 #[test]
-fn rate_limiter_suppresses_within_window_and_reports_count() {
-    let limiter = RateLimiter::with_millis(1000);
+fn rate_limiter_token_bucket_burst_refill_and_spec_parsing() {
+    // Burst of 3 with 500ms steady refill.
+    let limiter = RateLimiter::with_rule(RateLimitRule::new(3, 500));
     assert_eq!(limiter.check_at(0), Some(0));
-    assert_eq!(limiter.check_at(100), None);
-    assert_eq!(limiter.check_at(999), None);
-    assert_eq!(limiter.check_at(1000), Some(2));
-    assert_eq!(limiter.check_at(2500), Some(0));
+    assert_eq!(limiter.check_at(10), Some(0));
+    assert_eq!(limiter.check_at(20), Some(0));
+    assert_eq!(limiter.check_at(30), None);
+    assert_eq!(limiter.check_at(499), None);
+    // 500ms elapsed from bucket start (0): 1 token refilled, reports 2 suppressed.
+    assert_eq!(limiter.check_at(500), Some(2));
+    assert_eq!(limiter.check_at(501), None);
+    // Idle for 2s (>= 3 * 500ms) refills back to full burst=3.
+    assert_eq!(limiter.check_at(2500), Some(1));
+    assert_eq!(limiter.check_at(2501), Some(0));
+    assert_eq!(limiter.check_at(2502), Some(0));
+    assert_eq!(limiter.check_at(2503), None);
+
+    // Off disables suppression completely.
+    let off = RateLimiter::with_rule(RateLimitRule::OFF);
+    for t in 0..50 {
+        assert_eq!(off.check_at(t), Some(0));
+    }
     assert_eq!(Suppressed(0).to_string(), "");
     assert_eq!(Suppressed(7).to_string(), " suppressed=7");
 
-    let keyed: KeyedRateLimiter<3> = KeyedRateLimiter::new(1);
+    // Keyed slots do not mask each other.
+    let keyed: KeyedRateLimiter<3> = KeyedRateLimiter::with_rule(RateLimitRule::new(1, 1000));
     assert_eq!(keyed.check_at(0, 100), Some(0));
     assert_eq!(keyed.check_at(1, 100), Some(0));
     assert_eq!(keyed.check_at(0, 200), None);
     assert_eq!(keyed.check_at(99, 200), Some(0)); // out-of-range clamps to last slot
     assert_eq!(keyed.check_at(0, 1100), Some(1));
+
+    // Spec parsing.
+    assert_eq!(
+        RateLimitConfig::parse_spec("default").unwrap(),
+        RateLimitConfig::default()
+    );
+    assert_eq!(
+        RateLimitConfig::parse_spec("off").unwrap(),
+        RateLimitConfig::OFF
+    );
+    assert_eq!(
+        RateLimitConfig::parse_spec("15/250ms").unwrap(),
+        RateLimitConfig {
+            protocol: RateLimitRule::new(15, 250),
+            data_path: RateLimitRule::new(15, 250),
+        }
+    );
+    assert_eq!(
+        RateLimitConfig::parse_spec("protocol=30/200ms,data=off").unwrap(),
+        RateLimitConfig {
+            protocol: RateLimitRule::new(30, 200),
+            data_path: RateLimitRule::OFF,
+        }
+    );
+    assert_eq!(
+        RateLimitConfig::parse_spec("data=12/2s").unwrap(),
+        RateLimitConfig {
+            protocol: RateLimitRule::DEFAULT_PROTOCOL,
+            data_path: RateLimitRule::new(12, 2000),
+        }
+    );
+    for bad in [
+        "",
+        "   ",
+        "0/500ms",
+        "10/0ms",
+        "10/500",
+        "99999/500ms",
+        "10/999s",
+        "unknown=10/1s",
+        "protocol=10/1s,protocol=20/1s",
+        "protocol=10/1s,",
+    ] {
+        assert!(
+            RateLimitConfig::parse_spec(bad).is_err(),
+            "expected err for {bad:?}"
+        );
+    }
 }
 
 #[test]

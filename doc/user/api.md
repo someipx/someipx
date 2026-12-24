@@ -376,7 +376,7 @@ int main(int argc, char **argv) {
 
 上层平台（如 AUTOSAR AP `ara::exec` / `ara::log`）可在连接前注册进程级钩子：
 - **线程启动钩子**：Rust 使用 `Config::with_thread_start_hook`（守护进程使用 `someipx_runtime::set_thread_start_hook`），C 使用 `sx_set_thread_start_hook(handler, user)`，在每个新建工作线程（`io`/`ctl`/`biz`/`sub`）启动时触发一次，传入角色、序号与线程名；配合 `[sdk]` 四类线程数或 `Config::with_worker_counts(io, control, business, subscription)` 可缩减至轻量档位（最小各 1 线程）。
-- **统一可插拔日志接口**：默认直接输出到 `stderr`（不创建本地文件或后台日志线程，受 `SOMEIPX_LOG` 控制）；Rust 提供 `set_log_handler`、`clear_log_handler`、`use_rust_log_facade`、`set_log_file`、`set_log_level` 与 `set_log_filter`，C 提供 `sx_set_log_handler`（传 `NULL` 恢复默认 `stderr`）、`sx_set_log_file`、`sx_set_log_level` 与 `sx_set_log_filter`。回调记录包含壁钟毫秒（`wall_unix_ms`）、节点共享单调毫秒（`mono_ms`）、进程号、线程号及脱敏截断后的消息，级别过滤在格式化前执行。
+- **统一可插拔日志接口**：默认直接输出到 `stderr`（不创建本地文件或后台日志线程，受 `SOMEIPX_LOG` 与 `SOMEIPX_LOG_RATE_LIMIT` 控制）；Rust 提供 `set_log_handler`、`clear_log_handler`、`use_rust_log_facade`、`set_log_file`、`set_log_level`、`set_log_filter` 与 `set_log_rate_limit`，C 提供 `sx_set_log_handler`（传 `NULL` 恢复默认 `stderr`）、`sx_set_log_file`、`sx_set_log_level`、`sx_set_log_filter` 与 `sx_set_log_rate_limit`。回调记录包含壁钟毫秒（`wall_unix_ms`）、节点共享单调毫秒（`mono_ms`）、进程号、线程号及脱敏截断后的消息，级别过滤在格式化前执行。
 - **权限策略回调**：嵌入式守护进程通过 `Authorizer::authorize` 与 `Authorizer::authorize_direct`（均接收内核 `PeerIdentity`）执行集中路径与本机直连准入控制。
 
 ## 用同一份 `.sidl` 定义生成 Rust 与 C99 编解码器

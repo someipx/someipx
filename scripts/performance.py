@@ -136,11 +136,16 @@ def measure(directory, case, workers, completion, log_mode='console-error'):
         log_dir = work / 'logs'
         log_dir.mkdir()
         if log_mode == 'default-file':
+            log_cfg = work / 'daemon-log.toml'
+            log_cfg.write_text(
+                f'schema_version = 1\n[logging]\nfile = "{log_dir / "someipxd.log"}"\n'
+            )
             daemon = [directory / 'someipxd', '--socket', sock, '--allow-unconfigured',
-                      '--log-file', log_dir / 'someipxd.log']
+                      '--config', log_cfg]
         else:
+            env['SOMEIPX_LOG'] = 'error'
             daemon = [directory / 'someipxd', '--socket', sock,
-                      '--allow-unconfigured', '--log-level', 'error']
+                      '--allow-unconfigured']
         if workers is not None:
             daemon += ['--workers', str(workers)]
         driver = directory / 'performance'

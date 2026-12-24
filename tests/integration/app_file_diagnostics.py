@@ -87,31 +87,44 @@ def main():
         ), stalled
         assert any("error=Timeout" in r["text"] for r in stalled), stalled
 
-        # 2. Invalid daemon log CLI options fail visibly before binding IPC.
-        for bad_args in [
-            ["--log-max-bytes", "65536"],
-            ["--log-keep-files", "2"],
-            ["--log-file", str(directory / "bad.log"), "--log-max-bytes", "1024"],
-            ["--log-file", str(directory / "bad.log"), "--log-keep-files", "0"],
-            ["--log-level", "bogus"],
-        ]:
+        # 2. Invalid [logging] TOML options (and retired --log-* CLI flags) fail visibly before binding IPC.
+        for idx, bad_toml in enumerate([
+            'schema_version = 1\n[logging]\nmax_bytes = 65536\n',
+            'schema_version = 1\n[logging]\nkeep_files = 2\n',
+            f'schema_version = 1\n[logging]\nfile = "{directory / "bad.log"}"\nmax_bytes = 1024\n',
+            f'schema_version = 1\n[logging]\nfile = "{directory / "bad.log"}"\nkeep_files = 0\n',
+            'schema_version = 1\n[logging]\nlevel = "bogus"\n',
+            'schema_version = 1\n[logging]\nrate_limit = "0/500ms"\n',
+        ]):
+            bad_cfg = directory / f"bad-log-{idx}.toml"
+            bad_cfg.write_text(bad_toml)
             bad_sock = directory / "bad.sock"
             out = subprocess.run(
-                [str(DAEMON), "--socket", str(bad_sock), *bad_args],
+                [str(DAEMON), "--socket", str(bad_sock), "--config", str(bad_cfg)],
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
-            assert out.returncode != 0 and not bad_sock.exists(), (bad_args, out)
+            assert out.returncode != 0 and not bad_sock.exists(), (bad_toml, out)
+        # Retired CLI flag must be rejected.
+        retired = subprocess.run(
+            [str(DAEMON), "--socket", str(directory / "retired.sock"), "--log-level", "debug"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert retired.returncode != 0, retired
 
-        # 3. Explicit --log-file with --log-max-bytes and --log-keep-files rotates cleanly.
+        # 3. Unified [logging] TOML with file, max_bytes, keep_files, and rate_limit rotates cleanly.
         log = directory / "daemon.log"
         for suffix, value in [("", b"A"), (".1", b"B"), (".2", b"C")]:
             Path(str(log) + suffix).write_bytes(value * 65536)
 
-        def start_daemon(sock_path, extra_args):
+        def start_daemon(sock_path, log_toml):
+            cfg_file = sock_path.with_suffix(".toml")
+            cfg_file.write_text(log_toml)
             child = subprocess.Popen(
-                [str(DAEMON), "--socket", str(sock_path), "--allow-unconfigured", *extra_args],
+                [str(DAEMON), "--socket", str(sock_path), "--allow-unconfigured", "--config", str(cfg_file)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -126,7 +139,7 @@ def main():
         sock = directory / "rot.sock"
         daemon = start_daemon(
             sock,
-            ["--log-file", str(log), "--log-max-bytes", "65536", "--log-keep-files", "3"],
+            f'schema_version = 1\n[logging]\nfile = "{log}"\nmax_bytes = 65536\nkeep_files = 3\n',
         )
         try:
             # 4. Runtime dynamic log level via someipxctl (including timed auto-revert and reset).
@@ -137,6 +150,10 @@ def main():
                 return json.loads(out)["Ok"]["Snapshot"]["value"]
 
             assert status()["logging"]["level"] == "info"
+            assert status()["logging"]["rate_limit"] == {
+                "protocol": "20/500ms",
+                "data": "10/1000ms",
+            }, status()["logging"]
 
             subprocess.run(
                 [
@@ -157,7 +174,32 @@ def main():
             assert snap["logging"]["level"] == "warn", snap["logging"]
             assert snap["logging"]["filters"] == {"runtime.diagnostics": "debug"}, snap["logging"]
 
-            # Temporary override auto-reverts after duration elapses.
+            # Temporary rate-limit override auto-reverts after duration elapses.
+            subprocess.run(
+                [
+                    str(CTL),
+                    "--socket",
+                    str(sock),
+                    "log",
+                    "rate-limit",
+                    "off",
+                    "--duration",
+                    "1",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=5,
+            )
+            assert status()["logging"]["rate_limit"] == {
+                "protocol": "off",
+                "data": "off",
+            }
+            deadline = time.monotonic() + 4.0
+            while status()["logging"]["rate_limit"]["protocol"] != "20/500ms":
+                assert time.monotonic() < deadline, status()["logging"]
+                time.sleep(0.05)
+
+            # Temporary level override auto-reverts after duration elapses.
             subprocess.run(
                 [str(CTL), "--socket", str(sock), "log", "level", "trace", "--duration", "1"],
                 check=True,
@@ -170,21 +212,44 @@ def main():
                 assert time.monotonic() < deadline, status()["logging"]
                 time.sleep(0.05)
 
-            # Manual override + explicit reset.
+            # Manual level + rate-limit overrides + unified reset.
             subprocess.run(
                 [str(CTL), "--socket", str(sock), "log", "level", "debug"],
                 check=True,
                 capture_output=True,
                 timeout=5,
             )
-            assert status()["logging"]["level"] == "debug"
+            subprocess.run(
+                [
+                    str(CTL),
+                    "--socket",
+                    str(sock),
+                    "log",
+                    "rate-limit",
+                    "protocol=50/200ms,data=off",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=5,
+            )
+            snap = status()
+            assert snap["logging"]["level"] == "debug"
+            assert snap["logging"]["rate_limit"] == {
+                "protocol": "50/200ms",
+                "data": "off",
+            }
             subprocess.run(
                 [str(CTL), "--socket", str(sock), "log", "reset"],
                 check=True,
                 capture_output=True,
                 timeout=5,
             )
-            assert status()["logging"]["level"] == "info"
+            snap = status()
+            assert snap["logging"]["level"] == "info"
+            assert snap["logging"]["rate_limit"] == {
+                "protocol": "20/500ms",
+                "data": "10/1000ms",
+            }
         finally:
             daemon.send_signal(signal.SIGINT)
             assert daemon.wait(timeout=5) == 0
@@ -200,7 +265,7 @@ def main():
         sock_one = directory / "one.sock"
         daemon_one = start_daemon(
             sock_one,
-            ["--log-file", str(log_one), "--log-max-bytes", "65536", "--log-keep-files", "1"],
+            f'schema_version = 1\n[logging]\nfile = "{log_one}"\nmax_bytes = 65536\nkeep_files = 1\n',
         )
         daemon_one.send_signal(signal.SIGINT)
         assert daemon_one.wait(timeout=5) == 0

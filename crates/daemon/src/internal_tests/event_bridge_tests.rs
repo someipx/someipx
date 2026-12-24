@@ -356,7 +356,7 @@ async fn exhausted_client_prefix_rejects_a_new_notification_interest() {
             let mut store=someipx_config::ConfigStore::new();store.attach("client",vec![document.clone()]).unwrap();
             let(tx,mut rx)=someipx_runtime::runtime_channel(32);
             let session=state.attach_configured("client".into(),tx,&document).unwrap();
-            let declaration=someipx_config::ConfigDocument {schema_version:1,domains:document.domains.clone(),services:vec![remote.contract.clone().into()],remote_services:vec![],security_profiles:vec![],source:"proxy".into()};
+            let declaration=someipx_config::ConfigDocument {schema_version:1,logging:None,domains:document.domains.clone(),services:vec![remote.contract.clone().into()],remote_services:vec![],security_profiles:vec![],source:"proxy".into()};
             let(tx,_proxy_rx)=someipx_runtime::runtime_channel(32);
             let service=api(&remote.contract.key());
             state.handle(&session,someipx_ipc::Request {id:1,session:Some(*session),command:someipx_ipc::Command::Use {service:service.clone()}});

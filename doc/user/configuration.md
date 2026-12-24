@@ -109,11 +109,23 @@ transport = "tls"
 
 ## 节点日志配置
 
-someipx 不使用单独的隐藏日志配置文件。`someipxd` 与 Rust/C SDK 默认将结构化单行日志直接输出到标准错误（`stderr`），不隐式创建本地日志文件或后台日志线程：
+someipx 不使用单独的隐藏日志配置文件，也不在 `someipxd` 命令行堆叠日志开关；所有日志启动配置直接写在统一的部署配置文件（`schema_version = 1`）中，由 `someipxctl config check` 离线校验。未配置时，`someipxd` 与 Rust/C SDK 默认将结构化单行日志直接输出到标准错误（`stderr`），不隐式创建本地日志文件或后台日志线程：
 
-- **环境变量调级**：通过 `SOMEIPX_LOG` 设置默认级别与模块前缀过滤（如 `SOMEIPX_LOG=warn,network.sd=debug,sdk.call=trace`）；未设置时默认为 `info`。
-- **守护进程显式落盘**：启动 `someipxd` 时传入 `--log-file <路径>`（可选配合 `--log-max-bytes` 与 `--log-keep-files`，默认单文件 16 MiB、保留 3 份）开启有界轮转文件输出；运行期间可通过 `someipxctl log level` / `log reset` 免重启调级。
-- **应用侧自定义接入**：Rust 应用通过 `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter`，C 应用通过 `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` 自由接入 `ara::log`、DLT、QNX `slog2`、上位机界面或显式轮转文件（见[应用 API](api.md#嵌入式钩子接口rust-与-c)）。
+- **守护进程配置（`[logging]`）**：直接写在 `someipxd --config <文件>` 加载的统一配置文件中（仅部署文件生效；应用通过 IPC 附带的顶层 `[logging]` 不会影响守护进程，可安全共享同一份配置文件）：
+
+```toml
+[logging]
+level = "info"                              # off | error | warn | info | debug | trace
+filters = { "network.sd" = "debug" }        # 按模块前缀覆盖级别
+file = "/var/log/someipx/someipxd.log"      # 可选；不设则输出到 stderr
+max_bytes = 16777216                        # 可选；单文件轮转上限（最小 64 KiB，须配合 file）
+keep_files = 3                              # 可选；保留轮转文件数 1..64（须配合 file）
+rate_limit = "protocol=20/500ms,data=10/1s" # 可选；支持 off / default / BURST/INTERVAL
+```
+
+- **应用侧配置（`[sdk.logging]`）**：放在应用配置文件已有的 `[sdk]` 表下（字段与 `[logging]` 完全相同），由 SDK 本地解析并自动剥离，不发给守护进程；若应用已通过代码注册外部日志回调，`[sdk.logging].file` 不会覆盖外部回调。
+- **环境变量临时覆盖**：`SOMEIPX_LOG`（如 `SOMEIPX_LOG=warn,network.sd=debug,sdk.call=trace`）与 `SOMEIPX_LOG_RATE_LIMIT`（如 `off` 或 `protocol=30/250ms,data=10/1s`）优先于配置文件，便于临时排查。
+- **运行期热调整与外部接入**：守护进程运行期间可通过 `someipxctl log level` / `log rate-limit` / `log reset` 免重启调整；Rust 应用可通过 `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter` / `set_log_rate_limit`，C 应用可通过 `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` / `sx_set_log_rate_limit` 接入 `ara::log`、DLT、QNX `slog2`、上位机界面或显式轮转文件（见[应用 API](api.md#嵌入式钩子接口rust-与-c)）。
 - 更多日志格式与排查步骤请参阅[运行与故障排查](runtime.md#日志与故障信息)。
 
 ---

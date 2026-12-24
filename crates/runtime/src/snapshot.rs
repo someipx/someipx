@@ -212,10 +212,12 @@ impl SnapshotData {
 
         let logging_info = {
             let filter = logging::filter_snapshot();
+            let rate_limit = logging::rate_limit().snapshot();
             match logging::stats() {
                 Some(stats) => serde_json::json!({
                     "level": filter.level,
                     "filters": filter.filters,
+                    "rate_limit": rate_limit,
                     "accepted": stats.accepted,
                     "filtered": stats.filtered,
                     "dropped": stats.dropped,
@@ -228,6 +230,7 @@ impl SnapshotData {
                 None => serde_json::json!({
                     "level": filter.level,
                     "filters": filter.filters,
+                    "rate_limit": rate_limit,
                 }),
             }
         };

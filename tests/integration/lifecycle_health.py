@@ -89,8 +89,10 @@ groups=[1]
     with tempfile.TemporaryDirectory(prefix='sx-lifecycle-') as directory:
         path = str(pathlib.Path(directory) / 'ipc')
         log_path = pathlib.Path(directory) / 'daemon.log'
+        log_cfg = pathlib.Path(directory) / 'daemon-log.toml'
+        log_cfg.write_text(f'schema_version = 1\n[logging]\nfile = "{log_path}"\n')
         process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path,
-                                    '--workers', '2', '--log-file', str(log_path)])
+                                    '--workers', '2', '--config', str(log_cfg)])
         apps = []
         try:
             app = connect(path, process)

@@ -1,8 +1,7 @@
 // Non-Unix builds ship the unsupported IPC entry point below.
 #[cfg(unix)]
 use someipx_daemon::{
-    BoundSocketPath, Configuration, DaemonContext, attach_configuration, execution, ipc_session,
-    report_config_error,
+    BoundSocketPath, Configuration, DaemonContext, execution, ipc_session, report_config_error,
 };
 #[cfg(unix)]
 use someipx_runtime::limits::*;
@@ -213,7 +212,7 @@ fn run_daemon() -> std::io::Result<()> {
         .collect::<std::io::Result<_>>()?;
     if args.iter().any(|x| x == "--help") {
         println!(
-            "someipxd [--socket PATH] [--socket-mode MODE] [--socket-group GROUP] [--admin-socket PATH] [--admin-uid UID ...] [--lock-platform-config] [--config FILE ...] [--log-level LEVEL] [--log-filter TARGET=LEVEL ...] [--log-file FILE [--log-max-bytes BYTES] [--log-keep-files 1..64]] [--allow-unconfigured] [--workers 1..16]\nSee doc/progress.md for implementation status."
+            "someipxd [--socket PATH] [--socket-mode MODE] [--socket-group GROUP] [--admin-socket PATH] [--admin-uid UID ...] [--lock-platform-config] [--config FILE ...] [--allow-unconfigured] [--workers 1..16]\nSee doc/progress.md for implementation status."
         );
         return Ok(());
     }
@@ -223,8 +222,7 @@ fn run_daemon() -> std::io::Result<()> {
         match args[cursor].as_str() {
             "--allow-unconfigured" | "--lock-platform-config" => cursor += 1,
             "--socket" | "--socket-mode" | "--socket-group" | "--admin-socket" | "--admin-uid"
-            | "--config" | "--log-level" | "--log-file" | "--log-max-bytes"
-            | "--log-keep-files" | "--log-filter" | "--workers" => {
+            | "--config" | "--workers" => {
                 if args.get(cursor + 1).is_none_or(|v| v.starts_with("--")) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -254,79 +252,14 @@ fn run_daemon() -> std::io::Result<()> {
         }
     }
     use someipx_observability as logging;
+    // Bind the log facade immediately on default stderr so any early --config
+    // read/parse errors are reported before the configured async sink opens.
+    logging::install_log_facade()?;
     let value = |flag: &str| {
         args.windows(2)
             .find(|a| a[0] == flag)
             .map(|a| a[1].as_str())
     };
-    let mut log_config = logging::Config::default();
-    let cli_level = value("--log-level");
-    let cli_filters: Vec<_> = args
-        .windows(2)
-        .filter(|a| a[0] == "--log-filter")
-        .map(|a| a[1].as_str())
-        .collect();
-    if cli_level.is_none() && cli_filters.is_empty() {
-        log_config.filter = logging::FilterConfig::from_env();
-    } else {
-        if let Some(level) = cli_level {
-            log_config.filter.level = logging::parse_level_filter(level)?;
-        }
-        for filter in cli_filters {
-            let (target, level) = filter.split_once('=').ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "log filter requires target=level",
-                )
-            })?;
-            log_config
-                .filter
-                .target_levels
-                .insert(target.into(), logging::parse_level_filter(level)?);
-        }
-    }
-    let startup_log_filter = log_config.filter.clone();
-    let max_bytes_arg = value("--log-max-bytes");
-    let keep_files_arg = value("--log-keep-files");
-    if value("--log-file").is_none() && (max_bytes_arg.is_some() || keep_files_arg.is_some()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "--log-max-bytes and --log-keep-files require --log-file",
-        ));
-    }
-    let sink: Box<dyn logging::Sink> = if let Some(path) = value("--log-file") {
-        let max_bytes = max_bytes_arg
-            .map(str::parse::<u64>)
-            .transpose()
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid --log-max-bytes")
-            })?
-            .unwrap_or(logging::DEFAULT_MAX_FILE_BYTES);
-        if max_bytes < logging::MIN_MAX_FILE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "--log-max-bytes must be at least {}",
-                    logging::MIN_MAX_FILE_BYTES
-                ),
-            ));
-        }
-        let keep_files = keep_files_arg
-            .map(str::parse::<u8>)
-            .transpose()
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid --log-keep-files")
-            })?
-            .unwrap_or(logging::DEFAULT_KEEP_FILES);
-        Box::new(logging::FileSink::open(
-            std::path::Path::new(path),
-            max_bytes,
-            keep_files,
-        )?)
-    } else {
-        Box::new(logging::ConsoleSink)
-    };
-    logging::install_global(logging::Logger::new(log_config, sink)?)?;
     let allow_unconfigured = args.iter().any(|a| a == "--allow-unconfigured");
     let lock_platform_config = args.iter().any(|a| a == "--lock-platform-config");
     let socket_mode = value("--socket-mode")
@@ -374,40 +307,99 @@ fn run_daemon() -> std::io::Result<()> {
     if admin_uids.is_empty() {
         admin_uids.insert(unsafe { libc::geteuid() });
     }
-    let admin_policy = ipc_session::AdminPolicy {
-        allowed_uids: admin_uids,
-        require_admin_socket: admin_socket_arg.is_some(),
-        log_control: ipc_session::LogControl::new(startup_log_filter),
-    };
     let boot = generate_boot_id()?;
     let runtime = std::sync::Arc::new(someipx_runtime::Runtime::with_shards(boot, worker_count));
     let daemon = DaemonContext::new(std::sync::Arc::clone(&runtime));
     let mut initial = someipx_config::ConfigStore::new();
-    let mut load_startup = || -> std::io::Result<()> {
-        let mut documents = Vec::new();
-        for pair in args.windows(2).filter(|a| a[0] == "--config") {
-            let source = &pair[1];
-            let text = someipx_config::read_config_file(source).inspect_err(|e| {
-                log::warn!(target: "runtime.config", "configuration rejected source={source} stage=read reason={e}");
-            })?;
-            documents.push(
-                someipx_config::AttachedDocument::parse(source, &text)
-                    .map_err(report_config_error)
-                    .map_err(std::io::Error::other)?,
-            );
-        }
-        if !documents.is_empty() {
-            attach_configuration(
-                &mut initial,
-                daemon.endpoints(),
-                someipx_config::ConfigOwner::Deployment,
-                documents,
-            )
+    let mut startup_docs = Vec::new();
+    for pair in args.windows(2).filter(|a| a[0] == "--config") {
+        let source = &pair[1];
+        let text = someipx_config::read_config_file(source).inspect_err(|e| {
+            log::warn!(target: "runtime.config", "configuration rejected source={source} stage=read reason={e}");
+        })?;
+        startup_docs.push(
+            someipx_config::AttachedDocument::parse(source, &text)
+                .map_err(report_config_error)
+                .map_err(std::io::Error::other)?,
+        );
+    }
+    if !startup_docs.is_empty() {
+        initial
+            .attach(someipx_config::ConfigOwner::Deployment, startup_docs)
+            .map_err(report_config_error)
             .map_err(std::io::Error::other)?;
-        }
-        Ok(())
+    }
+    // Resolve startup logging from deployment [logging] with env var override
+    // (SOMEIPX_LOG / SOMEIPX_LOG_RATE_LIMIT > [logging] > defaults).
+    let file_logging = initial.effective().logging.clone();
+    let has_env_filter = std::env::var(logging::LOG_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let startup_log_filter = if has_env_filter {
+        logging::FilterConfig::from_env()
+    } else if let Some(cfg) = &file_logging {
+        cfg.to_filter_config()?
+    } else {
+        logging::FilterConfig::default()
     };
-    load_startup()?;
+    let has_env_rate = std::env::var(logging::LOG_RATE_LIMIT_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let startup_rate_limit = if has_env_rate {
+        logging::RateLimitConfig::from_env()
+    } else if let Some(cfg) = &file_logging {
+        cfg.to_rate_limit_config()?
+    } else {
+        logging::RateLimitConfig::default()
+    };
+    logging::set_rate_limit(startup_rate_limit)?;
+    let sink: Box<dyn logging::Sink> =
+        if let Some(path) = file_logging.as_ref().and_then(|c| c.file.as_deref()) {
+            let max_bytes = file_logging
+                .as_ref()
+                .and_then(|c| c.max_bytes)
+                .unwrap_or(logging::DEFAULT_MAX_FILE_BYTES);
+            let keep_files = file_logging
+                .as_ref()
+                .and_then(|c| c.keep_files)
+                .unwrap_or(logging::DEFAULT_KEEP_FILES);
+            Box::new(logging::FileSink::open(
+                std::path::Path::new(path),
+                max_bytes,
+                keep_files,
+            )?)
+        } else {
+            Box::new(logging::ConsoleSink)
+        };
+    let log_config = logging::Config {
+        filter: startup_log_filter.clone(),
+        ..logging::Config::default()
+    };
+    logging::set_async_logger(logging::Logger::new(log_config, sink)?);
+    if !initial.effective().domains.is_empty()
+        || !initial.effective().services.is_empty()
+        || !initial.effective().remote_services.is_empty()
+        || !initial.effective().security_profiles.is_empty()
+    {
+        if let Err(error) = daemon.endpoints().prepare(initial.effective()) {
+            log::warn!(
+                target: "runtime.config",
+                "configuration rejected source=daemon stage=endpoint_preparation reason={:?}",
+                error.kind()
+            );
+            return Err(error);
+        }
+        for domain in initial.effective().domains.values() {
+            if let Some(warning) = domain.sd_port_warning() {
+                log::warn!(target: "runtime.config", "{warning}");
+            }
+        }
+    }
+    let admin_policy = ipc_session::AdminPolicy {
+        allowed_uids: admin_uids,
+        require_admin_socket: admin_socket_arg.is_some(),
+        log_control: ipc_session::LogControl::new(startup_log_filter, startup_rate_limit),
+    };
     if lock_platform_config {
         initial.set_platform_config_locked(true);
     }

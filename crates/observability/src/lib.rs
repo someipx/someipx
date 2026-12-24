@@ -14,7 +14,10 @@ pub use filter::{
     parse_level_filter,
 };
 pub use log::{Level, LevelFilter};
-pub use rate_limit::{KeyedRateLimiter, RateLimiter, Suppressed};
+pub use rate_limit::{
+    KeyedRateLimiter, LOG_RATE_LIMIT_ENV, RateLimitConfig, RateLimitRule, RateLimitSnapshot,
+    RateLimiter, Suppressed, rate_limit, set_rate_limit, set_rate_limit_spec,
+};
 pub use record::{LogRecord, current_thread_id, monotonic_ms, wall_unix_ms};
 
 use filter::DynamicFilter;
@@ -824,6 +827,22 @@ pub fn install_global(logger: Logger) -> io::Result<()> {
     swap_backend(Backend::Async(logger));
     log::set_max_level(max);
     Ok(())
+}
+
+/// Swap the active backend to an async `Logger` (assuming the facade is already bound
+/// or used directly via `emit`), syncing the process-wide filter and max level.
+pub fn set_async_logger(logger: Logger) {
+    let filter_cfg = logger.filter.clone_config();
+    let max = dispatch().filter.update(filter_cfg);
+    swap_backend(Backend::Async(logger));
+    if dispatch().owns_log_facade.load(Ordering::Acquire) {
+        log::set_max_level(max);
+    }
+}
+
+/// Returns `true` when an external log handler or host Rust `log` facade is active.
+pub fn has_external_backend() -> bool {
+    matches!(&*backend(), Backend::External(_) | Backend::RustLogFacade)
 }
 
 pub fn flush(timeout: Duration) -> bool {

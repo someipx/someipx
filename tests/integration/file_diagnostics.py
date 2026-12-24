@@ -23,9 +23,11 @@ def run(directory):
         for _ in range(16):
             old.write(line * 1024)
     archive = directory / "someipxd.log.1"
+    log_cfg = directory / "daemon-log.toml"
+    log_cfg.write_text(f'schema_version = 1\n[logging]\nfile = "{logfile}"\n')
     def start():
         return subprocess.Popen([str(ROOT / "target/debug/someipxd"), "--socket", path,
-                                 "--allow-unconfigured", "--log-file", str(logfile)])
+                                 "--allow-unconfigured", "--config", str(log_cfg)])
     def stop(process):
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=8) == 0
@@ -86,7 +88,7 @@ def run(directory):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as busy:
         occupied=str(directory/'busy')
         busy.bind(occupied)
-        failed=subprocess.run([str(ROOT/'target/debug/someipxd'),'--socket',occupied,'--log-file',str(logfile)],capture_output=True,timeout=5)
+        failed=subprocess.run([str(ROOT/'target/debug/someipxd'),'--socket',occupied,'--config',str(log_cfg)],capture_output=True,timeout=5)
         assert failed.returncode!=0
     # Restart with the same filenames; nothing here queries status or enables a trace.
     daemon=start()

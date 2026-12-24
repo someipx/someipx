@@ -5,7 +5,7 @@ use someipx_observability::{KeyedRateLimiter, Suppressed};
 #[cfg(test)]
 use someipx_wire::Message;
 
-static SD_RATE: KeyedRateLimiter<8> = KeyedRateLimiter::new(1);
+static SD_RATE: KeyedRateLimiter<8> = KeyedRateLimiter::protocol();
 const RATE_ACK_DOWNGRADE: usize = 0;
 const RATE_TRANSMIT: usize = 1;
 const RATE_DECODE: usize = 2;

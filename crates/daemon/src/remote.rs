@@ -177,6 +177,7 @@ async fn service_worker(
     let (tx, mut rx) = runtime_channel(SESSION_QUEUE_ITEMS);
     let declaration = someipx_config::ConfigDocument {
         schema_version: 1,
+        logging: None,
         domains: vec![domain.clone()],
         services: vec![interface.clone().into()],
         remote_services: Vec::new(),

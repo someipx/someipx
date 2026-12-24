@@ -74,7 +74,9 @@ groups=[1]
     key = dict(domain='tp', service_id=4660, instance_id=1, major=1)
     remote = dict(key, service_id=4661)
     with (directory / 'console.log').open('w') as log:
-        process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path, '--log-file', str(directory/'daemon.log')], stdout=log, stderr=log)
+        log_cfg = directory / 'daemon-log.toml'
+        log_cfg.write_text(f'schema_version = 1\n[logging]\nfile = "{directory / "daemon.log"}"\n')
+        process = subprocess.Popen([str(ROOT / 'target/debug/someipxd'), '--socket', path, '--config', str(log_cfg)], stdout=log, stderr=log)
         try:
             provider = connect(path, process)
             applications.append(provider)

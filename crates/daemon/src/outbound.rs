@@ -1808,7 +1808,7 @@ async fn connect(d: &Definition, deadline: Instant, shared: &Shared) -> io::Resu
     if let Err(error) = &result {
         diagnostic.failed(error.kind());
         static CONNECT_ERR_RATE: someipx_observability::KeyedRateLimiter<4> =
-            someipx_observability::KeyedRateLimiter::new(1);
+            someipx_observability::KeyedRateLimiter::protocol();
         let slot = match d.transport {
             Transport::Udp => 0,
             Transport::Tcp => 1,
@@ -2387,7 +2387,7 @@ fn handle_event(
             };
             if let Some(reason) = mismatch {
                 static RESP_RATE: someipx_observability::KeyedRateLimiter<6> =
-                    someipx_observability::KeyedRateLimiter::new(1);
+                    someipx_observability::KeyedRateLimiter::data_path();
                 let slot = match reason {
                     "client_id" => 0,
                     "session_id" => 1,

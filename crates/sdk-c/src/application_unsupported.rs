@@ -546,3 +546,12 @@ pub unsafe extern "C" fn sx_set_log_filter(spec: *const u8, spec_len: usize) -> 
 
     SX_UNSUPPORTED
 }
+
+/// # Safety
+/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
+#[cfg_attr(not(unix), unsafe(no_mangle))]
+pub unsafe extern "C" fn sx_set_log_rate_limit(spec: *const u8, spec_len: usize) -> i32 {
+    let _ = (spec, spec_len);
+
+    SX_UNSUPPORTED
+}

@@ -797,10 +797,114 @@ pub struct SecurityProfile {
 fn handshake() -> u64 {
     5000
 }
+/// Process logging configuration embedded in the unified deployment TOML
+/// (`[logging]` for `someipxd`; `[sdk.logging]` for applications).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_files: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<String>,
+}
+
+impl LoggingConfig {
+    pub fn validate(&self, source: &str) -> Result<(), ConfigError> {
+        let err = |field: &str, reason: String| ConfigError {
+            source_name: source.to_owned(),
+            field: field.to_owned(),
+            reason,
+            other: String::new(),
+        };
+        let mut filter = someipx_observability::FilterConfig::default();
+        if let Some(level) = &self.level {
+            filter.level = someipx_observability::parse_level_filter(level)
+                .map_err(|e| err("logging.level", e.to_string()))?;
+        }
+        for (target, level) in &self.filters {
+            let parsed = someipx_observability::parse_level_filter(level)
+                .map_err(|e| err("logging.filters", e.to_string()))?;
+            filter.target_levels.insert(target.clone(), parsed);
+        }
+        filter
+            .validate()
+            .map_err(|e| err("logging.filters", e.to_string()))?;
+
+        match &self.file {
+            Some(path) if path.trim().is_empty() => {
+                return Err(err("logging.file", "file path cannot be empty".into()));
+            }
+            None if self.max_bytes.is_some() || self.keep_files.is_some() => {
+                return Err(err(
+                    "logging",
+                    "max_bytes and keep_files require logging.file".into(),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(max_bytes) = self.max_bytes
+            && max_bytes < someipx_observability::MIN_MAX_FILE_BYTES
+        {
+            return Err(err(
+                "logging.max_bytes",
+                format!(
+                    "expected at least {} bytes",
+                    someipx_observability::MIN_MAX_FILE_BYTES
+                ),
+            ));
+        }
+        if let Some(keep_files) = self.keep_files
+            && !(1..=someipx_observability::MAX_KEEP_FILES).contains(&keep_files)
+        {
+            return Err(err(
+                "logging.keep_files",
+                format!("expected 1..={}", someipx_observability::MAX_KEEP_FILES),
+            ));
+        }
+        if let Some(rate_limit) = &self.rate_limit {
+            someipx_observability::RateLimitConfig::parse_spec(rate_limit)
+                .map_err(|e| err("logging.rate_limit", e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn to_filter_config(&self) -> std::io::Result<someipx_observability::FilterConfig> {
+        let mut filter = someipx_observability::FilterConfig::default();
+        if let Some(level) = &self.level {
+            filter.level = someipx_observability::parse_level_filter(level)?;
+        }
+        for (target, level) in &self.filters {
+            filter.target_levels.insert(
+                target.clone(),
+                someipx_observability::parse_level_filter(level)?,
+            );
+        }
+        filter.validate()?;
+        Ok(filter)
+    }
+
+    pub fn to_rate_limit_config(&self) -> std::io::Result<someipx_observability::RateLimitConfig> {
+        match &self.rate_limit {
+            Some(spec) => someipx_observability::RateLimitConfig::parse_spec(spec),
+            None => Ok(someipx_observability::RateLimitConfig::default()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigDocument {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logging: Option<LoggingConfig>,
     #[serde(default)]
     pub domains: Vec<Domain>,
     #[serde(default)]
@@ -864,6 +968,8 @@ pub type EffectiveProvidedService = ProvidedServiceConfig<OfferTiming>;
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EffectiveConfig {
     pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logging: Option<LoggingConfig>,
     pub domains: BTreeMap<String, Domain>,
     pub services: BTreeMap<ServiceKey, EffectiveProvidedService>,
     pub remote_services: BTreeMap<ServiceKey, ConsumedServiceConfig>,
@@ -1054,6 +1160,7 @@ impl OwnerConfiguration {
             }
             let dependency = ConfigDocument {
                 schema_version: 1,
+                logging: None,
                 domains,
                 security_profiles,
                 services: Vec::new(),
@@ -1290,9 +1397,35 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
         .flat_map(|owner| owner.documents().map(move |d| (d, owner.deployment)))
         .collect();
     docs.sort_by(|(a, _), (b, _)| a.source.cmp(&b.source));
-    for &(d, _) in &docs {
+    let mut logging_source: Option<&str> = None;
+    for &(d, deployment) in &docs {
         if d.schema_version != 1 {
             return Err(d.error("schema_version", "supported version is 1"));
+        }
+        if let Some(logging) = &d.logging {
+            logging.validate(&d.source)?;
+            // Only daemon deployment files govern daemon-wide logging; applications
+            // sharing a deployment TOML cannot alter daemon log targets or paths.
+            if deployment {
+                match &out.logging {
+                    None => {
+                        out.logging = Some(logging.clone());
+                        logging_source = Some(&d.source);
+                    }
+                    Some(existing) if existing != logging => {
+                        return Err(ConfigError {
+                            source_name: d.source.clone(),
+                            field: "logging".into(),
+                            reason: "conflicting [logging] configuration".into(),
+                            other: format!(
+                                " (conflicts with {})",
+                                logging_source.unwrap_or("another file")
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
         }
         if d.domains.len() > 64
             || d.services.len() > 1024

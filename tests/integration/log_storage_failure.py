@@ -68,11 +68,13 @@ def check_fifo_startup(directory):
     for has_reader in (False, True):
         reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK) if has_reader else None
         try:
-            for output in (pipe, linked):
+            for idx, output in enumerate((pipe, linked)):
                 socket_path = directory / "fifo-rejected.sock"
+                cfg_path = directory / f"fifo-{int(has_reader)}-{idx}.toml"
+                cfg_path.write_text(f'schema_version = 1\n[logging]\nfile = "{output}"\n')
                 result = subprocess.run(
                     [str(ROOT / "target/debug/someipxd"), "--socket", str(socket_path),
-                     "--log-file", str(output)],
+                     "--config", str(cfg_path)],
                     capture_output=True, timeout=3,
                 )
                 assert result.returncode != 0, (output, has_reader, result)
@@ -85,10 +87,12 @@ def check_fifo_startup(directory):
 
 def run_case(directory, name, log_path, limited, expected_errno):
     path = str(directory / (name + ".sock"))
+    cfg_path = directory / (name + "-log.toml")
+    cfg_path.write_text(f'schema_version = 1\n[logging]\nfile = "{log_path}"\n')
     daemon = subprocess.Popen(
         [str(ROOT / "target/debug/someipxd"), "--socket", path,
          "--workers", "2", "--allow-unconfigured",
-         "--log-file", str(log_path)],
+         "--config", str(cfg_path)],
         preexec_fn=limit_child_file_writes if limited else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
