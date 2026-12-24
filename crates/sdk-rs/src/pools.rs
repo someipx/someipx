@@ -243,6 +243,7 @@ pub(super) struct Job {
     serial: usize,
     queue: Weak<SerialQueue>,
     pub(super) action: Box<dyn FnOnce() + Send>,
+    pub(super) after: Option<Box<dyn FnOnce() + Send>>,
     _slot: tokio::sync::OwnedSemaphorePermit,
     _bytes: tokio::sync::OwnedSemaphorePermit,
 }
@@ -350,6 +351,7 @@ impl ThreadCallbacks {
                                 serial,
                                 queue,
                                 action,
+                                after,
                                 _slot,
                                 _bytes,
                             } = job;
@@ -363,17 +365,26 @@ impl ThreadCallbacks {
                             }
                             drop((_slot, _bytes));
                             burst += 1;
-                            let Some(serial_map) = queue.upgrade() else {
-                                break;
-                            };
-                            if burst < MAX_SERIAL_BURST {
-                                if let Some(next) = take_next_serial(&serial_map, serial) {
+                            let next = queue
+                                .upgrade()
+                                .and_then(|serial_map| take_next_serial(&serial_map, serial));
+                            // Notify waiters only after the job's budget permits are
+                            // returned and an idle serial key is cleared so a woken
+                            // caller immediately observes the idle lane.
+                            if let Some(after) = after
+                                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(after))
+                                    .is_err()
+                            {
+                                someipx_observability::application::warn(
+                                    "sdk.callback",
+                                    format_args!("reason=panic worker={kind}"),
+                                );
+                            }
+                            if let Some(next) = next {
+                                if burst < MAX_SERIAL_BURST {
                                     job = next;
                                     continue;
                                 }
-                                break;
-                            }
-                            if let Some(next) = take_next_serial(&serial_map, serial) {
                                 worker_pool.requeue_serial(next);
                             }
                             break;
@@ -724,10 +735,36 @@ impl Callbacks {
         reservation: CallbackReservation,
         action: impl FnOnce() + Send + 'static,
     ) -> bool {
+        self.enqueue_job(serial_key, reservation, Box::new(action), None)
+    }
+
+    pub(super) fn enqueue_with_after(
+        &self,
+        serial_key: usize,
+        reservation: CallbackReservation,
+        action: impl FnOnce() + Send + 'static,
+        after: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        self.enqueue_job(
+            serial_key,
+            reservation,
+            Box::new(action),
+            Some(Box::new(after)),
+        )
+    }
+
+    fn enqueue_job(
+        &self,
+        serial_key: usize,
+        reservation: CallbackReservation,
+        action: Box<dyn FnOnce() + Send>,
+        after: Option<Box<dyn FnOnce() + Send>>,
+    ) -> bool {
         let job = Job {
             serial: serial_key,
             queue: Arc::downgrade(&self.serial),
-            action: Box::new(action),
+            action,
+            after,
             _slot: reservation.0,
             _bytes: reservation.1,
         };
@@ -1087,6 +1124,31 @@ mod tests {
         assert!(begin.elapsed() < std::time::Duration::from_millis(500));
         assert!(pools.io.handle().is_err());
         let _ = release_tx.send(());
+        pools.shutdown();
+    }
+
+    #[test]
+    fn enqueue_with_after_runs_after_releasing_permits_and_idle_serial_key() {
+        let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 1).unwrap(), None).unwrap();
+        let lane = pools.business.clone();
+        let initial_slots = lane.incoming_slots.available_permits();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lane_in_after = lane.clone();
+        assert!(lane.enqueue_with_after(
+            7,
+            lane.reserve_incoming(64).unwrap(),
+            || {},
+            move || {
+                tx.send((
+                    lane_in_after.serial_busy(7),
+                    lane_in_after.incoming_slots.available_permits(),
+                ))
+                .unwrap();
+            },
+        ));
+        let (busy, slots_after) = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert!(!busy);
+        assert_eq!(slots_after, initial_slots);
         pools.shutdown();
     }
 }

@@ -1925,11 +1925,19 @@ impl Application {
         let app = self.clone();
         let results = self.inner.pools.results.clone();
         let completion = publish.completion.clone();
-        let accepted = self.inner.pools.business.enqueue(
+        let outcome = Arc::new(Mutex::new(None));
+        let write_outcome = outcome.clone();
+        let accepted = self.inner.pools.business.enqueue_with_after(
             Arc::as_ptr(&self.inner) as usize,
             budget,
             move || {
-                Publish::finish(completion, &results, action(&app));
+                *write_outcome.lock() = Some(action(&app));
+            },
+            move || {
+                let result = outcome.lock().take().unwrap_or_else(|| {
+                    Err(err(ErrorCode::Internal, "publication action panicked"))
+                });
+                Publish::finish(completion, &results, result);
             },
         );
         if !accepted {

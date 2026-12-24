@@ -199,11 +199,11 @@ notifier=32770
                 end=time.monotonic()+timeout
                 while time.monotonic()<end:
                     row=read(end-time.monotonic())
-                    if row and subscriptions([row]):return row
+                    if row and any(e['kind']==6 and e['service']==4661 and e['ttl']>0 for e in row.get('entries',[])):return row
                 if required:raise AssertionError('no actual Subscribe')
                 return None
             def restart(multicast=True,ttl=10):
-                emit(entry(1,service=4661,count=1,ttl=0),ep);collect(.06)
+                emit(entry(1,service=4661,count=1,ttl=0),ep);collect(.12)
                 return offer(multicast,ttl)
             index=len(messages);sent=restart()
             rows=subscriptions(collect(.55))
