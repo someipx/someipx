@@ -37,7 +37,7 @@ python3 tests/tc8/server/tester.py run --config /tmp/tc8-parameters.json \
 The [runner script](../../../tests/tc8/server/run_someipx.py) launches `someipxd` and the `tc8_server` example locally and deploys the standalone Python tester on the peer host over SSH (SOME/IP packets traverse real NICs; SSH is used only for control and result collection):
 
 ```sh
-cargo build --locked -p someipx-runtime --bins
+cargo build --locked -p someipx-daemon --bins
 cargo build --locked -p someipx-sdk --example tc8_server
 
 python3 tests/tc8/server/run_someipx.py \
@@ -99,7 +99,7 @@ The [ETS runner](../../../tests/tc8/ets/run_ets.py) starts one resident `someipx
 From the repository root (or an extracted native SDK package):
 
 ```sh
-cargo build --offline --locked -p someipx-runtime -p someipx-sdk-c
+cargo build --offline --locked -p someipx-daemon -p someipx-sdk-c
 cargo build --offline --locked -p someipx-sdk --example tc8_ets
 
 # Run specific cases or omit --case to run the entire catalog

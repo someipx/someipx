@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn rejected_reply_reports_resource_failure_to_both_sides_without_dispatch_or_replay() {
-    let mut runtime = Runtime::new(1);
+    let runtime = Runtime::new(1);
     let (ptx, _provider_rx) = runtime_channel(16);
     let provider = runtime.attach("provider".into(), ptx).unwrap();
     let (ctx, mut consumer_rx) = runtime_channel(16);
@@ -45,10 +45,10 @@ fn rejected_reply_reports_resource_failure_to_both_sides_without_dispatch_or_rep
             },
         )
         .unwrap();
-    let token = *runtime.calls.keys().next().unwrap();
+    let token = *runtime.test_sole_shard().calls.keys().next().unwrap();
     let rejected = Request {
         id: 20,
-        session: Some(provider),
+        session: Some(provider.session()),
         command: Command::Reply {
             confirm: true,
             sdk_failure: None,
@@ -61,12 +61,12 @@ fn rejected_reply_reports_resource_failure_to_both_sides_without_dispatch_or_rep
         },
     };
     runtime.reject_request(
-        provider.id,
+        &provider,
         rejected.clone(),
         Error::new(ErrorCode::ResourceExhausted, "receive bytes"),
     );
-    assert!(!runtime.calls.contains_key(&token));
-    assert!(runtime.apps[&provider.id].seen.contains(20));
+    assert!(!runtime.test_sole_shard().calls.contains_key(&token));
+    assert!(provider.0.admission.lock().seen.contains(20));
     loop {
         if let ServerMessage::Result { id: 10, result } = consumer_rx.try_recv().unwrap() {
             assert_eq!(result.unwrap_err().code, ErrorCode::ResourceExhausted);
@@ -74,7 +74,7 @@ fn rejected_reply_reports_resource_failure_to_both_sides_without_dispatch_or_rep
         }
     }
     runtime.reject_request(
-        provider.id,
+        &provider,
         rejected,
         Error::new(ErrorCode::ResourceExhausted, "receive bytes"),
     );

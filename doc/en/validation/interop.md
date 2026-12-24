@@ -51,7 +51,7 @@ Both hosts communicate directly over real network interfaces (default example: `
 Build the daemon, CLI, and `network_acceptance` example locally, then run `tests/interop/run_vsomeip.py` (requires packet-capture privileges):
 
 ```sh
-cargo build --locked -p someipx-runtime -p someipx-sdk --bins --example network_acceptance
+cargo build --locked -p someipx-daemon -p someipx-sdk --bins --example network_acceptance
 python3 tests/interop/run_vsomeip.py \
   --ssh <peer-host> --remote-root /path/to/someipx-interop \
   --output target/vsomeip-interop
@@ -76,7 +76,7 @@ Both directions run identical business and pcap checks (Service `0x6a61`, UDP `3
 Run Release-build crash injection and sustained traffic (default 1 hour per direction, including 3 pre-run and 1 post-run fast crash cycles):
 
 ```sh
-cargo build --release --locked -p someipx-runtime -p someipx-sdk --bins --example network_acceptance
+cargo build --release --locked -p someipx-daemon -p someipx-sdk --bins --example network_acceptance
 python3 tests/interop/lifecycle.py \
   --ssh <peer-host> --remote-root /path/to/someipx-interop \
   --duration 3600 --restart-rounds 3 --output target/vsomeip-stability

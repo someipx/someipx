@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 struct Receiver(std::sync::Mutex<RuntimeReceiver>);
 impl Receiver {
     fn recv(&self) -> Option<ServerMessage> {
@@ -20,15 +21,23 @@ fn service() -> ServiceKey {
         major: 1,
     }
 }
-fn app(r: &mut Runtime, n: &str) -> (Session, Receiver) {
+fn app(r: &Runtime, n: &str) -> (SessionHandle, Receiver) {
     let (tx, rx) = sync_channel(32);
     (r.attach(n.into(), tx).unwrap(), rx)
 }
+fn app_configured(
+    r: &Runtime,
+    n: &str,
+    doc: &someipx_config::ConfigDocument,
+) -> (SessionHandle, Receiver) {
+    let (tx, rx) = sync_channel(32);
+    (r.attach_configured(n.into(), tx, doc).unwrap(), rx)
+}
 #[test]
 fn observer_queries_at_application_capacity_do_not_allocate_a_session() {
-    let mut r = Runtime::new(42);
+    let r = Runtime::new(42);
     let apps: Vec<_> = (0..MAX_SESSIONS)
-        .map(|i| app(&mut r, &format!("app-{i}")))
+        .map(|i| app(&r, &format!("app-{i}")))
         .collect();
     let (tx, _rx) = sync_channel(1);
     assert_eq!(
@@ -40,7 +49,7 @@ fn observer_queries_at_application_capacity_do_not_allocate_a_session() {
     };
     assert_eq!(value["applications"], MAX_SESSIONS);
     for (session, _rx) in apps {
-        r.disconnect(session.id);
+        r.disconnect(&session);
     }
     let Reply::Snapshot { value } = r.observer_snapshot(2).unwrap() else {
         panic!("snapshot")
@@ -50,11 +59,10 @@ fn observer_queries_at_application_capacity_do_not_allocate_a_session() {
     }
 }
 
-fn proxy(r: &mut Runtime, name: &str) -> (Session, Receiver) {
+fn proxy(r: &Runtime, name: &str) -> (SessionHandle, Receiver) {
     let (tx, rx) = sync_channel(32);
     let interest = r.attach(format!("{name}-interest"), tx.clone()).unwrap();
     r.alloc(interest.id, Resource::Use(service())).unwrap();
-    r.refresh_service_interests();
     let period = r
         .used_services()
         .into_iter()
@@ -62,24 +70,34 @@ fn proxy(r: &mut Runtime, name: &str) -> (Session, Receiver) {
         .unwrap()
         .1;
     let session = r
-        .attach_session(name.into(), tx, AppRole::RemoteProxy, None)
+        .global
+        .attach_session(
+            name.into(),
+            tx,
+            AppRole::RemoteProxy,
+            None,
+            Some((service(), period)),
+        )
         .unwrap();
-    r.apps.get_mut(&session.id).unwrap().remote_interest = Some((service(), period));
     (session, rx)
 }
-fn invoke(r: &mut Runtime, s: Session, id: u64, c: Command) {
-    r.handle(
-        s.id,
+fn invoke(r: &Runtime, s: &SessionHandle, id: u64, c: Command) {
+    let plans = r.handle(
+        s,
         Request {
             id,
-            session: Some(s),
+            session: Some(**s),
             command: c,
         },
     );
+    for plan in plans {
+        let pair = plan.socket_pair();
+        r.finish_direct_attachment(plan, pair);
+    }
 }
 fn public_reply(
-    runtime: &mut Runtime,
-    session: Session,
+    runtime: &Runtime,
+    session: &SessionHandle,
     operation: u64,
     command: Command,
     replies: &Receiver,
@@ -129,7 +147,7 @@ fn handle(reply: Option<Reply>) -> u64 {
         _ => panic!("expected handle"),
     }
 }
-fn acquire(r: &mut Runtime, app: Session) -> u64 {
+fn acquire(r: &Runtime, app: &SessionHandle) -> u64 {
     handle(
         r.execute(
             app.id,
@@ -144,11 +162,10 @@ fn acquire(r: &mut Runtime, app: Session) -> u64 {
 }
 #[test]
 fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
-    let mut r = Runtime::new(1);
-    let (provider, _provider_rx) = app(&mut r, "provider");
-    let (client, rx) = app(&mut r, "client");
-    let (other, _) = app(&mut r, "other");
-    r.apps.get_mut(&client.id).unwrap().config = Some(token_doc());
+    let r = Runtime::new(1);
+    let (provider, _provider_rx) = app(&r, "provider");
+    let (client, rx) = app_configured(&r, "client", &token_doc());
+    let (other, _) = app(&r, "other");
     assert!(
         r.execute(
             client.id,
@@ -173,7 +190,7 @@ fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
         .unwrap();
     r.execute(client.id, 2, Command::RequireServiceTokens)
         .unwrap();
-    let resources = r.resources.len();
+    let resources = r.test_sole_shard().resources.len();
     assert_eq!(
         r.execute(
             client.id,
@@ -187,9 +204,9 @@ fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
         .code,
         ErrorCode::Unavailable
     );
-    assert_eq!(r.resources.len(), resources);
-    let one = acquire(&mut r, client);
-    let two = acquire(&mut r, client);
+    assert_eq!(r.test_sole_shard().resources.len(), resources);
+    let one = acquire(&r, &client);
+    let two = acquire(&r, &client);
     assert_ne!(one, two);
     assert_eq!(
         r.access_service(other.id, one).unwrap_err().code,
@@ -260,18 +277,21 @@ fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
             .is_none()
         );
     }
-    assert_eq!(r.calls.len(), 2);
+    assert_eq!(r.test_sole_shard().calls.len(), 2);
     assert!(
         r.execute(other.id, 99, Command::Release { handle: a })
             .is_err()
     );
-    assert_eq!(r.access_children.get(&a), Some(&one));
+    assert_eq!(r.test_sole_shard().access_children.get(&a), Some(&one));
     r.execute(client.id, 7, Command::Release { handle: one })
         .unwrap();
-    assert!(!r.resources.contains_key(&a));
-    assert!(r.resources.contains_key(&b));
-    assert_eq!(r.calls.len(), 1);
-    assert_eq!(r.calls.values().next().unwrap().access, Some(two));
+    assert!(!r.test_sole_shard().resources.contains_key(&a));
+    assert!(r.test_sole_shard().resources.contains_key(&b));
+    assert_eq!(r.test_sole_shard().calls.len(), 1);
+    assert_eq!(
+        r.test_sole_shard().calls.values().next().unwrap().access,
+        Some(two)
+    );
     assert!(r.access_service(client.id, one).is_err());
     assert!(r.access_service(client.id, two).is_ok());
     let mut cancelled = 0;
@@ -293,10 +313,10 @@ fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
 }
 #[test]
 fn service_incarnation_survives_member_changes_and_offline_but_not_last_withdrawal() {
-    let mut r = Runtime::new(1);
-    let (a, _) = app(&mut r, "a");
-    let (b, _) = app(&mut r, "b");
-    let (c, _) = app(&mut r, "c");
+    let r = Runtime::new(1);
+    let (a, _) = app(&r, "a");
+    let (b, _) = app(&r, "b");
+    let (c, _) = app(&r, "c");
     r.execute(
         a.id,
         1,
@@ -310,7 +330,7 @@ fn service_incarnation_survives_member_changes_and_offline_but_not_last_withdraw
         r.execute(a.id, 2, Command::Provide { service: service() })
             .unwrap(),
     );
-    let token = acquire(&mut r, c);
+    let token = acquire(&r, &c);
     r.execute(
         b.id,
         1,
@@ -342,32 +362,32 @@ fn service_incarnation_survives_member_changes_and_offline_but_not_last_withdraw
     r.execute(b.id, 6, Command::Provide { service: service() })
         .unwrap();
     assert!(r.access_service(c.id, token).is_err());
-    assert_ne!(acquire(&mut r, c), token);
+    assert_ne!(acquire(&r, &c), token);
 }
 #[test]
 fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapshots() {
-    let mut r = Runtime::new(1);
-    let (a, arx) = app(&mut r, "a");
-    let (b, brx) = app(&mut r, "b");
-    let (subscriber, subscription_rx) = app(&mut r, "subscriber");
+    let r = Runtime::new(1);
+    let (a, arx) = app(&r, "a");
+    let (b, brx) = app(&r, "b");
+    let (subscriber, subscription_rx) = app(&r, "subscriber");
     let first = handle(Some(public_reply(
-        &mut r,
-        a,
+        &r,
+        &a,
         1,
         Command::Use { service: service() },
         &arx,
     )));
     let period = r.used_services()[0].1;
     let second = handle(Some(public_reply(
-        &mut r,
-        b,
+        &r,
+        &b,
         1,
         Command::Use { service: service() },
         &brx,
     )));
     let subscription = handle(Some(public_reply(
-        &mut r,
-        subscriber,
+        &r,
+        &subscriber,
         1,
         Command::Subscribe {
             service: service(),
@@ -378,8 +398,8 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
     let mut other = service();
     other.service_id += 1;
     public_reply(
-        &mut r,
-        b,
+        &r,
+        &b,
         3,
         Command::Use {
             service: other.clone(),
@@ -397,8 +417,8 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         .attach_remote_proxy("proxy".into(), tx, &token_doc(), period)
         .unwrap();
     public_reply(
-        &mut r,
-        proxy,
+        &r,
+        &proxy,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -407,16 +427,16 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         &proxy_rx,
     );
     public_reply(
-        &mut r,
-        proxy,
+        &r,
+        &proxy,
         2,
         Command::Provide { service: service() },
         &proxy_rx,
     );
     r.set_transport_ready(service(), true);
     assert!(r.ready(&service()));
-    public_reply(&mut r, a, 2, Command::Release { handle: first }, &arx);
-    public_reply(&mut r, b, 4, Command::Release { handle: second }, &brx);
+    public_reply(&r, &a, 2, Command::Release { handle: first }, &arx);
+    public_reply(&r, &b, 4, Command::Release { handle: second }, &brx);
     assert_eq!(
         r.used_services()
             .into_iter()
@@ -427,8 +447,8 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
     );
     // A bare subscription keeps the same relationship without a Use.
     invoke(
-        &mut r,
-        b,
+        &r,
+        &b,
         5,
         Command::Call {
             service: service(),
@@ -445,8 +465,8 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         }
     };
     public_reply(
-        &mut r,
-        subscriber,
+        &r,
+        &subscriber,
         2,
         Command::Release {
             handle: subscription,
@@ -462,8 +482,8 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         period
     );
     public_reply(
-        &mut r,
-        proxy,
+        &r,
+        &proxy,
         3,
         Command::Reply {
             confirm: true,
@@ -478,12 +498,12 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         &proxy_rx,
     );
     assert!(r.used_services().iter().all(|(key, _)| key != &service()));
-    assert_eq!(r.service_interests.len(), 1);
+    assert_eq!(r.test_sole_shard().service_interests.len(), 1);
     assert!(!r.available(&service()));
     assert!(!r.ready(&service()));
     // No manager/Bridge snapshot occurs between the old last interest and
     // this new Use. Equal desired keys must still identify a fresh period.
-    public_reply(&mut r, a, 3, Command::Use { service: service() }, &arx);
+    public_reply(&r, &a, 3, Command::Use { service: service() }, &arx);
     let next = r
         .used_services()
         .into_iter()
@@ -538,14 +558,14 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
             .code,
         ErrorCode::StaleHandle
     );
-    r.disconnect(proxy.id);
+    r.disconnect(&proxy);
     let (tx, new_rx) = sync_channel(64);
     let replacement = r
         .attach_remote_proxy("proxy".into(), tx, &token_doc(), next)
         .unwrap();
     public_reply(
-        &mut r,
-        replacement,
+        &r,
+        &replacement,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -554,27 +574,27 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         &new_rx,
     );
     public_reply(
-        &mut r,
-        replacement,
+        &r,
+        &replacement,
         2,
         Command::Provide { service: service() },
         &new_rx,
     );
     assert!(r.available(&service()));
-    r.disconnect(a.id);
-    r.disconnect(b.id);
-    r.disconnect(subscriber.id);
+    r.disconnect(&a);
+    r.disconnect(&b);
+    r.disconnect(&subscriber);
     assert!(r.used_services().is_empty());
-    assert!(r.service_interests.is_empty());
+    assert!(r.test_sole_shard().service_interests.is_empty());
 }
 #[test]
 fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion() {
     for completion in 0..3 {
-        let mut r = Runtime::new(1);
-        let (user, user_rx) = app(&mut r, "user");
+        let r = Runtime::new(1);
+        let (user, user_rx) = app(&r, "user");
         let used = handle(Some(public_reply(
-            &mut r,
-            user,
+            &r,
+            &user,
             1,
             Command::Use { service: service() },
             &user_rx,
@@ -586,8 +606,8 @@ fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion(
             .unwrap();
         let method = if completion == 2 { 2 } else { 1 };
         public_reply(
-            &mut r,
-            proxy,
+            &r,
+            &proxy,
             1,
             Command::RegisterMethod {
                 service: service(),
@@ -596,15 +616,15 @@ fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion(
             &proxy_rx,
         );
         public_reply(
-            &mut r,
-            proxy,
+            &r,
+            &proxy,
             2,
             Command::Provide { service: service() },
             &proxy_rx,
         );
         invoke(
-            &mut r,
-            user,
+            &r,
+            &user,
             2,
             Command::Call {
                 service: service(),
@@ -621,7 +641,7 @@ fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion(
                 break token;
             }
         };
-        public_reply(&mut r, user, 3, Command::Release { handle: used }, &user_rx);
+        public_reply(&r, &user, 3, Command::Release { handle: used }, &user_rx);
         assert_eq!(r.used_services(), vec![(service(), period)]);
         match completion {
             0 => r.fail_request(
@@ -637,21 +657,20 @@ fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion(
         }
         assert!(!r.request_pending(token));
         assert!(r.used_services().is_empty());
-        assert!(r.service_interests.is_empty());
+        assert!(r.test_sole_shard().service_interests.is_empty());
         assert!(!r.available(&service()));
     }
 }
 #[test]
 fn token_ff_uses_configuration_for_local_and_remote_completion() {
     for remote in [false, true] {
-        let mut r = Runtime::new(1);
+        let r = Runtime::new(1);
         let (p, events) = if remote {
-            proxy(&mut r, "remote-test")
+            proxy(&r, "remote-test")
         } else {
-            app(&mut r, "provider")
+            app(&r, "provider")
         };
-        let (c, replies) = app(&mut r, "client");
-        r.apps.get_mut(&c.id).unwrap().config = Some(token_doc());
+        let (c, replies) = app_configured(&r, "client", &token_doc());
         r.execute(
             p.id,
             1,
@@ -663,7 +682,7 @@ fn token_ff_uses_configuration_for_local_and_remote_completion() {
         .unwrap();
         r.execute(p.id, 2, Command::Provide { service: service() })
             .unwrap();
-        let token = acquire(&mut r, c);
+        let token = acquire(&r, &c);
         let result = r
             .execute(
                 c.id,
@@ -679,13 +698,13 @@ fn token_ff_uses_configuration_for_local_and_remote_completion() {
             .unwrap();
         if remote {
             assert!(result.is_none());
-            let call = *r.calls.keys().next().unwrap();
-            assert!(r.calls[&call].send_only);
+            let call = *r.test_sole_shard().calls.keys().next().unwrap();
+            assert!(r.test_sole_shard().calls[&call].send_only);
             r.complete_send(call, Ok(()));
             assert!(replies.try_recv().is_ok());
         } else {
             assert!(matches!(result, Some(Reply::Accepted)));
-            assert!(r.calls.is_empty());
+            assert!(r.test_sole_shard().calls.is_empty());
         }
         let mut invocation = false;
         while let Ok(message) = events.try_recv() {
@@ -704,9 +723,9 @@ fn token_ff_uses_configuration_for_local_and_remote_completion() {
 }
 #[test]
 fn remote_withdrawal_reoffer_before_worker_restart_invalidates_token() {
-    let mut r = Runtime::new(1);
-    let (p, _) = proxy(&mut r, "remote-test");
-    let (c, _) = app(&mut r, "client");
+    let r = Runtime::new(1);
+    let (p, _) = proxy(&r, "remote-test");
+    let (c, _) = app(&r, "client");
     r.execute(
         p.id,
         1,
@@ -718,24 +737,23 @@ fn remote_withdrawal_reoffer_before_worker_restart_invalidates_token() {
     .unwrap();
     r.execute(p.id, 2, Command::Provide { service: service() })
         .unwrap();
-    let token = acquire(&mut r, c);
+    let token = acquire(&r, &c);
     r.discovery_status(service(), false);
     r.discovery_status(service(), true);
     assert_eq!(
         r.access_service(c.id, token).unwrap_err().code,
         ErrorCode::StaleHandle
     );
-    let fresh = acquire(&mut r, c);
+    let fresh = acquire(&r, &c);
     assert!(r.access_service(c.id, fresh).is_ok());
 }
 #[test]
 fn token_notifications_are_scoped_and_event_only_offer_does_not_claim_event() {
-    let mut r = Runtime::new(1);
-    let (p, _) = app(&mut r, "events");
-    let (c, events) = app(&mut r, "client");
+    let r = Runtime::new(1);
     let mut doc = token_doc();
     doc.services[0].methods.clear();
-    r.apps.get_mut(&p.id).unwrap().config = Some(doc);
+    let (p, _) = app_configured(&r, "events", &doc);
+    let (c, events) = app(&r, "client");
     r.execute(p.id, 1, Command::Provide { service: service() })
         .unwrap();
     assert!(r.local_available(&service()));
@@ -751,8 +769,8 @@ fn token_notifications_are_scoped_and_event_only_offer_does_not_claim_event() {
         )
         .unwrap(),
     );
-    let one = acquire(&mut r, c);
-    let two = acquire(&mut r, c);
+    let one = acquire(&r, &c);
+    let two = acquire(&r, &c);
     let a = handle(
         r.execute(
             c.id,
@@ -850,8 +868,8 @@ fn token_notifications_are_scoped_and_event_only_offer_does_not_claim_event() {
 }
 #[test]
 fn rejected_publish_remaining_increments_metric() {
-    let mut r = Runtime::new(1);
-    let (p, _) = app(&mut r, "provider");
+    let r = Runtime::new(1);
+    let (p, _) = app(&r, "provider");
     let res = r.execute(
         p.id,
         1,
@@ -882,9 +900,9 @@ fn service_events(rx: &Receiver) -> Vec<(bool, bool)> {
 }
 #[test]
 fn use_snapshot_and_domain_edges_support_discovery_without_polling() {
-    let mut r = Runtime::new(1);
-    let (p, _) = app(&mut r, "provider");
-    let (c, rx) = app(&mut r, "watcher");
+    let r = Runtime::new(1);
+    let (p, _) = app(&r, "provider");
+    let (c, rx) = app(&r, "watcher");
     r.execute(
         p.id,
         1,
@@ -900,7 +918,7 @@ fn use_snapshot_and_domain_edges_support_discovery_without_polling() {
     r.execute(c.id, 1, Command::Use { service: service() })
         .unwrap();
     assert_eq!(service_events(&rx), vec![(true, true)]);
-    assert!(r.transport_ready.is_empty()); // No transport success is needed for local edge delivery.
+    assert!(r.test_sole_shard().transport_ready.is_empty()); // No transport success is needed for local edge delivery.
     r.set_domain_online("local", false);
     assert_eq!(service_events(&rx), vec![(false, false)]);
     assert!(
@@ -919,13 +937,13 @@ fn use_snapshot_and_domain_edges_support_discovery_without_polling() {
     assert_eq!(service_events(&rx), vec![(false, false)]);
     r.set_domain_online("local", true);
     assert_eq!(service_events(&rx), vec![(true, true)]);
-    acquire(&mut r, c);
+    acquire(&r, &c);
 }
 #[test]
 fn discovered_before_proxy_ready_is_followed_by_provider_event() {
-    let mut r = Runtime::new(1);
-    let (c, rx) = app(&mut r, "watcher");
-    let (p, _) = proxy(&mut r, "remote-static");
+    let r = Runtime::new(1);
+    let (c, rx) = app(&r, "watcher");
+    let (p, _) = proxy(&r, "remote-static");
     r.execute(c.id, 1, Command::Use { service: service() })
         .unwrap();
     assert_eq!(service_events(&rx), vec![(false, false)]);
@@ -954,14 +972,14 @@ fn discovered_before_proxy_ready_is_followed_by_provider_event() {
     r.execute(p.id, 2, Command::Provide { service: service() })
         .unwrap();
     assert_eq!(service_events(&rx), vec![(true, false)]);
-    acquire(&mut r, c);
-    r.disconnect(p.id);
+    acquire(&r, &c);
+    r.disconnect(&p);
     assert_eq!(service_events(&rx), vec![(false, false)]);
 }
 #[test]
 fn event_only_remote_proxy_exposes_route_without_claiming_notifier() {
-    let mut r = Runtime::new(1);
-    let (c, rx) = app(&mut r, "watcher");
+    let r = Runtime::new(1);
+    let (c, rx) = app(&r, "watcher");
     let (tx, _) = runtime_channel(32);
     let mut doc = token_doc();
     doc.services[0].methods.clear();
@@ -984,12 +1002,12 @@ fn event_only_remote_proxy_exposes_route_without_claiming_notifier() {
     assert_eq!(service_events(&rx), vec![(true, false)]);
     assert!(!r.local_available(&service()));
     assert!(!r.owns_event(&service(), 0x8001));
-    acquire(&mut r, c);
+    acquire(&r, &c);
 }
 #[test]
 fn repeated_transport_readiness_does_not_flood_status_queue() {
-    let mut r = Runtime::new(1);
-    let (_, rx) = app(&mut r, "observer");
+    let r = Runtime::new(1);
+    let (_, rx) = app(&r, "observer");
     r.set_transport_ready(service(), true);
     assert!(matches!(
         rx.recv().unwrap(),
@@ -1013,8 +1031,8 @@ fn repeated_transport_readiness_does_not_flood_status_queue() {
 }
 #[test]
 fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_backlog() {
-    let mut runtime = Runtime::new(1);
-    let (owner, _rx) = app(&mut runtime, "publisher");
+    let runtime = Runtime::new(1);
+    let (owner, _rx) = app(&runtime, "publisher");
     let publisher = handle(Some(
         runtime
             .alloc(owner.id, Resource::Event(service(), 0x8001))
@@ -1072,7 +1090,7 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
     drop(queue.pop("a"));
     assert_eq!((queue.items, queue.bytes), (1, 4 * 1024 * 1024));
     assert!(queue.push(publication("c", vec![1].into())));
-    runtime.disconnect(owner.id);
+    runtime.disconnect(&owner);
     queue.retain(|publication| publication.validity.is_valid());
     assert_eq!((queue.items, queue.bytes), (0, 0));
     assert!(queue.domains.is_empty());
@@ -1080,8 +1098,8 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
 
 #[tokio::test(flavor = "current_thread")]
 async fn publication_wakeups_are_domain_scoped_coalesced_and_rearmed_for_backlog() {
-    let mut runtime = Runtime::new(1);
-    let (owner, _rx) = app(&mut runtime, "publisher");
+    let runtime = Runtime::new(1);
+    let (owner, _rx) = app(&runtime, "publisher");
     let publisher = handle(Some(
         runtime
             .alloc(owner.id, Resource::Event(service(), 0x8001))
@@ -1125,17 +1143,27 @@ async fn publication_wakeups_are_domain_scoped_coalesced_and_rearmed_for_backlog
     assert!(runtime.take_network_publications("local", 1).is_empty());
     drop(other);
     let replacement = runtime.network_publication_wakeup("replacement");
-    assert!(!runtime.publication_wakeups.contains_key("other"));
+    assert!(
+        !runtime
+            .test_sole_shard()
+            .publication_wakeups
+            .contains_key("other")
+    );
     runtime.forget_domain("replacement");
-    assert!(!runtime.publication_wakeups.contains_key("replacement"));
+    assert!(
+        !runtime
+            .test_sole_shard()
+            .publication_wakeups
+            .contains_key("replacement")
+    );
     drop(replacement);
 }
 
 #[test]
 fn fanout_and_field_cache_share_one_payload_allocation() {
-    let mut r = Runtime::new(1);
-    let (a, ra) = app(&mut r, "a");
-    let (b, rb) = app(&mut r, "b");
+    let r = Runtime::new(1);
+    let (a, ra) = app(&r, "a");
+    let (b, rb) = app(&r, "b");
     r.alloc(a.id, Resource::Subscribe(service(), vec![0x8001]))
         .unwrap();
     r.alloc(b.id, Resource::Subscribe(service(), vec![0x8001]))
@@ -1216,11 +1244,11 @@ fn lanes_have_independent_budgets_and_control_priority() {
 }
 #[test]
 fn reordered_operations_are_unique_and_cancel_before_call_prevents_dispatch() {
-    let mut r = Runtime::new(1);
-    let (s, rx) = app(&mut r, "caller");
+    let r = Runtime::new(1);
+    let (s, rx) = app(&r, "caller");
     invoke(
-        &mut r,
-        s,
+        &r,
+        &s,
         2,
         Command::Cancel {
             operation: 1,
@@ -1235,8 +1263,8 @@ fn reordered_operations_are_unique_and_cancel_before_call_prevents_dispatch() {
         }
     ));
     invoke(
-        &mut r,
-        s,
+        &r,
+        &s,
         1,
         Command::Call {
             service: service(),
@@ -1257,7 +1285,7 @@ fn reordered_operations_are_unique_and_cancel_before_call_prevents_dispatch() {
             })
         }
     ));
-    invoke(&mut r, s, 1, Command::Snapshot);
+    invoke(&r, &s, 1, Command::Snapshot);
     assert!(matches!(
         rx.recv().unwrap(),
         ServerMessage::Result {
@@ -1270,8 +1298,8 @@ fn reordered_operations_are_unique_and_cancel_before_call_prevents_dispatch() {
     ));
     for id in 3..5000 {
         invoke(
-            &mut r,
-            s,
+            &r,
+            &s,
             id,
             Command::Cancel {
                 operation: id + 1,
@@ -1280,9 +1308,9 @@ fn reordered_operations_are_unique_and_cancel_before_call_prevents_dispatch() {
         );
         rx.recv().unwrap();
     }
-    assert!(r.apps[&s.id].seen.count() <= 4096);
-    assert!(r.apps[&s.id].cancelled.len() <= 4096);
-    invoke(&mut r, s, 2, Command::Snapshot);
+    assert!(s.0.admission.lock().seen.count() <= 4096);
+    assert!(s.0.admission.lock().cancelled.len() <= 4096);
+    invoke(&r, &s, 2, Command::Snapshot);
     assert!(matches!(
         rx.recv().unwrap(),
         ServerMessage::Result {
@@ -1296,7 +1324,7 @@ fn reordered_operations_are_unique_and_cancel_before_call_prevents_dispatch() {
 }
 #[test]
 fn scheduler_lag_metrics_are_observed_not_inferred() {
-    let mut r = Runtime::new(1);
+    let r = Runtime::new(1);
     for us in [100, 10000, 11000] {
         r.observe_scheduler_lag(Duration::from_micros(us));
     }
@@ -1331,10 +1359,14 @@ fn session_queue_byte_budget_is_reclaimed_on_receive_and_drop() {
 }
 #[test]
 fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
-    let mut r = Runtime::new(1);
-    let (client, rx) = app(&mut r, "caller");
-    r.insert_call(
-        10,
+    let r = Runtime::new(1);
+    let (client, rx) = app(&r, "caller");
+    let (handler, _hrx) = app(&r, "dummy-handler");
+    let tok10 = crate::shard::encode_shard_id(10, 0);
+    let tok11 = crate::shard::encode_shard_id(11, 0);
+    r.test_sole_shard().insert_call_for_test(
+        &r.global,
+        tok10,
         Pending {
             charged_bytes: 0,
             site: CallSite {
@@ -1348,17 +1380,20 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
             },
             access: None,
             send_only: false,
-            caller: client.id,
+            caller: std::sync::Arc::clone(&client.0),
             operation: 1,
-            handler: 999,
+            handler: std::sync::Arc::clone(&handler.0),
             handler_handle: 999,
             deadline: Instant::now() + Duration::from_millis(30),
             field: None,
             field_e2e: false,
         },
     );
-    assert!(r.request_remaining(10).unwrap() <= Duration::from_millis(30));
-    r.fail_request(10, Error::new(ErrorCode::Transport, "connection refused"));
+    assert!(r.request_remaining(tok10).unwrap() <= Duration::from_millis(30));
+    r.fail_request(
+        tok10,
+        Error::new(ErrorCode::Transport, "connection refused"),
+    );
     assert!(matches!(
         rx.recv().unwrap(),
         ServerMessage::Result {
@@ -1369,11 +1404,12 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
             ..
         }
     ));
-    assert!(r.request_remaining(10).is_none());
-    r.fail_request(10, Error::new(ErrorCode::Transport, "late duplicate"));
+    assert!(r.request_remaining(tok10).is_none());
+    r.fail_request(tok10, Error::new(ErrorCode::Transport, "late duplicate"));
     assert!(rx.try_recv().is_err());
-    r.insert_call(
-        11,
+    r.test_sole_shard().insert_call_for_test(
+        &r.global,
+        tok11,
         Pending {
             charged_bytes: 0,
             site: CallSite {
@@ -1387,17 +1423,17 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
             },
             access: None,
             send_only: false,
-            caller: client.id,
+            caller: std::sync::Arc::clone(&client.0),
             operation: 2,
-            handler: 999,
+            handler: std::sync::Arc::clone(&handler.0),
             handler_handle: 999,
             deadline: Instant::now() - Duration::from_millis(1),
             field: None,
             field_e2e: false,
         },
     );
-    assert!(r.request_remaining(11).is_none());
-    r.fail_request(11, Error::new(ErrorCode::Transport, "late failure"));
+    assert!(r.request_remaining(tok11).is_none());
+    r.fail_request(tok11, Error::new(ErrorCode::Transport, "late failure"));
     assert!(matches!(
         rx.recv().unwrap(),
         ServerMessage::Result {
@@ -1411,9 +1447,9 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
 }
 #[test]
 fn snapshot_objects_are_bounded_redacted_and_track_recovery() {
-    let mut r = Runtime::new(1);
-    let (a, _) = app(&mut r, "provider");
-    let (b, _) = app(&mut r, "consumer");
+    let r = Runtime::new(1);
+    let (a, _) = app(&r, "provider");
+    let (b, _) = app(&r, "consumer");
     let secret = b"SECRET_FIELD_PAYLOAD_NEVER_EXPORT".to_vec();
     r.alloc(
         a.id,
@@ -1476,8 +1512,8 @@ fn snapshot_objects_are_bounded_redacted_and_track_recovery() {
 }
 #[test]
 fn retired_service_and_domain_state_does_not_accumulate_history() {
-    let mut r = Runtime::new(1);
-    let (owner, rx) = app(&mut r, "owner");
+    let r = Runtime::new(1);
+    let (owner, rx) = app(&r, "owner");
     r.set_domain_online("still-configured", false);
     let mut previous_epoch = 0;
     for index in 0..1024 {
@@ -1485,10 +1521,10 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         key.domain = format!("removed-{index}");
         // Unknown/withdrawn traffic must not create permanent false rows.
         r.discovery_status(key.clone(), false);
-        assert!(r.discovery.is_empty());
+        assert!(r.test_sole_shard().discovery.is_empty());
         r.discovered(key.clone(), 0, true).unwrap();
         r.discovery_status(key.clone(), true);
-        assert_eq!(r.discovery.len(), 1);
+        assert_eq!(r.test_sole_shard().discovery.len(), 1);
         let method = handle(
             r.execute(
                 owner.id,
@@ -1527,7 +1563,7 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         r.execute(owner.id, 4, Command::Release { handle: offer })
             .unwrap();
         assert!(
-            r.suspended_services.contains(&key),
+            r.test_sole_shard().suspended_services.contains(&key),
             "temporary outage preserves an active Use"
         );
         r.execute(owner.id, 5, Command::Release { handle: method })
@@ -1537,30 +1573,34 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         r.discovered(key.clone(), 0, false).unwrap();
         r.discovery_status(key.clone(), false);
         r.forget_domain(&key.domain);
-        assert!(r.discovery.is_empty());
-        assert!(r.transport_ready.is_empty());
-        assert!(r.found.is_empty());
-        assert!(r.service_epochs.is_empty());
-        assert!(r.suspended_services.is_empty());
-        assert!(r.live_services.is_empty());
-        assert!(r.service_interests.is_empty());
-        assert_eq!(r.offline_domains.len(), 1);
-        assert!(r.offline_domains.contains("still-configured"));
+        assert!(r.test_sole_shard().discovery.is_empty());
+        assert!(r.test_sole_shard().transport_ready.is_empty());
+        assert!(r.test_sole_shard().found.is_empty());
+        assert!(r.test_sole_shard().service_epochs.is_empty());
+        assert!(r.test_sole_shard().suspended_services.is_empty());
+        assert!(r.test_sole_shard().live_services.is_empty());
+        assert!(r.test_sole_shard().service_interests.is_empty());
+        assert_eq!(r.test_sole_shard().offline_domains.len(), 1);
+        assert!(
+            r.test_sole_shard()
+                .offline_domains
+                .contains("still-configured")
+        );
         assert_eq!(
-            r.connections.snapshot()["interface_recovery_in_progress"],
+            r.connections().snapshot()["interface_recovery_in_progress"],
             0
         );
         while rx.try_recv().is_ok() {}
     }
     r.forget_domain("still-configured");
-    assert!(r.offline_domains.is_empty());
-    assert!(r.resources.is_empty());
+    assert!(r.test_sole_shard().offline_domains.is_empty());
+    assert!(r.test_sole_shard().resources.is_empty());
 }
 #[test]
 fn discovery_version_change_revokes_old_access_before_new_minor_is_visible() {
-    let mut runtime = Runtime::new(1);
-    let (provider, _provider_events) = proxy(&mut runtime, "remote-provider");
-    let (client, _client_events) = app(&mut runtime, "client");
+    let runtime = Runtime::new(1);
+    let (provider, _provider_events) = proxy(&runtime, "remote-provider");
+    let (client, _client_events) = app(&runtime, "client");
     runtime
         .execute(
             provider.id,
@@ -1627,12 +1667,12 @@ fn discovery_version_change_revokes_old_access_before_new_minor_is_visible() {
 }
 #[test]
 fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
-    let mut runtime = Runtime::new(1);
-    let (owner, events) = app(&mut runtime, "discovery-owner");
+    let runtime = Runtime::new(1);
+    let (owner, events) = app(&runtime, "discovery-owner");
     let target = service();
     invoke(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         1,
         Command::Find {
             domain: target.domain.clone(),
@@ -1648,16 +1688,16 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
         let mut other = target.clone();
         other.service_id += 1;
         other.instance_id = instance as u16;
-        runtime.found.insert(other, 1);
+        runtime.discovered(other, 1, true).unwrap();
     }
     let error = runtime.discovered(target.clone(), 2, true).unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourceExhausted);
     assert!(events.try_recv().is_err());
-    assert!(!runtime.found.contains_key(&target));
+    assert!(!runtime.test_sole_shard().found.contains_key(&target));
     // A later Find cannot report a rejected announcement either.
     invoke(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         2,
         Command::Find {
             domain: target.domain.clone(),
@@ -1669,8 +1709,12 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
     );
     assert!(matches!(events.recv(), Some(ServerMessage::Result { .. })));
     assert!(events.try_recv().is_err());
-    let (released, minor) = runtime.found.first_key_value().unwrap();
-    runtime.discovered(released.clone(), *minor, false).unwrap();
+    let (released, minor) = {
+        let shard = runtime.test_sole_shard();
+        let (k, v) = shard.found.first_key_value().unwrap();
+        (k.clone(), *v)
+    };
+    runtime.discovered(released, minor, false).unwrap();
     runtime.discovered(target.clone(), 2, true).unwrap();
     assert!(matches!(
         events.recv(),
@@ -1703,10 +1747,10 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
     runtime.discovered(target.clone(), 2, false).unwrap();
     runtime.discovered(target.clone(), 3, true).unwrap();
     assert!(events.try_recv().is_err());
-    let (later, replay) = app(&mut runtime, "later-find");
+    let (later, replay) = app(&runtime, "later-find");
     invoke(
-        &mut runtime,
-        later,
+        &runtime,
+        &later,
         1,
         Command::Find {
             domain: target.domain.clone(),
@@ -1739,11 +1783,11 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
 }
 #[test]
 fn wildcard_find_metadata_is_owned_and_does_not_route() {
-    let mut r = Runtime::new(1);
-    let (a, rx) = app(&mut r, "consumer");
+    let r = Runtime::new(1);
+    let (a, rx) = app(&r, "consumer");
     invoke(
-        &mut r,
-        a,
+        &r,
+        &a,
         1,
         Command::Find {
             domain: "local".into(),
@@ -1776,7 +1820,7 @@ fn wildcard_find_metadata_is_owned_and_does_not_route() {
         })
     ));
     assert!(!r.available(&found));
-    invoke(&mut r, a, 2, Command::Release { handle });
+    invoke(&r, &a, 2, Command::Release { handle });
     rx.recv().unwrap();
     assert!(r.discovery_queries().is_empty());
     r.discovered(found, 2, false).unwrap();
@@ -1785,8 +1829,8 @@ fn wildcard_find_metadata_is_owned_and_does_not_route() {
     let (tx, observer_rx) = sync_channel(4);
     let observer = r.attach_configured("observer".into(), tx, &doc).unwrap();
     invoke(
-        &mut r,
-        observer,
+        &r,
+        &observer,
         1,
         Command::Find {
             domain: "local".into(),
@@ -1809,9 +1853,9 @@ fn wildcard_find_metadata_is_owned_and_does_not_route() {
 }
 #[test]
 fn withdrawal_blocks_proxy_before_worker_removal() {
-    let mut r = Runtime::new(1);
-    let (remote, _) = proxy(&mut r, "remote-test");
-    let (client, rx) = app(&mut r, "client");
+    let r = Runtime::new(1);
+    let (remote, _) = proxy(&r, "remote-test");
+    let (client, rx) = app(&r, "client");
     r.alloc(remote.id, Resource::Method(service(), 1)).unwrap();
     r.alloc(remote.id, Resource::Provide(service())).unwrap();
     r.discovery_status(service(), false);
@@ -1820,8 +1864,8 @@ fn withdrawal_blocks_proxy_before_worker_removal() {
     assert!(!r.available(&service()));
     while rx.try_recv().is_ok() {}
     invoke(
-        &mut r,
-        client,
+        &r,
+        &client,
         1,
         Command::Call {
             service: service(),
@@ -1842,15 +1886,15 @@ fn withdrawal_blocks_proxy_before_worker_removal() {
             ..
         }
     ));
-    assert!(r.calls.is_empty());
+    assert!(r.test_sole_shard().calls.is_empty());
     r.discovery_status(service(), true);
     assert!(r.available(&service()));
 }
 #[test]
 fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
-    let mut r = Runtime::new(1);
-    let (a, rx) = app(&mut r, "a");
-    let (p, _prx) = app(&mut r, "p");
+    let r = Runtime::new(1);
+    let (a, rx) = app(&r, "a");
+    let (p, _prx) = app(&r, "p");
     r.execute(
         p.id,
         1,
@@ -1863,8 +1907,10 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
     r.execute(p.id, 2, Command::Provide { service: service() })
         .unwrap();
     // >128 and >1024 ordinary calls must not be capped by the removed count limits.
-    for token in 1..=1025u64 {
-        r.insert_call(
+    for seq in 1..=1025u64 {
+        let token = crate::shard::encode_shard_id(seq, 0);
+        r.test_sole_shard().insert_call_for_test(
+            &r.global,
             token,
             Pending {
                 charged_bytes: 0,
@@ -1879,9 +1925,9 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
                 },
                 access: None,
                 send_only: false,
-                caller: a.id,
-                operation: token,
-                handler: p.id,
+                caller: std::sync::Arc::clone(&a.0),
+                operation: seq,
+                handler: std::sync::Arc::clone(&p.0),
                 handler_handle: 1,
                 deadline: Instant::now() + Duration::from_secs(10),
                 field: None,
@@ -1889,18 +1935,22 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
             },
         );
     }
-    assert_eq!(r.calls.len(), 1025);
-    assert!(r.centralized_calls_bytes > 0);
+    assert_eq!(r.test_sole_shard().calls.len(), 1025);
+    assert!(r.test_sole_shard().calls_lease.used() > 0);
     // Drain admitted count-growth proof, then simulate byte budget exhaustion.
-    for token in 1..=1025u64 {
-        assert!(r.remove_call(token).is_some());
+    for seq in 1..=1025u64 {
+        let token = crate::shard::encode_shard_id(seq, 0);
+        assert!(r.test_sole_shard().remove_call(&r.global, token).is_some());
     }
-    assert_eq!(r.centralized_calls_bytes, 0);
-    r.centralized_calls_bytes = CENTRALIZED_CALLS_MEMORY_BYTES;
+    assert_eq!(r.test_sole_shard().calls_lease.used(), 0);
+    assert_eq!(r.global.calls_quota.leased(), 0);
+    r.global
+        .calls_quota
+        .set_leased_for_test(CENTRALIZED_CALLS_MEMORY_BYTES);
     while rx.try_recv().is_ok() {}
     invoke(
-        &mut r,
-        a,
+        &r,
+        &a,
         1,
         Command::Call {
             service: service(),
@@ -1921,8 +1971,8 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
             ..
         }
     ));
-    assert!(r.calls.is_empty());
-    r.centralized_calls_bytes = 0;
+    assert!(r.test_sole_shard().calls.is_empty());
+    r.global.calls_quota.set_leased_for_test(0);
     let Reply::Snapshot { value } = r.observer_snapshot(99).unwrap() else {
         panic!("snapshot");
     };
@@ -1945,8 +1995,8 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
 }
 #[test]
 fn registry_scales_past_old_counts_and_enforces_byte_budget() {
-    let mut r = Runtime::new(1);
-    let (a, _) = app(&mut r, "a");
+    let r = Runtime::new(1);
+    let (a, _) = app(&r, "a");
     let mut handles = Vec::with_capacity(4097);
     for _ in 0..4097 {
         let Reply::Handle { handle } = r.alloc(a.id, Resource::Use(service())).unwrap() else {
@@ -1954,32 +2004,52 @@ fn registry_scales_past_old_counts_and_enforces_byte_budget() {
         };
         handles.push(handle);
     }
-    assert_eq!(r.resources.len(), 4097);
-    let used = r.registry_bytes;
+    assert_eq!(r.test_sole_shard().resources.len(), 4097);
+    let used = r.test_sole_shard().registry_lease.used();
+    let leased = r.global.registry_quota.leased();
     assert!(used > 0 && used < REGISTRY_MEMORY_BYTES);
-    r.registry_bytes = REGISTRY_MEMORY_BYTES;
+    let saved_reserved = r.test_sole_shard().registry_lease.reserved();
+    // Exhaust both the shard's remaining slack and the global ceiling so the next alloc fails.
+    r.global
+        .registry_quota
+        .set_leased_for_test(REGISTRY_MEMORY_BYTES);
+    let slack = saved_reserved - used;
+    let mut filler = Vec::new();
+    while r.test_sole_shard().registry_lease.used() + 64 <= saved_reserved {
+        if let Ok(Reply::Handle { handle }) = r.alloc(a.id, Resource::Use(service())) {
+            filler.push(handle);
+        } else {
+            break;
+        }
+    }
+    let _ = slack;
     assert_eq!(
         r.alloc(a.id, Resource::Use(service())).unwrap_err().code,
         ErrorCode::ResourceExhausted
     );
-    r.registry_bytes = used;
-    for h in handles {
+    r.global.registry_quota.set_leased_for_test(leased);
+    for h in filler.into_iter().chain(handles) {
         assert!(r.remove_resource(h, "test_release").is_some());
     }
-    assert_eq!(r.registry_bytes, 0);
+    assert_eq!(r.test_sole_shard().registry_lease.used(), 0);
+    assert_eq!(r.global.registry_quota.leased(), 0);
     // Verify disconnect also returns registry bytes to zero.
     r.alloc(a.id, Resource::Use(service())).unwrap();
-    assert!(r.registry_bytes > 0);
-    r.disconnect(a.id);
-    assert_eq!(r.registry_bytes, 0);
+    assert!(r.test_sole_shard().registry_lease.used() > 0);
+    r.disconnect(&a);
+    assert_eq!(r.test_sole_shard().registry_lease.used(), 0);
+    assert_eq!(r.global.registry_quota.leased(), 0);
 }
 #[test]
 fn callback_probe_history_is_bounded_independently() {
-    let mut r = Runtime::new(1);
-    let (caller, _crx) = app(&mut r, "caller");
+    let r = Runtime::new(1);
+    let (caller, _crx) = app(&r, "caller");
     let (tx, _hrx) = sync_channel(CALLBACK_PROBE_HISTORY + 16);
     let handler = r.attach("handler".into(), tx).unwrap();
-    r.apps.get_mut(&handler.id).unwrap().require_service_tokens = true;
+    handler
+        .0
+        .require_service_tokens
+        .store(true, std::sync::atomic::Ordering::Release);
     for i in 1..=(CALLBACK_PROBE_HISTORY as u64 + 5) {
         let pending = Pending {
             charged_bytes: 0,
@@ -1994,27 +2064,28 @@ fn callback_probe_history_is_bounded_independently() {
             },
             access: None,
             send_only: false,
-            caller: caller.id,
+            caller: std::sync::Arc::clone(&caller.0),
             operation: i,
-            handler: handler.id,
+            handler: std::sync::Arc::clone(&handler.0),
             handler_handle: 1,
             deadline: Instant::now() + Duration::from_secs(1),
             field: None,
             field_e2e: false,
         };
-        r.finish_call(
+        r.test_sole_shard().finish_call(
+            &r.global,
             &pending,
             Err(Error::new(ErrorCode::Timeout, "timeout")),
             "timeout",
         );
     }
-    let probes = &r.apps[&handler.id].callback_probes;
+    let probes = handler.0.callback_probes.lock();
     assert_eq!(probes.len(), CALLBACK_PROBE_HISTORY);
     assert_eq!(probes.front().copied(), Some(6));
 }
 #[test]
 fn session_queue_distinguishes_items_bytes_oversize_and_isolates_recovery() {
-    let mut r = Runtime::new(1);
+    let r = Runtime::new(1);
     let (slow_tx, slow_rx) = runtime_channel(SESSION_QUEUE_ITEMS);
     let slow = r.attach("slow".into(), slow_tx).unwrap();
     let (healthy_tx, _healthy_rx) = runtime_channel(SESSION_QUEUE_ITEMS);
@@ -2032,31 +2103,31 @@ fn session_queue_distinguishes_items_bytes_oversize_and_isolates_recovery() {
         })
     };
     for i in 1..=SESSION_QUEUE_ITEMS as u64 {
-        r.try_send(slow.id, small_invocation(i)).unwrap();
+        r.try_send(&slow, small_invocation(i)).unwrap();
     }
-    let err = r.try_send(slow.id, small_invocation(999)).unwrap_err();
+    let err = r.try_send(&slow, small_invocation(999)).unwrap_err();
     assert_eq!(err.code, ErrorCode::ResourceExhausted);
     assert_eq!(err.resource_cause, Some(ResourceCause::ItemsExhausted));
-    assert!(r.apps[&slow.id].rejections.has_active());
-    assert!(!r.apps[&healthy.id].rejections.has_active());
+    assert!(slow.0.rejections.has_active());
+    assert!(!healthy.0.rejections.has_active());
 
     // Sending to a healthy session or the slow session's control lane must not clear it.
-    r.try_send(healthy.id, small_invocation(1)).unwrap();
+    r.try_send(&healthy, small_invocation(1)).unwrap();
     r.try_send(
-        slow.id,
+        &slow,
         ServerMessage::Result {
             id: 1,
             result: Ok(Reply::Accepted),
         },
     )
     .unwrap();
-    assert!(r.apps[&slow.id].rejections.has_active());
+    assert!(slow.0.rejections.has_active());
 
     // Draining slow's data lane and succeeding clears only slow's rejection.
     let mut slow_rx = slow_rx;
     while slow_rx.try_recv().is_ok() {}
-    r.try_send(slow.id, small_invocation(1000)).unwrap();
-    assert!(!r.apps[&slow.id].rejections.has_active());
+    r.try_send(&slow, small_invocation(1000)).unwrap();
+    assert!(!slow.0.rejections.has_active());
 
     // Large payloads hit BytesExhausted; > SESSION_QUEUE_BYTES hits SingleItemTooLarge.
     let (bytes_tx, bytes_rx) = runtime_channel(SESSION_QUEUE_ITEMS);
@@ -2072,7 +2143,7 @@ fn session_queue_distinguishes_items_bytes_oversize_and_isolates_recovery() {
     };
     let mut accepted = 0;
     loop {
-        match r.try_send(bytes_app.id, big(512 * 1024)) {
+        match r.try_send(&bytes_app, big(512 * 1024)) {
             Ok(()) => accepted += 1,
             Err(e) => {
                 assert_eq!(e.resource_cause, Some(ResourceCause::BytesExhausted));
@@ -2082,7 +2153,7 @@ fn session_queue_distinguishes_items_bytes_oversize_and_isolates_recovery() {
     }
     assert!(accepted < SESSION_QUEUE_ITEMS);
     let oversize = r
-        .try_send(bytes_app.id, big(SESSION_QUEUE_BYTES + 1))
+        .try_send(&bytes_app, big(SESSION_QUEUE_BYTES + 1))
         .unwrap_err();
     assert_eq!(
         oversize.resource_cause,
@@ -2098,8 +2169,8 @@ fn invocation_admission_reports_full_and_closed_without_false_ff_acceptance() {
                 continue;
             }
             for closed in [false, true] {
-                let mut r = Runtime::new(1);
-                let (caller, caller_rx) = app(&mut r, "caller");
+                let r = Runtime::new(1);
+                let (caller, caller_rx) = app(&r, "caller");
                 let (tx, provider_rx) = sync_channel(1);
                 let fill = tx.clone();
                 let provider = if remote_ff {
@@ -2146,7 +2217,7 @@ fn invocation_admission_reports_full_and_closed_without_false_ff_acceptance() {
                     fire_and_forget: !local_rr,
                     wire_prefix: None,
                 };
-                invoke(&mut r, caller, 1, call());
+                invoke(&r, &caller, 1, call());
                 let expected = if closed {
                     ErrorCode::Disconnected
                 } else {
@@ -2155,7 +2226,7 @@ fn invocation_admission_reports_full_and_closed_without_false_ff_acceptance() {
                 assert!(
                     matches!(caller_rx.recv().unwrap(), ServerMessage::Result { id: 1, result: Err(Error { code, .. }) } if code == expected)
                 );
-                assert!(r.calls.is_empty());
+                assert!(r.test_sole_shard().calls.is_empty());
                 assert!(caller_rx.try_recv().is_err());
                 if let Some(rx) = provider_rx.as_ref() {
                     while let Ok(message) = rx.try_recv() {
@@ -2166,12 +2237,15 @@ fn invocation_admission_reports_full_and_closed_without_false_ff_acceptance() {
                     }
                 }
                 r.expire();
-                assert_eq!(r.apps.contains_key(&provider.id), !closed);
+                assert_eq!(
+                    r.global.sessions.read().apps.contains_key(&provider.id),
+                    !closed
+                );
                 if !closed {
                     // Temporary backpressure rejects only this invocation.
                     // Once capacity returns the original registration works.
                     while caller_rx.try_recv().is_ok() {}
-                    invoke(&mut r, caller, 2, call());
+                    invoke(&r, &caller, 2, call());
                     let rx = provider_rx.as_ref().unwrap();
                     let token = loop {
                         if let ServerMessage::Event(Event::Invocation { token, .. }) =
@@ -2215,11 +2289,11 @@ fn invocation_admission_reports_full_and_closed_without_false_ff_acceptance() {
                         ));
                     }
                     assert!(caller_rx.try_recv().is_err());
-                    assert!(r.calls.is_empty());
+                    assert!(r.test_sole_shard().calls.is_empty());
                 }
                 // A failed/closed handler cannot damage another owner's
                 // method or protection Event on the same service.
-                let (other, other_rx) = app(&mut r, "other");
+                let (other, other_rx) = app(&r, "other");
                 r.execute(
                     other.id,
                     1,
@@ -2254,8 +2328,8 @@ fn invocation_admission_reports_full_and_closed_without_false_ff_acceptance() {
                 while caller_rx.try_recv().is_ok() {}
                 while other_rx.try_recv().is_ok() {}
                 invoke(
-                    &mut r,
-                    caller,
+                    &r,
+                    &caller,
                     3,
                     Command::Call {
                         service: service(),
@@ -2290,16 +2364,16 @@ fn invocation_admission_reports_full_and_closed_without_false_ff_acceptance() {
                 assert!(
                     matches!(caller_rx.recv().unwrap(), ServerMessage::Event(Event::Notification { payload, .. }) if payload.as_slice() == [9])
                 );
-                assert!(r.calls.is_empty());
+                assert!(r.test_sole_shard().calls.is_empty());
             }
         }
     }
 }
 #[test]
 fn remote_ff_waits_for_local_send_result_and_has_one_terminal() {
-    let mut r = Runtime::new(1);
-    let (remote, rr) = proxy(&mut r, "remote-test");
-    let (client, cr) = app(&mut r, "client");
+    let r = Runtime::new(1);
+    let (remote, rr) = proxy(&r, "remote-test");
+    let (client, cr) = app(&r, "client");
     r.alloc(remote.id, Resource::Method(service(), 1)).unwrap();
     r.alloc(remote.id, Resource::Provide(service())).unwrap();
     for (id, outcome) in [
@@ -2310,8 +2384,8 @@ fn remote_ff_waits_for_local_send_result_and_has_one_terminal() {
         (2, Ok(())),
     ] {
         invoke(
-            &mut r,
-            client,
+            &r,
+            &client,
             id,
             Command::Call {
                 service: service(),
@@ -2348,9 +2422,7 @@ fn remote_ff_waits_for_local_send_result_and_has_one_terminal() {
 }
 #[test]
 fn cooperative_offer_requires_all_declared_methods_and_field_initial_values() {
-    let mut r = Runtime::new(1);
-    let (a, _) = app(&mut r, "part-one");
-    let (b, _) = app(&mut r, "part-two");
+    let r = Runtime::new(1);
     let mut doc = token_doc();
     doc.services[0].fields.push(someipx_config::Field {
         e2e: None,
@@ -2359,8 +2431,8 @@ fn cooperative_offer_requires_all_declared_methods_and_field_initial_values() {
         setter: None,
         notifier: Some(0x8001),
     });
-    r.apps.get_mut(&a.id).unwrap().config = Some(doc.clone());
-    r.apps.get_mut(&b.id).unwrap().config = Some(doc);
+    let (a, _) = app_configured(&r, "part-one", &doc);
+    let (b, _) = app_configured(&r, "part-two", &doc);
     r.execute(
         a.id,
         1,
@@ -2422,7 +2494,7 @@ fn cooperative_offer_requires_all_declared_methods_and_field_initial_values() {
             .collect::<Vec<_>>(),
         vec![service()]
     );
-    r.disconnect(b.id);
+    r.disconnect(&b);
     assert!(!r.local_available(&service()));
     assert!(r.offered_services().is_empty());
 }
@@ -2434,7 +2506,7 @@ fn remote_proxy_cannot_complete_or_preserve_a_local_offer() {
         Some((None, Some(0x8001))),
         Some((Some(2), Some(0x8001))),
     ] {
-        let mut r = Runtime::new(1);
+        let r = Runtime::new(1);
         let mut local_doc = token_doc();
         local_doc.services[0]
             .methods
@@ -2466,7 +2538,7 @@ fn remote_proxy_cannot_complete_or_preserve_a_local_offer() {
             .retain(|event| field.is_some_and(|(_, notifier)| notifier == Some(event.id)));
         let (tx, _local_rx) = sync_channel(128);
         let local = r.attach_configured("local".into(), tx, &local_doc).unwrap();
-        let (user, user_rx) = app(&mut r, "user");
+        let (user, user_rx) = app(&r, "user");
         r.execute(user.id, 1, Command::Use { service: service() })
             .unwrap();
         let period = r.used_services()[0].1;
@@ -2643,7 +2715,7 @@ fn remote_proxy_cannot_complete_or_preserve_a_local_offer() {
 }
 #[test]
 fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
-    let mut r = Runtime::new(1);
+    let r = Runtime::new(1);
     let mut doc = token_doc();
     doc.services[0].methods[1].fire_and_forget = false;
     let mut setter = doc.services[0].methods[1].clone();
@@ -2660,10 +2732,10 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
     let methods = r.attach_configured("methods".into(), tx, &doc).unwrap();
     let (tx, field_rx) = sync_channel(128);
     let fields = r.attach_configured("fields".into(), tx, &doc).unwrap();
-    let (client, client_rx) = app(&mut r, "client");
+    let (client, client_rx) = app(&r, "client");
     let method = match public_reply(
-        &mut r,
-        methods,
+        &r,
+        &methods,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -2675,8 +2747,8 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
         _ => panic!(),
     };
     public_reply(
-        &mut r,
-        fields,
+        &r,
+        &fields,
         1,
         Command::RegisterField {
             service: service(),
@@ -2690,22 +2762,22 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
         &field_rx,
     );
     public_reply(
-        &mut r,
-        methods,
+        &r,
+        &methods,
         2,
         Command::Provide { service: service() },
         &method_rx,
     );
     public_reply(
-        &mut r,
-        fields,
+        &r,
+        &fields,
         2,
         Command::Provide { service: service() },
         &field_rx,
     );
     public_reply(
-        &mut r,
-        client,
+        &r,
+        &client,
         1,
         Command::Subscribe {
             service: service(),
@@ -2715,8 +2787,8 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
     );
     while field_rx.try_recv().is_ok() {}
     invoke(
-        &mut r,
-        client,
+        &r,
+        &client,
         2,
         Command::Call {
             service: service(),
@@ -2732,8 +2804,8 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
         _ => panic!(),
     };
     public_reply(
-        &mut r,
-        methods,
+        &r,
+        &methods,
         3,
         Command::Release { handle: method },
         &method_rx,
@@ -2741,8 +2813,8 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
     assert!(!r.local_available(&service()));
     while client_rx.try_recv().is_ok() {}
     public_reply(
-        &mut r,
-        fields,
+        &r,
+        &fields,
         3,
         Command::Reply {
             confirm: true,
@@ -2768,8 +2840,8 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
     );
     assert!(r.take_network_publications("local", usize::MAX).is_empty());
     public_reply(
-        &mut r,
-        methods,
+        &r,
+        &methods,
         4,
         Command::RegisterMethod {
             service: service(),
@@ -2793,8 +2865,8 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
 }
 #[test]
 fn withdrawing_provider_preserves_field_value_for_reoffer() {
-    let mut r = Runtime::new(1);
-    let (a, _) = app(&mut r, "provider");
+    let r = Runtime::new(1);
+    let (a, _) = app(&r, "provider");
     r.alloc(
         a.id,
         Resource::Field {
@@ -2819,12 +2891,12 @@ fn withdrawing_provider_preserves_field_value_for_reoffer() {
             .collect::<Vec<_>>(),
         vec![(0x8001, vec![42].into())]
     );
-    invoke(&mut r, a, 1, Command::Release { handle });
-    assert!(r.resources.values().any(
+    invoke(&r, &a, 1, Command::Release { handle });
+    assert!(r.test_sole_shard().resources.values().any(
         |r| matches!(&r.resource, Resource::Field { value: Some(v), .. } if v.as_slice() == [42])
     ));
     assert!(!r.available(&service()));
-    invoke(&mut r, a, 2, Command::Provide { service: service() });
+    invoke(&r, &a, 2, Command::Provide { service: service() });
     assert!(r.available(&service()));
     assert_eq!(
         r.field_initial_values(&service(), &[0x8001])
@@ -2847,9 +2919,9 @@ fn inbound_origin_reaches_policy_and_never_leaks_into_next_local_call() {
             }
         }
     }
-    let mut r = Runtime::new(123);
-    let (p, requests) = app(&mut r, "provider");
-    let (c, results) = app(&mut r, "caller");
+    let r = Runtime::new(123);
+    let (p, requests) = app(&r, "provider");
+    let (c, results) = app(&r, "caller");
     r.execute(
         p.id,
         1,
@@ -2874,10 +2946,10 @@ fn inbound_origin_reaches_policy_and_never_leaks_into_next_local_call() {
         wire_prefix: None,
     };
     r.handle_inbound(
-        c.id,
+        &c,
         Request {
             id: 1,
-            session: Some(c),
+            session: Some(*c),
             command: call(),
         },
         RequestOrigin::Network {
@@ -2899,7 +2971,7 @@ fn inbound_origin_reaches_policy_and_never_leaks_into_next_local_call() {
         }
     ));
     assert!(requests.try_recv().is_err());
-    invoke(&mut r, c, 2, call());
+    invoke(&r, &c, 2, call());
     let ServerMessage::Event(Event::Invocation { context, .. }) = requests.recv().unwrap() else {
         panic!("missing invocation")
     };
@@ -2931,10 +3003,9 @@ fn policy_and_handler_share_trusted_operation_context() {
             Ok(())
         }
     }
-    let mut runtime = Runtime::new(123);
-    let (provider, requests) = app(&mut runtime, "provider");
-    let (caller, results) = app(&mut runtime, "caller");
-    runtime.apps.get_mut(&caller.id).unwrap().config = Some(token_doc());
+    let runtime = Runtime::new(123);
+    let (provider, requests) = app(&runtime, "provider");
+    let (caller, results) = app_configured(&runtime, "caller", &token_doc());
     runtime
         .execute(
             provider.id,
@@ -2980,10 +3051,10 @@ fn policy_and_handler_share_trusted_operation_context() {
         session_id: 9,
     };
     runtime.handle_inbound(
-        caller.id,
+        &caller,
         Request {
             id: 10,
-            session: Some(caller),
+            session: Some(*caller),
             command: call(),
         },
         network_origin.clone(),
@@ -3008,7 +3079,7 @@ fn policy_and_handler_share_trusted_operation_context() {
         network.remaining_budget() > Duration::ZERO
             && network.remaining_budget() <= Duration::from_millis(1000)
     );
-    invoke(&mut runtime, caller, 11, call());
+    invoke(&runtime, &caller, 11, call());
     let ServerMessage::Event(Event::Invocation {
         timing_ns: None,
         context: local,
@@ -3033,7 +3104,7 @@ fn policy_and_handler_share_trusted_operation_context() {
             (&recorded[1], 11, local.as_ref()),
         ] {
             assert_eq!(record.application, "caller");
-            assert_eq!(record.session, caller);
+            assert_eq!(record.session, *caller);
             assert_eq!(record.operation, operation);
             assert_eq!(&record.request, context);
         }
@@ -3041,10 +3112,10 @@ fn policy_and_handler_share_trusted_operation_context() {
     // The transport-selected application identity cannot be replaced by a
     // different live application's Session in the request metadata.
     runtime.handle(
-        caller.id,
+        &caller,
         Request {
             id: 12,
-            session: Some(provider),
+            session: Some(*provider),
             command: call(),
         },
     );
@@ -3075,8 +3146,8 @@ fn policy_and_handler_share_trusted_operation_context() {
             .unwrap(),
     );
     invoke(
-        &mut runtime,
-        caller,
+        &runtime,
+        &caller,
         14,
         Command::CallWithToken {
             handle: grant,
@@ -3132,12 +3203,11 @@ fn policy_execution_cannot_dispatch_or_read_a_field_after_the_call_deadline() {
             Ok(())
         }
     }
-    let mut runtime = Runtime::new(1);
-    let (provider, requests) = app(&mut runtime, "provider");
-    let (caller, results) = app(&mut runtime, "caller");
+    let runtime = Runtime::new(1);
+    let (provider, requests) = app(&runtime, "provider");
     let mut document = token_doc();
     document.services[0].methods[1].fire_and_forget = false;
-    runtime.apps.get_mut(&caller.id).unwrap().config = Some(document);
+    let (caller, results) = app_configured(&runtime, "caller", &document);
     runtime
         .execute(
             provider.id,
@@ -3203,9 +3273,9 @@ fn policy_execution_cannot_dispatch_or_read_a_field_after_the_call_deadline() {
                 wire_prefix: None,
             }
         };
-        invoke(&mut runtime, caller, operation, command);
+        invoke(&runtime, &caller, operation, command);
         assert!(
-            runtime.calls.is_empty(),
+            runtime.test_sole_shard().calls.is_empty(),
             "expired operation must not create a pending call"
         );
         assert!(
@@ -3229,7 +3299,7 @@ fn policy_execution_cannot_dispatch_or_read_a_field_after_the_call_deadline() {
         assert!(views.last().unwrap().1);
     }
     // Non-call operations do not acquire a business deadline.
-    invoke(&mut runtime, caller, 14, Command::Snapshot);
+    invoke(&runtime, &caller, 14, Command::Snapshot);
     assert!(matches!(
         results.try_recv().unwrap(),
         ServerMessage::Result {
@@ -3240,7 +3310,7 @@ fn policy_execution_cannot_dispatch_or_read_a_field_after_the_call_deadline() {
 }
 #[test]
 fn sd_diagnostics_survive_base_refresh_and_follow_instance_lifecycle() {
-    let mut runtime = Runtime::new(1);
+    let runtime = Runtime::new(1);
     runtime.set_sd_diagnostics("first", Some(serde_json::json!({"peers": 3})));
     runtime.set_sd_diagnostics("second", Some(serde_json::json!({"peers": 7})));
     runtime.update_diagnostics(serde_json::json!({"configuration_revision": 2}));
@@ -3268,9 +3338,9 @@ fn sd_diagnostics_survive_base_refresh_and_follow_instance_lifecycle() {
 }
 #[test]
 fn zero_call_deadline_rejects_before_dispatch() {
-    let mut runtime = Runtime::new(1);
-    let (provider, requests) = app(&mut runtime, "provider");
-    let (caller, results) = app(&mut runtime, "caller");
+    let runtime = Runtime::new(1);
+    let (provider, requests) = app(&runtime, "provider");
+    let (caller, results) = app(&runtime, "caller");
     runtime
         .execute(
             provider.id,
@@ -3287,8 +3357,8 @@ fn zero_call_deadline_rejects_before_dispatch() {
     while requests.try_recv().is_ok() {}
     while results.try_recv().is_ok() {}
     invoke(
-        &mut runtime,
-        caller,
+        &runtime,
+        &caller,
         1,
         Command::Call {
             service: service(),
@@ -3299,7 +3369,7 @@ fn zero_call_deadline_rejects_before_dispatch() {
             wire_prefix: None,
         },
     );
-    assert!(runtime.calls.is_empty());
+    assert!(runtime.test_sole_shard().calls.is_empty());
     assert!(requests.try_recv().is_err());
     assert!(matches!(
         results.try_recv().unwrap(),
@@ -3321,18 +3391,18 @@ fn policy_gate_and_remote_readiness_are_independent() {
             Err(Error::new(ErrorCode::NotOwner, "policy denial"))
         }
     }
-    let mut r = Runtime::new(1);
-    let (a, rx) = proxy(&mut r, "remote-test");
+    let r = Runtime::new(1);
+    let (a, rx) = proxy(&r, "remote-test");
     invoke(
-        &mut r,
-        a,
+        &r,
+        &a,
         1,
         Command::RegisterMethod {
             service: service(),
             method: 1,
         },
     );
-    invoke(&mut r, a, 2, Command::Provide { service: service() });
+    invoke(&r, &a, 2, Command::Provide { service: service() });
     assert!(r.available(&service()));
     assert!(!r.ready(&service()));
     r.set_transport_ready(service(), true);
@@ -3345,7 +3415,7 @@ fn policy_gate_and_remote_readiness_are_independent() {
         r.observer_snapshot(1).unwrap_err().code,
         ErrorCode::NotOwner
     );
-    invoke(&mut r, a, 3, Command::Snapshot);
+    invoke(&r, &a, 3, Command::Snapshot);
     assert!(matches!(
         rx.recv().unwrap(),
         ServerMessage::Result {
@@ -3359,9 +3429,9 @@ fn policy_gate_and_remote_readiness_are_independent() {
 }
 #[test]
 fn shared_subscription_intents_preserve_consumers_and_release_each_owner() {
-    let mut r = Runtime::new(1);
-    let (a, ra) = app(&mut r, "first");
-    let (b, rb) = app(&mut r, "second");
+    let r = Runtime::new(1);
+    let (a, ra) = app(&r, "first");
+    let (b, rb) = app(&r, "second");
     let Reply::Handle { handle: first } = r
         .alloc(a.id, Resource::Subscribe(service(), vec![0x8001]))
         .unwrap()
@@ -3405,16 +3475,16 @@ fn shared_subscription_intents_preserve_consumers_and_release_each_owner() {
         r.subscription_intents(),
         vec![(second, service(), vec![0x8001])]
     );
-    r.disconnect(b.id);
+    r.disconnect(&b);
     assert!(r.subscription_intents().is_empty());
 }
 #[test]
 fn queued_network_publication_cannot_cross_a_provider_period() {
-    let mut runtime = Runtime::new(1);
-    let (provider, replies) = app(&mut runtime, "provider");
+    let runtime = Runtime::new(1);
+    let (provider, replies) = app(&runtime, "provider");
     let publisher = handle(Some(public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         1,
         Command::RegisterEvent {
             service: service(),
@@ -3423,15 +3493,15 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
         &replies,
     )));
     let offer = handle(Some(public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         2,
         Command::Provide { service: service() },
         &replies,
     )));
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         3,
         Command::Publish {
             handle: publisher,
@@ -3447,31 +3517,35 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
     );
     // Keep an old record outside the queue to verify the final consumption
     // check too, not just eager removal at withdrawal.
-    let old = runtime.network_publications.lock().pop("local").unwrap();
+    let old = runtime
+        .test_sole_shard()
+        .network_publications
+        .pop("local")
+        .unwrap();
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         4,
         Command::Release { handle: offer },
         &replies,
     );
-    assert!(runtime.provider_epochs.is_empty());
+    assert!(runtime.test_sole_shard().provider_epochs.is_empty());
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         5,
         Command::Provide { service: service() },
         &replies,
     );
-    runtime.network_publications.lock().push(old);
+    runtime.test_sole_shard().network_publications.push(old);
     assert!(
         runtime
             .take_network_publications("local", usize::MAX)
             .is_empty()
     );
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         6,
         Command::Publish {
             handle: publisher,
@@ -3486,12 +3560,12 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
 }
 #[test]
 fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
-    let mut runtime = Runtime::new(1);
-    let (first, first_rx) = app(&mut runtime, "first-provider");
-    let (second, second_rx) = app(&mut runtime, "second-provider");
+    let runtime = Runtime::new(1);
+    let (first, first_rx) = app(&runtime, "first-provider");
+    let (second, second_rx) = app(&runtime, "second-provider");
     let first_event = handle(Some(public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         1,
         Command::RegisterEvent {
             service: service(),
@@ -3500,8 +3574,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &first_rx,
     )));
     let second_event = handle(Some(public_reply(
-        &mut runtime,
-        second,
+        &runtime,
+        &second,
         1,
         Command::RegisterEvent {
             service: service(),
@@ -3510,30 +3584,30 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &second_rx,
     )));
     let offer = handle(Some(public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         2,
         Command::Provide { service: service() },
         &first_rx,
     )));
     let additional = handle(Some(public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         3,
         Command::Provide { service: service() },
         &first_rx,
     )));
     public_reply(
-        &mut runtime,
-        second,
+        &runtime,
+        &second,
         2,
         Command::Provide { service: service() },
         &second_rx,
     );
     let service_epoch = runtime.provider_generation(&service());
     public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         4,
         Command::Publish {
             handle: first_event,
@@ -3543,8 +3617,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &first_rx,
     );
     public_reply(
-        &mut runtime,
-        second,
+        &runtime,
+        &second,
         3,
         Command::Publish {
             handle: second_event,
@@ -3554,8 +3628,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &second_rx,
     );
     public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         5,
         Command::Release { handle: offer },
         &first_rx,
@@ -3566,8 +3640,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         "another Provide reference keeps the same owner period alive"
     );
     public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         6,
         Command::Publish {
             handle: first_event,
@@ -3577,8 +3651,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &first_rx,
     );
     public_reply(
-        &mut runtime,
-        second,
+        &runtime,
+        &second,
         4,
         Command::Publish {
             handle: second_event,
@@ -3588,15 +3662,15 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &second_rx,
     );
     public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         7,
         Command::Release { handle: additional },
         &first_rx,
     );
     public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         8,
         Command::Provide { service: service() },
         &first_rx,
@@ -3607,8 +3681,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         "the other provider keeps the service instance alive"
     );
     public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         9,
         Command::Publish {
             handle: first_event,
@@ -3626,8 +3700,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         vec![&[4][..], &[5][..]]
     );
     public_reply(
-        &mut runtime,
-        first,
+        &runtime,
+        &first,
         10,
         Command::Publish {
             handle: first_event,
@@ -3637,8 +3711,8 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &first_rx,
     );
     public_reply(
-        &mut runtime,
-        second,
+        &runtime,
+        &second,
         5,
         Command::Publish {
             handle: second_event,
@@ -3647,19 +3721,19 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         },
         &second_rx,
     );
-    runtime.disconnect(first.id);
+    runtime.disconnect(&first);
     let current = runtime.take_network_publications("local", usize::MAX);
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].payload.as_slice(), &[7]);
-    assert_eq!(runtime.provider_epochs.len(), 1);
+    assert_eq!(runtime.test_sole_shard().provider_epochs.len(), 1);
 }
 #[test]
 fn releasing_the_last_use_reclaims_subscription_state_without_touching_another_application() {
-    let mut runtime = Runtime::new(1);
-    let (provider, provider_replies) = app(&mut runtime, "provider");
+    let runtime = Runtime::new(1);
+    let (provider, provider_replies) = app(&runtime, "provider");
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         1,
         Command::RegisterField {
             service: service(),
@@ -3673,16 +3747,16 @@ fn releasing_the_last_use_reclaims_subscription_state_without_touching_another_a
         &provider_replies,
     );
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         2,
         Command::Provide { service: service() },
         &provider_replies,
     );
-    let (other, other_replies) = app(&mut runtime, "other");
+    let (other, other_replies) = app(&runtime, "other");
     let other_sub = handle(Some(public_reply(
-        &mut runtime,
-        other,
+        &runtime,
+        &other,
         1,
         Command::Subscribe {
             service: service(),
@@ -3690,18 +3764,18 @@ fn releasing_the_last_use_reclaims_subscription_state_without_touching_another_a
         },
         &other_replies,
     )));
-    let (consumer, replies) = app(&mut runtime, "consumer");
+    let (consumer, replies) = app(&runtime, "consumer");
     for cycle in 0..64 {
         let usage = handle(Some(public_reply(
-            &mut runtime,
-            consumer,
+            &runtime,
+            &consumer,
             cycle * 3 + 1,
             Command::Use { service: service() },
             &replies,
         )));
         let subscription = handle(Some(public_reply(
-            &mut runtime,
-            consumer,
+            &runtime,
+            &consumer,
             cycle * 3 + 2,
             Command::Subscribe {
                 service: service(),
@@ -3709,31 +3783,66 @@ fn releasing_the_last_use_reclaims_subscription_state_without_touching_another_a
             },
             &replies,
         )));
-        assert_eq!(runtime.local_subscription_periods.len(), 2);
+        assert_eq!(
+            runtime.test_sole_shard().local_subscription_periods.len(),
+            2
+        );
         public_reply(
-            &mut runtime,
-            consumer,
+            &runtime,
+            &consumer,
             cycle * 3 + 3,
             Command::Release { handle: usage },
             &replies,
         );
-        assert!(!runtime.resources.contains_key(&subscription));
-        assert!(!runtime.subscription_states.contains_key(&subscription));
         assert!(
             !runtime
+                .test_sole_shard()
+                .resources
+                .contains_key(&subscription)
+        );
+        assert!(
+            !runtime
+                .test_sole_shard()
+                .subscription_states
+                .contains_key(&subscription)
+        );
+        assert!(
+            !runtime
+                .test_sole_shard()
                 .local_subscription_periods
                 .contains_key(&subscription)
         );
-        assert!(!runtime.network_active.contains_key(&subscription));
-        assert!(!runtime.access_children.contains_key(&subscription));
-        assert_eq!(runtime.local_subscription_periods.len(), 1);
+        assert!(
+            !runtime
+                .test_sole_shard()
+                .network_active
+                .contains_key(&subscription)
+        );
+        assert!(
+            !runtime
+                .test_sole_shard()
+                .access_children
+                .contains_key(&subscription)
+        );
         assert_eq!(
-            runtime.subscription_states.get(&other_sub),
+            runtime.test_sole_shard().local_subscription_periods.len(),
+            1
+        );
+        assert_eq!(
+            runtime
+                .test_sole_shard()
+                .subscription_states
+                .get(&other_sub),
             Some(&SubscriptionState::Active)
         );
     }
-    runtime.disconnect(other.id);
-    assert!(runtime.local_subscription_periods.is_empty());
+    runtime.disconnect(&other);
+    assert!(
+        runtime
+            .test_sole_shard()
+            .local_subscription_periods
+            .is_empty()
+    );
 }
 #[test]
 fn a_waiting_local_subscription_receives_field_initial_when_its_provider_becomes_ready() {
@@ -3764,7 +3873,7 @@ notifier=32769
 "#,
         )
         .unwrap();
-        let mut runtime = Runtime::new(1);
+        let runtime = Runtime::new(1);
         let (tx, provider_replies) = sync_channel(64);
         let provider = runtime
             .attach_configured("provider".into(), tx, &document)
@@ -3785,8 +3894,8 @@ notifier=32769
         let mut field = None;
         if readiness != 1 {
             field = Some(handle(Some(public_reply(
-                &mut runtime,
-                provider,
+                &runtime,
+                &provider,
                 1,
                 register((readiness == 0).then(|| vec![42].into())),
                 &provider_replies,
@@ -3794,8 +3903,8 @@ notifier=32769
         }
         if readiness != 0 {
             public_reply(
-                &mut runtime,
-                provider,
+                &runtime,
+                &provider,
                 2,
                 Command::Provide { service: service() },
                 &provider_replies,
@@ -3804,8 +3913,8 @@ notifier=32769
         let Reply::Handle {
             handle: subscription,
         } = public_reply(
-            &mut runtime,
-            consumer,
+            &runtime,
+            &consumer,
             1,
             Command::Subscribe {
                 service: service(),
@@ -3820,8 +3929,8 @@ notifier=32769
         match readiness {
             0 => {
                 public_reply(
-                    &mut runtime,
-                    provider,
+                    &runtime,
+                    &provider,
                     2,
                     Command::Provide { service: service() },
                     &provider_replies,
@@ -3829,8 +3938,8 @@ notifier=32769
             }
             1 => {
                 public_reply(
-                    &mut runtime,
-                    provider,
+                    &runtime,
+                    &provider,
                     3,
                     register(Some(vec![42].into())),
                     &provider_replies,
@@ -3838,8 +3947,8 @@ notifier=32769
             }
             _ => {
                 public_reply(
-                    &mut runtime,
-                    provider,
+                    &runtime,
+                    &provider,
                     3,
                     Command::UpdateField {
                         handle: field.unwrap(),
@@ -3883,33 +3992,35 @@ notifier=32769
                 .any(|message| matches!(message, ServerMessage::Event(Event::Notification { .. }))),
             "unchanged provider state is not a new subscription"
         );
-        let original_period = runtime.local_subscription_periods[&subscription];
+        let original_period = runtime.test_sole_shard().local_subscription_periods[&subscription];
         let offer = *runtime
+            .test_sole_shard()
             .resources
             .iter()
             .find(|(_, owned)| {
-                owned.owner == provider.id && matches!(owned.resource, Resource::Provide(_))
+                owned.owner.id() == provider.id && matches!(owned.resource, Resource::Provide(_))
             })
             .unwrap()
             .0;
         let field = *runtime
+            .test_sole_shard()
             .resources
             .iter()
             .find(|(_, owned)| {
-                owned.owner == provider.id && matches!(owned.resource, Resource::Field { .. })
+                owned.owner.id() == provider.id && matches!(owned.resource, Resource::Field { .. })
             })
             .unwrap()
             .0;
         public_reply(
-            &mut runtime,
-            provider,
+            &runtime,
+            &provider,
             10,
             Command::Release { handle: offer },
             &provider_replies,
         );
         public_reply(
-            &mut runtime,
-            provider,
+            &runtime,
+            &provider,
             11,
             Command::UpdateField {
                 handle: field,
@@ -3921,14 +4032,14 @@ notifier=32769
         );
         while consumer_replies.try_recv().is_ok() {}
         public_reply(
-            &mut runtime,
-            provider,
+            &runtime,
+            &provider,
             12,
             Command::Provide { service: service() },
             &provider_replies,
         );
         assert_ne!(
-            runtime.local_subscription_periods[&subscription],
+            runtime.test_sole_shard().local_subscription_periods[&subscription],
             original_period
         );
         let replay: Vec<_> = std::iter::from_fn(|| consumer_replies.try_recv().ok())
@@ -3948,8 +4059,8 @@ notifier=32769
 }
 #[test]
 fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads() {
-    let mut runtime = Runtime::new(1);
-    let (provider, replies) = app(&mut runtime, "field-provider");
+    let runtime = Runtime::new(1);
+    let (provider, replies) = app(&runtime, "field-provider");
     let field_command = |initial| Command::RegisterField {
         service: service(),
         field: 1,
@@ -3960,22 +4071,22 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
         initial_wire_prefix: None,
     };
     let first = handle(Some(public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         1,
         field_command(42),
         &replies,
     )));
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         2,
         Command::Provide { service: service() },
         &replies,
     );
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         3,
         Command::UpdateField {
             handle: first,
@@ -3985,26 +4096,26 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
         },
         &replies,
     );
-    assert_eq!(runtime.network_publications.lock().items, 1);
+    assert_eq!(runtime.test_sole_shard().network_publications.items, 1);
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         4,
         Command::Release { handle: first },
         &replies,
     );
-    assert!(runtime.network_publications.lock().items == 0);
-    assert_eq!(runtime.apps[&provider.id].retained_payloads.used(), 0);
+    assert!(runtime.test_sole_shard().network_publications.items == 0);
+    assert_eq!(provider.0.retained_payloads.used(), 0);
     let second = handle(Some(public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         5,
         field_command(9),
         &replies,
     )));
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         6,
         Command::UpdateField {
             handle: second,
@@ -4020,10 +4131,10 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
     drop(current);
     // A successful delayed Setter reply enters the same lifecycle-bound
     // publication queue, and must also be retired with its Field.
-    let (caller, caller_rx) = app(&mut runtime, "caller");
+    let (caller, caller_rx) = app(&runtime, "caller");
     invoke(
-        &mut runtime,
-        caller,
+        &runtime,
+        &caller,
         1,
         Command::Call {
             service: service(),
@@ -4039,8 +4150,8 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
         _ => panic!("setter invocation"),
     };
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         7,
         Command::Reply {
             confirm: true,
@@ -4061,25 +4172,25 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
             ..
         }
     ));
-    assert_eq!(runtime.network_publications.lock().items, 1);
+    assert_eq!(runtime.test_sole_shard().network_publications.items, 1);
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         8,
         Command::Release { handle: second },
         &replies,
     );
-    public_reply(&mut runtime, provider, 9, field_command(20), &replies);
+    public_reply(&runtime, &provider, 9, field_command(20), &replies);
     assert!(
         runtime
             .take_network_publications("local", usize::MAX)
             .is_empty()
     );
-    assert_eq!(runtime.apps[&provider.id].retained_payloads.used(), 1 + 128);
+    assert_eq!(provider.0.retained_payloads.used(), 1 + 128);
 }
 #[test]
 fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_offline() {
-    let mut runtime = Runtime::new(1);
+    let runtime = Runtime::new(1);
     let mut document = token_doc();
     document.services[0].methods.retain(|method| method.id == 1);
     document.services[0].fields.push(someipx_config::Field {
@@ -4100,8 +4211,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         .attach_configured("local-provider".into(), tx, &document)
         .unwrap();
     let method = handle(Some(public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -4110,8 +4221,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         &results,
     )));
     let offer = handle(Some(public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         2,
         Command::Provide { service: service() },
         &results,
@@ -4127,16 +4238,16 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         initial_wire_prefix: None,
     };
     let field = handle(Some(public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         3,
         field_command(None),
         &results,
     )));
     assert!(runtime.offered_services().is_empty());
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         4,
         Command::UpdateField {
             handle: field,
@@ -4156,7 +4267,7 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         .pop()
         .unwrap();
     assert!(old_publication.validity.is_valid());
-    let (interest, _interest_rx) = app(&mut runtime, "remote-interest");
+    let (interest, _interest_rx) = app(&runtime, "remote-interest");
     runtime
         .execute(interest.id, 1, Command::Use { service: service() })
         .unwrap();
@@ -4166,8 +4277,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         .attach_remote_proxy("proxy".into(), tx, &document, period)
         .unwrap();
     public_reply(
-        &mut runtime,
-        proxy,
+        &runtime,
+        &proxy,
         1,
         Command::Provide { service: service() },
         &proxy_results,
@@ -4178,8 +4289,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         .attach_configured("member".into(), tx, &document)
         .unwrap();
     public_reply(
-        &mut runtime,
-        member,
+        &runtime,
+        &member,
         1,
         Command::RegisterEvent {
             service: service(),
@@ -4188,8 +4299,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         &member_results,
     );
     public_reply(
-        &mut runtime,
-        member,
+        &runtime,
+        &member,
         2,
         Command::Provide { service: service() },
         &member_results,
@@ -4197,8 +4308,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
     runtime.set_domain_online("local", false);
     runtime.set_domain_online("local", true);
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         5,
         Command::UpdateField {
             handle: field,
@@ -4211,8 +4322,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
     assert_eq!(runtime.offered_services(), vec![(service(), first)]);
     assert!(old_initial.validity.is_valid());
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         6,
         Command::Release { handle: field },
         &results,
@@ -4226,8 +4337,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
     assert!(!old_publication.validity.is_valid());
     assert!(!old_initial.validity.is_valid());
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         7,
         field_command(Some(vec![44].into())),
         &results,
@@ -4239,8 +4350,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         .pop()
         .unwrap();
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         8,
         Command::Release { handle: method },
         &results,
@@ -4251,8 +4362,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         "an unrelated required Method ends the old Field send period too"
     );
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         9,
         Command::RegisterMethod {
             service: service(),
@@ -4263,8 +4374,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
     let third = runtime.offered_services()[0].1;
     assert_ne!(second, third);
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         10,
         Command::Release { handle: offer },
         &results,
@@ -4276,27 +4387,27 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
         "aggregate token period still has other declarations"
     );
     public_reply(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         11,
         Command::Provide { service: service() },
         &results,
     );
     let fourth = runtime.offered_services()[0].1;
     assert_ne!(third, fourth);
-    runtime.disconnect(member.id);
+    runtime.disconnect(&member);
     assert_eq!(runtime.offered_services(), vec![(service(), fourth)]);
-    runtime.disconnect(owner.id);
-    assert!(runtime.local_offers.is_empty());
+    runtime.disconnect(&owner);
+    assert!(runtime.test_sole_shard().local_offers.is_empty());
     assert_eq!(runtime.provider_generation(&service()), aggregate);
-    runtime.disconnect(proxy.id);
-    assert!(runtime.local_offers.is_empty());
-    assert!(runtime.publication_lifetimes.is_empty());
+    runtime.disconnect(&proxy);
+    assert!(runtime.test_sole_shard().local_offers.is_empty());
+    assert!(runtime.test_sole_shard().publication_lifetimes.is_empty());
 }
 #[test]
 fn public_commands_reject_reserved_identifiers_without_allocating_resources_or_calls() {
-    let mut runtime = Runtime::new(1);
-    let (session, replies) = app(&mut runtime, "reserved-identifiers");
+    let runtime = Runtime::new(1);
+    let (session, replies) = app(&runtime, "reserved-identifiers");
     let mut commands = Vec::new();
     for method in [0, 0x7fff, 0x8000, 0xffff] {
         commands.extend([
@@ -4365,7 +4476,7 @@ fn public_commands_reject_reserved_identifiers_without_allocating_resources_or_c
         ]);
     }
     for (operation, command) in commands.into_iter().enumerate() {
-        invoke(&mut runtime, session, operation as u64 + 1, command);
+        invoke(&runtime, &session, operation as u64 + 1, command);
         assert!(matches!(
             replies.try_recv().unwrap(),
             ServerMessage::Result {
@@ -4377,13 +4488,13 @@ fn public_commands_reject_reserved_identifiers_without_allocating_resources_or_c
             }
         ));
     }
-    assert!(runtime.resources.is_empty());
-    assert!(runtime.calls.is_empty());
-    assert_eq!(runtime.apps[&session.id].retained_payloads.used(), 0);
+    assert!(runtime.test_sole_shard().resources.is_empty());
+    assert!(runtime.test_sole_shard().calls.is_empty());
+    assert_eq!(session.0.retained_payloads.used(), 0);
     for (id, method) in [(100, 1), (101, 0x7ffe)] {
         public_reply(
-            &mut runtime,
-            session,
+            &runtime,
+            &session,
             id,
             Command::RegisterMethod {
                 service: service(),
@@ -4394,8 +4505,8 @@ fn public_commands_reject_reserved_identifiers_without_allocating_resources_or_c
     }
     for (id, event) in [(102, 0x8001), (103, 0xfffe)] {
         public_reply(
-            &mut runtime,
-            session,
+            &runtime,
+            &session,
             id,
             Command::RegisterEvent {
                 service: service(),
@@ -4404,13 +4515,13 @@ fn public_commands_reject_reserved_identifiers_without_allocating_resources_or_c
             &replies,
         );
     }
-    assert_eq!(runtime.resources.len(), 4);
-    let (field_owner, field_replies) = app(&mut runtime, "boundary-field");
+    assert_eq!(runtime.test_sole_shard().resources.len(), 4);
+    let (field_owner, field_replies) = app(&runtime, "boundary-field");
     let mut second = service();
     second.instance_id = 2;
     public_reply(
-        &mut runtime,
-        field_owner,
+        &runtime,
+        &field_owner,
         1,
         Command::RegisterField {
             service: second,
@@ -4432,7 +4543,7 @@ fn application_names_do_not_select_internal_roles_or_hide_local_field_capabiliti
         "network-field-provider",
         "secure-field-provider",
     ] {
-        let mut runtime = Runtime::new(1);
+        let runtime = Runtime::new(1);
         let mut document = token_doc();
         document.services[0].methods.retain(|method| method.id == 1);
         document.services[0].fields.push(someipx_config::Field {
@@ -4447,8 +4558,8 @@ fn application_names_do_not_select_internal_roles_or_hide_local_field_capabiliti
             .attach_configured(name.into(), tx, &document)
             .unwrap();
         public_reply(
-            &mut runtime,
-            provider,
+            &runtime,
+            &provider,
             1,
             Command::RegisterField {
                 service: service(),
@@ -4462,8 +4573,8 @@ fn application_names_do_not_select_internal_roles_or_hide_local_field_capabiliti
             &provider_rx,
         );
         public_reply(
-            &mut runtime,
-            provider,
+            &runtime,
+            &provider,
             2,
             Command::Provide { service: service() },
             &provider_rx,
@@ -4477,16 +4588,16 @@ fn application_names_do_not_select_internal_roles_or_hide_local_field_capabiliti
                 .collect::<Vec<_>>(),
             vec![service()]
         );
-        let (caller, caller_rx) = app(&mut runtime, "consumer");
+        let (caller, caller_rx) = app(&runtime, "consumer");
         assert!(
-            matches!(public_reply(&mut runtime, caller, 1, Command::Call { service: service(), method: 1, payload: Payload::new(), timeout_ms: 100, fire_and_forget: false , wire_prefix: None}, &caller_rx), Reply::Response { payload, .. } if payload.as_slice()==[42])
+            matches!(public_reply(&runtime, &caller, 1, Command::Call { service: service(), method: 1, payload: Payload::new(), timeout_ms: 100, fire_and_forget: false , wire_prefix: None}, &caller_rx), Reply::Response { payload, .. } if payload.as_slice()==[42])
         );
-        runtime.disconnect(provider.id);
+        runtime.disconnect(&provider);
         assert!(!runtime.local_available(&service()));
-        let (consumer, consumer_rx) = app(&mut runtime, name);
+        let (consumer, consumer_rx) = app(&runtime, name);
         public_reply(
-            &mut runtime,
-            consumer,
+            &runtime,
+            &consumer,
             1,
             Command::Subscribe {
                 service: service(),
@@ -4499,8 +4610,8 @@ fn application_names_do_not_select_internal_roles_or_hide_local_field_capabiliti
 }
 #[test]
 fn proxy_role_is_explicit_and_does_not_reserve_a_user_application_name() {
-    let mut runtime = Runtime::new(1);
-    let (local, _local_rx) = app(&mut runtime, "same-user-name");
+    let runtime = Runtime::new(1);
+    let (local, _local_rx) = app(&runtime, "same-user-name");
     runtime
         .execute(local.id, 1, Command::Use { service: service() })
         .unwrap();
@@ -4509,8 +4620,8 @@ fn proxy_role_is_explicit_and_does_not_reserve_a_user_application_name() {
     let remote = runtime
         .attach_remote_proxy("same-user-name".into(), tx, &token_doc(), period)
         .unwrap();
-    assert_eq!(runtime.apps[&local.id].role, AppRole::Local);
-    assert_eq!(runtime.apps[&remote.id].role, AppRole::RemoteProxy);
+    assert_eq!(local.0.role, AppRole::Local);
+    assert_eq!(remote.0.role, AppRole::RemoteProxy);
     let (tx, _rx) = sync_channel(32);
     runtime
         .attach_remote_proxy(
@@ -4532,13 +4643,13 @@ fn proxy_role_is_explicit_and_does_not_reserve_a_user_application_name() {
 #[test]
 fn proxy_provide_and_ack_order_preserve_each_group_state_and_shared_alternative() {
     for provide_before_ack in [false, true] {
-        let mut runtime = Runtime::new(1);
-        let (consumer, consumer_rx) = app(&mut runtime, "consumer");
+        let runtime = Runtime::new(1);
+        let (consumer, consumer_rx) = app(&runtime, "consumer");
         let mut handles = Vec::new();
         for (id, event) in [(1, 0x8001), (2, 0x8002), (3, 0x8003)] {
             handles.push(handle(Some(public_reply(
-                &mut runtime,
-                consumer,
+                &runtime,
+                &consumer,
                 id,
                 Command::Subscribe {
                     service: service(),
@@ -4547,10 +4658,10 @@ fn proxy_provide_and_ack_order_preserve_each_group_state_and_shared_alternative(
                 &consumer_rx,
             ))));
         }
-        let (proxy, proxy_rx) = proxy(&mut runtime, "remote-state-proxy");
+        let (proxy, proxy_rx) = proxy(&runtime, "remote-state-proxy");
         public_reply(
-            &mut runtime,
-            proxy,
+            &runtime,
+            &proxy,
             1,
             Command::RegisterMethod {
                 service: service(),
@@ -4566,8 +4677,8 @@ fn proxy_provide_and_ack_order_preserve_each_group_state_and_shared_alternative(
         );
         if provide_before_ack {
             public_reply(
-                &mut runtime,
-                proxy,
+                &runtime,
+                &proxy,
                 2,
                 Command::Provide { service: service() },
                 &proxy_rx,
@@ -4584,8 +4695,8 @@ fn proxy_provide_and_ack_order_preserve_each_group_state_and_shared_alternative(
         );
         if !provide_before_ack {
             public_reply(
-                &mut runtime,
-                proxy,
+                &runtime,
+                &proxy,
                 2,
                 Command::Provide { service: service() },
                 &proxy_rx,
@@ -4598,8 +4709,8 @@ fn proxy_provide_and_ack_order_preserve_each_group_state_and_shared_alternative(
             None,
         );
         public_reply(
-            &mut runtime,
-            proxy,
+            &runtime,
+            &proxy,
             3,
             Command::Provide { service: service() },
             &proxy_rx,
@@ -4627,17 +4738,17 @@ fn proxy_provide_and_ack_order_preserve_each_group_state_and_shared_alternative(
             SubscriptionState::Rejected,
             SubscriptionState::Active,
         ]) {
-            assert_eq!(runtime.subscription_states[id], expected);
+            assert_eq!(runtime.test_sole_shard().subscription_states[id], expected);
         }
     }
 }
 #[test]
 fn local_provide_projection_reports_real_withdrawal_without_duplicate_active() {
-    let mut runtime = Runtime::new(1);
-    let (consumer, consumer_rx) = app(&mut runtime, "consumer");
+    let runtime = Runtime::new(1);
+    let (consumer, consumer_rx) = app(&runtime, "consumer");
     public_reply(
-        &mut runtime,
-        consumer,
+        &runtime,
+        &consumer,
         1,
         Command::Subscribe {
             service: service(),
@@ -4645,10 +4756,10 @@ fn local_provide_projection_reports_real_withdrawal_without_duplicate_active() {
         },
         &consumer_rx,
     );
-    let (provider, provider_rx) = app(&mut runtime, "provider");
+    let (provider, provider_rx) = app(&runtime, "provider");
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         1,
         Command::RegisterEvent {
             service: service(),
@@ -4657,29 +4768,29 @@ fn local_provide_projection_reports_real_withdrawal_without_duplicate_active() {
         &provider_rx,
     );
     let offer = handle(Some(public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         2,
         Command::Provide { service: service() },
         &provider_rx,
     )));
     let duplicate = handle(Some(public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         3,
         Command::Provide { service: service() },
         &provider_rx,
     )));
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         4,
         Command::Release { handle: offer },
         &provider_rx,
     );
     public_reply(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         5,
         Command::Release { handle: duplicate },
         &provider_rx,
@@ -4697,9 +4808,9 @@ fn local_provide_projection_reports_real_withdrawal_without_duplicate_active() {
 }
 #[test]
 fn shared_network_subscription_status_is_scoped_and_projected_once() {
-    let mut runtime = Runtime::new(1);
-    let (first, first_rx) = app(&mut runtime, "first");
-    let (second, second_rx) = app(&mut runtime, "second");
+    let runtime = Runtime::new(1);
+    let (first, first_rx) = app(&runtime, "first");
+    let (second, second_rx) = app(&runtime, "second");
     let first_handle = handle(Some(
         runtime
             .alloc(first.id, Resource::Subscribe(service(), vec![0x8001]))
@@ -4751,8 +4862,8 @@ fn shared_network_subscription_status_is_scoped_and_projected_once() {
 }
 #[test]
 fn remote_notifications_require_matching_ack_and_queue_is_bounded() {
-    let mut r = Runtime::new(1);
-    let (a, rx) = app(&mut r, "consumer");
+    let r = Runtime::new(1);
+    let (a, rx) = app(&r, "consumer");
     r.alloc(a.id, Resource::Subscribe(service(), vec![0x8001, 0x8002]))
         .unwrap();
     r.network_subscription_status(&service(), &[0x8001], SubscriptionState::Active, None);
@@ -4764,7 +4875,7 @@ fn remote_notifications_require_matching_ack_and_queue_is_bounded() {
         rx.recv().unwrap(),
         ServerMessage::Event(Event::Notification { event: 0x8001, .. })
     ));
-    let (p, _) = app(&mut r, "provider");
+    let (p, _) = app(&r, "provider");
     let publisher = handle(Some(
         r.alloc(p.id, Resource::Event(service(), 0x8001)).unwrap(),
     ));
@@ -4785,12 +4896,12 @@ fn remote_notifications_require_matching_ack_and_queue_is_bounded() {
 }
 #[test]
 fn exclusive_owner_and_disconnect_isolation() {
-    let mut r = Runtime::new(1);
-    let (a, _) = app(&mut r, "a");
-    let (b, rb) = app(&mut r, "b");
+    let r = Runtime::new(1);
+    let (a, _) = app(&r, "a");
+    let (b, rb) = app(&r, "b");
     invoke(
-        &mut r,
-        a,
+        &r,
+        &a,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -4798,8 +4909,8 @@ fn exclusive_owner_and_disconnect_isolation() {
         },
     );
     invoke(
-        &mut r,
-        b,
+        &r,
+        &b,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -4816,10 +4927,10 @@ fn exclusive_owner_and_disconnect_isolation() {
             ..
         }
     ));
-    r.disconnect(a.id);
+    r.disconnect(&a);
     invoke(
-        &mut r,
-        b,
+        &r,
+        &b,
         2,
         Command::RegisterMethod {
             service: service(),
@@ -4836,12 +4947,12 @@ fn exclusive_owner_and_disconnect_isolation() {
 }
 #[test]
 fn shutdown_finishes_pending_before_closed_and_rejects_new_work() {
-    let mut runtime = Runtime::new(1);
-    let (provider, provider_rx) = app(&mut runtime, "provider");
-    let (caller, caller_rx) = app(&mut runtime, "caller");
+    let runtime = Runtime::new(1);
+    let (provider, provider_rx) = app(&runtime, "provider");
+    let (caller, caller_rx) = app(&runtime, "caller");
     invoke(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -4849,16 +4960,16 @@ fn shutdown_finishes_pending_before_closed_and_rejects_new_work() {
         },
     );
     invoke(
-        &mut runtime,
-        provider,
+        &runtime,
+        &provider,
         2,
         Command::Provide { service: service() },
     );
     while provider_rx.try_recv().is_ok() {}
     while caller_rx.try_recv().is_ok() {}
     invoke(
-        &mut runtime,
-        caller,
+        &runtime,
+        &caller,
         1,
         Command::Call {
             service: service(),
@@ -4869,7 +4980,7 @@ fn shutdown_finishes_pending_before_closed_and_rejects_new_work() {
             wire_prefix: None,
         },
     );
-    assert_eq!(runtime.calls.len(), 1);
+    assert_eq!(runtime.test_sole_shard().calls.len(), 1);
     runtime.shutdown();
     let mut terminals = 0;
     let mut closed = false;
@@ -4891,7 +5002,11 @@ fn shutdown_finishes_pending_before_closed_and_rejects_new_work() {
     assert!(closed);
     runtime.shutdown();
     assert!(caller_rx.try_recv().is_err());
-    assert!(runtime.apps.is_empty() && runtime.resources.is_empty() && runtime.calls.is_empty());
+    assert!(
+        runtime.global.sessions.read().apps.is_empty()
+            && runtime.test_sole_shard().resources.is_empty()
+            && runtime.test_sole_shard().calls.is_empty()
+    );
     assert_eq!(runtime.snapshot()["core_ready"], false);
     let (tx, _) = runtime_channel(8);
     assert_eq!(
@@ -4901,9 +5016,9 @@ fn shutdown_finishes_pending_before_closed_and_rejects_new_work() {
 }
 #[test]
 fn internal_return_codes_cannot_complete_a_business_reply() {
-    let mut r = Runtime::new(1);
-    let (provider, events) = app(&mut r, "provider");
-    let (caller, results) = app(&mut r, "caller");
+    let r = Runtime::new(1);
+    let (provider, events) = app(&r, "provider");
+    let (caller, results) = app(&r, "caller");
     r.execute(
         provider.id,
         1,
@@ -4952,7 +5067,7 @@ fn internal_return_codes_cannot_complete_a_business_reply() {
                 )
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidMessage);
-            assert!(r.calls.contains_key(&token));
+            assert!(r.test_sole_shard().calls.contains_key(&token));
         }
     }
     r.execute(
@@ -4982,16 +5097,16 @@ fn internal_return_codes_cannot_complete_a_business_reply() {
         }
     }
     assert_eq!(completions, 1);
-    assert!(!r.calls.contains_key(&token));
+    assert!(!r.test_sole_shard().calls.contains_key(&token));
 }
 #[test]
 fn implicit_reply_only_omits_its_own_success_acknowledgement() {
-    let mut r = Runtime::new(1);
-    let (a, ra) = app(&mut r, "provider");
-    let (b, rb) = app(&mut r, "client");
+    let r = Runtime::new(1);
+    let (a, ra) = app(&r, "provider");
+    let (b, rb) = app(&r, "client");
     public_reply(
-        &mut r,
-        a,
+        &r,
+        &a,
         1,
         Command::RegisterMethod {
             service: service(),
@@ -4999,12 +5114,12 @@ fn implicit_reply_only_omits_its_own_success_acknowledgement() {
         },
         &ra,
     );
-    public_reply(&mut r, a, 2, Command::Provide { service: service() }, &ra);
+    public_reply(&r, &a, 2, Command::Provide { service: service() }, &ra);
     while ra.try_recv().is_ok() {}
     while rb.try_recv().is_ok() {}
     invoke(
-        &mut r,
-        b,
+        &r,
+        &b,
         1,
         Command::Call {
             service: service(),
@@ -5028,12 +5143,12 @@ fn implicit_reply_only_omits_its_own_success_acknowledgement() {
         payload: vec![1].into(),
         wire_prefix: None,
     };
-    invoke(&mut r, a, 3, reply());
+    invoke(&r, &a, 3, reply());
     assert!(
         matches!(rb.try_recv(),Ok(ServerMessage::Result{id:1,result:Ok(Reply::Response{payload,..})}) if payload.as_slice()==[1])
     );
     assert!(ra.try_recv().is_err());
-    invoke(&mut r, a, 4, reply());
+    invoke(&r, &a, 4, reply());
     assert!(matches!(
         ra.try_recv(),
         Ok(ServerMessage::Result {
@@ -5048,24 +5163,24 @@ fn implicit_reply_only_omits_its_own_success_acknowledgement() {
 }
 #[test]
 fn timeout_is_unique_and_old_reply_rejected() {
-    let mut r = Runtime::new(1);
-    let (a, ra) = app(&mut r, "a");
-    let (b, rb) = app(&mut r, "b");
+    let r = Runtime::new(1);
+    let (a, ra) = app(&r, "a");
+    let (b, rb) = app(&r, "b");
     invoke(
-        &mut r,
-        a,
+        &r,
+        &a,
         1,
         Command::RegisterMethod {
             service: service(),
             method: 1,
         },
     );
-    invoke(&mut r, a, 2, Command::Provide { service: service() });
+    invoke(&r, &a, 2, Command::Provide { service: service() });
     while ra.try_recv().is_ok() {}
     while rb.try_recv().is_ok() {}
     invoke(
-        &mut r,
-        b,
+        &r,
+        &b,
         1,
         Command::Call {
             service: service(),
@@ -5093,8 +5208,8 @@ fn timeout_is_unique_and_old_reply_rejected() {
         }
     ));
     invoke(
-        &mut r,
-        a,
+        &r,
+        &a,
         3,
         Command::Reply {
             confirm: true,
@@ -5121,25 +5236,25 @@ fn timeout_is_unique_and_old_reply_rejected() {
 }
 #[test]
 fn slow_receiver_is_evicted() {
-    let mut r = Runtime::new(1);
+    let r = Runtime::new(1);
     let (tx, _rx) = sync_channel(1);
     let a = r.attach("slow".into(), tx).unwrap();
-    invoke(&mut r, a, 1, Command::Snapshot);
-    invoke(&mut r, a, 2, Command::Snapshot);
+    invoke(&r, &a, 1, Command::Snapshot);
+    invoke(&r, &a, 2, Command::Snapshot);
     r.expire();
-    assert!(!r.apps.contains_key(&a.id));
+    assert!(!r.global.sessions.read().apps.contains_key(&a.id));
 }
 #[test]
 fn new_session_rejects_old_generation() {
-    let mut r = Runtime::new(1);
-    let (a, _) = app(&mut r, "a");
-    r.disconnect(a.id);
-    let (b, rb) = app(&mut r, "a");
+    let r = Runtime::new(1);
+    let (a, _) = app(&r, "a");
+    r.disconnect(&a);
+    let (b, rb) = app(&r, "a");
     r.handle(
-        b.id,
+        &b,
         Request {
             id: 1,
-            session: Some(a),
+            session: Some(*a),
             command: Command::Snapshot,
         },
     );
@@ -5229,7 +5344,7 @@ fn call_validates_wire_prefix_scope_and_client_id_ownership() {
         ),
     )
     .unwrap();
-    let mut r = Runtime::new(90);
+    let r = Runtime::new(90);
     let (ptx, _prx) = sync_channel(32);
     let (ctx, _crx) = sync_channel(32);
     let prov = r.attach_configured("prov".into(), ptx, &prov_doc).unwrap();
@@ -5254,7 +5369,7 @@ fn call_validates_wire_prefix_scope_and_client_id_ownership() {
         },
     )
     .unwrap();
-    let (_, e2e_ids) = r.attach_client_ids(cons.id);
+    let (_, e2e_ids) = (cons.local_client_id(), cons.e2e_client_ids());
     let lease = e2e_ids["local"];
     let forged = lease.wrapping_add(1).max(1);
     let make_prefix = |cid: u16| {
@@ -5337,7 +5452,7 @@ fn call_validates_wire_prefix_scope_and_client_id_ownership() {
     // 5) Pure-local caller without domain e2e lease must use its local_client_id.
     let (ltx, _lrx) = sync_channel(32);
     let pure_local = r.attach("pure-local".into(), ltx).unwrap();
-    let (local_cid, local_e2e) = r.attach_client_ids(pure_local.id);
+    let (local_cid, local_e2e) = (pure_local.local_client_id(), pure_local.e2e_client_ids());
     assert!(local_e2e.is_empty());
     assert_eq!(
         r.execute(
@@ -5382,11 +5497,14 @@ fn call_validates_wire_prefix_scope_and_client_id_ownership() {
     let t1 = r
         .attach_configured("t1".into(), ttx.clone(), &tcp_doc)
         .unwrap();
-    let t1_cid = r.attach_client_ids(t1.id).1["tcp-d"];
-    r.disconnect(t1.id);
+    let t1_cid = (t1.local_client_id(), t1.e2e_client_ids()).1["tcp-d"];
+    r.disconnect(&t1);
     let t2 = r.attach_configured("t2".into(), ttx, &tcp_doc).unwrap();
-    assert_eq!(r.attach_client_ids(t2.id).1["tcp-d"], t1_cid);
-    r.disconnect(t2.id);
+    assert_eq!(
+        (t2.local_client_id(), t2.e2e_client_ids()).1["tcp-d"],
+        t1_cid
+    );
+    r.disconnect(&t2);
 
     let udp_narrow = tcp_narrow.replace("'tcp'", "'udp'");
     let udp_doc = someipx_config::ConfigDocument::parse("udp-d.toml", &udp_narrow).unwrap();
@@ -5394,16 +5512,19 @@ fn call_validates_wire_prefix_scope_and_client_id_ownership() {
     let u1 = r
         .attach_configured("u1".into(), utx.clone(), &udp_doc)
         .unwrap();
-    let u1_cid = r.attach_client_ids(u1.id).1["tcp-d"];
-    r.disconnect(u1.id);
+    let u1_cid = (u1.local_client_id(), u1.e2e_client_ids()).1["tcp-d"];
+    r.disconnect(&u1);
     let u2 = r.attach_configured("u2".into(), utx, &udp_doc).unwrap();
-    assert_ne!(r.attach_client_ids(u2.id).1["tcp-d"], u1_cid);
-    r.disconnect(u2.id);
+    assert_ne!(
+        (u2.local_client_id(), u2.e2e_client_ids()).1["tcp-d"],
+        u1_cid
+    );
+    r.disconnect(&u2);
 }
 
 #[test]
 fn network_sessions_use_independent_quota_and_do_not_exhaust_local_apps() {
-    let mut r = Runtime::new(77);
+    let r = Runtime::new(77);
     let mut net_sessions = Vec::new();
     for i in 0..MAX_NETWORK_SESSIONS {
         let (tx, rx) = sync_channel(4);
@@ -5420,7 +5541,7 @@ fn network_sessions_use_independent_quota_and_do_not_exhaust_local_apps() {
     );
     // All MAX_SESSIONS local application slots must still be exclusively available.
     let local_apps: Vec<_> = (0..MAX_SESSIONS)
-        .map(|i| app(&mut r, &format!("local-{i}")))
+        .map(|i| app(&r, &format!("local-{i}")))
         .collect();
     let (local_overflow_tx, _local_overflow_rx) = sync_channel(4);
     assert_eq!(
@@ -5447,10 +5568,10 @@ fn network_sessions_use_independent_quota_and_do_not_exhaust_local_apps() {
         MAX_NETWORK_SESSIONS.saturating_sub(DIAGNOSTIC_OBJECTS)
     );
     for (session, _rx) in net_sessions {
-        r.disconnect(session.id);
+        r.disconnect(&session);
     }
     for (session, _rx) in local_apps {
-        r.disconnect(session.id);
+        r.disconnect(&session);
     }
     let Reply::Snapshot { value } = r.observer_snapshot(2).unwrap() else {
         panic!("expected snapshot");
@@ -5460,19 +5581,19 @@ fn network_sessions_use_independent_quota_and_do_not_exhaust_local_apps() {
 
     // Network ingress sessions can dispatch inbound calls to local providers without failing
     // RemoteProxy interest checks.
-    let (provider, prx) = app(&mut r, "local-provider");
+    let (provider, prx) = app(&r, "local-provider");
     let svc = service();
     invoke(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         1,
         Command::Provide {
             service: svc.clone(),
         },
     );
     invoke(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         2,
         Command::RegisterMethod {
             service: svc.clone(),
@@ -5483,10 +5604,10 @@ fn network_sessions_use_independent_quota_and_do_not_exhaust_local_apps() {
     let (ntx, nrx) = sync_channel(8);
     let ingress = r.attach_network("network-async-call".into(), ntx).unwrap();
     r.handle_inbound(
-        ingress.id,
+        &ingress,
         Request {
             id: 1,
-            session: Some(ingress),
+            session: Some(*ingress),
             command: Command::Call {
                 service: svc.clone(),
                 method: 1,
@@ -5509,8 +5630,8 @@ fn network_sessions_use_independent_quota_and_do_not_exhaust_local_apps() {
         other => panic!("expected Invocation, got {other:?}"),
     };
     invoke(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         3,
         Command::Reply {
             token,
@@ -5534,21 +5655,21 @@ fn network_sessions_use_independent_quota_and_do_not_exhaust_local_apps() {
 
 #[test]
 fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
-    let mut r = Runtime::new(88);
-    let (provider, prx) = app(&mut r, "provider");
-    let (caller, crx) = app(&mut r, "caller");
+    let r = Runtime::new(88);
+    let (provider, prx) = app(&r, "provider");
+    let (caller, crx) = app(&r, "caller");
     let svc = service();
     invoke(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         1,
         Command::Provide {
             service: svc.clone(),
         },
     );
     invoke(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         2,
         Command::RegisterMethod {
             service: svc.clone(),
@@ -5560,8 +5681,8 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
 
     // Submit a long-lived call followed by a short-lived call.
     invoke(
-        &mut r,
-        caller,
+        &r,
+        &caller,
         1,
         Command::Call {
             service: svc.clone(),
@@ -5577,8 +5698,8 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
         other => panic!("unexpected {other:?}"),
     };
     invoke(
-        &mut r,
-        caller,
+        &r,
+        &caller,
         2,
         Command::Call {
             service: svc.clone(),
@@ -5593,18 +5714,18 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
         ServerMessage::Event(Event::Invocation { token, .. }) => token,
         other => panic!("unexpected {other:?}"),
     };
-    let short_deadline = r.calls[&short_token].deadline;
-    let long_deadline = r.calls[&long_token].deadline;
+    let short_deadline = r.test_sole_shard().calls[&short_token].deadline;
+    let long_deadline = r.test_sole_shard().calls[&long_token].deadline;
     assert!(short_deadline < long_deadline);
 
     // Expiring just before short_deadline expires neither call.
     r.expire_at(short_deadline - Duration::from_millis(1));
-    assert_eq!(r.calls.len(), 2);
+    assert_eq!(r.test_sole_shard().calls.len(), 2);
 
     // Expiring at short_deadline expires only the shorter call despite later insertion order.
     r.expire_at(short_deadline);
-    assert!(!r.calls.contains_key(&short_token));
-    assert!(r.calls.contains_key(&long_token));
+    assert!(!r.test_sole_shard().calls.contains_key(&short_token));
+    assert!(r.test_sole_shard().calls.contains_key(&long_token));
     assert!(matches!(
         crx.recv().unwrap(),
         ServerMessage::Result {
@@ -5619,8 +5740,8 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
     // Churn 400 completed calls while the long call stays active to verify lazy compaction.
     for op in 3..403u64 {
         invoke(
-            &mut r,
-            caller,
+            &r,
+            &caller,
             op,
             Command::Call {
                 service: svc.clone(),
@@ -5636,8 +5757,8 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
             other => panic!("unexpected {other:?}"),
         };
         invoke(
-            &mut r,
-            provider,
+            &r,
+            &provider,
             op + 10,
             Command::Reply {
                 token: tok,
@@ -5652,36 +5773,36 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
         );
         let _ = crx.recv().unwrap();
     }
-    assert_eq!(r.calls.len(), 1);
+    assert_eq!(r.test_sole_shard().calls.len(), 1);
     assert!(
-        r.call_deadlines.len() <= 256,
+        r.test_sole_shard().call_deadlines.len() <= 256,
         "stale heap entries should compact: {}",
-        r.call_deadlines.len()
+        r.test_sole_shard().call_deadlines.len()
     );
 
     // Finally expire the long call and verify the deadline heap drains cleanly.
     r.expire_at(long_deadline);
-    assert!(r.calls.is_empty());
-    assert!(r.call_deadlines.is_empty());
+    assert!(r.test_sole_shard().calls.is_empty());
+    assert!(r.test_sole_shard().call_deadlines.is_empty());
 }
 
 #[test]
 fn snapshot_concurrency_bound_applies_to_app_sessions_and_tracks_service_counts() {
-    let mut r = Runtime::new(99);
-    let (provider, prx) = app(&mut r, "provider");
-    let (consumer, crx) = app(&mut r, "consumer");
+    let r = Runtime::new(99);
+    let (provider, prx) = app(&r, "provider");
+    let (consumer, crx) = app(&r, "consumer");
     let svc = service();
     invoke(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         1,
         Command::Provide {
             service: svc.clone(),
         },
     );
     invoke(
-        &mut r,
-        consumer,
+        &r,
+        &consumer,
         1,
         Command::Use {
             service: svc.clone(),
@@ -5696,12 +5817,12 @@ fn snapshot_concurrency_bound_applies_to_app_sessions_and_tracks_service_counts(
 
     // Fill all APP_SNAPSHOT_SLOTS with unread app-session snapshots in flight.
     for op in 2..(2 + APP_SNAPSHOT_SLOTS as u64) {
-        invoke(&mut r, consumer, op, Command::Snapshot);
+        invoke(&r, &consumer, op, Command::Snapshot);
     }
     // Next app-session snapshot must be rejected as busy, while the reserved
     // observer snapshot pool remains isolated and still succeeds.
     let overflow_op = 2 + APP_SNAPSHOT_SLOTS as u64;
-    invoke(&mut r, consumer, overflow_op, Command::Snapshot);
+    invoke(&r, &consumer, overflow_op, Command::Snapshot);
     assert!(r.observer_snapshot(1).is_ok());
 
     // Drain the queued snapshots: the first APP_SNAPSHOT_SLOTS succeed and include accurate counts.
@@ -5728,7 +5849,7 @@ fn snapshot_concurrency_bound_applies_to_app_sessions_and_tracks_service_counts(
 
     // Once queued snapshots are drained, permits are released and another app snapshot succeeds.
     let recovery_op = overflow_op + 1;
-    invoke(&mut r, consumer, recovery_op, Command::Snapshot);
+    invoke(&r, &consumer, recovery_op, Command::Snapshot);
     let ServerMessage::Result { id, result } = crx.recv().unwrap() else {
         panic!("expected recovery snapshot result");
     };
@@ -5738,12 +5859,12 @@ fn snapshot_concurrency_bound_applies_to_app_sessions_and_tracks_service_counts(
 
 #[test]
 fn take_network_publications_drains_in_bounded_batches_and_notifies_backlog() {
-    let mut r = Runtime::new(101);
-    let (provider, prx) = app(&mut r, "provider");
+    let r = Runtime::new(101);
+    let (provider, prx) = app(&r, "provider");
     let svc = service();
     invoke(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         1,
         Command::Provide {
             service: svc.clone(),
@@ -5751,8 +5872,8 @@ fn take_network_publications_drains_in_bounded_batches_and_notifies_backlog() {
     );
     let _ = prx.recv();
     let Reply::Handle { handle } = public_reply(
-        &mut r,
-        provider,
+        &r,
+        &provider,
         2,
         Command::RegisterEvent {
             service: svc.clone(),
@@ -5766,8 +5887,8 @@ fn take_network_publications_drains_in_bounded_batches_and_notifies_backlog() {
     let total = NETWORK_PUBLICATION_BATCH + 5;
     for i in 0..total {
         invoke(
-            &mut r,
-            provider,
+            &r,
+            &provider,
             3 + i as u64,
             Command::Publish {
                 handle,
@@ -5799,7 +5920,7 @@ fn take_network_publications_drains_in_bounded_batches_and_notifies_backlog() {
 
 #[test]
 fn domain_pause_and_resume_isolate_sibling_domains_and_survive_interface_flaps() {
-    let mut r = Runtime::new(1);
+    let r = Runtime::new(1);
     let (ptx, _prx) = runtime_channel(16);
     let (ctx, _crx) = runtime_channel(16);
     let provider = r.attach("provider".into(), ptx).unwrap();
@@ -5818,8 +5939,8 @@ fn domain_pause_and_resume_isolate_sibling_domains_and_survive_interface_flaps()
     };
     for (op, svc) in [(1, &svc_a), (2, &svc_b)] {
         invoke(
-            &mut r,
-            provider,
+            &r,
+            &provider,
             op * 10,
             Command::RegisterMethod {
                 service: svc.clone(),
@@ -5827,16 +5948,16 @@ fn domain_pause_and_resume_isolate_sibling_domains_and_survive_interface_flaps()
             },
         );
         invoke(
-            &mut r,
-            provider,
+            &r,
+            &provider,
             op * 10 + 1,
             Command::Provide {
                 service: svc.clone(),
             },
         );
         invoke(
-            &mut r,
-            consumer,
+            &r,
+            &consumer,
             op * 10,
             Command::Use {
                 service: svc.clone(),
@@ -5846,7 +5967,7 @@ fn domain_pause_and_resume_isolate_sibling_domains_and_survive_interface_flaps()
     assert!(r.ready(&svc_a));
     assert!(r.ready(&svc_b));
 
-    let mut pause_rx = r.domain_pause_changes();
+    let mut pause_rx = r.domain_pause_changes_for_shard(r.shard_for_domain("dom_a"));
     assert!(r.pause_domain("dom_a"));
     assert!(!r.pause_domain("dom_a")); // idempotent
     assert!(pause_rx.has_changed().unwrap());
@@ -5872,7 +5993,7 @@ fn domain_pause_and_resume_isolate_sibling_domains_and_survive_interface_flaps()
 
     // Resuming while physically offline keeps dom_a unavailable until online arrives.
     r.set_domain_online("dom_a", false);
-    assert!(r.resume_domain("dom_a"));
+    assert!(r.resume_domain("dom_a").0);
     assert!(!r.is_domain_paused("dom_a"));
     assert!(!r.ready(&svc_a));
     r.set_domain_online("dom_a", true);
@@ -5900,7 +6021,7 @@ fn attached_app_session_cannot_run_admin_commands_and_authorize_admin_passes_pee
         }
     }
     let seen_uid = std::sync::Arc::new(parking_lot::Mutex::new(None));
-    let mut r = Runtime::new(1);
+    let r = Runtime::new(1);
     r.set_authorizer(Box::new(DenyAdmin(seen_uid.clone())));
     let (tx, mut rx) = runtime_channel(8);
     let app = r.attach("app".into(), tx).unwrap();
@@ -5919,7 +6040,7 @@ fn attached_app_session_cannot_run_admin_commands_and_authorize_admin_passes_pee
             },
         ),
     ] {
-        invoke(&mut r, app, id, cmd);
+        invoke(&r, &app, id, cmd);
         let ServerMessage::Result {
             result: Err(err), ..
         } = rx.try_recv().unwrap()

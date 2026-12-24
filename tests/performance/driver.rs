@@ -17,6 +17,7 @@ use std::{
 };
 const WAIT: Duration = Duration::from_secs(15);
 const IPC_WAIT: Duration = Duration::from_secs(3);
+const MULTI_DOMAINS: usize = 4;
 fn service(i: usize) -> ServiceId {
     ServiceId {
         service_id: 0x5000 + i as u16,
@@ -32,13 +33,18 @@ fn interface() -> &'static str {
         "lo"
     }
 }
-fn local_config() -> String {
+fn domain_service_config(domain_index: usize) -> String {
     let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
     format!(
-        "schema_version=1\n[[domains]]\nname='perf-0'\ninterface='{}'\naddress='127.0.0.1'\n[[services]]\ndomain='perf-0'\nservice_id=20480\ninstance_id=1\nmajor=1\nudp_port={port}\ngroups=[1]\n[[services.methods]]\nid=1\ntransport='udp'\n[[services.events]]\nid=32769\ngroups=[1]\ntransport='udp'\n",
-        interface()
+        "schema_version=1\n[[domains]]\nname='perf-{domain_index}'\ninterface='{}'\naddress='127.0.0.1'\n[[services]]\ndomain='perf-{domain_index}'\nservice_id={}\ninstance_id=1\nmajor=1\nudp_port={port}\ngroups=[1]\n[[services.methods]]\nid=1\ntransport='udp'\n[[services.events]]\nid=32769\ngroups=[1]\ntransport='udp'\n",
+        interface(),
+        service(domain_index).service_id,
     )
+}
+fn local_config() -> String {
+    domain_service_config(0)
 }
 fn connect(path: &str, name: &str, config: &str) -> Application {
     Application::connect_blocking(path, name, Config::from_toml(config).unwrap()).unwrap()
@@ -252,6 +258,70 @@ fn snapshot(path: &str) -> serde_json::Value {
     serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["Ok"]["Snapshot"]["value"]
         .clone()
 }
+fn runtime_lock_delta(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
+    let before_lock = &before["diagnostics"]["runtime_lock"];
+    let after_lock = &after["diagnostics"]["runtime_lock"];
+    let diff = |left: &serde_json::Value, right: &serde_json::Value, field: &str| {
+        right[field]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_sub(left[field].as_u64().unwrap_or(0))
+    };
+    let lock_calls = diff(before_lock, after_lock, "lock_calls");
+    let lock_contended = diff(before_lock, after_lock, "lock_contended");
+    let lock_wait_ns = diff(before_lock, after_lock, "lock_wait_ns");
+    let lock_hold_ns = diff(before_lock, after_lock, "lock_hold_ns");
+    let contention_ratio = if lock_calls > 0 {
+        lock_contended as f64 / lock_calls as f64
+    } else {
+        0.0
+    };
+    let shards = after_lock
+        .get("shards")
+        .and_then(|v| v.as_array())
+        .map(|after_shards| {
+            let before_shards = before_lock.get("shards").and_then(|v| v.as_array());
+            after_shards
+                .iter()
+                .enumerate()
+                .map(|(index, after_shard)| {
+                    let shard_id = after_shard["shard"].as_u64().unwrap_or(index as u64);
+                    let before_shard = before_shards
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|item| item["shard"].as_u64() == Some(shard_id))
+                                .or_else(|| arr.get(index))
+                        })
+                        .unwrap_or(&serde_json::Value::Null);
+                    let calls = diff(before_shard, after_shard, "lock_calls");
+                    let contended = diff(before_shard, after_shard, "lock_contended");
+                    let wait_ns = diff(before_shard, after_shard, "lock_wait_ns");
+                    let hold_ns = diff(before_shard, after_shard, "lock_hold_ns");
+                    let ratio = if calls > 0 {
+                        contended as f64 / calls as f64
+                    } else {
+                        0.0
+                    };
+                    json!({
+                        "shard": shard_id,
+                        "lock_calls": calls,
+                        "lock_contended": contended,
+                        "contention_ratio": ratio,
+                        "lock_wait_ns": wait_ns,
+                        "lock_hold_ns": hold_ns,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+    json!({
+        "lock_calls": lock_calls,
+        "lock_contended": lock_contended,
+        "contention_ratio": contention_ratio,
+        "lock_wait_ns": lock_wait_ns,
+        "lock_hold_ns": lock_hold_ns,
+        "shards": shards,
+    })
+}
 fn echo_peer() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -259,6 +329,7 @@ fn echo_peer() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let stop = Arc::new(AtomicBool::new(false));
     let done = stop.clone();
     let thread = thread::spawn(move || {
+        let mut workers = Vec::new();
         while !done.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
@@ -266,43 +337,51 @@ fn echo_peer() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
                     stream.set_nonblocking(false).unwrap();
                     stream.set_nodelay(true).unwrap();
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .set_read_timeout(Some(Duration::from_millis(100)))
                         .unwrap();
-                    while !done.load(Ordering::Relaxed) {
-                        let mut header = [0; 16];
-                        match stream.read_exact(&mut header) {
-                            Ok(()) => {}
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                                ) =>
-                            {
-                                continue;
+                    let worker_done = done.clone();
+                    workers.push(thread::spawn(move || {
+                        while !worker_done.load(Ordering::Relaxed) {
+                            let mut header = [0; 16];
+                            match stream.read_exact(&mut header) {
+                                Ok(()) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::WouldBlock
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
                             }
-                            Err(_) => break,
+                            let n =
+                                u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize - 8;
+                            assert!(n <= 8 * 1024 * 1024);
+                            let mut body = vec![0; n];
+                            if stream.read_exact(&mut body).is_err() {
+                                break;
+                            }
+                            header[14] = 128;
+                            if stream
+                                .write_all(&header)
+                                .and_then(|_| stream.write_all(&body))
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                        let n = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize - 8;
-                        assert!(n <= 8 * 1024 * 1024);
-                        let mut body = vec![0; n];
-                        if stream.read_exact(&mut body).is_err() {
-                            break;
-                        }
-                        header[14] = 128;
-                        if stream
-                            .write_all(&header)
-                            .and_then(|_| stream.write_all(&body))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+                    }));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
                 }
                 Err(_) => break,
             }
+        }
+        for worker in workers {
+            let _ = worker.join();
         }
     });
     (port, stop, thread)
@@ -338,31 +417,238 @@ fn main() {
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>()
         .into();
+    if matches!(mode, "ipc" | "multi-domain-rr" | "multi-domain-events") {
+        // An assertion failure in a worker thread must abort immediately instead
+        // of leaving sibling threads blocked at a measurement barrier.
+        let report_panic = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            report_panic(panic);
+            std::process::abort();
+        }));
+    }
+    if mode == "multi-domain-events" {
+        assert!(
+            count >= MULTI_DOMAINS && count.is_multiple_of(MULTI_DOMAINS),
+            "multi-domain-events requires subscriber count to be a positive multiple of {MULTI_DOMAINS}"
+        );
+        let subs_per_domain = count / MULTI_DOMAINS;
+        let mut collaborators = Vec::with_capacity(MULTI_DOMAINS);
+        let mut publishers = Vec::with_capacity(MULTI_DOMAINS);
+        let mut subscribers = Vec::with_capacity(count);
+        let mut domain_receivers = Vec::with_capacity(MULTI_DOMAINS);
+        for d in 0..MULTI_DOMAINS {
+            let cfg = domain_service_config(d);
+            let svc = service(d);
+            // A second provider owning method 1 makes the service collaborative so
+            // local direct grants are never proposed and every publish exercises
+            // centralized delivery + network_publications + event_bridge draining.
+            let collab = connect(path, &format!("perf-collab-{d}"), &cfg);
+            collab
+                .register_request_handler(svc, 1, |r| {
+                    MethodResponse::response(someipx_sdk::ReturnCode::Ok, r.payload)
+                })
+                .unwrap();
+            collab.offer_service(svc).unwrap();
+            let publisher = connect(path, &format!("perf-pub-{d}"), &cfg);
+            publisher.offer_service(svc).unwrap();
+            let mut rxs = Vec::with_capacity(subs_per_domain);
+            for j in 0..subs_per_domain {
+                let sub = connect(path, &format!("perf-sub-{d}-{j}"), &cfg);
+                let token = sub.resolve_service_blocking(svc.into(), WAIT).unwrap();
+                let (tx, rx) = mpsc::channel();
+                sub.subscribe(
+                    &token,
+                    32769,
+                    move |event| {
+                        let _ = tx.send(event.payload);
+                    },
+                    |_| {},
+                )
+                .unwrap()
+                .wait_active_blocking(WAIT)
+                .unwrap();
+                rxs.push(rx);
+                subscribers.push(sub);
+            }
+            collaborators.push(collab);
+            publishers.push((svc, publisher));
+            domain_receivers.push(rxs);
+        }
+        assert_eq!(
+            snapshot(path)["direct"]["active_grants"].as_u64(),
+            Some(0),
+            "multi-domain-events must not install direct grants"
+        );
+        let barrier = Arc::new(Barrier::new(MULTI_DOMAINS + 1));
+        let mut tasks = Vec::with_capacity(MULTI_DOMAINS);
+        for ((svc, publisher), rxs) in publishers.iter().zip(domain_receivers) {
+            let svc = *svc;
+            let publisher = publisher.clone();
+            let payload = payload.clone();
+            let barrier = barrier.clone();
+            tasks.push(thread::spawn(move || {
+                let round = || {
+                    publisher
+                        .publish_event(svc, 32769, payload.clone())
+                        .unwrap()
+                        .wait_blocking(WAIT)
+                        .unwrap();
+                    for rx in &rxs {
+                        assert_eq!(
+                            rx.recv_timeout(WAIT).unwrap().as_slice(),
+                            payload.as_slice()
+                        );
+                    }
+                };
+                for _ in 0..50 {
+                    round();
+                }
+                barrier.wait();
+                barrier.wait();
+                let mut values = Vec::with_capacity(samples);
+                for _ in 0..samples {
+                    let t = Instant::now();
+                    round();
+                    values.push(t.elapsed().as_secs_f64() * 1e6);
+                }
+                barrier.wait();
+                barrier.wait();
+                values
+            }));
+        }
+        barrier.wait();
+        let before_snapshot = snapshot(path);
+        let cpu_start = cpu_seconds();
+        let start = Instant::now();
+        barrier.wait();
+        barrier.wait();
+        let elapsed = start.elapsed().as_secs_f64();
+        let end_cpu = cpu_seconds();
+        barrier.wait();
+        let after_snapshot = snapshot(path);
+        let mut latencies = Vec::with_capacity(MULTI_DOMAINS);
+        let mut all_values = Vec::with_capacity(samples * MULTI_DOMAINS);
+        for task in tasks {
+            let values = task.join().unwrap();
+            all_values.extend_from_slice(&values);
+            latencies.push(distribution(values));
+        }
+        let pooled_latency = distribution(all_values);
+        let before_grants = before_snapshot["direct"]["active_grants"].as_u64();
+        let after_grants = after_snapshot["direct"]["active_grants"].as_u64();
+        assert_eq!(
+            before_grants,
+            Some(0),
+            "multi-domain-events direct.active_grants before window must be 0"
+        );
+        assert_eq!(
+            after_grants,
+            Some(0),
+            "multi-domain-events direct.active_grants after window must be 0"
+        );
+        let cpu = end_cpu.0 - cpu_start.0;
+        let apps_cpu = end_cpu.1 - cpu_start.1;
+        let operations = samples * MULTI_DOMAINS;
+        let lock_delta = runtime_lock_delta(&before_snapshot, &after_snapshot);
+        println!(
+            "{}",
+            json!({
+                "mode": mode,
+                "domains": MULTI_DOMAINS,
+                "ipc_max_rps": null,
+                "ipc_completion": null,
+                "payload_bytes": size,
+                "clients": count,
+                "samples_per_client": samples,
+                "warmup_per_client": 50,
+                "elapsed_seconds": elapsed,
+                "daemon_cpu_seconds_measured": cpu,
+                "app_cpu_seconds_measured": apps_cpu,
+                "daemon_cpu_us_per_op": cpu * 1e6 / operations as f64,
+                "app_cpu_us_per_op": apps_cpu * 1e6 / operations as f64,
+                "daemon_cpu_percent_measured": cpu / elapsed * 100.0,
+                "operations_per_second": operations as f64 / elapsed,
+                "business_calls_per_second": (samples * count) as f64 / elapsed,
+                "latencies": latencies,
+                "pooled_latency": pooled_latency,
+                "runtime_lock_delta": lock_delta,
+                "direct_bypass_check": {
+                    "before_active_grants": before_grants,
+                    "after_active_grants": after_grants,
+                    "verified_zero_direct_grants": before_grants == Some(0) && after_grants == Some(0),
+                },
+                "snapshot": after_snapshot,
+                "errors": 0,
+                "driver": "public Application API; multi-domain-events measures collaborative publish plus all subscriber deliveries across 4 domains with direct.active_grants == 0"
+            })
+        );
+        for sub in subscribers {
+            sub.shutdown_blocking().unwrap();
+        }
+        for (_, publisher) in publishers {
+            publisher.shutdown_blocking().unwrap();
+        }
+        for collab in collaborators {
+            collab.shutdown_blocking().unwrap();
+        }
+        return;
+    }
     let config = if mode == "ipc" {
         args[6].clone()
     } else {
         local_config()
     };
-    let provider = (!matches!(mode, "network" | "ipc")).then(|| offer(path, &config));
+    let provider =
+        (!matches!(mode, "network" | "multi-domain-rr" | "ipc")).then(|| offer(path, &config));
     let mut peers = Vec::new();
     let mut clients = Vec::new();
-    for i in 0..count {
-        let text = if mode == "network" {
+    if mode == "multi-domain-rr" {
+        assert!(
+            count >= MULTI_DOMAINS && count.is_multiple_of(MULTI_DOMAINS),
+            "multi-domain-rr requires client count to be a positive multiple of {MULTI_DOMAINS}"
+        );
+        let mut domain_ports = Vec::with_capacity(MULTI_DOMAINS);
+        for _ in 0..MULTI_DOMAINS {
             let (port, stop, task) = echo_peer();
             peers.push((stop, task));
-            format!(
-                "schema_version=1\n[[domains]]\nname='perf-{i}'\ninterface='{}'\naddress='127.0.0.1'\n[[remote_services]]\naddress='127.0.0.1'\ndomain='perf-{i}'\nservice_id={}\ninstance_id=1\nmajor=1\ntcp_port={port}\n[[remote_services.methods]]\nid=1\ntransport='tcp'\n",
+            domain_ports.push(port);
+        }
+        for i in 0..count {
+            let d = i % MULTI_DOMAINS;
+            let port = domain_ports[d];
+            let text = format!(
+                "schema_version=1\n[[domains]]\nname='perf-{d}'\ninterface='{}'\naddress='127.0.0.1'\n[[remote_services]]\naddress='127.0.0.1'\ndomain='perf-{d}'\nservice_id={}\ninstance_id=1\nmajor=1\ntcp_port={port}\n[[remote_services.methods]]\nid=1\ntransport='tcp'\n",
                 interface(),
-                service(i).service_id
-            )
-        } else {
-            config.clone()
-        };
-        let app = connect(path, &format!("perf-client-{i}"), &text);
-        let token = app
-            .resolve_service_blocking(service(if mode == "network" { i } else { 0 }).into(), WAIT)
-            .unwrap();
-        clients.push((app, token));
+                service(d).service_id
+            );
+            let app = connect(path, &format!("perf-client-{i}"), &text);
+            let token = app
+                .resolve_service_blocking(service(d).into(), WAIT)
+                .unwrap();
+            clients.push((app, token));
+        }
+    } else {
+        for i in 0..count {
+            let text = if mode == "network" {
+                let (port, stop, task) = echo_peer();
+                peers.push((stop, task));
+                format!(
+                    "schema_version=1\n[[domains]]\nname='perf-{i}'\ninterface='{}'\naddress='127.0.0.1'\n[[remote_services]]\naddress='127.0.0.1'\ndomain='perf-{i}'\nservice_id={}\ninstance_id=1\nmajor=1\ntcp_port={port}\n[[remote_services.methods]]\nid=1\ntransport='tcp'\n",
+                    interface(),
+                    service(i).service_id
+                )
+            } else {
+                config.clone()
+            };
+            let app = connect(path, &format!("perf-client-{i}"), &text);
+            let token = app
+                .resolve_service_blocking(
+                    service(if mode == "network" { i } else { 0 }).into(),
+                    WAIT,
+                )
+                .unwrap();
+            clients.push((app, token));
+        }
     }
     // Setup is outside the measured section. With an explicit direct policy,
     // don't let the first warm-up calls race the asynchronous grant installation.
@@ -395,11 +681,12 @@ fn main() {
         rate
     });
     let mut latencies = Vec::new();
-    let mut end = None;
-    let mut measured_cpu = None;
     let mut pooled_latency = None;
+    let before_snapshot;
     let cpu_start;
     let start;
+    let end;
+    let measured_cpu;
     if mode == "fanout" {
         let mut receivers = Vec::new();
         for (app, token) in &clients {
@@ -435,6 +722,7 @@ fn main() {
         for _ in 0..50 {
             round();
         }
+        before_snapshot = snapshot(path);
         cpu_start = cpu_seconds();
         start = Instant::now();
         let mut values = Vec::new();
@@ -443,12 +731,15 @@ fn main() {
             round();
             values.push(t.elapsed().as_secs_f64() * 1e6);
         }
+        end = Instant::now();
+        measured_cpu = cpu_seconds();
         latencies.push(distribution(values));
     } else if mode == "hol" {
         let (app, token) = &clients[0];
         for _ in 0..10 {
             verify(submit(app, token, payload.clone()), &payload);
         }
+        before_snapshot = snapshot(path);
         cpu_start = cpu_seconds();
         start = Instant::now();
         let mut values = Vec::new();
@@ -466,15 +757,10 @@ fn main() {
                 verify(call, &payload);
             }
         }
+        end = Instant::now();
+        measured_cpu = cpu_seconds();
         latencies.push(distribution(values));
     } else if mode == "ipc" {
-        // An assertion failure in a client must abort the benchmark immediately,
-        // not leave other clients waiting at a measurement barrier.
-        let report_panic = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |panic| {
-            report_panic(panic);
-            std::process::abort();
-        }));
         let barrier = Arc::new(Barrier::new(count + 1));
         let mut tasks = Vec::new();
         for (app, token) in &clients {
@@ -511,12 +797,13 @@ fn main() {
             }));
         }
         barrier.wait();
+        before_snapshot = snapshot(path);
         cpu_start = cpu_seconds();
         start = Instant::now();
         barrier.wait();
         barrier.wait();
-        end = Some(Instant::now());
-        measured_cpu = Some(cpu_seconds());
+        end = Instant::now();
+        measured_cpu = cpu_seconds();
         barrier.wait();
         let mut all_values = Vec::with_capacity(samples * count);
         for task in tasks {
@@ -539,38 +826,67 @@ fn main() {
                 }
                 barrier.wait();
                 barrier.wait();
-                let mut values = Vec::new();
+                let mut values = Vec::with_capacity(samples);
                 for _ in 0..samples {
                     let t = Instant::now();
                     verify(submit(&app, &token, payload.clone()), &payload);
                     values.push(t.elapsed().as_secs_f64() * 1e6);
                 }
-                distribution(values)
+                barrier.wait();
+                barrier.wait();
+                values
             }));
         }
         barrier.wait();
+        before_snapshot = snapshot(path);
         cpu_start = cpu_seconds();
         start = Instant::now();
         barrier.wait();
+        barrier.wait();
+        end = Instant::now();
+        measured_cpu = cpu_seconds();
+        barrier.wait();
+        let mut all_values = Vec::with_capacity(samples * count);
         for task in tasks {
-            latencies.push(task.join().unwrap());
+            let values = task.join().unwrap();
+            all_values.extend_from_slice(&values);
+            latencies.push(distribution(values));
         }
+        pooled_latency = Some(distribution(all_values));
     }
-    let elapsed = end
-        .unwrap_or_else(Instant::now)
-        .duration_since(start)
-        .as_secs_f64();
-    let end_cpu = measured_cpu.unwrap_or_else(cpu_seconds);
+    let elapsed = end.duration_since(start).as_secs_f64();
+    let end_cpu = measured_cpu;
+    let after_snapshot = snapshot(path);
     let cpu = end_cpu.0 - cpu_start.0;
     let apps_cpu = end_cpu.1 - cpu_start.1;
-    let operations = if matches!(mode, "local" | "network" | "ipc") {
+    let operations = if matches!(mode, "local" | "network" | "multi-domain-rr" | "ipc") {
         samples * count
     } else {
         samples
     };
+    let centralized_calls_delta = after_snapshot["direct"]["centralized_calls_forwarded"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_sub(
+            before_snapshot["direct"]["centralized_calls_forwarded"]
+                .as_u64()
+                .unwrap_or(0),
+        );
+    if mode == "multi-domain-rr" {
+        assert_eq!(
+            after_snapshot["direct"]["active_grants"].as_u64(),
+            Some(0),
+            "multi-domain-rr must not install direct grants"
+        );
+        assert_eq!(
+            centralized_calls_delta, operations as u64,
+            "multi-domain-rr must forward every timed call centrally"
+        );
+    }
+    let lock_delta = runtime_lock_delta(&before_snapshot, &after_snapshot);
     println!(
         "{}",
-        json!({"mode":mode,"ipc_max_rps":ipc_rate,"ipc_completion":if mode=="ipc"{Some(completion)}else{None},"payload_bytes":size,"clients":count,"samples_per_client":samples,"warmup_per_client":if mode=="hol"{10}else{50},"elapsed_seconds":elapsed,"daemon_cpu_seconds_measured":cpu,"app_cpu_seconds_measured":apps_cpu,"daemon_cpu_us_per_op":cpu*1e6/operations as f64,"app_cpu_us_per_op":apps_cpu*1e6/operations as f64,"daemon_cpu_percent_measured":cpu/elapsed*100.0,"operations_per_second":operations as f64/elapsed,"business_calls_per_second":(if mode=="fanout"{samples*count}else{operations}) as f64/elapsed,"latencies":latencies,"pooled_latency":pooled_latency,"snapshot":snapshot(path),"errors":0,"driver":"public Application API; HOL measures control grant/release; fanout measures publish plus all deliveries"})
+        json!({"mode":mode,"ipc_max_rps":ipc_rate,"ipc_completion":if mode=="ipc"{Some(completion)}else{None},"payload_bytes":size,"clients":count,"samples_per_client":samples,"warmup_per_client":if mode=="hol"{10}else{50},"elapsed_seconds":elapsed,"daemon_cpu_seconds_measured":cpu,"app_cpu_seconds_measured":apps_cpu,"daemon_cpu_us_per_op":cpu*1e6/operations as f64,"app_cpu_us_per_op":apps_cpu*1e6/operations as f64,"daemon_cpu_percent_measured":cpu/elapsed*100.0,"operations_per_second":operations as f64/elapsed,"business_calls_per_second":(if mode=="fanout"{samples*count}else{operations}) as f64/elapsed,"latencies":latencies,"pooled_latency":pooled_latency,"centralized_calls_forwarded_delta":centralized_calls_delta,"runtime_lock_delta":lock_delta,"snapshot":after_snapshot,"errors":0,"driver":"public Application API; HOL measures control grant/release; fanout measures publish plus all deliveries"})
     );
     for (app, _) in clients {
         app.shutdown_blocking().unwrap();

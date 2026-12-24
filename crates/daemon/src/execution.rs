@@ -1,26 +1,10 @@
 //! Fixed reactor workers. Domain-local actors never migrate between reactors.
-use parking_lot::Mutex;
+#[cfg(unix)]
+use crate::context::{DaemonContext, WorkerContext};
 use someipx_runtime::{Runtime, health::TaskState, limits::*};
-use std::{
-    ops::{Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
-};
-thread_local! { static CONNECTIONS: std::cell::RefCell<someipx_runtime::connections::Monitor> = std::cell::RefCell::new(someipx_runtime::connections::Monitor::default()); }
-pub fn connection_monitor() -> someipx_runtime::connections::Monitor {
-    CONNECTIONS.with(|monitor| monitor.borrow().clone())
-}
-pub fn connection(
-    identity: someipx_runtime::connections::Identity,
-) -> someipx_runtime::connections::Connection {
-    connection_monitor().register(identity)
-}
-fn set_connections(state: &SharedState) {
-    CONNECTIONS.with(|monitor| *monitor.borrow_mut() = state.borrow().connections());
-}
+#[cfg(unix)]
+use std::{sync::Arc, time::Instant};
+
 pub fn transport(t: &someipx_config::Transport) -> &'static str {
     match t {
         someipx_config::Transport::Udp => "udp",
@@ -29,117 +13,21 @@ pub fn transport(t: &someipx_config::Transport) -> &'static str {
         someipx_config::Transport::Dtls => "dtls",
     }
 }
-#[derive(Default)]
-#[repr(align(128))]
-struct Counters {
-    calls: AtomicU64,
-    contended: AtomicU64,
-    wait_ns: AtomicU64,
-    hold_ns: AtomicU64,
-}
-struct Metrics {
-    slots: [Counters; MAX_REACTORS + 1],
-}
-impl Default for Metrics {
-    fn default() -> Self {
-        Self {
-            slots: std::array::from_fn(|_| Counters::default()),
-        }
-    }
-}
-#[derive(Clone)]
-pub struct SharedState {
-    inner: Arc<parking_lot::Mutex<Runtime>>,
-    metrics: Arc<Metrics>,
-}
-pub struct StateGuard<'a> {
-    guard: parking_lot::MutexGuard<'a, Runtime>,
-    metrics: &'a Counters,
-    acquired: Option<Instant>,
-}
-impl Deref for StateGuard<'_> {
-    type Target = Runtime;
-    fn deref(&self) -> &Runtime {
-        &self.guard
-    }
-}
-impl DerefMut for StateGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Runtime {
-        &mut self.guard
-    }
-}
-impl Drop for StateGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(acquired) = self.acquired {
-            self.metrics.hold_ns.fetch_add(
-                (acquired.elapsed().as_nanos().min(u64::MAX as u128) as u64).saturating_mul(64),
-                Ordering::Relaxed,
-            );
-        }
-    }
-}
-impl SharedState {
-    pub fn new(runtime: Runtime) -> Self {
-        CONNECTIONS.with(|monitor| *monitor.borrow_mut() = runtime.connections());
-        Self {
-            inner: Arc::new(parking_lot::Mutex::new(runtime)),
-            metrics: Arc::new(Metrics::default()),
-        }
-    }
-    pub fn borrow(&self) -> StateGuard<'_> {
-        let metrics =
-            &self.metrics.slots[WORKER_INDEX.with(std::cell::Cell::get).min(MAX_REACTORS)];
-        let calls = metrics.calls.fetch_add(1, Ordering::Relaxed);
-        let guard = match self.inner.try_lock() {
-            Some(guard) => guard,
-            None => {
-                let started = Instant::now();
-                metrics.contended.fetch_add(1, Ordering::Relaxed);
-                let guard = self.inner.lock();
-                metrics.wait_ns.fetch_add(
-                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                    Ordering::Relaxed,
-                );
-                guard
-            }
-        };
-        StateGuard {
-            guard,
-            metrics,
-            acquired: (calls & 63 == 0).then(Instant::now),
-        }
-    }
-    pub fn borrow_mut(&self) -> StateGuard<'_> {
-        self.borrow()
-    }
-    pub fn metrics(&self) -> serde_json::Value {
-        let (mut calls, mut contended, mut wait, mut hold) = (0u64, 0u64, 0u64, 0u64);
-        for slot in &self.metrics.slots {
-            calls = calls.saturating_add(slot.calls.load(Ordering::Relaxed));
-            contended = contended.saturating_add(slot.contended.load(Ordering::Relaxed));
-            wait = wait.saturating_add(slot.wait_ns.load(Ordering::Relaxed));
-            hold = hold.saturating_add(slot.hold_ns.load(Ordering::Relaxed));
-        }
-        serde_json::json!({
-            "lock_calls": calls,
-            "lock_contended": contended,
-            "lock_wait_ns": wait,
-            "lock_hold_ns": hold,
-        })
-    }
-}
-#[cfg(unix)]
-static IPC_CONN_REJECTIONS: someipx_observability::resource::RejectionTracker =
-    someipx_observability::resource::RejectionTracker::new();
+
 #[cfg(unix)]
 pub(crate) struct Admission {
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    daemon: Arc<DaemonContext>,
 }
 #[cfg(unix)]
 impl Admission {
-    pub(crate) fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+    pub(crate) fn new(
+        permit: tokio::sync::OwnedSemaphorePermit,
+        daemon: Arc<DaemonContext>,
+    ) -> Self {
         Self {
             permit: Some(permit),
+            daemon,
         }
     }
 }
@@ -148,27 +36,32 @@ impl Drop for Admission {
     fn drop(&mut self) {
         // Release the permit before reporting recovery so observers see freed capacity.
         drop(self.permit.take());
-        if IPC_CONN_REJECTIONS.has_active() {
-            IPC_CONN_REJECTIONS.record_recovered(
+        let rejections = self.daemon.ipc_conn_rejections();
+        if rejections.has_active() {
+            rejections.record_recovered(
                 someipx_observability::resource::ResourceKind::DaemonIpcConnections,
                 someipx_observability::resource::ResourceReason::ItemsExhausted,
             );
         }
     }
 }
+
 #[cfg(unix)]
-enum Incoming {
+pub(crate) enum Incoming {
     Raw(std::os::unix::net::UnixStream, Admission),
     Prepared(Box<crate::ipc_session::PreparedSession>),
 }
+
 #[cfg(unix)]
 pub struct WorkerPool {
     boot: u64,
+    daemon: Arc<DaemonContext>,
     senders: Vec<tokio::sync::mpsc::Sender<Incoming>>,
     joins: Vec<std::thread::JoinHandle<()>>,
     next: usize,
     admitted: Arc<tokio::sync::Semaphore>,
 }
+
 /// Drives a `!Send` future on a thread-owned `current_thread` Tokio runtime
 /// via `Runtime::spawn` instead of `LocalSet::block_on`.
 ///
@@ -222,7 +115,7 @@ impl<F> Drop for CurrentThreadLocal<F> {
 impl WorkerPool {
     pub fn start(
         count: usize,
-        state: SharedState,
+        daemon: Arc<DaemonContext>,
         configuration: crate::Configuration,
         admin_policy: crate::ipc_session::AdminPolicy,
         allow_unconfigured: bool,
@@ -235,7 +128,7 @@ impl WorkerPool {
             ));
         }
         let boot = {
-            let mut runtime = state.borrow_mut();
+            let runtime = daemon.runtime();
             let boot = runtime.boot();
             for index in 0..count {
                 runtime.expect_task(index, "reactor", true);
@@ -256,7 +149,7 @@ impl WorkerPool {
         let mut joins = Vec::new();
         for index in 0..count {
             let (sender, inbox) = tokio::sync::mpsc::channel::<Incoming>(WORKER_INBOX_ITEMS);
-            let state = state.clone();
+            let daemon = Arc::clone(&daemon);
             let configuration = configuration.clone();
             let admin_policy = admin_policy.clone();
             let stop = stop.clone();
@@ -274,7 +167,8 @@ impl WorkerPool {
                         index,
                         &name_for_hook,
                     );
-                    let _guard = CriticalThread::new(state.clone(), index, "reactor");
+                    let _guard =
+                        CriticalThread::new(Arc::clone(daemon.runtime()), index, "reactor");
                     let owner = std::thread::current().id();
                     let task = reactor.spawn(CurrentThreadLocal {
                         owner,
@@ -284,7 +178,7 @@ impl WorkerPool {
                                 .run_until(run_worker(
                                     index,
                                     count,
-                                    state,
+                                    daemon,
                                     configuration,
                                     admin_policy,
                                     allow_unconfigured,
@@ -304,18 +198,18 @@ impl WorkerPool {
             joins.push(join);
         }
         let admitted = Arc::new(tokio::sync::Semaphore::new(MAX_IPC_CONNECTIONS));
-        *routers().lock() = Some(Routers {
-            senders: senders.clone(),
-        });
-        publish_runtime_diagnostics(&state, count);
+        daemon.set_routers(Some(senders.clone()));
+        publish_runtime_diagnostics(&daemon, count);
         Ok(Self {
             boot,
+            daemon,
             senders,
             joins,
             next: 0,
             admitted,
         })
     }
+
     /// Return the stream to the listener when regular admission is full, so a
     /// one-shot status query can still use the reserved read-only slots.
     pub fn dispatch(
@@ -324,7 +218,7 @@ impl WorkerPool {
     ) -> Result<(), std::os::unix::net::UnixStream> {
         let Ok(permit) = self.admitted.clone().try_acquire_owned() else {
             let used = MAX_IPC_CONNECTIONS.saturating_sub(self.admitted.available_permits()) as u64;
-            IPC_CONN_REJECTIONS.record_rejection(
+            self.daemon.ipc_conn_rejections().record_rejection(
                 someipx_observability::resource::ResourceKind::DaemonIpcConnections,
                 someipx_observability::resource::ResourceReason::ItemsExhausted,
                 format_args!(
@@ -334,7 +228,7 @@ impl WorkerPool {
             );
             return Err(stream);
         };
-        let incoming = Incoming::Raw(stream, Admission::new(permit));
+        let incoming = Incoming::Raw(stream, Admission::new(permit, Arc::clone(&self.daemon)));
         let index = self.next;
         self.next = (index + 1) % self.senders.len();
         self.senders[index]
@@ -344,9 +238,10 @@ impl WorkerPool {
                 Incoming::Prepared(_) => unreachable!(),
             })
     }
+
     pub fn join(self) -> std::io::Result<()> {
         // Release routing senders as well as listener admission during teardown.
-        *routers().lock() = None;
+        self.daemon.set_routers(None);
         let mut failed = false;
         for (index, join) in self.joins.into_iter().enumerate() {
             if join.join().is_err() {
@@ -363,7 +258,7 @@ impl WorkerPool {
 }
 
 #[cfg(unix)]
-pub(crate) fn publish_config_diagnostics(state: &SharedState, store: &someipx_config::ConfigStore) {
+pub(crate) fn publish_config_diagnostics(runtime: &Runtime, store: &someipx_config::ConfigStore) {
     let effective = store.effective();
     let value = serde_json::json!({
         "configuration_revision": effective.revision,
@@ -373,20 +268,20 @@ pub(crate) fn publish_config_diagnostics(state: &SharedState, store: &someipx_co
         "configuration_sources": effective.sources,
         "security_profiles": effective.security_profiles.keys().collect::<Vec<_>>(),
     });
-    state.borrow_mut().update_diagnostics(value);
+    runtime.update_diagnostics(value);
 }
 
 #[cfg(unix)]
-pub(crate) fn publish_runtime_diagnostics(state: &SharedState, workers: usize) {
+pub(crate) fn publish_runtime_diagnostics(daemon: &DaemonContext, workers: usize) {
     let value = serde_json::json!({
         "platform": format!("{:?}", someipx_platform::current()),
         "protocol_baseline": "AUTOSAR R24-11",
-        "interface_monitor": crate::host::monitor_name(),
+        "interface_monitor": daemon.host().monitor_name(),
         "execution_workers": workers,
-        "runtime_lock": state.metrics(),
-        "reactor_work": reports().lock().clone(),
+        "runtime_lock": daemon.runtime().runtime_lock_metrics(),
+        "reactor_work": daemon.worker_reports(),
     });
-    state.borrow_mut().update_diagnostics(value);
+    daemon.runtime().update_diagnostics(value);
 }
 
 #[cfg(unix)]
@@ -394,15 +289,14 @@ pub(crate) fn publish_runtime_diagnostics(state: &SharedState, workers: usize) {
 async fn run_worker(
     index: usize,
     count: usize,
-    state: SharedState,
+    daemon: Arc<DaemonContext>,
     configuration: crate::Configuration,
     admin_policy: crate::ipc_session::AdminPolicy,
     allow_unconfigured: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut inbox: tokio::sync::mpsc::Receiver<Incoming>,
 ) {
-    WORKER_INDEX.with(|worker| worker.set(index));
-    set_connections(&state);
+    let ctx = WorkerContext::new(index, Arc::clone(&daemon));
     let mut updates = configuration.subscribe();
     let configs = std::rc::Rc::new(std::cell::RefCell::new(
         updates.borrow().partition(index, count),
@@ -414,7 +308,7 @@ async fn run_worker(
         (
             "interfaces",
             crate::host::start(
-                state.clone(),
+                ctx.clone(),
                 configs.clone(),
                 config_changes.subscribe(),
                 stop.clone(),
@@ -422,26 +316,28 @@ async fn run_worker(
         ),
         (
             "network",
-            crate::network::start(
-                state.clone(),
+            crate::async_gateway::start(
+                ctx.clone(),
                 configs.clone(),
                 config_changes.subscribe(),
                 stop.clone(),
+                false,
             ),
         ),
         (
             "secure_network",
-            crate::secure_network::start(
-                state.clone(),
+            crate::async_gateway::start(
+                ctx.clone(),
                 configs.clone(),
                 config_changes.subscribe(),
                 stop.clone(),
+                true,
             ),
         ),
         (
             "discovery",
             crate::discovery::start(
-                state.clone(),
+                ctx.clone(),
                 configs.clone(),
                 routes.clone(),
                 routes_changes.clone(),
@@ -452,7 +348,7 @@ async fn run_worker(
         (
             "remote",
             crate::remote::start(
-                state.clone(),
+                ctx.clone(),
                 configs.clone(),
                 routes,
                 routes_changes.subscribe(),
@@ -464,28 +360,20 @@ async fn run_worker(
     if index == 0 {
         workers.push((
             "interface_monitor",
-            crate::host::monitor(configuration.clone(), stop.clone()),
+            crate::host::monitor(Arc::clone(&daemon), configuration.clone(), stop.clone()),
         ));
     }
     for (name, _) in &workers {
-        state
-            .borrow_mut()
-            .task_state(index, name, TaskState::Running);
+        ctx.runtime().task_state(index, name, TaskState::Running);
     }
-    state
-        .borrow_mut()
+    ctx.runtime()
         .task_state(index, "reactor", TaskState::Running);
     log::info!(
         "reactor started worker={index} critical_tasks={}",
         workers.len()
     );
     let mut sessions = tokio::task::JoinSet::new();
-    let tick_period = if index == 0 {
-        RUNTIME_TICK
-    } else {
-        std::time::Duration::from_millis(250)
-    };
-    let mut timer = tokio::time::interval(tick_period);
+    let mut timer = tokio::time::interval(RUNTIME_TICK);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_diagnostics = Instant::now();
     loop {
@@ -497,7 +385,7 @@ async fn run_worker(
                 config_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
             },
             Some(incoming) = inbox.recv() => {
-                let state = state.clone();
+                let ctx = ctx.clone();
                 let configuration = configuration.clone();
                 let admin_policy = admin_policy.clone();
                 let stop = stop.clone();
@@ -505,11 +393,27 @@ async fn run_worker(
                     match incoming {
                         Incoming::Raw(stream, permit) => {
                             if let Ok(stream) = tokio::net::UnixStream::from_std(stream) {
-                                crate::ipc_session::run(stream,permit,state,configuration,admin_policy,allow_unconfigured,stop).await;
+                                crate::ipc_session::run(
+                                    stream,
+                                    permit,
+                                    ctx,
+                                    configuration,
+                                    admin_policy,
+                                    allow_unconfigured,
+                                    stop,
+                                )
+                                .await;
                             }
                         }
                         Incoming::Prepared(prepared) => {
-                            crate::ipc_session::run_prepared(*prepared,state,configuration,allow_unconfigured,stop).await;
+                            crate::ipc_session::run_prepared(
+                                *prepared,
+                                ctx,
+                                configuration,
+                                allow_unconfigured,
+                                stop,
+                            )
+                            .await;
                         }
                     }
                 });
@@ -521,23 +425,24 @@ async fn run_worker(
             },
             scheduled = timer.tick() => {
                 {
-                    let mut runtime = state.borrow_mut();
+                    let runtime = ctx.runtime();
                     runtime.task_state(index, "reactor", TaskState::Running);
+                    runtime.expire_shard(index);
                     if index == 0 {
                         runtime.observe_scheduler_lag(tokio::time::Instant::now().saturating_duration_since(scheduled));
-                        runtime.expire();
+                        runtime.drain_failed_sessions();
                     }
                 }
                 let mut position = 0;
                 while position < workers.len() {
                     if workers[position].1.is_finished() {
                         let (name, task) = workers.swap_remove(position);
-                        observe_task(&state, index, name, task.await, false);
+                        observe_task(daemon.runtime(), index, name, task.await, false);
                     } else { position += 1; }
                 }
                 if last_diagnostics.elapsed() >= DIAGNOSTIC_INTERVAL {
-                    report_worker(index);
-                    if index == 0 { publish_runtime_diagnostics(&state, count); }
+                    ctx.publish_worker_report();
+                    if index == 0 { publish_runtime_diagnostics(&daemon, count); }
                     last_diagnostics = Instant::now();
                 }
             }
@@ -545,7 +450,7 @@ async fn run_worker(
     }
     let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
     for (name, task) in workers {
-        finish_task(&state, index, name, task, deadline).await;
+        finish_task(daemon.runtime(), index, name, task, deadline).await;
     }
     if tokio::time::timeout_at(deadline, async {
         while let Some(result) = sessions.join_next().await {
@@ -564,103 +469,19 @@ async fn run_worker(
         sessions.abort_all();
         while sessions.join_next().await.is_some() {}
     }
-    state
-        .borrow_mut()
+    ctx.runtime()
         .task_state(index, "reactor", TaskState::Stopped);
     log::info!("reactor stopped worker={index}");
 }
 
-thread_local! {
-    static LOGICAL_SESSIONS:std::cell::Cell<u64>=const { std::cell::Cell::new(0) };
-    static WORK: std::cell::RefCell<std::collections::BTreeMap<String, (u64,u64)>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-}
-fn reports() -> &'static Mutex<std::collections::BTreeMap<usize, serde_json::Value>> {
-    static REPORTS: std::sync::OnceLock<
-        Mutex<std::collections::BTreeMap<usize, serde_json::Value>>,
-    > = std::sync::OnceLock::new();
-    REPORTS.get_or_init(Default::default)
-}
-/// Counts actual decoded network work on the reactor executing it, not scheduler submissions.
-pub fn record_network(domain: &str, payload_bytes: usize) {
-    WORK.with(|work| {
-        let mut work = work.borrow_mut();
-        if let Some(entry) = work.get_mut(domain) {
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = entry.1.saturating_add(payload_bytes as u64);
-        } else {
-            work.insert(domain.into(), (1, payload_bytes as u64));
-        }
-    });
-}
-pub fn record_session() {
-    LOGICAL_SESSIONS.with(|count| count.set(count.get().saturating_add(1)));
-}
-fn report_worker(index: usize) {
-    let domains = WORK.with(|work| {
-        work.borrow()
-            .iter()
-            .map(|(domain, (messages, bytes))| {
-                (
-                    domain.clone(),
-                    serde_json::json!({"decoded_messages":messages,"payload_bytes":bytes}),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>()
-    });
-    reports().lock().insert(
-        index,
-        serde_json::json!({"thread":format!("{:?}",std::thread::current().id()),"domains":domains,"logical_sessions_started":LOGICAL_SESSIONS.with(std::cell::Cell::get),"thread_cpu_ns":someipx_platform::thread_cpu_time().ok().map(|time|time.as_nanos() as u64)}),
-    );
-}
-
-#[cfg(unix)]
-struct Routers {
-    senders: Vec<tokio::sync::mpsc::Sender<Incoming>>,
-}
-#[cfg(unix)]
-fn routers() -> &'static Mutex<Option<Routers>> {
-    static ROUTERS: std::sync::OnceLock<Mutex<Option<Routers>>> = std::sync::OnceLock::new();
-    ROUTERS.get_or_init(Default::default)
-}
-thread_local! { static WORKER_INDEX:std::cell::Cell<usize>=const { std::cell::Cell::new(MAX_REACTORS) }; }
-pub fn current_worker() -> usize {
-    WORKER_INDEX.with(std::cell::Cell::get)
-}
-#[cfg(unix)]
-pub fn session_worker(domain: Option<&str>) -> usize {
-    let workers = routers()
-        .lock()
-        .as_ref()
-        .map_or(1, |pool| pool.senders.len());
-    domain.map_or(0, |name| someipx_config::domain_worker(name, workers))
-}
-#[cfg(unix)]
-pub fn handoff(
-    prepared: crate::ipc_session::PreparedSession,
-    target: usize,
-) -> Result<(), Box<crate::ipc_session::PreparedSession>> {
-    let pool = routers().lock();
-    let Some(pool) = pool.as_ref() else {
-        return Err(Box::new(prepared));
-    };
-    let incoming = Incoming::Prepared(Box::new(prepared));
-    match pool.senders[target].try_send(incoming) {
-        Ok(()) => Ok(()),
-        Err(error) => match error.into_inner() {
-            Incoming::Prepared(prepared) => Err(prepared),
-            Incoming::Raw(..) => unreachable!(),
-        },
-    }
-}
-
+#[cfg(any(unix, test))]
 fn observe_task(
-    state: &SharedState,
+    runtime: &Runtime,
     worker: usize,
     name: &'static str,
     result: Result<(), tokio::task::JoinError>,
     stopping: bool,
 ) -> TaskState {
-    let mut runtime = state.borrow_mut();
     // A child may consume shutdown before its supervisor's select branch.
     // Classify the exit atomically with the authoritative global stop state.
     let stopping = stopping || runtime.is_stopping();
@@ -671,7 +492,6 @@ fn observe_task(
         TaskState::Failed
     };
     runtime.task_state(worker, name, exit_state);
-    drop(runtime);
     if !healthy_exit {
         log::error!(
             "critical task exited worker={worker} component={name} stopping={stopping} outcome={}",
@@ -684,8 +504,10 @@ fn observe_task(
     }
     exit_state
 }
+
+#[cfg(any(unix, test))]
 async fn finish_task(
-    state: &SharedState,
+    runtime: &Runtime,
     worker: usize,
     name: &'static str,
     mut task: tokio::task::JoinHandle<()>,
@@ -693,12 +515,10 @@ async fn finish_task(
 ) {
     match tokio::time::timeout_at(deadline, &mut task).await {
         Ok(result) => {
-            observe_task(state, worker, name, result, true);
+            observe_task(runtime, worker, name, result, true);
         }
         Err(_) => {
-            state
-                .borrow_mut()
-                .task_state(worker, name, TaskState::Failed);
+            runtime.task_state(worker, name, TaskState::Failed);
             log::error!("critical task drain deadline exceeded worker={worker} component={name}");
             task.abort();
             let _ = task.await;
@@ -707,27 +527,28 @@ async fn finish_task(
 }
 
 /// Reports thread panics without logging panic payloads or configuration contents.
+#[cfg(unix)]
 pub(crate) struct CriticalThread {
-    state: SharedState,
+    runtime: Arc<Runtime>,
     worker: usize,
     component: &'static str,
 }
+#[cfg(unix)]
 impl CriticalThread {
-    pub(crate) fn new(state: SharedState, worker: usize, component: &'static str) -> Self {
-        state
-            .borrow_mut()
-            .task_state(worker, component, TaskState::Running);
+    pub(crate) fn new(runtime: Arc<Runtime>, worker: usize, component: &'static str) -> Self {
+        runtime.task_state(worker, component, TaskState::Running);
         Self {
-            state,
+            runtime,
             worker,
             component,
         }
     }
 }
+#[cfg(unix)]
 impl Drop for CriticalThread {
     fn drop(&mut self) {
         let failed = std::thread::panicking();
-        self.state.borrow_mut().task_state(
+        self.runtime.task_state(
             self.worker,
             self.component,
             if failed {
@@ -745,19 +566,19 @@ impl Drop for CriticalThread {
         }
     }
 }
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use someipx_ipc::{Command, Reply, Request, ServerMessage};
-    fn status(state: &SharedState) -> serde_json::Value {
+    fn status(runtime: &Runtime) -> serde_json::Value {
         let (tx, mut rx) = someipx_runtime::runtime_channel(8);
-        let mut runtime = state.borrow_mut();
         let app = runtime.attach("health-observer".into(), tx).unwrap();
         runtime.handle(
-            app.id,
+            &app,
             Request {
                 id: 1,
-                session: Some(app),
+                session: Some(*app),
                 command: Command::Snapshot,
             },
         );
@@ -768,48 +589,46 @@ mod tests {
         else {
             panic!("snapshot")
         };
-        runtime.disconnect(app.id);
+        runtime.disconnect(&app);
         value
     }
     #[tokio::test(flavor = "current_thread")]
     async fn critical_task_panic_and_unexpected_return_clear_readiness() {
-        let state = SharedState::new(Runtime::new(1));
-        state.borrow_mut().expect_task(0, "network", false);
-        state
-            .borrow_mut()
-            .task_state(0, "network", TaskState::Running);
-        assert_eq!(status(&state)["core_ready"], true);
+        let runtime = Runtime::new(1);
+        runtime.expect_task(0, "network", false);
+        runtime.task_state(0, "network", TaskState::Running);
+        assert_eq!(status(&runtime)["core_ready"], true);
         let task = tokio::spawn(async { panic!("injected task failure") });
-        observe_task(&state, 0, "network", task.await, false);
-        assert_eq!(status(&state)["alive"], true);
-        assert_eq!(status(&state)["core_ready"], false);
-        state.borrow_mut().expect_task(0, "network", false);
-        observe_task(&state, 0, "network", Ok(()), false);
-        assert_eq!(status(&state)["health"]["tasks"][0]["state"], "failed");
+        observe_task(&runtime, 0, "network", task.await, false);
+        assert_eq!(status(&runtime)["alive"], true);
+        assert_eq!(status(&runtime)["core_ready"], false);
+        runtime.expect_task(0, "network", false);
+        observe_task(&runtime, 0, "network", Ok(()), false);
+        assert_eq!(status(&runtime)["health"]["tasks"][0]["state"], "failed");
     }
     #[tokio::test(flavor = "current_thread")]
     async fn shutdown_aborts_and_awaits_stuck_task_at_common_deadline() {
-        let state = SharedState::new(Runtime::new(1));
-        state.borrow_mut().expect_task(0, "network", false);
+        let runtime = Runtime::new(1);
+        runtime.expect_task(0, "network", false);
         let (dropped, observed) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _dropped = dropped;
             std::future::pending::<()>().await;
         });
         tokio::task::yield_now().await;
-        finish_task(&state, 0, "network", task, tokio::time::Instant::now()).await;
+        finish_task(&runtime, 0, "network", task, tokio::time::Instant::now()).await;
         assert!(observed.await.is_err());
-        assert_eq!(status(&state)["health"]["tasks"][0]["state"], "failed");
+        assert_eq!(status(&runtime)["health"]["tasks"][0]["state"], "failed");
     }
     #[tokio::test(flavor = "current_thread")]
     async fn child_shutdown_before_supervisor_branch_is_a_normal_exit() {
-        let state = SharedState::new(Runtime::new(1));
-        state.borrow_mut().expect_task(0, "network", false);
-        state.borrow_mut().shutdown();
+        let runtime = Runtime::new(1);
+        runtime.expect_task(0, "network", false);
+        runtime.shutdown();
         assert_eq!(
-            observe_task(&state, 0, "network", Ok(()), false),
+            observe_task(&runtime, 0, "network", Ok(()), false),
             TaskState::Stopped
         );
-        assert!(state.borrow().is_stopping());
+        assert!(runtime.is_stopping());
     }
 }

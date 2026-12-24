@@ -12,29 +12,43 @@ use std::{
 use tokio::sync::{mpsc, watch};
 // Each measurement runs its daemon actors on one LocalSet. Other domains and
 // test workers must never contribute timestamps to the current round.
-thread_local! {
-    pub(crate) static APPLIED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    pub(crate) static WRITING: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+#[derive(Default)]
+pub(crate) struct LatencyProbe {
+    applied: std::cell::Cell<Option<Instant>>,
+    writing: std::cell::Cell<Option<Instant>>,
 }
-pub(crate) fn writing(message: &someipx_ipc::ServerMessage) {
-    if matches!(message, someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Service {
-        service, discovered: false, ..
-    }) if service.domain == "q04")
-        && WRITING.get().is_none()
-    {
-        WRITING.set(Some(Instant::now()));
+impl LatencyProbe {
+    pub(crate) fn reset(&self) {
+        self.applied.set(None);
+        self.writing.set(None);
+    }
+    pub(crate) fn record_applied(&self) {
+        self.applied.set(Some(Instant::now()));
+    }
+    pub(crate) fn record_writing(&self, message: &someipx_ipc::ServerMessage) {
+        if matches!(message, someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Service {
+            service, discovered: false, ..
+        }) if service.domain == "q04")
+            && self.writing.get().is_none()
+        {
+            self.writing.set(Some(Instant::now()));
+        }
+    }
+    pub(crate) fn applied(&self) -> Option<Instant> {
+        self.applied.get()
+    }
+    pub(crate) fn writing(&self) -> Option<Instant> {
+        self.writing.get()
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn controlled_interface_loss_to_sdk_callback() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new().run_until(measure(false)).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn interface_loss_while_subscription_callbacks_are_busy() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new().run_until(measure(true)).await;
 }
 
@@ -86,7 +100,14 @@ async fn occupy_subscription_workers(
 }
 
 async fn measure(busy: bool) {
-    let original = sample_interfaces().unwrap().interfaces;
+    let runtime = Arc::new(someipx_runtime::Runtime::new(123));
+    let daemon_ctx = crate::context::DaemonContext::new(runtime);
+    let probe = Rc::new(LatencyProbe::default());
+    let ctx = crate::context::WorkerContext::for_test_with_latency_probe(
+        Arc::clone(&daemon_ctx),
+        Rc::clone(&probe),
+    );
+    let original = daemon_ctx.host().sample_interfaces().unwrap().interfaces;
     let iface = original
         .iter()
         .find(|i| i.address == std::net::Ipv4Addr::LOCALHOST && i.up)
@@ -115,19 +136,25 @@ async fn measure(busy: bool) {
             vec![someipx_config::ConfigDocument::parse("q04", &config).unwrap()],
         )
         .unwrap();
-    let state = crate::State::new(someipx_runtime::Runtime::new(123));
-    let (manager, config_worker) = crate::Configuration::new(store.clone(), state.clone()).unwrap();
+    let (manager, config_worker) =
+        crate::Configuration::new(store.clone(), Arc::clone(&daemon_ctx)).unwrap();
     let (stop, rx) = watch::channel(false);
     let (_cfg_tx, cfg_rx) = watch::channel(0u64);
     let actor = start(
-        state.clone(),
+        ctx.clone(),
         Rc::new(RefCell::new(store)),
         cfg_rx,
         rx.clone(),
     );
-    let path = std::env::temp_dir().join(format!("sx-q04-{}.sock", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "sx-q04-{}-{}.sock",
+        std::process::id(),
+        if busy { "busy" } else { "idle" }
+    ));
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let _cleanup = crate::BoundSocketPath::capture(&path).unwrap();
+    let accept_daemon = Arc::clone(&daemon_ctx);
+    let accept_ctx = ctx.clone();
     let accept = tokio::task::spawn_local(async move {
         let mut listening = rx.clone();
         let mut sessions = tokio::task::JoinSet::new();
@@ -140,8 +167,8 @@ async fn measure(busy: bool) {
             let permit = permits.clone().try_acquire_owned().unwrap();
             sessions.spawn_local(crate::ipc_session::run(
                 socket,
-                crate::execution::Admission::new(permit),
-                state.clone(),
+                crate::execution::Admission::new(permit, Arc::clone(&accept_daemon)),
+                accept_ctx.clone(),
                 manager.clone(),
                 crate::ipc_session::AdminPolicy::for_current_user(),
                 false,
@@ -218,8 +245,7 @@ async fn measure(busy: bool) {
     let (mut daemon, mut sdk) = (vec![], vec![]);
     let mut samples = Vec::new();
     for _ in 0..if busy { 1 } else { 100 } {
-        APPLIED.set(None);
-        WRITING.set(None);
+        probe.reset();
         let observation = down.clone();
         let start = Instant::now();
         let release = gate.as_ref().map(|gate| {
@@ -231,10 +257,10 @@ async fn measure(busy: bool) {
                 cv.notify_all();
             })
         });
-        observe_for_test(observation);
+        daemon_ctx.host().observe_for_test(observation);
         let (_, notified) = next(&mut notices, false).await;
-        let applied = APPLIED.get().unwrap();
-        let writing = WRITING.get().unwrap();
+        let applied = probe.applied().unwrap();
+        let writing = probe.writing().unwrap();
         samples.push((
             (applied - start).as_micros(),
             (writing - applied).as_micros(),
@@ -245,7 +271,7 @@ async fn measure(busy: bool) {
         if let Some(release) = release {
             release.await.unwrap();
         }
-        observe_for_test(original.clone());
+        daemon_ctx.host().observe_for_test(original.clone());
         next(&mut notices, true).await;
     }
     let peak = sdk
@@ -282,5 +308,5 @@ async fn measure(busy: bool) {
     actor.await.unwrap();
     accept.await.unwrap();
     config_worker.join().unwrap();
-    crate::endpoint_pool::prepare(&Default::default()).unwrap();
+    daemon_ctx.endpoints().prepare(&Default::default()).unwrap();
 }

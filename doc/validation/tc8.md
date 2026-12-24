@@ -38,7 +38,7 @@ python3 tests/tc8/server/tester.py run --config /tmp/tc8-parameters.json \
 [运行脚本](../../tests/tc8/server/run_someipx.py) 在本机启动 `someipxd` 与 `tc8_server` 示例应用，并通过 SSH 将独立 Python Tester 部署到对端主机运行（SOME/IP 报文直接经网络接口互通，SSH 仅用于启停控制与结果收集）：
 
 ```sh
-cargo build --locked -p someipx-runtime --bins
+cargo build --locked -p someipx-daemon --bins
 cargo build --locked -p someipx-sdk --example tc8_server
 
 python3 tests/tc8/server/run_someipx.py \
@@ -101,7 +101,7 @@ python3 -m unittest discover -s tests/tc8/server -p 'test_*.py' -v
 在仓库根目录（或解压后的原生 SDK 包目录）执行：
 
 ```sh
-cargo build --offline --locked -p someipx-runtime -p someipx-sdk-c
+cargo build --offline --locked -p someipx-daemon -p someipx-sdk-c
 cargo build --offline --locked -p someipx-sdk --example tc8_ets
 
 # 运行指定用例或省略 --case 遍历完整目录

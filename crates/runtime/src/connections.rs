@@ -7,11 +7,36 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 const TRACKED: usize = 4096;
 const METADATA_BYTES: usize = 8 * 1024 * 1024;
+const UNSET_QUEUE: usize = usize::MAX;
+
+struct QueueTelemetry {
+    items: AtomicUsize,
+    bytes: AtomicUsize,
+}
+impl QueueTelemetry {
+    fn new() -> Self {
+        Self {
+            items: AtomicUsize::new(UNSET_QUEUE),
+            bytes: AtomicUsize::new(UNSET_QUEUE),
+        }
+    }
+    fn load(&self) -> (Option<usize>, Option<usize>) {
+        let items = self.items.load(Ordering::Relaxed);
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        (
+            (items != UNSET_QUEUE).then_some(items),
+            (bytes != UNSET_QUEUE).then_some(bytes),
+        )
+    }
+}
 type Key = (
     String,
     &'static str,
@@ -78,17 +103,17 @@ struct Entry {
     state: State,
     since: Instant,
     incarnation: u64,
-    queue_items: Option<usize>,
-    queue_bytes: Option<usize>,
+    queue: Arc<QueueTelemetry>,
     datagram_budget: Option<someipx_wire::ByteBudget>,
     error: Option<String>,
 }
 impl Entry {
     fn snapshot(&self, id: u64) -> serde_json::Value {
+        let (queue_items, queue_bytes) = self.queue.load();
         serde_json::json!({"id":id,"domain":self.identity.domain,"services":self.identity.services.iter().take(64).collect::<Vec<_>>(),"services_truncated":self.identity.services.len().saturating_sub(64),
             "session_id":self.session,"role":self.identity.role,"transport":self.identity.transport,"local":self.identity.local.filter(|p|p.port()!=0),"local_bind_address":self.identity.local.filter(|p|p.port()==0).map(|p|p.ip()),"peer":self.identity.peer,"state":self.state,
             "state_age_ms":self.since.elapsed().as_millis(),"incarnation":self.incarnation,"socket_ready":self.state==State::Ready,
-            "queue_items":self.queue_items,"queue_bytes":self.queue_bytes,"datagram_retained_bytes":self.datagram_budget.as_ref().map(|b| b.used()),"error_kind":self.error})
+            "queue_items":queue_items,"queue_bytes":queue_bytes,"datagram_retained_bytes":self.datagram_budget.as_ref().map(|b| b.used()),"error_kind":self.error})
     }
 }
 struct Fault {
@@ -223,6 +248,7 @@ pub struct Connection(Arc<Lease>);
 struct Lease {
     monitor: Monitor,
     id: Option<u64>,
+    queue: Option<Arc<QueueTelemetry>>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -263,13 +289,14 @@ impl Monitor {
     pub fn register(&self, identity: Identity) -> Connection {
         let mut b = self.0.lock();
         let weight = identity.weight();
-        let id = if b.entries.len() < TRACKED
+        let (id, queue) = if b.entries.len() < TRACKED
             && b.next < u64::MAX
             && weight <= METADATA_BYTES.saturating_sub(b.entry_bytes)
         {
             b.entry_bytes += weight;
             b.next += 1;
             let id = b.next;
+            let queue = Arc::new(QueueTelemetry::new());
             b.entries.insert(
                 id,
                 Entry {
@@ -279,22 +306,22 @@ impl Monitor {
                     state: State::Connecting,
                     since: Instant::now(),
                     incarnation: 0,
-                    queue_items: None,
-                    queue_bytes: None,
+                    queue: Arc::clone(&queue),
                     datagram_budget: None,
                     error: None,
                 },
             );
             b.metrics.registered_objects = b.metrics.registered_objects.saturating_add(1);
-            Some(id)
+            (Some(id), Some(queue))
         } else {
             b.omitted_active += 1;
             b.metrics.omitted_registrations = b.metrics.omitted_registrations.saturating_add(1);
-            None
+            (None, None)
         };
         Connection(Arc::new(Lease {
             monitor: self.clone(),
             id,
+            queue,
         }))
     }
     /// Called on explicit withdrawal of the last local use, not on a failed attempt.
@@ -600,10 +627,14 @@ impl Connection {
         }
     }
     pub fn queue(&self, items: usize, bytes: Option<usize>) {
-        let mut b = self.0.monitor.0.lock();
-        if let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) {
-            e.queue_items = Some(items);
-            e.queue_bytes = bytes;
+        if let Some(queue) = &self.0.queue {
+            queue
+                .items
+                .store(items.min(UNSET_QUEUE - 1), Ordering::Relaxed);
+            queue.bytes.store(
+                bytes.map_or(UNSET_QUEUE, |b| b.min(UNSET_QUEUE - 1)),
+                Ordering::Relaxed,
+            );
         }
     }
 }

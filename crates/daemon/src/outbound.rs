@@ -1,5 +1,6 @@
 //! Shared client physical associations: one decoder for concurrent RPC and notification users.
 //! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Protocol.
+use crate::context::WorkerContext;
 use crate::stream_send::RcTcpWrite;
 use someipx_config::{ClientIdPrefix, SecurityProfile, ServiceContract, Transport};
 use someipx_runtime::limits::*;
@@ -61,7 +62,7 @@ impl Drop for Cancellation {
     }
 }
 struct Call {
-    runtime_call: Option<(crate::State, u64)>,
+    runtime_call: Option<(std::sync::Arc<someipx_runtime::Runtime>, u64)>,
     cancelled: Rc<Cell<bool>>,
     service_id: u16,
     major: u8,
@@ -75,6 +76,7 @@ struct Call {
     permit: Permit,
 }
 struct Inner {
+    ctx: Rc<WorkerContext>,
     route: crate::remote::Route,
     service: Rc<ServiceContract>,
     network_interface: String,
@@ -109,7 +111,7 @@ impl Drop for Inner {
                 .contains_key(&(self.service.service_id, self.service.major));
             if !other_method && !notifications {
                 let key = &self.service.key();
-                crate::execution::connection_monitor().forget_outbound(
+                self.ctx.connections().forget_outbound(
                     &someipx_ipc::ServiceKey {
                         domain: key.domain.clone(),
                         service_id: key.service_id,
@@ -131,17 +133,20 @@ pub struct Outbound {
 }
 impl Outbound {
     pub fn new(
+        ctx: Rc<WorkerContext>,
         route: crate::remote::Route,
         domain: &someipx_config::Domain,
         security: Option<crate::endpoint_pool::SecurityContexts>,
     ) -> Self {
+        let network_generation = ctx.host().generation(domain);
         Self {
             inner: Rc::new(Inner {
+                ctx,
                 service: Rc::new(route.interface.clone()),
                 local: SocketAddr::new(domain.address, 0),
                 route,
                 network_interface: domain.interface.clone(),
-                network_generation: crate::host::generation(domain),
+                network_generation,
                 client_id_prefix: domain.client_id_prefix,
                 socket_buffers: domain.socket_buffers,
                 domain_qos: domain.qos,
@@ -156,7 +161,7 @@ impl Outbound {
     }
     pub async fn call(
         &self,
-        runtime_call: Option<(crate::State, u64)>,
+        runtime_call: Option<(std::sync::Arc<someipx_runtime::Runtime>, u64)>,
         method: u16,
         payload: impl Into<someipx_ipc::Payload>,
         wire_prefix: Option<[u8; 8]>,
@@ -197,10 +202,11 @@ impl Outbound {
             .inner
             .network_generation
             .filter(|generation| {
-                crate::host::network_generation(
-                    &self.inner.network_interface,
-                    self.inner.local.ip(),
-                ) == Some(*generation)
+                self.inner
+                    .ctx
+                    .host()
+                    .network_generation(&self.inner.network_interface, self.inner.local.ip())
+                    == Some(*generation)
             })
             .ok_or_else(|| {
                 failure(
@@ -227,6 +233,7 @@ impl Outbound {
             association
         } else {
             let definition = Definition {
+                ctx: self.inner.ctx.clone(),
                 socket_buffers: self.inner.socket_buffers,
                 socket_qos: self
                     .inner
@@ -428,7 +435,10 @@ impl Drop for Association {
         self.task.abort();
     }
 }
-thread_local! { static ASSOCIATIONS: RefCell<Vec<Weak<Association>>> = const { RefCell::new(Vec::new()) }; }
+#[derive(Default)]
+pub(crate) struct OutboundRegistry {
+    associations: RefCell<Vec<Weak<Association>>>,
+}
 fn same_physical(a: &Definition, b: &Definition) -> bool {
     a.interface.domain == b.interface.domain
         && a.network_interface == b.network_interface
@@ -449,18 +459,20 @@ fn same_physical(a: &Definition, b: &Definition) -> bool {
         && a.receive_return_code == b.receive_return_code
         && a.budget == b.budget
 }
-// Reuse the process-wide Client ID pool shared with Ordinary Profile E2E apps.
+// Reuse the runtime-scoped Client ID pool shared with Ordinary Profile E2E apps.
 type ClientId = someipx_runtime::ClientIdLease;
 fn allocate_client_id(
+    ctx: &WorkerContext,
     prefix: ClientIdPrefix,
     transport: &Transport,
     tp_timeout_ms: u64,
 ) -> io::Result<Rc<ClientId>> {
-    someipx_runtime::allocate_client_id(
-        prefix,
-        someipx_runtime::client_id_quarantine(transport, tp_timeout_ms),
-    )
-    .map(Rc::new)
+    ctx.client_ids()
+        .allocate(
+            prefix,
+            someipx_runtime::client_id_quarantine(transport, tp_timeout_ms),
+        )
+        .map(Rc::new)
 }
 // The stream owns its CID lease. The actual socket/TLS object is dropped first,
 // and the CID returns to the pool only after both split I/O halves are gone.
@@ -504,6 +516,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientIo<S> {
 }
 fn new_association(definition: Definition, next: u32) -> io::Result<Rc<Association>> {
     let client_id = allocate_client_id(
+        &definition.ctx,
         definition.client_id_prefix,
         &definition.transport,
         definition.tp_timeout_ms,
@@ -521,58 +534,60 @@ fn new_association(definition: Definition, next: u32) -> io::Result<Rc<Associati
     }))
 }
 fn acquire(definition: Definition, service: Rc<ServiceContract>) -> io::Result<Rc<Association>> {
-    ASSOCIATIONS.with(|registry| {
-        let mut entries = registry.borrow_mut();
-        entries.retain(|entry| entry.strong_count() != 0);
-        let association = if let Some(existing) = entries
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|a| same_physical(&a.definition, &definition))
-        {
-            existing
-        } else {
-            let association = new_association(definition, 1)?;
-            entries.push(Rc::downgrade(&association));
-            association
-        };
-        let mut members = association.shared.members.borrow_mut();
-        members.retain(|member| member.strong_count() != 0);
-        members.push(Rc::downgrade(&service));
-        drop(members);
-        association.shared.bump_members();
-        association.shared.wake.notify_one();
-        Ok(association)
-    })
+    let ctx = definition.ctx.clone();
+    let mut entries = ctx.outbound().associations.borrow_mut();
+    entries.retain(|entry| entry.strong_count() != 0);
+    let association = if let Some(existing) = entries
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|a| same_physical(&a.definition, &definition))
+    {
+        existing
+    } else {
+        let association = new_association(definition, 1)?;
+        entries.push(Rc::downgrade(&association));
+        association
+    };
+    let mut members = association.shared.members.borrow_mut();
+    members.retain(|member| member.strong_count() != 0);
+    members.push(Rc::downgrade(&service));
+    drop(members);
+    association.shared.bump_members();
+    association.shared.wake.notify_one();
+    Ok(association)
 }
 /// Subscription intent was explicitly withdrawn. Preserve a shared physical
 /// fault when the same service still has a method user for that peer.
-pub fn release_notifications(service: &someipx_ipc::ServiceKey, transport: &Transport) {
-    let method_peers = ASSOCIATIONS.with(|registry| {
-        registry
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|a| {
-                a.definition.interface.domain == service.domain
-                    && &a.definition.transport == transport
-            })
-            .filter(|a| {
-                a.shared
-                    .method_members
-                    .borrow()
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .any(|member| {
-                        member.domain == service.domain
-                            && member.service_id == service.service_id
-                            && member.instance_id == service.instance_id
-                            && member.major == service.major
-                    })
-            })
-            .map(|a| a.definition.target)
-            .collect()
-    });
-    crate::execution::connection_monitor().forget_unused_outbound(
+pub fn release_notifications(
+    ctx: &WorkerContext,
+    service: &someipx_ipc::ServiceKey,
+    transport: &Transport,
+) {
+    let method_peers = ctx
+        .outbound()
+        .associations
+        .borrow()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|a| {
+            a.definition.interface.domain == service.domain && &a.definition.transport == transport
+        })
+        .filter(|a| {
+            a.shared
+                .method_members
+                .borrow()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|member| {
+                    member.domain == service.domain
+                        && member.service_id == service.service_id
+                        && member.instance_id == service.instance_id
+                        && member.major == service.major
+                })
+        })
+        .map(|a| a.definition.target)
+        .collect();
+    ctx.connections().forget_unused_outbound(
         service,
         crate::execution::transport(transport),
         &method_peers,
@@ -600,6 +615,7 @@ impl Drop for Notifications {
 }
 impl Notifications {
     pub fn connect(
+        ctx: Rc<WorkerContext>,
         domain: &someipx_config::Domain,
         route: &crate::remote::Route,
         security: Option<SecurityProfile>,
@@ -607,30 +623,33 @@ impl Notifications {
         wake: Rc<tokio::sync::Notify>,
     ) -> io::Result<Self> {
         let security = if matches!(transport, Transport::Tls | Transport::Dtls) {
-            Some(crate::endpoint_pool::security_profile(
-                security.as_ref().ok_or_else(|| {
-                    failure(
-                        io::ErrorKind::PermissionDenied,
-                        "notification security profile missing",
-                    )
-                })?,
-            )?)
+            Some(
+                ctx.endpoints()
+                    .security_profile(security.as_ref().ok_or_else(|| {
+                        failure(
+                            io::ErrorKind::PermissionDenied,
+                            "notification security profile missing",
+                        )
+                    })?)?,
+            )
         } else {
             None
         };
+        let network_generation = ctx.host().generation(domain).ok_or_else(|| {
+            failure(
+                io::ErrorKind::NotConnected,
+                "notification network is offline",
+            )
+        })?;
         let definition = Definition {
+            ctx,
             socket_buffers: domain.socket_buffers,
             socket_qos: domain
                 .qos
                 .for_transport(&transport)
                 .merge_override(route.interface.qos),
             network_interface: domain.interface.clone(),
-            network_generation: crate::host::generation(domain).ok_or_else(|| {
-                failure(
-                    io::ErrorKind::NotConnected,
-                    "notification network is offline",
-                )
-            })?,
+            network_generation,
             network_address: domain.address,
             client_id_prefix: domain.client_id_prefix,
             interface: route.interface.clone(),
@@ -776,6 +795,7 @@ fn known_tp(members: &RefCell<Vec<Weak<ServiceContract>>>, message: &Message) ->
 }
 #[derive(Clone)]
 struct Definition {
+    ctx: Rc<WorkerContext>,
     socket_buffers: someipx_config::SocketBuffers,
     socket_qos: someipx_config::SocketQos,
     network_interface: String,
@@ -793,7 +813,9 @@ struct Definition {
 }
 impl Definition {
     fn binding_current(&self) -> bool {
-        crate::host::network_generation(&self.network_interface, self.network_address)
+        self.ctx
+            .host()
+            .network_generation(&self.network_interface, self.network_address)
             == Some(self.network_generation)
             && self
                 .security
@@ -810,7 +832,7 @@ struct PendingRequest {
     _permit: Permit,
 }
 struct SendJob {
-    runtime_call: Option<(crate::State, u64)>,
+    runtime_call: Option<(std::sync::Arc<someipx_runtime::Runtime>, u64)>,
     binding: Rc<Definition>,
     _permit: Permit,
     cancelled: Rc<Cell<bool>>,
@@ -826,7 +848,7 @@ impl SendJob {
     fn mark_written(&self) {
         self.sent.set(Some(Instant::now()));
         if let Some((runtime, token)) = &self.runtime_call {
-            runtime.borrow_mut().outbound_written(*token);
+            runtime.outbound_written(*token);
         }
     }
 }
@@ -880,7 +902,10 @@ async fn while_bound<T>(
     binding: &Definition,
     future: impl std::future::Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
-    let invalidated = crate::endpoint_pool::wait_invalidated(|| binding.binding_current());
+    let invalidated = binding
+        .ctx
+        .endpoints()
+        .wait_invalidated(|| binding.binding_current());
     tokio::pin!(future, invalidated);
     std::future::poll_fn(|cx| {
         if !binding.binding_current() || invalidated.as_mut().poll(cx).is_ready() {
@@ -1741,14 +1766,14 @@ async fn connect(d: &Definition, deadline: Instant, shared: &Shared) -> io::Resu
 
     let client_id = match shared.reserved_client.take() {
         Some(reserved) => reserved,
-        None => allocate_client_id(d.client_id_prefix, &d.transport, d.tp_timeout_ms)?,
+        None => allocate_client_id(&d.ctx, d.client_id_prefix, &d.transport, d.tp_timeout_ms)?,
     };
     let lease = client_id.clone();
     shared.client_id.set(client_id.value);
     if let Some(previous) = shared.diagnostic.borrow().as_ref() {
         previous.services(shared.service_keys());
     }
-    let diagnostic = crate::execution::connection(someipx_runtime::connections::Identity {
+    let diagnostic = d.ctx.connection(someipx_runtime::connections::Identity {
         domain: d.interface.domain.clone(),
         services: shared.service_keys(),
         role: "outbound",
@@ -1796,7 +1821,7 @@ async fn connect_work(
     match d.transport {
         Transport::Udp => {
             let socket = if d.local.port() != 0 {
-                let socket = crate::endpoint_pool::static_receiver(d.local)?;
+                let socket = d.ctx.endpoints().static_receiver(d.local)?;
                 socket.set_nonblocking(true)?;
                 tokio::net::UdpSocket::from_std(socket)?
             } else {
@@ -2030,8 +2055,10 @@ async fn actor_at(
         ordinary_e2e_highest: HashMap::new(),
         retired: VecDeque::new(),
     };
-    let binding_invalidated =
-        crate::endpoint_pool::wait_invalidated(|| definition.binding_current());
+    let binding_invalidated = definition
+        .ctx
+        .endpoints()
+        .wait_invalidated(|| definition.binding_current());
     let expiry_sleep = sleep_until(Instant::now() + IDLE_CONNECTION_TIMEOUT);
     tokio::pin!(binding_invalidated, expiry_sleep);
     let mut sleep_target: Option<Instant> = None;
@@ -2246,7 +2273,7 @@ async fn actor_at(
     drop(connection);
     let k = &definition.interface.key();
     let peer = Some(definition.target);
-    crate::execution::connection_monitor().forget_outbound(
+    definition.ctx.connections().forget_outbound(
         &someipx_ipc::ServiceKey {
             domain: k.domain.clone(),
             service_id: k.service_id,
@@ -2307,7 +2334,9 @@ fn handle_event(
             }
         }
         Some(Event::Message(message, received_at)) => {
-            crate::execution::record_network(&definition.interface.domain, message.payload.len());
+            definition
+                .ctx
+                .record_network(&definition.interface.domain, message.payload.len());
             let id = PendingKey::from_message(&message);
             let mismatch = match pending.get(&id) {
                 Some(p) => response_mismatch(&message, received_at, p),
@@ -2516,9 +2545,7 @@ async fn submit(
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
-                    runtime
-                        .borrow_mut()
-                        .outbound_dispatched(*token, origin, true);
+                    runtime.outbound_dispatched(*token, origin, true);
                 }
                 if call.ff {
                     let _ = call.result.send(Ok(None));
@@ -2542,9 +2569,7 @@ async fn submit(
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
-                    runtime
-                        .borrow_mut()
-                        .outbound_dispatched(*token, origin, false);
+                    runtime.outbound_dispatched(*token, origin, false);
                 }
                 let err = failure(io::ErrorKind::WriteZero, "partial UDP datagram");
                 c.readiness.fail(err.kind(), &err.to_string());
@@ -2561,9 +2586,7 @@ async fn submit(
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
-                    runtime
-                        .borrow_mut()
-                        .outbound_dispatched(*token, origin, false);
+                    runtime.outbound_dispatched(*token, origin, false);
                 }
                 c.readiness.fail(e.kind(), &e.to_string());
                 c.diagnostic.failed(e.kind());
@@ -2599,9 +2622,7 @@ async fn submit(
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
-                    runtime
-                        .borrow_mut()
-                        .outbound_dispatched(*token, origin, true);
+                    runtime.outbound_dispatched(*token, origin, true);
                 }
                 if call.ff {
                     let _ = call.result.send(Ok(None));
@@ -2624,9 +2645,7 @@ async fn submit(
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
-                    runtime
-                        .borrow_mut()
-                        .outbound_dispatched(*token, origin, false);
+                    runtime.outbound_dispatched(*token, origin, false);
                 }
                 let err = failure(io::ErrorKind::WriteZero, "partial stream write");
                 c.readiness.fail(err.kind(), &err.to_string());
@@ -2647,9 +2666,7 @@ async fn submit(
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
-                    runtime
-                        .borrow_mut()
-                        .outbound_dispatched(*token, origin, false);
+                    runtime.outbound_dispatched(*token, origin, false);
                 }
                 c.readiness.fail(e.kind(), &e.to_string());
                 c.diagnostic.failed(e.kind());
@@ -2664,9 +2681,7 @@ async fn submit(
         }
     }
     if let (Some((runtime, token)), Some(origin)) = (&call.runtime_call, outbound_origin) {
-        runtime
-            .borrow_mut()
-            .outbound_dispatched(*token, origin, false);
+        runtime.outbound_dispatched(*token, origin, false);
     }
     match c.writer.try_send(SendJob {
         runtime_call: call.runtime_call,

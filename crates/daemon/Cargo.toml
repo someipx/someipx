@@ -1,0 +1,40 @@
+[package]
+name = "someipx-daemon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+log = "0.4"
+bytes = "1"
+parking_lot = "0.12"
+getrandom = "0.3"
+tokio = { version = "1", features = ["sync", "rt", "net", "io-util", "time", "macros"] }
+someipx-runtime = { path = "../runtime" }
+someipx-observability = { path = "../observability" }
+someipx-transport = { path = "../transport" }
+someipx-platform = { path = "../platform" }
+ctrlc = "3.4"
+someipx-config = { path = "../config" }
+someipx-ipc = { path = "../ipc", features = ["bytes-interop"] }
+someipx-wire = { path = "../wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "someipxd"
+path = "src/main.rs"
+
+[[bin]]
+name = "someipxctl"
+path = "src/ctl.rs"
+
+[dev-dependencies]
+openssl = "0.10"
+someipx-sdk = { path = "../sdk-rs" }
+
+[features]
+vendored-openssl = ["someipx-platform/vendored-openssl"]

@@ -157,3 +157,4 @@ flowchart LR
 | `diagnostics.domains` | 各网络域的物理网卡、IP 地址、端口及离线状态 |
 | `diagnostics.services` | 本机已提供服务的就绪状态、版本及关联应用 |
 | `diagnostics.remote_services` | 远端服务的发现与路由绑定状态 |
+| `diagnostics.runtime_lock` | 守护进程运行时状态分片锁的累计调用、争用次数、等待与持有纳秒数汇总及按分片明细（`shards`） |

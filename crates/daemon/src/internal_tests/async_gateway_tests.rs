@@ -1,18 +1,18 @@
 use super::*;
 use someipx_ipc::ErrorCode;
 fn command(
-    runtime: &mut someipx_runtime::Runtime,
-    session: someipx_ipc::Session,
+    runtime: &someipx_runtime::Runtime,
+    session: &someipx_runtime::SessionHandle,
     sequence: &mut u64,
     command: Command,
     replies: &mut someipx_runtime::RuntimeReceiver,
 ) -> Reply {
     *sequence += 1;
     runtime.handle(
-        session.id,
+        session,
         Request {
             id: *sequence,
-            session: Some(session),
+            session: Some(**session),
             command,
         },
     );
@@ -39,18 +39,18 @@ fn publication_fixture(
     service: ServiceKey,
 ) -> (
     someipx_runtime::Runtime,
-    someipx_ipc::Session,
+    someipx_runtime::SessionHandle,
     u64,
     u64,
     someipx_runtime::PublicationValidity,
 ) {
-    let mut runtime = someipx_runtime::Runtime::new(1);
+    let runtime = someipx_runtime::Runtime::new(1);
     let (tx, mut replies) = runtime_channel(64);
     let session = runtime.attach("publication-owner".into(), tx).unwrap();
     let mut sequence = 0;
     let Reply::Handle { handle: publisher } = command(
-        &mut runtime,
-        session,
+        &runtime,
+        &session,
         &mut sequence,
         Command::RegisterEvent {
             service: service.clone(),
@@ -61,8 +61,8 @@ fn publication_fixture(
         panic!()
     };
     let Reply::Handle { handle: offer } = command(
-        &mut runtime,
-        session,
+        &runtime,
+        &session,
         &mut sequence,
         Command::Provide {
             service: service.clone(),
@@ -72,8 +72,8 @@ fn publication_fixture(
         panic!()
     };
     command(
-        &mut runtime,
-        session,
+        &runtime,
+        &session,
         &mut sequence,
         Command::Publish {
             handle: publisher,
@@ -169,7 +169,7 @@ impl DatagramWrite for FastDatagrams {
 }
 #[test]
 fn idle_reply_never_overtakes_an_inflight_datagram_or_retries_a_sent_packet() {
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let socket = FastDatagrams {
         messages: RefCell::new(Vec::new()),
         attempts: Cell::new(0),
@@ -238,7 +238,7 @@ async fn idle_tcp_reply_preserves_order_and_enqueues_partial_tail() {
     let (stream, peer_addr) = server.unwrap();
     stream.writable().await.unwrap();
     let stream = Rc::new(stream);
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let reply = |payload: Vec<u8>| Message {
         service_id: 4660,
         method_id: 1,
@@ -330,13 +330,13 @@ async fn udp_tp_fast_path_is_bounded_and_blocked_records_resume_or_cancel_withou
         (Some(0), true),
         (blocked_mid_burst, true),
     ] {
-        let (mut runtime, owner, _, _, validity) = publication_fixture(ServiceKey {
+        let (runtime, owner, _, _, validity) = publication_fixture(ServiceKey {
             domain: "fast-tp".into(),
             service_id: 4660,
             instance_id: 1,
             major: 1,
         });
-        let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+        let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
         encode_send(
             &writer,
             &notification(vec![7; 65536]),
@@ -375,7 +375,7 @@ async fn udp_tp_fast_path_is_bounded_and_blocked_records_resume_or_cancel_withou
                     }
                 }
                 if cancel {
-                    runtime.disconnect(owner.id);
+                    runtime.disconnect(&owner);
                 } else {
                     output.resumed.notify_one();
                 }
@@ -439,7 +439,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         io::ErrorKind::WouldBlock,
         io::ErrorKind::Interrupted,
     ] {
-        let (writer, queue) = Writer::channel(Rc::new(|| true));
+        let (writer, queue) = Writer::channel(Binding::from_fn(|| true));
         writer
             .send(
                 vec![b"private-payload-must-not-be-logged".to_vec()],
@@ -455,7 +455,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         datagram_writer(&output, queue, Rc::new(Cell::new(true))).await;
     }
     let live = Rc::new(Cell::new(true));
-    let (writer, queue) = Writer::channel(Rc::new({
+    let (writer, queue) = Writer::channel(Binding::from_fn({
         let live = live.clone();
         move || live.get()
     }));
@@ -529,7 +529,7 @@ async fn udp_send_failure_is_registration_scoped_and_keeps_other_targets_writabl
             instance_id: 1,
             major: 1,
         });
-        let (writer, queue) = Writer::channel(Rc::new(|| true));
+        let (writer, queue) = Writer::channel(Binding::from_fn(|| true));
         let bytes = writer.bytes.clone();
         let old = Rc::new(Cell::new(0));
         let multicast_member = Rc::new(Cell::new(0));
@@ -610,7 +610,7 @@ async fn multicast_keeps_live_static_participant_after_dynamic_registration_expi
         instance_id: 1,
         major: 1,
     });
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let expired = Rc::new(Cell::new(1));
     encode_send(
         &writer,
@@ -645,13 +645,13 @@ async fn multicast_keeps_live_static_participant_after_dynamic_registration_expi
 }
 #[tokio::test(flavor = "current_thread")]
 async fn udp_queue_pressure_and_withdrawal_do_not_report_peer_failure() {
-    let (mut runtime, owner, _, _, validity) = publication_fixture(ServiceKey {
+    let (runtime, owner, _, _, validity) = publication_fixture(ServiceKey {
         domain: "udp-no-send-failure".into(),
         service_id: 4660,
         instance_id: 1,
         major: 1,
     });
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let failures = Rc::new(Cell::new(0));
     let target = "127.0.0.1:3000".parse().unwrap();
     let config = TpConfig {
@@ -675,7 +675,7 @@ async fn udp_queue_pressure_and_withdrawal_do_not_report_peer_failure() {
         enqueue().unwrap();
     }
     assert_eq!(enqueue().unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    runtime.disconnect(owner.id);
+    runtime.disconnect(&owner);
     let output = TargetedDatagrams {
         first_error: Cell::new(Some(io::ErrorKind::HostUnreachable)),
         sent: RefCell::new(Vec::new()),
@@ -695,7 +695,7 @@ async fn udp_queue_pressure_and_withdrawal_do_not_report_peer_failure() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn notification_session_follows_actual_transmissions_including_tp_failure_and_wrap() {
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let target = "127.0.0.1:1".parse().unwrap();
     let cfg = TpConfig {
         datagram_budget: 1416,
@@ -868,7 +868,7 @@ async fn notification_session_follows_actual_transmissions_including_tp_failure_
 }
 #[tokio::test(flavor = "current_thread")]
 async fn stream_notifications_number_at_write_and_leave_response_identity_unchanged() {
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let target = "127.0.0.1:1".parse().unwrap();
     for id in [32769, 32770] {
         writer
@@ -920,8 +920,8 @@ async fn withdrawn_notification_before_its_first_datagram_does_not_consume_sessi
         instance_id: 1,
         major: 1,
     };
-    let (mut runtime, owner, _, _, validity) = publication_fixture(service);
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (runtime, owner, _, _, validity) = publication_fixture(service);
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     encode_send(
         &writer,
         &notification(vec![7; 1401]),
@@ -934,7 +934,7 @@ async fn withdrawn_notification_before_its_first_datagram_does_not_consume_sessi
         WriteScope::Publication(validity, Vec::new()),
     )
     .unwrap();
-    runtime.disconnect(owner.id);
+    runtime.disconnect(&owner);
     let output = RecordedDatagrams {
         messages: RefCell::new(Vec::new()),
         limit: usize::MAX,
@@ -947,7 +947,7 @@ async fn withdrawn_notification_before_its_first_datagram_does_not_consume_sessi
 }
 #[tokio::test(flavor = "current_thread")]
 async fn datagram_bodies_are_allocated_only_after_writer_byte_and_item_reservations() {
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let target = "127.0.0.1:1".parse().unwrap();
     let allocated = Cell::new(false);
     writer.bytes.set(NETWORK_QUEUE_BYTES);
@@ -1020,7 +1020,7 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
         instance_id: 1,
         major: 1,
     };
-    let mut runtime = someipx_runtime::Runtime::new(1);
+    let runtime = someipx_runtime::Runtime::new(1);
     let (tx, mut replies) = runtime_channel(64);
     let owner = runtime.attach("owner".into(), tx).unwrap();
     let (tx, mut other_replies) = runtime_channel(64);
@@ -1028,8 +1028,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
     let mut seq = 0;
     let mut other_seq = 0;
     let Reply::Handle { handle: event } = command(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         &mut seq,
         Command::RegisterEvent {
             service: service.clone(),
@@ -1049,13 +1049,13 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
         initial_wire_prefix: None,
     };
     let Reply::Handle { handle: field } =
-        command(&mut runtime, owner, &mut seq, field_command(), &mut replies)
+        command(&runtime, &owner, &mut seq, field_command(), &mut replies)
     else {
         panic!()
     };
     let Reply::Handle { handle: offer } = command(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         &mut seq,
         Command::Provide {
             service: service.clone(),
@@ -1067,8 +1067,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
     let Reply::Handle {
         handle: other_event,
     } = command(
-        &mut runtime,
-        other,
+        &runtime,
+        &other,
         &mut other_seq,
         Command::RegisterEvent {
             service: service.clone(),
@@ -1080,15 +1080,15 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
         panic!()
     };
     command(
-        &mut runtime,
-        other,
+        &runtime,
+        &other,
         &mut other_seq,
         Command::Provide {
             service: service.clone(),
         },
         &mut other_replies,
     );
-    let (writer, queue) = Writer::channel(Rc::new(|| true));
+    let (writer, queue) = Writer::channel(Binding::from_fn(|| true));
     writer
         .send(
             vec![vec![99; 2]],
@@ -1097,8 +1097,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
         )
         .unwrap();
     command(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         &mut seq,
         Command::Publish {
             handle: event,
@@ -1122,8 +1122,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
             .unwrap(),
     );
     command(
-        &mut runtime,
-        owner,
+        &runtime,
+        &owner,
         &mut seq,
         Command::UpdateField {
             handle: field,
@@ -1141,8 +1141,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
             .unwrap(),
     );
     command(
-        &mut runtime,
-        other,
+        &runtime,
+        &other,
         &mut other_seq,
         Command::Publish {
             handle: other_event,
@@ -1166,15 +1166,15 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
         tokio::task::yield_now().await;
         assert!(writer.bytes.get() > 2);
         command(
-            &mut runtime,
-            owner,
+            &runtime,
+            &owner,
             &mut seq,
             Command::Release { handle: offer },
             &mut replies,
         );
         command(
-            &mut runtime,
-            owner,
+            &runtime,
+            &owner,
             &mut seq,
             Command::Provide {
                 service: service.clone(),
@@ -1182,8 +1182,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
             &mut replies,
         );
         command(
-            &mut runtime,
-            owner,
+            &runtime,
+            &owner,
             &mut seq,
             Command::Publish {
                 handle: event,
@@ -1209,13 +1209,13 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
                 .unwrap(),
         );
         command(
-            &mut runtime,
-            owner,
+            &runtime,
+            &owner,
             &mut seq,
             Command::Release { handle: field },
             &mut replies,
         );
-        command(&mut runtime, owner, &mut seq, field_command(), &mut replies);
+        command(&runtime, &owner, &mut seq, field_command(), &mut replies);
         enqueue_publication(
             &writer,
             runtime
@@ -1258,7 +1258,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
 #[tokio::test(flavor = "current_thread")]
 async fn endpoint_generation_retires_pending_protocol_jobs_without_closing_other_networks() {
     use std::future::Future;
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
+    let host = Arc::new(crate::host::HostMonitor::new());
+    let endpoints = Arc::new(EndpointPool::new(Arc::clone(&host)));
     let original = someipx_platform::interfaces().unwrap();
     let interface = if cfg!(target_os = "macos") {
         "lo0"
@@ -1275,13 +1276,18 @@ async fn endpoint_generation_retires_pending_protocol_jobs_without_closing_other
         index: 999,
         up: true,
     });
-    crate::host::observe_for_test(observed.clone());
-    let generation = crate::host::network_generation(&interface, address).unwrap();
-    let stable_generation = crate::host::network_generation("stable-test", stable_address).unwrap();
-    let writer_binding: Binding =
-        Rc::new(move || crate::host::network_generation(&interface, address) == Some(generation));
-    let stable_binding: Binding = Rc::new(move || {
-        crate::host::network_generation("stable-test", stable_address) == Some(stable_generation)
+    host.observe_for_test(observed.clone());
+    let generation = host.network_generation(&interface, address).unwrap();
+    let stable_generation = host
+        .network_generation("stable-test", stable_address)
+        .unwrap();
+    let writer_binding = Binding::new(Arc::clone(&endpoints), {
+        let host = Arc::clone(&host);
+        move || host.network_generation(&interface, address) == Some(generation)
+    });
+    let stable_binding = Binding::new(Arc::clone(&endpoints), {
+        let host = Arc::clone(&host);
+        move || host.network_generation("stable-test", stable_address) == Some(stable_generation)
     });
     let (writer, queue) = Writer::channel(writer_binding);
     let (stable, stable_queue) = Writer::channel(stable_binding);
@@ -1321,7 +1327,7 @@ async fn endpoint_generation_retires_pending_protocol_jobs_without_closing_other
     })
     .await;
     observed.retain(|current| current.address != address);
-    crate::host::observe_for_test(observed);
+    host.observe_for_test(observed);
     tokio::time::timeout(Duration::from_millis(200), &mut send)
         .await
         .expect("invalid endpoint must wake a Pending protocol write");
@@ -1349,7 +1355,6 @@ async fn endpoint_generation_retires_pending_protocol_jobs_without_closing_other
     .await
     .unwrap();
     assert_eq!(stable_bytes.get(), 0);
-    crate::host::observe_for_test(original);
 }
 #[tokio::test(flavor = "current_thread")]
 async fn pending_stream_publication_is_woken_on_withdrawal_before_or_after_first_byte() {
@@ -1360,8 +1365,8 @@ async fn pending_stream_publication_is_woken_on_withdrawal_before_or_after_first
             instance_id: 1,
             major: 1,
         };
-        let (mut runtime, owner, _, _, validity) = publication_fixture(service);
-        let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+        let (runtime, owner, _, _, validity) = publication_fixture(service);
+        let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
         writer
             .send_message(
                 &notification(vec![7; 64]),
@@ -1388,7 +1393,7 @@ async fn pending_stream_publication_is_woken_on_withdrawal_before_or_after_first
         };
         let withdraw = async {
             tokio::task::yield_now().await;
-            runtime.disconnect(owner.id);
+            runtime.disconnect(&owner);
         };
         tokio::time::timeout(Duration::from_secs(1), async {
             tokio::join!(send, withdraw);
@@ -1546,8 +1551,8 @@ async fn tls_pending_write_may_have_ciphertext_and_cannot_be_reused_after_withdr
         instance_id: 1,
         major: 1,
     };
-    let (mut runtime, owner, _, _, validity) = publication_fixture(service);
-    let (writer, queue) = Writer::channel(Rc::new(|| true));
+    let (runtime, owner, _, _, validity) = publication_fixture(service);
+    let (writer, queue) = Writer::channel(Binding::from_fn(|| true));
     writer
         .send_message(
             &notification(vec![7; 64]),
@@ -1593,7 +1598,7 @@ async fn tls_pending_write_may_have_ciphertext_and_cannot_be_reused_after_withdr
             "SSL_write already sent ciphertext although its plaintext write is Pending"
         );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        runtime.disconnect(owner.id);
+        runtime.disconnect(&owner);
         tokio::time::timeout(Duration::from_millis(200), send)
             .await
             .unwrap();
@@ -1617,8 +1622,8 @@ async fn partial_publication_failure_closes_writer_reclaims_queue_and_finishes_w
         instance_id: 1,
         major: 1,
     };
-    let (mut runtime, owner, _, _, validity) = publication_fixture(service);
-    let (writer, queue) = Writer::channel(Rc::new(|| true));
+    let (runtime, owner, _, _, validity) = publication_fixture(service);
+    let (writer, queue) = Writer::channel(Binding::from_fn(|| true));
     let target = "127.0.0.1:1".parse().unwrap();
     writer
         .send_message(
@@ -1653,7 +1658,7 @@ async fn partial_publication_failure_closes_writer_reclaims_queue_and_finishes_w
     let send = stream_writer(output, queue, writer.active.clone(), false);
     let withdraw = async {
         tokio::task::yield_now().await;
-        runtime.disconnect(owner.id);
+        runtime.disconnect(&owner);
     };
     tokio::time::timeout(Duration::from_secs(1), async {
         tokio::join!(send, withdraw);
@@ -1739,13 +1744,13 @@ groups=[1]
             let domain = &effective.domains["fanout"];
             let service = effective.services.values().next().unwrap();
             let api = key(service);
-            let mut runtime = someipx_runtime::Runtime::new(1);
+            let runtime = someipx_runtime::Runtime::new(1);
             let (reply_tx, mut reply_rx) = runtime_channel(128);
             let owner = runtime.attach("fanout-owner".into(), reply_tx).unwrap();
             let mut sequence = 0;
             let Reply::Handle { handle: publisher } = command(
-                &mut runtime,
-                owner,
+                &runtime,
+                &owner,
                 &mut sequence,
                 Command::RegisterEvent {
                     service: api.clone(),
@@ -1756,8 +1761,8 @@ groups=[1]
                 panic!()
             };
             command(
-                &mut runtime,
-                owner,
+                &runtime,
+                &owner,
                 &mut sequence,
                 Command::Provide {
                     service: api.clone(),
@@ -1765,8 +1770,24 @@ groups=[1]
                 &mut reply_rx,
             );
             let wake = runtime.network_publication_wakeup("fanout");
-            let (tx, queue) = Writer::channel(Rc::new(|| true));
-            register(
+            for value in 0..16 {
+                runtime.handle(
+                    &owner,
+                    Request {
+                        id: 100 + value,
+                        session: Some(*owner),
+                        command: Command::Publish {
+                            handle: publisher,
+                            payload: vec![value as u8; 64].into(),
+                            wire_prefix: None,
+                        },
+                    },
+                );
+            }
+            let state = std::sync::Arc::new(runtime);
+            let ctx = WorkerContext::for_test(state.clone());
+            let (tx, queue) = Writer::channel(Binding::from_fn(|| true));
+            ctx.gateway().register(
                 std::slice::from_ref(service),
                 destinations[0],
                 &Transport::Udp,
@@ -1785,21 +1806,6 @@ groups=[1]
             let writer_task = tokio::task::spawn_local(async move {
                 datagram_writer(actor_socket.as_ref(), queue, active).await;
             });
-            for value in 0..16 {
-                runtime.handle(
-                    owner.id,
-                    Request {
-                        id: 100 + value,
-                        session: Some(owner),
-                        command: Command::Publish {
-                            handle: publisher,
-                            payload: vec![value as u8; 64].into(),
-                            wire_prefix: None,
-                        },
-                    },
-                );
-            }
-            let state = crate::execution::SharedState::new(runtime);
             let control = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let local = control.local_addr().unwrap();
             drop(control);
@@ -1810,7 +1816,7 @@ groups=[1]
             )
             .unwrap();
             engine.enable_async().unwrap();
-            let mut bridge = crate::event_bridge::Bridge::new();
+            let mut bridge = crate::event_bridge::Bridge::new(ctx.clone());
             tokio::time::timeout(Duration::from_secs(2), async {
                 // Sixteen queued publications represent 256 target writes, twice
                 // the real queue capacity. Each pass shares execution with its
@@ -1824,11 +1830,11 @@ groups=[1]
                 let mut cadence = tokio::time::interval(Duration::from_millis(5));
                 for value in 16..36 {
                     cadence.tick().await;
-                    state.borrow_mut().handle(
-                        owner.id,
+                    state.handle(
+                        &owner,
                         Request {
                             id: 100 + value,
-                            session: Some(owner),
+                            session: Some(*owner),
                             command: Command::Publish {
                                 handle: publisher,
                                 payload: vec![value as u8; 64].into(),
@@ -1883,11 +1889,6 @@ groups=[1]
             }
             writer_task.abort();
             let _ = writer_task.await;
-            REGISTRY.with(|registry| {
-                registry
-                    .borrow_mut()
-                    .retain(|_, entry| entry.generation != 7711)
-            });
         })
         .await;
 }
@@ -1942,16 +1943,16 @@ notifier=32770
         instance: 1,
         major: 1,
     };
-    let mut runtime = Runtime::new(1);
+    let runtime = Runtime::new(1);
     let (tx, mut results) = runtime_channel(16);
     let session = runtime.attach("provider".into(), tx).unwrap();
     let mut second = 0;
     for (id, event, initial) in [(1, 32769, vec![42]), (2, 32770, vec![7; 256])] {
         runtime.handle(
-            session.id,
+            &session,
             Request {
                 id,
-                session: Some(session),
+                session: Some(*session),
                 command: Command::RegisterField {
                     service: api.clone(),
                     field: id as u16,
@@ -1975,16 +1976,16 @@ notifier=32770
         }
     }
     runtime.handle(
-        session.id,
+        &session,
         Request {
             id: 3,
-            session: Some(session),
+            session: Some(*session),
             command: Command::Provide {
                 service: api.clone(),
             },
         },
     );
-    let state = State::new(runtime);
+    let state = std::sync::Arc::new(runtime);
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let target = peer.local_addr().unwrap();
     let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2035,8 +2036,9 @@ notifier=32770
     let event = std::iter::from_fn(|| engine.next_event())
         .find(|event| matches!(event, Event::Subscribed { initial: true, .. }))
         .expect("successful subscription ACK must publish its initial request");
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
-    register(
+    let ctx = WorkerContext::for_test(state.clone());
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
+    ctx.gateway().register(
         std::slice::from_ref(&service),
         target,
         &Transport::Udp,
@@ -2047,7 +2049,7 @@ notifier=32770
     );
     // The small first notifier fits; the second cannot reserve its bytes.
     writer.bytes.set(NETWORK_QUEUE_BYTES - 100);
-    let mut bridge = crate::event_bridge::Bridge::new();
+    let mut bridge = crate::event_bridge::Bridge::new(ctx.clone());
     bridge.event(&domain, &effective, &state, &mut engine, &event);
     let queued = queue.try_recv().unwrap();
     let sent = Message::decode(&queued.packet_bytes(0), usize::MAX, Default::default()).unwrap();
@@ -2056,11 +2058,11 @@ notifier=32770
     drop(queued);
     writer.bytes.set(0);
     // A retry reads the current value rather than retaining stale payloads.
-    state.borrow_mut().handle(
-        session.id,
+    state.handle(
+        &session,
         Request {
             id: 4,
-            session: Some(session),
+            session: Some(*session),
             command: Command::UpdateField {
                 handle: second,
                 payload: vec![99].into(),
@@ -2102,7 +2104,7 @@ notifier=32770
         .unwrap()
         .local_addr()
         .unwrap();
-    register(
+    ctx.gateway().register(
         std::slice::from_ref(&service),
         destination_b,
         &Transport::Udp,
@@ -2163,11 +2165,6 @@ notifier=32770
         queue.try_recv().is_err(),
         "withdrawn initial must not be retried"
     );
-    REGISTRY.with(|registry| {
-        registry
-            .borrow_mut()
-            .retain(|_, notification| ![77, 78].contains(&notification.generation))
-    });
 }
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_fanout_passes_publisher_session_and_crc_verbatim() {
@@ -2183,8 +2180,9 @@ async fn ordinary_fanout_passes_publisher_session_and_crc_verbatim() {
         address: SocketAddr::from(([127, 0, 0, 1], port)),
         failures: vec![],
     });
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
-    register(
+    let registry = GatewayRegistry::default();
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
+    registry.register(
         std::slice::from_ref(&svc),
         targets[0].address,
         &Transport::Udp,
@@ -2199,15 +2197,16 @@ async fn ordinary_fanout_passes_publisher_session_and_crc_verbatim() {
     sample.session_id = 42;
     cfg.protect_message(&mut sample, someipx_wire::e2e::Stamp::ordinary(17))
         .unwrap();
-    notify(
-        true,
-        &service,
-        &sample,
-        &targets,
-        Some(Transport::Udp),
-        &validity,
-    )
-    .unwrap();
+    registry
+        .notify(
+            true,
+            &service,
+            &sample,
+            &targets,
+            Some(Transport::Udp),
+            &validity,
+        )
+        .unwrap();
     let mut jobs = Vec::new();
     for target in &targets {
         let mut job = queue.try_recv().unwrap();
@@ -2236,7 +2235,6 @@ async fn ordinary_fanout_passes_publisher_session_and_crc_verbatim() {
     }
     // Both fanout jobs share the same Rc<[Segment]> allocation (zero CRC recomputation).
     assert!(Rc::ptr_eq(&jobs[0], &jobs[1]));
-    REGISTRY.with(|r| r.borrow_mut().retain(|_, v| v.generation != 92));
 }
 #[test]
 fn udp_fanout_resumes_with_first_rejected_target() {
@@ -2247,12 +2245,13 @@ fn udp_fanout_resumes_with_first_rejected_target() {
     .unwrap();
     let service = key(&svc);
     let validity = publication_fixture(service.clone()).4;
-    let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+    let registry = GatewayRegistry::default();
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let targets = [30001, 30002, 30003].map(|port| NotificationTarget {
         address: SocketAddr::from(([127, 0, 0, 1], port)),
         failures: vec![],
     });
-    register(
+    registry.register(
         &[svc],
         targets[0].address,
         &Transport::Udp,
@@ -2263,7 +2262,7 @@ fn udp_fanout_resumes_with_first_rejected_target() {
     );
     let payload = notification(vec![42; 65536]);
     let send = || {
-        notify(
+        registry.notify(
             false,
             &service,
             &payload,
@@ -2283,15 +2282,16 @@ fn udp_fanout_resumes_with_first_rejected_target() {
         assert!(queue.try_recv().is_err());
         assert_eq!(writer.bytes.get(), occupied);
         // An initial value requested by just one consumer is not a fanout round.
-        notify(
-            false,
-            &service,
-            &payload,
-            &targets[..1],
-            Some(Transport::Udp),
-            &validity,
-        )
-        .unwrap();
+        registry
+            .notify(
+                false,
+                &service,
+                &payload,
+                &targets[..1],
+                Some(Transport::Udp),
+                &validity,
+            )
+            .unwrap();
         assert_eq!(queue.try_recv().unwrap().target, targets[0].address);
     }
     writer.bytes.set(0);
@@ -2300,7 +2300,6 @@ fn udp_fanout_resumes_with_first_rejected_target() {
         assert_eq!(queue.try_recv().unwrap().target, target.address);
     }
     assert_eq!(writer.bytes.get(), 0);
-    REGISTRY.with(|r| r.borrow_mut().retain(|_, v| v.generation != 91));
 }
 #[test]
 fn fanout_keeps_healthy_writer_when_first_queue_is_full() {
@@ -2311,14 +2310,15 @@ fn fanout_keeps_healthy_writer_when_first_queue_is_full() {
     .unwrap();
     let service = key(&svc);
     let validity = publication_fixture(service.clone()).4;
-    let (full, mut first) = Writer::channel(Rc::new(|| true));
-    let (healthy, mut second) = Writer::channel(Rc::new(|| true));
+    let registry = GatewayRegistry::default();
+    let (full, mut first) = Writer::channel(Binding::from_fn(|| true));
+    let (healthy, mut second) = Writer::channel(Binding::from_fn(|| true));
     let peers = ["127.0.0.1:30001", "127.0.0.1:30002"].map(|s| NotificationTarget {
         address: s.parse().unwrap(),
         failures: Vec::new(),
     });
     for (writer, target) in [(&full, &peers[0]), (&healthy, &peers[1])] {
-        register(
+        registry.register(
             std::slice::from_ref(&svc),
             target.address,
             &Transport::Dtls,
@@ -2331,7 +2331,7 @@ fn fanout_keeps_healthy_writer_when_first_queue_is_full() {
     let payload = notification(vec![42; 65536]);
     full.bytes.set(NETWORK_QUEUE_BYTES);
     let send = || {
-        notify(
+        registry.notify(
             false,
             &service,
             &payload,
@@ -2350,7 +2350,6 @@ fn fanout_keeps_healthy_writer_when_first_queue_is_full() {
         assert!(queue.try_recv().is_err());
     }
     assert_eq!((full.bytes.get(), healthy.bytes.get()), (0, 0));
-    REGISTRY.with(|r| r.borrow_mut().retain(|_, v| v.generation != 90));
 }
 #[test]
 fn notification_readiness_is_revoked_before_registry_cleanup() {
@@ -2367,8 +2366,9 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
         .unwrap();
         let service_key = key(&service);
         let peer = "127.0.0.1:30500".parse().unwrap();
-        let (writer, mut queue) = Writer::channel(Rc::new(|| true));
-        register(
+        let registry = GatewayRegistry::default();
+        let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
+        registry.register(
             std::slice::from_ref(&service),
             peer,
             &transport,
@@ -2377,7 +2377,7 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
             1416,
             88,
         );
-        let lifetime = notification_lifetime(&service_key, peer, &transport);
+        let lifetime = registry.notification_lifetime(&service_key, peer, &transport);
         assert_eq!(lifetime.is_some(), transport != Transport::Udp);
         writer.bytes.set(NETWORK_QUEUE_BYTES);
         if let Some(valid) = &lifetime {
@@ -2385,23 +2385,27 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
         }
         writer.bytes.set(0);
         if transport == Transport::Udp {
-            assert!(udp_ready(&service_key));
+            assert!(registry.udp_ready(&service_key));
         }
         let active = AssociationGuard(writer.active.clone());
         drop(active);
         // The reader/writer guards run before the connection actor drains
-        // pending output and removes REGISTRY. Existence is not readiness.
-        assert!(REGISTRY.with(|registry| registry.borrow().contains_key(&(
+        // pending output and removes the registry entry. Existence is not readiness.
+        assert!(registry.entries.borrow().contains_key(&(
             service_key.clone(),
             peer,
             transport.clone()
-        ))));
+        )));
         if let Some(valid) = &lifetime {
             assert!(!valid());
         }
-        assert!(notification_lifetime(&service_key, peer, &transport).is_none());
+        assert!(
+            registry
+                .notification_lifetime(&service_key, peer, &transport)
+                .is_none()
+        );
         if transport == Transport::Udp {
-            assert!(!udp_ready(&service_key));
+            assert!(!registry.udp_ready(&service_key));
         }
         let message = Message {
             service_id: 4660,
@@ -2414,25 +2418,26 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
             payload: Default::default(),
         };
         assert_eq!(
-            notify(
-                false,
-                &service_key,
-                &message,
-                &[NotificationTarget {
-                    address: peer,
-                    failures: Vec::new()
-                }],
-                Some(transport.clone()),
-                &publication_fixture(service_key.clone()).4
-            )
-            .unwrap_err()
-            .kind(),
+            registry
+                .notify(
+                    false,
+                    &service_key,
+                    &message,
+                    &[NotificationTarget {
+                        address: peer,
+                        failures: Vec::new()
+                    }],
+                    Some(transport.clone()),
+                    &publication_fixture(service_key.clone()).4
+                )
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotConnected
         );
         assert!(queue.try_recv().is_err());
         if transport != Transport::Udp {
-            let (replacement, _replacement_queue) = Writer::channel(Rc::new(|| true));
-            register(
+            let (replacement, _replacement_queue) = Writer::channel(Binding::from_fn(|| true));
+            registry.register(
                 std::slice::from_ref(&service),
                 peer,
                 &transport,
@@ -2441,17 +2446,14 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
                 1416,
                 89,
             );
-            assert!(notification_lifetime(&service_key, peer, &transport).unwrap()());
+            assert!(registry
+                .notification_lifetime(&service_key, peer, &transport)
+                .unwrap()());
             assert!(
                 !lifetime.unwrap()(),
                 "a new connection at the same endpoint cannot revive the old guard"
             );
         }
-        REGISTRY.with(|registry| {
-            registry
-                .borrow_mut()
-                .retain(|_, notification| ![88, 89].contains(&notification.generation))
-        });
     }
 }
 #[test]
@@ -2493,11 +2495,12 @@ async fn tcp_short_reads_rearm_and_shutdown_interrupts_a_partial_frame() {
             recoverable: false,
         });
         let (shutdown, stop) = watch::channel(false);
-        let (writer, mut queue) = Writer::channel(Rc::new(|| true));
+        let ctx = WorkerContext::for_test(std::sync::Arc::new(someipx_runtime::Runtime::new(1)));
+        let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
         let actor = connection(
             ConnectionContext {
                 table: Rc::new(RefCell::new(Rc::new(vec![service]))),
-                state: State::new(someipx_runtime::Runtime::new(1)),
+                ctx: ctx.clone(),
                 stop,
                 transport: Transport::Tcp,
                 peer,
@@ -2553,7 +2556,11 @@ async fn tcp_short_reads_rearm_and_shutdown_interrupts_a_partial_frame() {
         })
         .await
         .expect("idle reader must observe shutdown or writer failure");
-        assert!(notification_lifetime(&service_key, peer, &Transport::Tcp).is_none());
+        assert!(
+            ctx.gateway()
+                .notification_lifetime(&service_key, peer, &Transport::Tcp)
+                .is_none()
+        );
     }
 }
 
@@ -2585,8 +2592,17 @@ fn tcp_accept_error_classification_keeps_listener_alive_on_transient_errors() {
 
 #[test]
 fn network_ingress_generations_are_unique_across_worker_threads() {
+    let daemon =
+        crate::context::DaemonContext::new(std::sync::Arc::new(someipx_runtime::Runtime::new(1)));
     let handles: Vec<_> = (0..4)
-        .map(|_| std::thread::spawn(|| (0..64).map(|_| next_generation()).collect::<Vec<_>>()))
+        .map(|_| {
+            let daemon = Arc::clone(&daemon);
+            std::thread::spawn(move || {
+                (0..64)
+                    .map(|_| daemon.next_gateway_generation())
+                    .collect::<Vec<_>>()
+            })
+        })
         .collect();
     let mut ids = std::collections::BTreeSet::new();
     for handle in handles {

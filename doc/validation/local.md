@@ -41,7 +41,7 @@ sh scripts/test.sh
 ### 2.1 协议与核心运行时单元测试
 - **`crates/wire`**：SOME/IP 与 SD 编解码、标准类型序列化、E2E 12 种 Profile 标准测试向量与损坏恢复、TP 分片与乱序重组。
 - **`crates/ipc` & `crates/config`**：控制/数据双通道隔离、多槽大帧复用与字节上限、严格 TOML 合并冲突拒绝与端口预留。
-- **`crates/transport` & `crates/runtime`**：会话清理、服务整体就绪、半周期广播、订阅对端容量保护、迟到响应隔离与请求唯一结果。
+- **`crates/transport`、`crates/runtime` & `crates/daemon`**：按域状态分片（`multi_shard_tests`）、会话清理、服务整体就绪、半周期广播、订阅对端容量保护、迟到响应隔离与请求唯一结果。
 - **`crates/sdk-rs` & `crates/sdk-c`**：异步/阻塞 API、C99 ABI 导出与头文件一致性、回调通道隔离及退出清理。
 
 离线解码器变异测试（默认各 8,192 轮，可通过环境变量加压）：
@@ -60,7 +60,7 @@ ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 O
 主回归脚本覆盖的关键场景包括：
 - **服务发现与订阅**（`discovery_minor.py`、`sd_subscription.py`、`static_events.py`）：版本筛选、TTL 转换、丢 ACK 重试与迟到恢复、共享事件组退订与容量隔离。
 - **TP 重组超时**（`tp_timeout.py`）：验证不同超时配置（80 / 800 / 2400 ms）下的回收与正常重组。
-- **并发与容量边界**（`application_races.py`、`full_sessions.py`、`loopback_business.py`）：128 在途上限、128 满会话下诊断 CLI 仍可用、多应用并发交错与退出资源归零。异常输入并发见[性能与混合负载验证](performance.md#网络异常输入与正常业务并发)。
+- **并发与容量边界**（`application_races.py`、`multi_domain_concurrency.py`、`full_sessions.py`、`loopback_business.py`）：多网络域并发集中 RR/事件与单应用跨双域取消/断开及单域暂停隔离、128 在途上限、128 满会话下诊断 CLI 仍可用、多应用并发交错与退出资源归零。异常输入并发见[性能与混合负载验证](performance.md#网络异常输入与正常业务并发)。
 - **安全与故障注入**（`certificate_matrix.py`、`slow_handshake.py`、`sd_secure_conditions.py`、`input_defense.py`、`log_storage_failure.py`）：TLS/DTLS 证书校验（过期、吊销、非信任 CA、主体不符）、慢握手取消、CA 切换隔离及日志存储满隔离。
 
 #### 业务套接字缓冲区
@@ -70,7 +70,7 @@ ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 O
 
 ```sh
 cargo test --locked -p someipx-platform
-cargo test --locked -p someipx-runtime changed_buffer_settings
+cargo test --locked -p someipx-daemon changed_buffer_settings
 python3 tests/integration/config_check.py
 python3 tests/integration/network_smoke.py
 python3 crates/platform/tests/verify_secure_daemon.py
@@ -161,7 +161,7 @@ done
 ### 2.5 接口不可用通知延迟检查
 
 ```sh
-cargo test --locked -p someipx-runtime --bin someipxd controlled_interface_loss_to_sdk_callback -- --nocapture
+cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_callback -- --nocapture
 ```
 
 验证守护进程在订阅回调繁忙时仍可在毫秒级内将接口下线通知应用回调（不含物理网卡断链及操作系统上报耗时）。
@@ -176,6 +176,6 @@ cargo test --locked -p someipx-runtime --bin someipxd controlled_interface_loss_
 - 开发机已完成 Linux ARM64（IPC、Rust SDK 和 C SDK）交叉编译检查与 Windows GNU x86_64 C SDK DLL 交叉链接；Windows 目标机尚未实际运行。
 
 ## 3. 适用范围与已知限制
-- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18）原生通过全部 10 个 crate 单元测试、44 项 Python 集成脚本、`direct_rr.py`、`loopback_business.py`、`async_load.py`、`verify_secure_daemon.py` 与原生 C11 验证程序；并在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过 `tests/integration/multicast_isolation.py`（双网络命名空间 + 独立 `veth` + 802.1Q `vlan10`/`vlan20`，验证 IPv4/IPv6 共享组播组与端口下的 SD 与业务组播零串收，以及跨网卡单播不会串到错误接口）。
+- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18）与 Linux x86_64（Fedora 45，内核 7.2）通过 `someipx-platform` 全部 17 项原生单元测试（含 IPv4/IPv6 DSCP 与 Linux `SO_PRIORITY` 内核套接字优先级核验）及 `someipxd` 在线 `SIGHUP` 安全证书重载；并在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过 `tests/integration/multicast_isolation.py`（双网络命名空间 + 独立 `veth` + 802.1Q `vlan10`/`vlan20`，验证 IPv4/IPv6 共享组播组与端口下的 SD 与业务组播零串收，以及跨网卡单播不会串到错误接口）。
 - SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
 - 尚未接入按代码覆盖率引导的模糊测试（如 `cargo-fuzz` / libFuzzer）。

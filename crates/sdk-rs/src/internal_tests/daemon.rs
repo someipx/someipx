@@ -45,7 +45,7 @@ fn daemon_mode(dev: bool) -> Daemon {
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/someipxd")
         });
-    assert!(exe.exists(), "build first: cargo build -p someipx-runtime");
+    assert!(exe.exists(), "build first: cargo build -p someipx-daemon");
     let path = unique_path("sx-e2e", "sock");
     let mut process = Process::new(exe);
     process.args(["--socket", path.to_str().unwrap()]);
@@ -2371,7 +2371,7 @@ fn daemon_spawn(path: &std::path::Path) -> Daemon {
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/someipxd")
         });
-    assert!(exe.exists(), "build first: cargo build -p someipx-runtime");
+    assert!(exe.exists(), "build first: cargo build -p someipx-daemon");
     let mut process = Process::new(exe);
     process.args(["--socket", path.to_str().unwrap()]);
     let child = process.spawn().unwrap();

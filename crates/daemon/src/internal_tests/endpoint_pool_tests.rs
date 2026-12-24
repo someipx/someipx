@@ -1,5 +1,10 @@
 use super::*;
 use std::io::{Read, Write};
+fn new_pool() -> (Arc<HostMonitor>, EndpointPool) {
+    let host = Arc::new(HostMonitor::new());
+    let endpoints = EndpointPool::new(Arc::clone(&host));
+    (host, endpoints)
+}
 #[test]
 fn security_context_identity_tracks_real_reload_and_preserves_unrelated_cached_context() {
     use openssl::{
@@ -50,7 +55,7 @@ fn security_context_identity_tracks_real_reload_and_preserves_unrelated_cached_c
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let _pool = TEST_POOL.blocking_lock();
+    let (_host, endpoints) = new_pool();
     let directory = Directory(std::env::temp_dir().join(format!(
             "someipx-context-{}-{}",
             std::process::id(),
@@ -79,14 +84,14 @@ fn security_context_identity_tracks_real_reload_and_preserves_unrelated_cached_c
     let mut config = EffectiveConfig::default();
     config.security_profiles.insert(pa.name.clone(), pa.clone());
     config.security_profiles.insert(pb.name.clone(), pb.clone());
-    prepare(&config).unwrap();
-    let first = security_profile(&pa).unwrap();
-    let sibling = security_profile(&pb).unwrap();
+    endpoints.prepare(&config).unwrap();
+    let first = endpoints.security_profile(&pa).unwrap();
+    let sibling = endpoints.security_profile(&pb).unwrap();
     assert!(trusts(&first.tls_client, &a));
     assert!(!trusts(&first.tls_client, &b));
     std::fs::write(&a_path, b"not a certificate").unwrap();
-    prepare(&config).unwrap();
-    let cached = security_profile(&pa).unwrap();
+    endpoints.prepare(&config).unwrap();
+    let cached = endpoints.security_profile(&pa).unwrap();
     assert_eq!(cached.context_generation, first.context_generation);
     assert_eq!(cached.input_bytes, a_bytes.len());
     assert_eq!(cached.certificate_count, 1);
@@ -103,19 +108,19 @@ fn security_context_identity_tracks_real_reload_and_preserves_unrelated_cached_c
     let woken = std::sync::Arc::new(Woken(std::sync::atomic::AtomicBool::new(false)));
     let waker = std::task::Waker::from(woken.clone());
     let mut cx = std::task::Context::from_waker(&waker);
-    let interrupted = wait_invalidated(|| first.current());
-    let unaffected = wait_invalidated(|| sibling.current());
+    let interrupted = endpoints.wait_invalidated(|| first.current());
+    let unaffected = endpoints.wait_invalidated(|| sibling.current());
     let mut interrupted = std::pin::pin!(interrupted);
     let mut unaffected = std::pin::pin!(unaffected);
     assert!(interrupted.as_mut().poll(&mut cx).is_pending());
     assert!(unaffected.as_mut().poll(&mut cx).is_pending());
-    prepare(&config).unwrap();
+    endpoints.prepare(&config).unwrap();
     assert!(
         !woken.0.load(std::sync::atomic::Ordering::SeqCst),
         "unchanged material must not wake associations"
     );
     config.security_profiles.remove("a");
-    prepare(&config).unwrap();
+    endpoints.prepare(&config).unwrap();
     assert!(woken.0.load(std::sync::atomic::Ordering::SeqCst));
     assert!(interrupted.as_mut().poll(&mut cx).is_ready());
     assert!(unaffected.as_mut().poll(&mut cx).is_pending());
@@ -123,8 +128,8 @@ fn security_context_identity_tracks_real_reload_and_preserves_unrelated_cached_c
     assert!(sibling.current());
     std::fs::write(&a_path, &b_bytes).unwrap();
     config.security_profiles.insert(pa.name.clone(), pa.clone());
-    prepare(&config).unwrap();
-    let fresh = security_profile(&pa).unwrap();
+    endpoints.prepare(&config).unwrap();
+    let fresh = endpoints.security_profile(&pa).unwrap();
     assert_eq!(fresh.definition, first.definition);
     assert_ne!(fresh.context_generation, first.context_generation);
     assert!(fresh.current());
@@ -133,12 +138,12 @@ fn security_context_identity_tracks_real_reload_and_preserves_unrelated_cached_c
     assert!(!trusts(&fresh.tls_client, &a));
     #[cfg(unix)]
     assert!(trusts(&fresh.dtls_client, &b));
-    let preserved = security_profile(&pb).unwrap();
+    let preserved = endpoints.security_profile(&pb).unwrap();
     assert_eq!(preserved.context_generation, sibling.context_generation);
     assert_eq!(preserved.input_bytes, sibling.input_bytes);
     assert_eq!(preserved.certificate_count, sibling.certificate_count);
     assert!(sibling.current());
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 fn configured_tcp(address: SocketAddr) -> someipx_config::ConfigStore {
     let interface = if cfg!(target_os = "macos") {
@@ -162,7 +167,7 @@ fn configured_tcp(address: SocketAddr) -> someipx_config::ConfigStore {
 }
 #[test]
 fn changed_buffer_settings_do_not_mutate_a_prepared_listener() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (_host, endpoints) = new_pool();
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -175,10 +180,10 @@ fn changed_buffer_settings_do_not_mutate_a_prepared_listener() {
         .unwrap()
         .socket_buffers
         .tcp_receive_bytes = Some(48 * 1024);
-    prepare(&config).unwrap();
-    let epoch = generation(address, false, false).unwrap();
-    prepare(&config).unwrap();
-    assert_eq!(generation(address, false, false), Some(epoch));
+    endpoints.prepare(&config).unwrap();
+    let epoch = endpoints.generation(address, false, false).unwrap();
+    endpoints.prepare(&config).unwrap();
+    assert_eq!(endpoints.generation(address, false, false), Some(epoch));
 
     config
         .domains
@@ -186,15 +191,15 @@ fn changed_buffer_settings_do_not_mutate_a_prepared_listener() {
         .unwrap()
         .socket_buffers
         .tcp_receive_bytes = Some(80 * 1024);
-    let error = prepare(&config).unwrap_err();
+    let error = endpoints.prepare(&config).unwrap_err();
     assert!(error.to_string().contains("active endpoint socket buffers"));
-    assert_eq!(generation(address, false, false), Some(epoch));
+    assert_eq!(endpoints.generation(address, false, false), Some(epoch));
     let _peer = std::net::TcpStream::connect(address).unwrap();
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 #[test]
 fn a_missed_down_up_snapshot_retires_old_fds_without_restarting_another_network() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (host, endpoints) = new_pool();
     let addresses = [
         TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -227,32 +232,37 @@ fn a_missed_down_up_snapshot_retires_old_fds_without_restarting_another_network(
             }],
         )
         .unwrap();
-    prepare(store.effective()).unwrap();
-    let first = crate::host::interface_snapshot();
-    let previous = generation(addresses[0], false, false).unwrap();
-    let sibling_epoch = generation(addresses[1], false, false).unwrap();
-    let held = tcp(addresses[0], false).unwrap();
-    let sibling = tcp(addresses[1], false).unwrap();
+    endpoints.prepare(store.effective()).unwrap();
+    let first = host.interface_snapshot();
+    let previous = endpoints.generation(addresses[0], false, false).unwrap();
+    let sibling_epoch = endpoints.generation(addresses[1], false, false).unwrap();
+    let held = endpoints.tcp(addresses[0], false).unwrap();
+    let sibling = endpoints.tcp(addresses[1], false).unwrap();
     let mut down = first.interfaces.clone();
     for address in &mut down {
         if address.address == addresses[0].ip() {
             address.up = false;
         }
     }
-    crate::host::observe_for_test(down);
+    host.observe_for_test(down);
     // The configuration thread sees neither intermediate snapshot. Its
     // revision, and each descriptor's generation, still expose the change.
-    let final_snapshot = crate::host::observe_for_test(first.interfaces.clone());
+    let final_snapshot = host.observe_for_test(first.interfaces.clone());
     assert_eq!(final_snapshot.interfaces, first.interfaces);
     assert_ne!(final_snapshot.revision, first.revision);
-    assert_eq!(generation(addresses[0], false, false), None);
+    assert_eq!(endpoints.generation(addresses[0], false, false), None);
     assert_eq!(
-        tcp(addresses[0], false).unwrap_err().kind(),
+        endpoints.tcp(addresses[0], false).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-    assert_eq!(generation(addresses[1], false, false), Some(sibling_epoch));
     assert_eq!(
-        refresh(store.effective(), &final_snapshot).unwrap(),
+        endpoints.generation(addresses[1], false, false),
+        Some(sibling_epoch)
+    );
+    assert_eq!(
+        endpoints
+            .refresh(store.effective(), &final_snapshot)
+            .unwrap(),
         vec![(addresses[0], io::ErrorKind::AddrInUse)]
     );
     let client = std::net::TcpStream::connect(addresses[1]).unwrap();
@@ -261,13 +271,20 @@ fn a_missed_down_up_snapshot_retires_old_fds_without_restarting_another_network(
     drop(client);
     drop(held);
     assert!(
-        refresh(store.effective(), &final_snapshot)
+        endpoints
+            .refresh(store.effective(), &final_snapshot)
             .unwrap()
             .is_empty()
     );
-    assert_ne!(generation(addresses[0], false, false), Some(previous));
-    assert_eq!(generation(addresses[1], false, false), Some(sibling_epoch));
-    let fresh = tcp(addresses[0], false).unwrap();
+    assert_ne!(
+        endpoints.generation(addresses[0], false, false),
+        Some(previous)
+    );
+    assert_eq!(
+        endpoints.generation(addresses[1], false, false),
+        Some(sibling_epoch)
+    );
+    let fresh = endpoints.tcp(addresses[0], false).unwrap();
     #[cfg(target_os = "macos")]
     assert_eq!(
         someipx_platform::macos_bound_interface(&fresh, addresses[0])
@@ -278,11 +295,11 @@ fn a_missed_down_up_snapshot_retires_old_fds_without_restarting_another_network(
     );
     drop(fresh);
     drop(sibling);
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 #[test]
 fn recovering_domain_failure_does_not_block_other_domains_withdrawal_or_rebind() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (host, endpoints) = new_pool();
     let leases = [
         TcpListener::bind("127.0.0.1:0").unwrap(),
         TcpListener::bind("[::1]:0").unwrap(),
@@ -307,21 +324,19 @@ fn recovering_domain_failure_does_not_block_other_domains_withdrawal_or_rebind()
     let mut store = someipx_config::ConfigStore::new();
     store.attach("domains", documents).unwrap();
     let interfaces = someipx_platform::interfaces().unwrap();
-    prepare(store.effective()).unwrap();
-    let old_c = generation(addresses[2], false, false);
-    let held_b = tcp(addresses[1], false).unwrap();
+    endpoints.prepare(store.effective()).unwrap();
+    let old_c = endpoints.generation(addresses[2], false, false);
+    let held_b = endpoints.tcp(addresses[1], false).unwrap();
     let v4: Vec<_> = interfaces
         .iter()
         .filter(|i| i.address.is_ipv4())
         .cloned()
         .collect();
     assert!(
-        refresh(
-            store.effective(),
-            &crate::host::observe_for_test(v4.clone())
-        )
-        .unwrap()
-        .is_empty()
+        endpoints
+            .refresh(store.effective(), &host.observe_for_test(v4.clone()))
+            .unwrap()
+            .is_empty()
     );
     let v6: Vec<_> = interfaces
         .iter()
@@ -329,41 +344,40 @@ fn recovering_domain_failure_does_not_block_other_domains_withdrawal_or_rebind()
         .cloned()
         .collect();
     assert_eq!(
-        refresh(
-            store.effective(),
-            &crate::host::observe_for_test(v6.clone())
-        )
-        .unwrap(),
+        endpoints
+            .refresh(store.effective(), &host.observe_for_test(v6.clone()))
+            .unwrap(),
         vec![(addresses[1], io::ErrorKind::AddrInUse)]
     );
-    assert_eq!(generation(addresses[0], false, false), None);
-    assert_eq!(generation(addresses[1], false, false), None);
-    let recovered_c = generation(addresses[2], false, false);
+    assert_eq!(endpoints.generation(addresses[0], false, false), None);
+    assert_eq!(endpoints.generation(addresses[1], false, false), None);
+    let recovered_c = endpoints.generation(addresses[2], false, false);
     assert!(recovered_c.is_some() && recovered_c != old_c);
     let client = std::net::TcpStream::connect(addresses[2]).unwrap();
-    let listener = tcp(addresses[2], false).unwrap();
+    let listener = endpoints.tcp(addresses[2], false).unwrap();
     let (server, _) = listener.accept().unwrap();
     drop(server);
     drop(client);
     drop(listener);
     drop(held_b);
     assert!(
-        refresh(
-            store.effective(),
-            &crate::host::observe_for_test(v6.clone())
-        )
-        .unwrap()
-        .is_empty()
+        endpoints
+            .refresh(store.effective(), &host.observe_for_test(v6.clone()))
+            .unwrap()
+            .is_empty()
     );
-    assert!(generation(addresses[1], false, false).is_some());
-    assert_eq!(generation(addresses[2], false, false), recovered_c);
-    prepare(&EffectiveConfig::default()).unwrap();
+    assert!(endpoints.generation(addresses[1], false, false).is_some());
+    assert_eq!(
+        endpoints.generation(addresses[2], false, false),
+        recovered_c
+    );
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 #[cfg(target_os = "macos")]
 #[test]
 fn refresh_retires_a_socket_with_the_wrong_kernel_interface_before_rebinding() {
-    let _pool = TEST_POOL.blocking_lock();
-    prepare(&EffectiveConfig::default()).unwrap();
+    let (host, endpoints) = new_pool();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
     let old = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = old.local_addr().unwrap();
     assert_eq!(
@@ -371,36 +385,38 @@ fn refresh_retires_a_socket_with_the_wrong_kernel_interface_before_rebinding() {
         None
     );
     let store = configured_tcp(address);
-    pool().lock().insert(
+    endpoints.sockets.lock().insert(
         (address, Kind::Tcp),
         Prepared {
             endpoint: Endpoint::Tcp(old.try_clone().unwrap()),
             tuning: SocketTuning::new(SocketBuffers::default().tcp(), SocketQos::default()),
             interface: "lo0".into(),
             address: address.ip(),
-            network_generation: crate::host::network_generation("lo0", address.ip()).unwrap(),
+            network_generation: host.network_generation("lo0", address.ip()).unwrap(),
             epoch: u64::MAX,
         },
     );
     assert_eq!(
-        refresh(
-            store.effective(),
-            &crate::host::observe_for_test(someipx_platform::interfaces().unwrap())
-        )
-        .unwrap(),
+        endpoints
+            .refresh(
+                store.effective(),
+                &host.observe_for_test(someipx_platform::interfaces().unwrap())
+            )
+            .unwrap(),
         vec![(address, io::ErrorKind::AddrInUse)]
     );
-    assert_eq!(generation(address, false, false), None);
+    assert_eq!(endpoints.generation(address, false, false), None);
     drop(old);
     assert!(
-        refresh(
-            store.effective(),
-            &crate::host::observe_for_test(someipx_platform::interfaces().unwrap())
-        )
-        .unwrap()
-        .is_empty()
+        endpoints
+            .refresh(
+                store.effective(),
+                &host.observe_for_test(someipx_platform::interfaces().unwrap())
+            )
+            .unwrap()
+            .is_empty()
     );
-    let listener = tcp(address, false).unwrap();
+    let listener = endpoints.tcp(address, false).unwrap();
     assert_eq!(
         someipx_platform::macos_bound_interface(&listener, address)
             .unwrap()
@@ -408,14 +424,14 @@ fn refresh_retires_a_socket_with_the_wrong_kernel_interface_before_rebinding() {
             .get(),
         someipx_platform::interface_index("lo0").unwrap()
     );
-    assert_ne!(generation(address, false, false), Some(u64::MAX));
+    assert_ne!(endpoints.generation(address, false, false), Some(u64::MAX));
     drop(listener);
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 #[cfg(target_os = "macos")]
 #[test]
 fn prepared_business_discovery_and_static_multicast_sockets_have_real_interface_binding() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (_host, endpoints) = new_pool();
     let port = || {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.local_addr().unwrap().port()
@@ -438,19 +454,19 @@ fn prepared_business_discovery_and_static_multicast_sockets_have_real_interface_
             vec![someipx_config::ConfigDocument::parse("bound", &text).unwrap()],
         )
         .unwrap();
-    prepare(store.effective()).unwrap();
-    let current = pool().lock();
+    endpoints.prepare(store.effective()).unwrap();
+    let current = endpoints.sockets.lock();
     assert_eq!(current.len(), 4);
     for ((address, _), endpoint) in current.iter() {
         assert!(endpoint.matches_interface(*address, "lo0"));
     }
     drop(current);
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 #[cfg(target_os = "macos")]
 #[test]
 fn discovery_group_replacement_is_transactional_and_retires_only_old_membership() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (_host, endpoints) = new_pool();
     let address = UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -472,9 +488,9 @@ fn discovery_group_replacement_is_transactional_and_retires_only_old_membership(
         store
     };
     let a = config("239.255.114.2");
-    prepare(a.effective()).unwrap();
-    let old = discovery(address).unwrap();
-    let epoch = pool().lock()[&(address, Kind::Discovery)].epoch;
+    endpoints.prepare(a.effective()).unwrap();
+    let old = endpoints.discovery(address).unwrap();
+    let epoch = endpoints.sockets.lock()[&(address, Kind::Discovery)].epoch;
     let blocker = UdpSocket::bind(SocketAddr::new(
         "239.255.114.3".parse().unwrap(),
         address.port(),
@@ -482,21 +498,21 @@ fn discovery_group_replacement_is_transactional_and_retires_only_old_membership(
     .unwrap();
     let b = config("239.255.114.3");
     assert!(
-        prepare(b.effective()).is_err(),
+        endpoints.prepare(b.effective()).is_err(),
         "second descriptor failure must reject preparation"
     );
     assert_eq!(
-        Some(pool().lock()[&(address, Kind::Discovery)].epoch),
+        Some(endpoints.sockets.lock()[&(address, Kind::Discovery)].epoch),
         Some(epoch)
     );
-    assert_eq!(discovery(address).unwrap().group(), old.group());
+    assert_eq!(endpoints.discovery(address).unwrap().group(), old.group());
     drop(blocker);
-    prepare(b.effective()).unwrap();
+    endpoints.prepare(b.effective()).unwrap();
     assert_ne!(
-        Some(pool().lock()[&(address, Kind::Discovery)].epoch),
+        Some(endpoints.sockets.lock()[&(address, Kind::Discovery)].epoch),
         Some(epoch)
     );
-    let new = discovery(address).unwrap();
+    let new = endpoints.discovery(address).unwrap();
     assert_ne!(new.group(), old.group());
     let sender = someipx_transport::datagram::DatagramSocket::bind(
         "127.0.0.1:0".parse().unwrap(),
@@ -528,7 +544,7 @@ fn discovery_group_replacement_is_transactional_and_retires_only_old_membership(
         new.recv(std::time::Duration::from_secs(1)).unwrap().bytes,
         b"new"
     );
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
     drop(new);
     UdpSocket::bind(address).unwrap();
     UdpSocket::bind(SocketAddr::new(
@@ -544,7 +560,7 @@ fn discovery_group_replacement_is_transactional_and_retires_only_old_membership(
 }
 #[test]
 fn unavailable_local_address_keeps_configuration_without_a_socket() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (_host, endpoints) = new_pool();
     let address: SocketAddr = "192.0.2.1:30401".parse().unwrap();
     assert!(
         !someipx_platform::interfaces()
@@ -554,55 +570,55 @@ fn unavailable_local_address_keeps_configuration_without_a_socket() {
         "fixture address must not be assigned"
     );
     let store = configured_tcp(address);
-    prepare(store.effective()).unwrap();
+    endpoints.prepare(store.effective()).unwrap();
     assert!(store.effective().services.len() == 1);
-    assert_eq!(generation(address, false, false), None);
+    assert_eq!(endpoints.generation(address, false, false), None);
     assert_eq!(
-        tcp(address, false).unwrap_err().kind(),
+        endpoints.tcp(address, false).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 #[test]
 fn offline_online_refresh_rebinds_after_old_owner_releases_without_config_change() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (host, endpoints) = new_pool();
     let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
     let store = configured_tcp(address);
     let revision = store.effective().revision;
     let interfaces = someipx_platform::interfaces().unwrap();
-    prepare(store.effective()).unwrap();
-    let old_epoch = generation(address, false, false).unwrap();
-    let old_listener = tcp(address, false).unwrap();
-    refresh(
-        store.effective(),
-        &crate::host::observe_for_test(Vec::new()),
-    )
-    .unwrap();
-    assert_eq!(generation(address, false, false), None);
+    endpoints.prepare(store.effective()).unwrap();
+    let old_epoch = endpoints.generation(address, false, false).unwrap();
+    let old_listener = endpoints.tcp(address, false).unwrap();
+    endpoints
+        .refresh(store.effective(), &host.observe_for_test(Vec::new()))
+        .unwrap();
+    assert_eq!(endpoints.generation(address, false, false), None);
     assert_eq!(
-        refresh(
-            store.effective(),
-            &crate::host::observe_for_test(interfaces.clone())
-        )
-        .unwrap(),
+        endpoints
+            .refresh(
+                store.effective(),
+                &host.observe_for_test(interfaces.clone())
+            )
+            .unwrap(),
         vec![(address, io::ErrorKind::AddrInUse)]
     );
     drop(old_listener);
     assert!(
-        refresh(
-            store.effective(),
-            &crate::host::observe_for_test(interfaces.clone())
-        )
-        .unwrap()
-        .is_empty()
+        endpoints
+            .refresh(
+                store.effective(),
+                &host.observe_for_test(interfaces.clone())
+            )
+            .unwrap()
+            .is_empty()
     );
-    assert_ne!(generation(address, false, false), Some(old_epoch));
+    assert_ne!(endpoints.generation(address, false, false), Some(old_epoch));
     assert_eq!(store.effective().revision, revision);
     let mut client = std::net::TcpStream::connect(address).unwrap();
     client.write_all(b"resumed").unwrap();
-    let listener = tcp(address, false).unwrap();
+    let listener = endpoints.tcp(address, false).unwrap();
     let (mut server, _) = listener.accept().unwrap();
     let mut bytes = [0; 7];
     server.read_exact(&mut bytes).unwrap();
@@ -610,11 +626,12 @@ fn offline_online_refresh_rebinds_after_old_owner_releases_without_config_change
     drop(server);
     drop(client);
     drop(listener);
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 #[cfg(unix)]
 #[test]
 fn link_local_domain_cannot_bind_another_interfaces_address() {
+    let (_host, endpoints) = new_pool();
     let mut config = EffectiveConfig::default();
     config.domains.insert(
         "d".into(),
@@ -632,13 +649,13 @@ fn link_local_domain_cannot_bind_another_interfaces_address() {
         },
     );
     assert_eq!(
-        prepare(&config).unwrap_err().kind(),
+        endpoints.prepare(&config).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
 }
 #[test]
 fn rebind_epoch_preserves_a_connection_queued_before_worker_start() {
-    let _pool = TEST_POOL.blocking_lock();
+    let (_host, endpoints) = new_pool();
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
@@ -658,19 +675,19 @@ fn rebind_epoch_preserves_a_connection_queued_before_worker_start() {
             vec![someipx_config::ConfigDocument::parse("epoch", &text).unwrap()],
         )
         .unwrap();
-    prepare(store.effective()).unwrap();
-    let first = generation(address, false, false).unwrap();
-    prepare(store.effective()).unwrap();
-    assert_eq!(generation(address, false, false), Some(first));
-    prepare(&EffectiveConfig::default()).unwrap();
-    prepare(store.effective()).unwrap();
-    let second = generation(address, false, false).unwrap();
+    endpoints.prepare(store.effective()).unwrap();
+    let first = endpoints.generation(address, false, false).unwrap();
+    endpoints.prepare(store.effective()).unwrap();
+    assert_eq!(endpoints.generation(address, false, false), Some(first));
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(store.effective()).unwrap();
+    let second = endpoints.generation(address, false, false).unwrap();
     assert_ne!(first, second);
     // No worker has been started: this is a deterministic queued connection,
     // not a timing-dependent sleep. A fresh epoch must never drain it.
     let mut client = std::net::TcpStream::connect(address).unwrap();
     client.write_all(b"fresh").unwrap();
-    let listener = tcp(address, false).unwrap();
+    let listener = endpoints.tcp(address, false).unwrap();
     let (mut accepted, _) = listener.accept().unwrap();
     let mut bytes = [0u8; 5];
     accepted.read_exact(&mut bytes).unwrap();
@@ -678,7 +695,7 @@ fn rebind_epoch_preserves_a_connection_queued_before_worker_start() {
     drop(accepted);
     drop(client);
     drop(listener);
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }
 
 #[test]
@@ -721,7 +738,7 @@ fn reload_security_bumps_generation_and_rolls_back_atomically_on_corrupted_file(
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let _pool = TEST_POOL.blocking_lock();
+    let (_host, endpoints) = new_pool();
     let dir = Dir(std::env::temp_dir().join(format!(
         "sx-reload-sec-{}-{}",
         std::process::id(),
@@ -749,14 +766,14 @@ fn reload_security_bumps_generation_and_rolls_back_atomically_on_corrupted_file(
     config
         .security_profiles
         .insert(profile.name.clone(), profile.clone());
-    prepare(&config).unwrap();
-    let first = security_profile(&profile).unwrap();
+    endpoints.prepare(&config).unwrap();
+    let first = endpoints.security_profile(&profile).unwrap();
     assert!(first.current());
 
     // Valid reload bumps context_generation and invalidates old handle.
-    let mut watch = binding_changes();
-    let gens = reload_security(&config).unwrap();
-    let second = security_profile(&profile).unwrap();
+    let mut watch = endpoints.binding_changes();
+    let gens = endpoints.reload_security(&config).unwrap();
+    let second = endpoints.security_profile(&profile).unwrap();
     assert_eq!(gens["reload-prof"], second.context_generation);
     assert_ne!(second.context_generation, first.context_generation);
     assert!(!first.current());
@@ -766,12 +783,15 @@ fn reload_security_bumps_generation_and_rolls_back_atomically_on_corrupted_file(
 
     // Corrupting the cert file causes atomic rollback: cache & generation stay untouched.
     std::fs::write(&cert_path, b"corrupted pem").unwrap();
-    assert!(reload_security(&config).is_err());
+    assert!(endpoints.reload_security(&config).is_err());
     assert!(second.current());
     assert_eq!(
-        security_profile(&profile).unwrap().context_generation,
+        endpoints
+            .security_profile(&profile)
+            .unwrap()
+            .context_generation,
         second.context_generation
     );
     assert!(!watch.has_changed().unwrap());
-    prepare(&EffectiveConfig::default()).unwrap();
+    endpoints.prepare(&EffectiveConfig::default()).unwrap();
 }

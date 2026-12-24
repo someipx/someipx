@@ -12,7 +12,9 @@ SCRIPTS = Path(__file__).resolve().parents[2] / 'scripts'
 
 class LocalBenchmarkTests(unittest.TestCase):
     def test_direct_path_requires_all_grants_and_no_forwarding(self):
-        verify = runpy.run_path(str(SCRIPTS / 'performance.py'))['verify_online_direct']
+        mod = runpy.run_path(str(SCRIPTS / 'performance.py'))
+        verify = mod['verify_online_direct']
+        verify_zero = mod['verify_zero_direct_grants']
         direct = {'active_grants': 4, 'centralized_calls_forwarded': 0}
         row = {'snapshot': {'direct': direct}}
         self.assertTrue(verify(row, 4)['verified'])
@@ -20,6 +22,18 @@ class LocalBenchmarkTests(unittest.TestCase):
         direct['centralized_calls_forwarded'] = 1
         self.assertFalse(verify(row, 4)['verified'])
         self.assertFalse(verify({'snapshot': {}}, 4)['verified'])
+
+        ok_event_row = {
+            'snapshot': {'direct': {'active_grants': 0}},
+            'direct_bypass_check': {
+                'before_active_grants': 0,
+                'after_active_grants': 0,
+                'verified_zero_direct_grants': True,
+            },
+        }
+        self.assertTrue(verify_zero(ok_event_row)['verified'])
+        bad_event_row = dict(ok_event_row, snapshot={'direct': {'active_grants': 1}})
+        self.assertFalse(verify_zero(bad_event_row)['verified'])
 
     def test_matching_drivers_alternate_and_unmatched_drivers_are_rejected(self):
         main = runpy.run_path(str(SCRIPTS / 'performance.py'))['main']

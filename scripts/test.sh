@@ -124,6 +124,7 @@ python3 scripts/run-integration.py \
     tests/integration/network_generation.py \
     tests/integration/security_production.py \
     tests/integration/domain_control.py \
+    tests/integration/multi_domain_concurrency.py \
     tests/integration/tcp_lifecycle.py \
   --serial \
     tests/integration/multicast_fairness.py \

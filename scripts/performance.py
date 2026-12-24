@@ -35,7 +35,7 @@ def native_libraries(path):
 
 def build(destination):
     cargo = shutil.which('cargo') or Path.home() / '.cargo/bin/cargo'
-    for args in (['-p', 'someipx-runtime'], ['-p', 'someipx-sdk', '--example', 'performance']):
+    for args in (['-p', 'someipx-daemon'], ['-p', 'someipx-sdk', '--example', 'performance']):
         subprocess.run([cargo, 'build', '--release', '--locked', '--offline', *args],
                        cwd=ROOT, check=True)
     destination.mkdir(parents=True, exist_ok=True)
@@ -61,7 +61,11 @@ def scenarios(mode, samples):
              for size, count in [(0, 5000), (64, 5000), (1400, 5000),
                                  (65536, 1000), (524288, 300)]]
     cases += [('ipc', 64, 4, 2500), ('ipc', 1400, 4, 2500), ('ipc', 65536, 4, 500), ('hol', 262144, 1, 80),
-              ('fanout', 65536, 8, 400), ('network', 65536, 4, 2000), ('network', 1400, 8, 8000)]
+              ('fanout', 65536, 8, 400),
+              ('network', 64, 1, 5000), ('network', 1400, 1, 5000),
+              ('network', 65536, 4, 2000), ('network', 1400, 8, 8000),
+              ('multi-domain-rr', 64, 8, 20000), ('multi-domain-rr', 1400, 8, 20000),
+              ('multi-domain-events', 64, 8, 10000), ('multi-domain-events', 1400, 8, 10000)]
     for kind, size, clients, count in cases:
         if mode is None or kind == mode:
             yield kind, size, clients, samples or count
@@ -92,15 +96,34 @@ def running(command, log, provider=False, *, env=None):
 
 
 def verify_online_direct(row, clients):
-    # The unchanged Rust driver samples only after timing. A fresh daemon
-    # starts the counter at zero, so zero proves both warmup and timing had
-    # no centralized forwarding; nonzero cannot be attributed to either phase.
+    # A fresh daemon starts the counter at zero, so zero proves both warmup and
+    # timing had no centralized forwarding; nonzero cannot be attributed to either phase.
     direct = row.get('snapshot', {}).get('direct', {})
     active = direct.get('active_grants')
     forwarded = direct.get('centralized_calls_forwarded')
     return dict(active_grants=active, centralized_calls_including_warmup=forwarded,
                 verified=type(active) is int and active == clients and
                 type(forwarded) is int and forwarded == 0)
+
+
+def verify_zero_direct_grants(row):
+    direct = row.get('snapshot', {}).get('direct', {})
+    active = direct.get('active_grants')
+    driver_check = row.get('direct_bypass_check') or {}
+    before = driver_check.get('before_active_grants')
+    after = driver_check.get('after_active_grants')
+    verified = (
+        type(active) is int and active == 0
+        and type(before) is int and before == 0
+        and type(after) is int and after == 0
+        and driver_check.get('verified_zero_direct_grants') is True
+    )
+    return dict(
+        before_active_grants=before,
+        after_active_grants=after,
+        snapshot_active_grants=active,
+        verified=verified,
+    )
 
 
 def measure(directory, case, workers, completion, log_mode='console-error'):
@@ -154,6 +177,8 @@ def measure(directory, case, workers, completion, log_mode='console-error'):
                 row['log_mode'] = log_mode
                 if mode == 'ipc':
                     row['direct_path'] = verify_online_direct(row, clients)
+                elif mode == 'multi-domain-events':
+                    row['direct_path'] = verify_zero_direct_grants(row)
                 pid = str(process.pid)
                 metrics = subprocess.check_output(['ps', '-o', 'rss=,%cpu=,time=', '-p', pid],
                                                   text=True).split()
@@ -185,7 +210,8 @@ def main():
                         help='JSON result, or directory for --build-only')
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--build', type=Path, nargs='+', help='saved build directories, in first-round order')
-    parser.add_argument('--scenario', choices=['local', 'ipc', 'hol', 'fanout', 'network'])
+    parser.add_argument('--scenario', choices=['local', 'ipc', 'hol', 'fanout', 'network',
+                                               'multi-domain-rr', 'multi-domain-events'])
     parser.add_argument('--ipc-completion', choices=['async', 'registered', 'once'],
                         nargs='+', default=['once'])
     parser.add_argument('--samples', type=int)
@@ -243,7 +269,7 @@ def main():
                     args.output.write_text(json.dumps(output, indent=2) + '\n')
 
     if unverified:
-        raise SystemExit(f'{unverified} rows could not prove direct-only timing; all results retained in {args.output}')
+        raise SystemExit(f'{unverified} rows failed path verification; all results retained in {args.output}')
 
 
 if __name__ == '__main__':

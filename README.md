@@ -110,7 +110,8 @@ crates/
   config/         Strict TOML configuration parser, multi-file merger, and integrity validator
   platform/       OS abstraction layer, domain-bound sockets, and async TLS/DTLS backend
   transport/      Network transport layer, SOME/IP-SD engine, and batch UDP I/O
-  runtime/        Daemon core runtime (produces someipxd and someipxctl)
+  runtime/        Domain-sharded protocol-core state machine (sessions, routing, subscriptions, direct grants)
+  daemon/         Daemon process, domain-pinned reactor workers, and network/IPC I/O (produces someipxd and someipxctl)
   sdk-rs/         Rust SDK crate for applications
   sdk-c/          C99 header and library bindings for C/C++ applications
   observability/  Async rotating file logging and runtime metrics

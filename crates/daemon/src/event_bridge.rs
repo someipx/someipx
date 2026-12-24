@@ -1,5 +1,7 @@
 //! Shared UDP event subscriptions and provider notification delivery through SD-owned leases.
 //! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Service Discovery Protocol.
+use crate::async_gateway::{NotificationFailure, NotificationTarget};
+use crate::context::WorkerContext;
 use crate::remote::Route;
 use someipx_config::{Domain, EffectiveConfig, ServiceKey, Transport};
 use someipx_ipc::{ServiceKey as ApiService, SubscriptionState};
@@ -108,8 +110,8 @@ fn subscription_admission_reason(error: &someipx_transport::Error) -> String {
 fn period_in(runtime: &someipx_runtime::Runtime, key: &ServiceKey) -> Option<u64> {
     runtime.used_service_period(&api(key))
 }
-fn current_period(state: &crate::execution::SharedState, key: &ServiceKey) -> Option<u64> {
-    period_in(&state.borrow(), key)
+fn current_period(runtime: &someipx_runtime::Runtime, key: &ServiceKey) -> Option<u64> {
+    period_in(runtime, key)
 }
 const STATIC_FIELD_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const STATIC_FIELD_CACHE_ENTRY_BYTES: usize = 128;
@@ -198,11 +200,11 @@ impl Receiver {
         key: &ServiceKey,
         interface: &someipx_config::ServiceContract,
         consumers: &BTreeMap<u64, Vec<u16>>,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
         static_subscription: bool,
     ) {
-        let mut runtime = state.borrow_mut();
-        if period_in(&runtime, key) != Some(self.period) {
+        let runtime = state.as_ref();
+        if period_in(runtime, key) != Some(self.period) {
             return;
         }
         self.missing_initials
@@ -305,7 +307,7 @@ impl Receiver {
         &mut self,
         key: &ServiceKey,
         fresh: u16,
-        runtime: &mut someipx_runtime::Runtime,
+        runtime: &someipx_runtime::Runtime,
     ) {
         let restored: Vec<_> = self
             .missing_initials
@@ -358,13 +360,13 @@ impl Receiver {
         field: bool,
         wire_prefix: Option<[u8; 8]>,
         payload: someipx_ipc::Payload,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
     ) {
         let deliver = || {
             // Identity check and delivery share Runtime's lock: a different reactor
             // cannot replace the last consumer between validation and dispatch.
-            let mut runtime = state.borrow_mut();
-            if period_in(&runtime, key) != Some(self.period) {
+            let runtime = state.as_ref();
+            if period_in(runtime, key) != Some(self.period) {
                 return;
             }
             let active = member
@@ -377,8 +379,8 @@ impl Receiver {
                     || !self.missing_initials.is_empty()
                     || !self.other_missing.is_empty())
             {
-                self.cache_field(key, member.id, wire_prefix, &payload, &runtime);
-                self.restore_fresh_initials(key, member.id, &mut runtime);
+                self.cache_field(key, member.id, wire_prefix, &payload, runtime);
+                self.restore_fresh_initials(key, member.id, runtime);
             }
             if active {
                 runtime.deliver_network_notification(
@@ -416,7 +418,7 @@ impl Receiver {
                 } else {
                     runtime.record_failure("subscription_failures",serde_json::json!({"service":api(key),"event":member.id,"stage":"pending_notification","error":"ResourceExhausted"}));
                     let affected: BTreeSet<_> = runtime
-                        .subscription_intents()
+                        .subscription_intents_in_shard(runtime.shard_for_domain(&key.domain))
                         .into_iter()
                         .filter(|(handle, service, events)| {
                             *service == api(key)
@@ -463,6 +465,7 @@ struct SubscriptionPass<'a> {
     other_initials: BTreeMap<ServiceKey, BTreeSet<u64>>,
 }
 struct TransportBridge {
+    ctx: Rc<WorkerContext>,
     wake: Rc<tokio::sync::Notify>,
     transport: Transport,
     publications: bool,
@@ -492,11 +495,17 @@ struct CachedEventTargets {
     config_revision: u64,
     subscription_revision: u64,
     transport: Transport,
-    targets: Rc<[crate::network::gateway::NotificationTarget]>,
+    targets: Rc<[NotificationTarget]>,
 }
 impl TransportBridge {
-    fn new(transport: Transport, publications: bool, wake: Rc<tokio::sync::Notify>) -> Self {
+    fn new(
+        ctx: Rc<WorkerContext>,
+        transport: Transport,
+        publications: bool,
+        wake: Rc<tokio::sync::Notify>,
+    ) -> Self {
         Self {
+            ctx,
             wake,
             transport,
             publications,
@@ -517,7 +526,7 @@ impl TransportBridge {
         domain: &Domain,
         effective: &EffectiveConfig,
         routes: &BTreeMap<ServiceKey, Route>,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
         engine: &mut DiscoveryEngine,
         subscriptions: &mut SubscriptionPass<'_>,
     ) {
@@ -527,7 +536,9 @@ impl TransportBridge {
         });
         let mut intents: BTreeMap<ServiceKey, BTreeSet<u16>> = BTreeMap::new();
         let mut subscribers: BTreeMap<ServiceKey, BTreeMap<u64, Vec<u16>>> = BTreeMap::new();
-        for (handle, k, events) in state.borrow_mut().subscription_intents() {
+        for (handle, k, events) in
+            state.subscription_intents_in_shard(state.shard_for_domain(&domain.name))
+        {
             if k.domain != domain.name {
                 continue;
             }
@@ -554,9 +565,9 @@ impl TransportBridge {
         // The subscription intent outlives transient receivers and even a
         // temporarily missing route; only its explicit removal abandons recovery.
         for k in self.notification_intents.difference(&intended) {
-            crate::outbound::release_notifications(&api(k), &self.transport);
+            crate::outbound::release_notifications(&self.ctx, &api(k), &self.transport);
             if self.transport == Transport::Udp {
-                state.borrow().connections().forget_multicast(&api(k));
+                state.connections().forget_multicast(&api(k));
             }
         }
         self.notification_intents = intended;
@@ -569,7 +580,7 @@ impl TransportBridge {
             .collect();
         for k in gone {
             if let Some(receiver) = self.receivers.remove(&k) {
-                state.borrow_mut().network_subscription_status(
+                state.network_subscription_status(
                     &api(&k),
                     &receiver.events.into_iter().collect::<Vec<_>>(),
                     SubscriptionState::Recovering,
@@ -626,8 +637,8 @@ impl TransportBridge {
                     continue;
                 }
                 if self.receivers.len() >= EVENT_RECEIVERS {
-                    state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"receiver_capacity","error":"ResourceExhausted"}));
-                    state.borrow_mut().network_subscription_status(
+                    state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"receiver_capacity","error":"ResourceExhausted"}));
+                    state.network_subscription_status(
                         &api(&k),
                         &supported.iter().copied().collect::<Vec<_>>(),
                         SubscriptionState::Rejected,
@@ -654,9 +665,10 @@ impl TransportBridge {
                         subscription.local_endpoint,
                         &domain.interface,
                     )
-                    .and_then(crate::endpoint_pool::static_receiver)
+                    .and_then(|addr| self.ctx.endpoints().static_receiver(addr))
                     .and_then(|socket| {
                         secure_events::Receiver::from_multicast_socket(
+                            &self.ctx,
                             socket,
                             subscription.local_endpoint,
                             source,
@@ -667,8 +679,8 @@ impl TransportBridge {
                     }) {
                         Ok(receiver) => receiver,
                         Err(error) => {
-                            state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"static_receiver","error":format!("{:?}",error.kind())}));
-                            state.borrow_mut().network_subscription_status(
+                            state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"static_receiver","error":format!("{:?}",error.kind())}));
+                            state.network_subscription_status(
                                 &api(&k),
                                 &supported.iter().copied().collect::<Vec<_>>(),
                                 SubscriptionState::Rejected,
@@ -683,6 +695,7 @@ impl TransportBridge {
                     }
                 } else {
                     match secure_events::Receiver::unicast(
+                        self.ctx.clone(),
                         domain,
                         remote,
                         profile,
@@ -691,12 +704,12 @@ impl TransportBridge {
                     ) {
                         Ok(receiver) => receiver,
                         Err(error) => {
-                            state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"notification_association","error":format!("{:?}",error.kind())}));
+                            state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"notification_association","error":format!("{:?}",error.kind())}));
                             self.reconnect_after.insert(
                                 k.clone(),
                                 tokio::time::Instant::now() + std::time::Duration::from_secs(1),
                             );
-                            state.borrow_mut().network_subscription_status(
+                            state.network_subscription_status(
                                 &api(&k),
                                 &supported.iter().copied().collect::<Vec<_>>(),
                                 if error.kind() == std::io::ErrorKind::OutOfMemory {
@@ -790,8 +803,8 @@ impl TransportBridge {
                 // A fixed transport is active, but cannot promise a Field
                 // initial which local cache capacity has prevented retaining.
                 {
-                    let mut runtime = state.borrow_mut();
-                    if period_in(&runtime, &k) == Some(receiver.period) {
+                    let runtime = state.as_ref();
+                    if period_in(runtime, &k) == Some(receiver.period) {
                         let accepted: BTreeSet<_> = subscribers[&k]
                             .keys()
                             .filter(|handle| {
@@ -868,8 +881,8 @@ impl TransportBridge {
                                     Ok(()) => true,
                                     Err(error) => {
                                         let events: Vec<_> = remote.interface.events.iter().filter(|member| member.groups.contains(group) && receiver.events.contains(&member.id)).map(|member| member.id).collect();
-                                        state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"stage":"request_field_initial","error":subscription_admission_reason(&error)}));
-                                        state.borrow_mut().network_subscription_status(&api(&k), &events, subscription_admission_state(&error), Some(&added));
+                                        state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"stage":"request_field_initial","error":subscription_admission_reason(&error)}));
+                                        state.network_subscription_status(&api(&k), &events, subscription_admission_state(&error), Some(&added));
                                         receiver.retry_initial_at.insert(*group, tokio::time::Instant::now()+std::time::Duration::from_secs(1));
                                         false
                                     }
@@ -912,8 +925,7 @@ impl TransportBridge {
         }
         if self.publications {
             let provided: BTreeSet<_> = state
-                .borrow_mut()
-                .offered_services()
+                .offered_services_in_shard(state.shard_for_domain(&domain.name))
                 .into_iter()
                 .map(|(s, _)| ServiceKey {
                     domain: s.domain,
@@ -954,7 +966,7 @@ impl TransportBridge {
                         .filter(|e| e.groups.contains(&subscriber.group))
                         .map(|e| e.id)
                         .collect();
-                    let values = state.borrow_mut().field_initial_values(&api(key), &events);
+                    let values = state.field_initial_values(&api(key), &events);
                     for publication in values {
                         let someipx_runtime::NetworkPublication {
                             event,
@@ -977,20 +989,23 @@ impl TransportBridge {
                         }
                         let fixed_session = wire_prefix.is_some();
                         let message = Self::message(&api(key), event, wire_prefix, payload);
-                        if crate::network::send_notification(
-                            &api(key),
-                            &message,
-                            fixed_session,
-                            &[crate::network::gateway::NotificationTarget {
-                                address: endpoint,
-                                failures: vec![crate::network::gateway::NotificationFailure {
-                                    valid: Rc::new(|| true),
-                                    fail: Rc::new(|| {}),
+                        if self
+                            .ctx
+                            .gateway()
+                            .send_udp_notification(
+                                &api(key),
+                                &message,
+                                fixed_session,
+                                &[NotificationTarget {
+                                    address: endpoint,
+                                    failures: vec![NotificationFailure {
+                                        valid: Rc::new(|| true),
+                                        fail: Rc::new(|| {}),
+                                    }],
                                 }],
-                            }],
-                            &validity,
-                        )
-                        .is_ok()
+                                &validity,
+                            )
+                            .is_ok()
                         {
                             self.static_initial.insert(token, validity);
                         }
@@ -1004,13 +1019,17 @@ impl TransportBridge {
         }
         self.drain_receivers(routes, state);
     }
-    fn notify_publication_wakeup(&mut self, domain: &str, state: &crate::execution::SharedState) {
+    fn notify_publication_wakeup(
+        &mut self,
+        domain: &str,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
+    ) {
         let needs_lookup = self
             .publication_wakeup
             .as_ref()
             .is_none_or(|(cached, _)| cached != domain);
         if needs_lookup {
-            let wake = state.borrow_mut().network_publication_wakeup(domain);
+            let wake = state.network_publication_wakeup(domain);
             self.publication_wakeup = Some((domain.to_owned(), wake));
         }
         if let Some((_, wake)) = &self.publication_wakeup {
@@ -1021,13 +1040,11 @@ impl TransportBridge {
         &mut self,
         domain: &Domain,
         effective: &EffectiveConfig,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
         engine: &DiscoveryEngine,
     ) -> bool {
         if self.pending_publications.is_empty() {
-            let batch = state
-                .borrow()
-                .take_network_publications(&domain.name, NETWORK_PUBLICATION_BATCH);
+            let batch = state.take_network_publications(&domain.name, NETWORK_PUBLICATION_BATCH);
             self.runtime_publications_more = batch.len() == NETWORK_PUBLICATION_BATCH;
             self.pending_publications.extend(batch);
         }
@@ -1080,14 +1097,32 @@ impl TransportBridge {
             let target_count = cached.targets.len();
             let fixed_session = wire_prefix.is_some();
             let m = Self::message(&service, event, wire_prefix, payload);
-            let sender = if matches!(cached.transport, Transport::Tls | Transport::Dtls) {
-                crate::secure_network::send_notification
+            let result = if matches!(cached.transport, Transport::Tls | Transport::Dtls) {
+                self.ctx.gateway().send_secure_notification(
+                    &service,
+                    &m,
+                    fixed_session,
+                    &cached.targets,
+                    &validity,
+                )
             } else if cached.transport == Transport::Tcp {
-                crate::network::send_tcp_notification
+                self.ctx.gateway().send_tcp_notification(
+                    &service,
+                    &m,
+                    fixed_session,
+                    &cached.targets,
+                    &validity,
+                )
             } else {
-                crate::network::send_notification
+                self.ctx.gateway().send_udp_notification(
+                    &service,
+                    &m,
+                    fixed_session,
+                    &cached.targets,
+                    &validity,
+                )
             };
-            if let Err(e) = sender(&service, &m, fixed_session, &cached.targets, &validity) {
+            if let Err(e) = result {
                 log::warn!("notification send failed for {:?}/{event}: {e}", service);
             }
             return target_count;
@@ -1167,25 +1202,24 @@ impl TransportBridge {
                     .filter_map(|registration| engine.provider_subscription_validity(registration))
                     .map(|validity| {
                         let failure = validity.clone();
-                        crate::network::gateway::NotificationFailure {
+                        NotificationFailure {
                             valid: Rc::new(move || validity.is_valid()),
                             fail: Rc::new(move || failure.fail()),
                         }
                     })
                     .collect();
                 if implicit {
-                    failures.push(crate::network::gateway::NotificationFailure {
+                    failures.push(NotificationFailure {
                         valid: Rc::new(|| true),
                         fail: Rc::new(|| {}),
                     });
                 }
-                (!failures.is_empty())
-                    .then_some(crate::network::gateway::NotificationTarget { address, failures })
+                (!failures.is_empty()).then_some(NotificationTarget { address, failures })
             })
             .collect();
         let cacheable =
             config.static_subscribers.is_empty() && !engine.has_multicast_group(wire(&k));
-        let targets: Rc<[crate::network::gateway::NotificationTarget]> = resolved.into();
+        let targets: Rc<[NotificationTarget]> = resolved.into();
         if cacheable {
             if self
                 .target_cache
@@ -1211,14 +1245,32 @@ impl TransportBridge {
         let target_count = targets.len();
         let fixed_session = wire_prefix.is_some();
         let m = Self::message(&service, event, wire_prefix, payload);
-        let sender = if matches!(member.transport, Transport::Tls | Transport::Dtls) {
-            crate::secure_network::send_notification
+        let result = if matches!(member.transport, Transport::Tls | Transport::Dtls) {
+            self.ctx.gateway().send_secure_notification(
+                &service,
+                &m,
+                fixed_session,
+                &targets,
+                &validity,
+            )
         } else if member.transport == Transport::Tcp {
-            crate::network::send_tcp_notification
+            self.ctx.gateway().send_tcp_notification(
+                &service,
+                &m,
+                fixed_session,
+                &targets,
+                &validity,
+            )
         } else {
-            crate::network::send_notification
+            self.ctx.gateway().send_udp_notification(
+                &service,
+                &m,
+                fixed_session,
+                &targets,
+                &validity,
+            )
         };
-        if let Err(e) = sender(&service, &m, fixed_session, &targets, &validity) {
+        if let Err(e) = result {
             log::warn!("notification send failed for {:?}/{event}: {e}", service);
         }
         target_count
@@ -1226,7 +1278,7 @@ impl TransportBridge {
     fn drain_receivers(
         &mut self,
         routes: &BTreeMap<ServiceKey, Route>,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
     ) -> bool {
         if self.receivers.is_empty() {
             return false;
@@ -1334,7 +1386,7 @@ impl TransportBridge {
                         break;
                     }
                     Err(e) => {
-                        state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(k),"peer":receiver.source,"stage":"notification_receive","error":format!("{:?}",e.kind())}));
+                        state.record_failure("subscription_failures",serde_json::json!({"service":api(k),"peer":receiver.source,"stage":"notification_receive","error":format!("{:?}",e.kind())}));
                         failed.push((
                             k.clone(),
                             if e.kind() == std::io::ErrorKind::OutOfMemory {
@@ -1355,7 +1407,7 @@ impl TransportBridge {
                 tokio::time::Instant::now() + std::time::Duration::from_millis(200),
             );
             if let Some(receiver) = self.receivers.remove(&k) {
-                state.borrow_mut().network_subscription_status(
+                state.network_subscription_status(
                     &api(&k),
                     &receiver.events.into_iter().collect::<Vec<_>>(),
                     state_value,
@@ -1397,7 +1449,7 @@ impl TransportBridge {
         &mut self,
         domain: &Domain,
         effective: &EffectiveConfig,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
         engine: &mut DiscoveryEngine,
         event: &Event,
     ) {
@@ -1443,7 +1495,7 @@ impl TransportBridge {
                     Ok(endpoint) => endpoint,
                     Err(error) => {
                         receiver.failed_multicast.insert(*group);
-                        state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"endpoint":endpoint,"stage":"multicast_scope","error":format!("{:?}",error.kind())}));
+                        state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"endpoint":endpoint,"stage":"multicast_scope","error":format!("{:?}",error.kind())}));
                         return;
                     }
                 };
@@ -1465,6 +1517,7 @@ impl TransportBridge {
                     tcp: None,
                 };
                 match secure_events::Receiver::multicast(
+                    &self.ctx,
                     *endpoint,
                     domain,
                     &remote,
@@ -1481,7 +1534,7 @@ impl TransportBridge {
                     }
                     Err(error) => {
                         receiver.failed_multicast.insert(*group);
-                        state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"peer":receiver.source,"endpoint":endpoint,"stage":"multicast_setup","error":format!("{:?}",error.kind())}));
+                        state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"peer":receiver.source,"endpoint":endpoint,"stage":"multicast_setup","error":format!("{:?}",error.kind())}));
                     }
                 }
             }
@@ -1492,8 +1545,8 @@ impl TransportBridge {
             } => {
                 let k = key(&domain.name, *remote);
                 if let Some(receiver) = self.receivers.get_mut(&k) {
-                    let mut runtime = state.borrow_mut();
-                    if period_in(&runtime, &k) != Some(receiver.period) {
+                    let runtime = state.as_ref();
+                    if period_in(runtime, &k) != Some(receiver.period) {
                         return;
                     }
                     // PRS_SOMEIPSD_00235: failed local multicast setup rejects
@@ -1542,7 +1595,7 @@ impl TransportBridge {
                             .map(|e| e.id)
                             .collect();
                         let admitted: BTreeSet<_> = runtime
-                            .subscription_intents()
+                            .subscription_intents_in_shard(runtime.shard_for_domain(&k.domain))
                             .into_iter()
                             .filter(|(handle, service, _)| {
                                 *service == api(&k)
@@ -1569,7 +1622,7 @@ impl TransportBridge {
                                             event,
                                             sample.wire_prefix,
                                             &sample.payload,
-                                            &runtime,
+                                            runtime,
                                         );
                                     }
                                     runtime.deliver_network_notification(
@@ -1637,7 +1690,7 @@ impl TransportBridge {
                 // PRS_SOMEIPSD_00120, PRS_SOMEIPSD_00465, PRS_SOMEIPSD_00861:
                 // only configured/registered Field notifiers have initial values.
                 // PRS_SOMEIPSD_00464: SD drains these events after its ACK batch.
-                let values = state.borrow_mut().field_initial_values(&api(&k), &events);
+                let values = state.field_initial_values(&api(&k), &events);
                 for publication in values {
                     let someipx_runtime::NetworkPublication {
                         event,
@@ -1674,11 +1727,11 @@ impl TransportBridge {
                         })
                         .map(|address| {
                             let failure = failure.clone();
-                            crate::network::gateway::NotificationTarget {
+                            NotificationTarget {
                                 address,
                                 failures: vec![{
                                     let validity = failure.clone();
-                                    crate::network::gateway::NotificationFailure {
+                                    NotificationFailure {
                                         valid: Rc::new(move || validity.is_valid()),
                                         fail: Rc::new(move || failure.fail()),
                                     }
@@ -1694,14 +1747,32 @@ impl TransportBridge {
                         .iter()
                         .find(|e| e.id == event)
                         .is_some_and(|e| matches!(e.transport, Transport::Tls | Transport::Dtls));
-                    let sender = if secure {
-                        crate::secure_network::send_notification
+                    let result = if secure {
+                        self.ctx.gateway().send_secure_notification(
+                            &service,
+                            &m,
+                            fixed_session,
+                            &targets,
+                            &validity,
+                        )
                     } else if member.transport == Transport::Tcp {
-                        crate::network::send_tcp_notification
+                        self.ctx.gateway().send_tcp_notification(
+                            &service,
+                            &m,
+                            fixed_session,
+                            &targets,
+                            &validity,
+                        )
                     } else {
-                        crate::network::send_notification
+                        self.ctx.gateway().send_udp_notification(
+                            &service,
+                            &m,
+                            fixed_session,
+                            &targets,
+                            &validity,
+                        )
                     };
-                    if let Err(e) = sender(&service, &m, fixed_session, &targets, &validity) {
+                    if let Err(e) = result {
                         failed.insert(event);
                         log::warn!("Field initial send failed: {e}");
                     }
@@ -1736,6 +1807,7 @@ impl ReadySubscription {
     }
 }
 pub struct Bridge {
+    ctx: Rc<WorkerContext>,
     wake: Rc<tokio::sync::Notify>,
     lanes: Vec<TransportBridge>,
     subscriptions: BTreeMap<Group, Vec<OptionValue>>,
@@ -1744,7 +1816,7 @@ pub struct Bridge {
     ready: Rc<RefCell<BTreeMap<Group, ReadySubscription>>>,
 }
 impl Bridge {
-    pub fn new() -> Self {
+    pub fn new(ctx: Rc<WorkerContext>) -> Self {
         let wake = Rc::new(tokio::sync::Notify::new());
         Self {
             wake: wake.clone(),
@@ -1753,11 +1825,12 @@ impl Bridge {
             interests: Rc::new(RefCell::new(BTreeMap::new())),
             ready: Rc::new(RefCell::new(BTreeMap::new())),
             lanes: vec![
-                TransportBridge::new(Transport::Udp, true, wake.clone()),
-                TransportBridge::new(Transport::Tcp, false, wake.clone()),
-                TransportBridge::new(Transport::Tls, false, wake.clone()),
-                TransportBridge::new(Transport::Dtls, false, wake.clone()),
+                TransportBridge::new(ctx.clone(), Transport::Udp, true, wake.clone()),
+                TransportBridge::new(ctx.clone(), Transport::Tcp, false, wake.clone()),
+                TransportBridge::new(ctx.clone(), Transport::Tls, false, wake.clone()),
+                TransportBridge::new(ctx.clone(), Transport::Dtls, false, wake.clone()),
             ],
+            ctx,
         }
     }
     /// Runtime owns transport capabilities and association lifetime; the wire
@@ -1765,7 +1838,7 @@ impl Bridge {
     pub fn acknowledgement_validator(
         &self,
         domain: &str,
-        state: crate::execution::SharedState,
+        state: std::sync::Arc<someipx_runtime::Runtime>,
     ) -> someipx_transport::discovery::AcknowledgementValidator {
         let ready = self.ready.clone();
         let interests = self.interests.clone();
@@ -1785,10 +1858,12 @@ impl Bridge {
         &self,
         domain: &Domain,
         routes: &BTreeMap<ServiceKey, Route>,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
     ) -> BTreeMap<Group, ReadySubscription> {
         let mut selected: BTreeMap<ServiceKey, BTreeSet<u16>> = BTreeMap::new();
-        for (_, service, events) in state.borrow().subscription_intents() {
+        for (_, service, events) in
+            state.subscription_intents_in_shard(state.shard_for_domain(&domain.name))
+        {
             if service.domain == domain.name {
                 selected
                     .entry(ServiceKey {
@@ -1899,7 +1974,7 @@ impl Bridge {
         }
         blocked
     }
-    fn restore_shared_initials(&mut self, state: &crate::execution::SharedState) {
+    fn restore_shared_initials(&mut self, state: &std::sync::Arc<someipx_runtime::Runtime>) {
         let mut missing: BTreeMap<(ServiceKey, u64), BTreeSet<u16>> = BTreeMap::new();
         for lane in &self.lanes {
             for (key, receiver) in &lane.receivers {
@@ -1948,8 +2023,8 @@ impl Bridge {
                 .flat_map(|receiver| receiver.confirmed_events.iter().copied())
                 .collect();
             drop(receivers);
-            let mut runtime = state.borrow_mut();
-            if period_in(&runtime, &key) != Some(period) {
+            let runtime = state.as_ref();
+            if period_in(runtime, &key) != Some(period) {
                 continue;
             }
             let recipients = BTreeSet::from([handle]);
@@ -1987,7 +2062,7 @@ impl Bridge {
         &mut self,
         domain: &Domain,
         effective: &EffectiveConfig,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
         engine: &DiscoveryEngine,
     ) -> bool {
         self.lanes
@@ -2000,7 +2075,7 @@ impl Bridge {
     pub fn drain_receivers(
         &mut self,
         routes: &BTreeMap<ServiceKey, Route>,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
     ) -> bool {
         let mut needs_reconcile = false;
         let mut has_missing_initials = false;
@@ -2034,12 +2109,11 @@ impl Bridge {
         domain: &Domain,
         effective: &EffectiveConfig,
         routes: &BTreeMap<ServiceKey, Route>,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
         engine: &mut DiscoveryEngine,
     ) {
         let interests: BTreeMap<_, _> = state
-            .borrow()
-            .used_services()
+            .used_services_in_shard(state.shard_for_domain(&domain.name))
             .into_iter()
             .filter(|(service, _)| service.domain == domain.name)
             .map(|(service, period)| {
@@ -2068,7 +2142,11 @@ impl Bridge {
                 lane.receivers.remove(&service);
                 lane.reconnect_after.remove(&service);
                 if lane.notification_intents.remove(&service) {
-                    crate::outbound::release_notifications(&api(&service), &lane.transport);
+                    crate::outbound::release_notifications(
+                        &self.ctx,
+                        &api(&service),
+                        &lane.transport,
+                    );
                 }
             }
             let groups: Vec<_> = self
@@ -2082,10 +2160,7 @@ impl Bridge {
                 self.subscriptions.remove(&(key.clone(), group));
                 self.ready.borrow_mut().remove(&(key, group));
             }
-            state
-                .borrow()
-                .connections()
-                .forget_multicast(&api(&service));
+            state.connections().forget_multicast(&api(&service));
         }
         *self.interests.borrow_mut() = interests;
         let bindings = effective
@@ -2153,8 +2228,8 @@ impl Bridge {
                         .filter(|event| event.groups.contains(group))
                         .map(|event| event.id)
                         .collect();
-                    state.borrow().record_failure("subscription_failures",serde_json::json!({"service":api(service),"group":group,"stage":"subscribe_admission","error":subscription_admission_reason(&error)}));
-                    state.borrow_mut().network_subscription_status(
+                    state.record_failure("subscription_failures",serde_json::json!({"service":api(service),"group":group,"stage":"subscribe_admission","error":subscription_admission_reason(&error)}));
+                    state.network_subscription_status(
                         &api(service),
                         &events,
                         subscription_admission_state(&error),
@@ -2193,7 +2268,7 @@ impl Bridge {
         &mut self,
         domain: &Domain,
         effective: &EffectiveConfig,
-        state: &crate::execution::SharedState,
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
         engine: &mut DiscoveryEngine,
         event: &Event,
     ) {
@@ -2205,8 +2280,8 @@ impl Bridge {
         } = event
         {
             let service = key(&domain.name, *remote);
-            let runtime = state.borrow();
-            if let Some(period) = period_in(&runtime, &service)
+            let runtime = state.as_ref();
+            if let Some(period) = period_in(runtime, &service)
                 && self.lanes.iter().any(|lane| {
                     lane.receivers
                         .get(&service)

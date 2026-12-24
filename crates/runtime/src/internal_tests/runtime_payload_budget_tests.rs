@@ -9,7 +9,7 @@ fn service() -> ServiceKey {
 }
 #[test]
 fn field_storage_is_aggregate_and_failed_replacement_preserves_old_value() {
-    let mut runtime = Runtime::new(1);
+    let runtime = Runtime::new(1);
     let (tx, _rx) = runtime_channel(16);
     let app = runtime.attach("fields".into(), tx).unwrap();
     let field = |id, event, size| Command::RegisterField {
@@ -35,7 +35,7 @@ fn field_storage_is_aggregate_and_failed_replacement_preserves_old_value() {
             .code,
         ErrorCode::ResourceExhausted
     );
-    assert_eq!(runtime.resources.len(), 1);
+    assert_eq!(runtime.test_sole_shard().resources.len(), 1);
     assert_eq!(
         runtime
             .execute(
@@ -52,14 +52,17 @@ fn field_storage_is_aggregate_and_failed_replacement_preserves_old_value() {
             .code,
         ErrorCode::ResourceExhausted
     );
-    let Resource::Field {
-        value: Some(value), ..
-    } = &runtime.resources[&first].resource
-    else {
-        panic!()
-    };
-    assert_eq!(value.len(), 5 * 1024 * 1024);
-    assert_eq!(value.as_slice()[0], 9);
+    {
+        let shard = runtime.test_sole_shard();
+        let Resource::Field {
+            value: Some(value), ..
+        } = &shard.resources[&first].resource
+        else {
+            panic!()
+        };
+        assert_eq!(value.len(), 5 * 1024 * 1024);
+        assert_eq!(value.as_slice()[0], 9);
+    }
     runtime
         .execute(
             app.id,
@@ -79,29 +82,26 @@ fn field_storage_is_aggregate_and_failed_replacement_preserves_old_value() {
     else {
         panic!()
     };
-    assert_eq!(
-        runtime.apps[&app.id].retained_payloads.used(),
-        5 * 1024 * 1024 + 256
-    );
+    assert_eq!(app.0.retained_payloads.used(), 5 * 1024 * 1024 + 256);
     runtime
         .execute(app.id, 6, Command::Release { handle: first })
         .unwrap();
     runtime
         .execute(app.id, 7, Command::Release { handle: second })
         .unwrap();
-    assert_eq!(runtime.apps[&app.id].retained_payloads.used(), 0);
+    assert_eq!(app.0.retained_payloads.used(), 0);
     assert!(
         runtime
             .execute(app.id, 8, field(3, 32771, 5 * 1024 * 1024))
             .is_ok()
     );
-    let budget = runtime.apps[&app.id].retained_payloads.clone();
-    runtime.disconnect(app.id);
+    let budget = app.0.retained_payloads.clone();
+    runtime.disconnect(&app);
     assert_eq!(budget.used(), 0);
 }
 #[test]
 fn exhausted_response_data_queue_returns_terminal_resource_error_on_control_lane() {
-    let mut runtime = Runtime::new(1);
+    let runtime = Runtime::new(1);
     let (tx, mut rx) = runtime_channel(16);
     let app = runtime.attach("results".into(), tx.clone()).unwrap();
     let held = tx
@@ -111,7 +111,7 @@ fn exhausted_response_data_queue_returns_terminal_resource_error_on_control_lane
         .try_acquire_many_owned(7 * 1024 * 1024)
         .unwrap();
     runtime.result(
-        app.id,
+        &app,
         1,
         Ok(Reply::Response {
             message_type: message_type::RESPONSE,
@@ -130,14 +130,21 @@ fn exhausted_response_data_queue_returns_terminal_resource_error_on_control_lane
             })
         }
     ));
-    assert!(!runtime.failed.lock().contains(&app.id));
+    assert!(
+        !runtime
+            .global
+            .failed_sessions
+            .lock()
+            .iter()
+            .any(|s| s.id() == app.id)
+    );
     let before = runtime.snapshot();
     assert!(before["metrics"].get("call_success").is_none());
     assert_eq!(before["metrics"]["operation_error"], 1);
     assert_eq!(before["metrics"]["session_queue_failure"], 1);
     drop(held);
     runtime.result(
-        app.id,
+        &app,
         2,
         Ok(Reply::Response {
             message_type: message_type::RESPONSE,
@@ -147,7 +154,7 @@ fn exhausted_response_data_queue_returns_terminal_resource_error_on_control_lane
         }),
     );
     assert!(
-        matches!(rx.try_recv().unwrap(),ServerMessage::Result {id:2,result:Ok(Reply::Response {payload,..})} if payload.len()==2*1024*1024)
+        matches!(rx.try_recv().unwrap(), ServerMessage::Result { id: 2, result: Ok(Reply::Response { payload, .. }) } if payload.len() == 2 * 1024 * 1024)
     );
     assert_eq!(runtime.snapshot()["metrics"]["call_success"], 1);
     assert_eq!(tx.queued_bytes(), 0);

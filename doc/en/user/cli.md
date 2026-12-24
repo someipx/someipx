@@ -158,3 +158,4 @@ The `status` snapshot reflects the daemon's current node state:
 | `diagnostics.domains` | Physical interface, IP, ports, and online/offline state per domain |
 | `diagnostics.services` | Readiness, version, and owning applications of locally provided services |
 | `diagnostics.remote_services` | Discovery and route binding state of remote dependencies |
+| `diagnostics.runtime_lock` | Lifetime runtime shard-lock call, contention, wait-ns, and hold-ns totals plus per-shard breakdown (`shards`) |

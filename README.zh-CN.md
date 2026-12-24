@@ -110,7 +110,8 @@ crates/
   config/         TOML 配置文件解析、合并与完整性校验
   platform/       操作系统抽象层、网络套接字与 TLS/DTLS 安全后端
   transport/      网络传输适配层，负责底层 I/O 收发
-  runtime/        daemon 核心运行时（生成 someipxd 与 someipxctl）
+  runtime/        按网络域分片的纯协议状态机核心库（会话、路由、订阅、调用与直连状态）
+  daemon/         守护进程、按域绑定的工作线程与网络/IPC I/O 层（生成 someipxd 与 someipxctl）
   sdk-rs/         面向 Rust 开发者的 SDK crate
   sdk-c/          面向 C/C++ 开发者的 C99 头文件与库
   observability/  高性能轮转日志与运行时指标采集

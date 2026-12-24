@@ -1,27 +1,28 @@
 use super::*;
-fn definition(port: u16) -> Definition {
+fn test_ctx() -> Rc<WorkerContext> {
+    let ctx = WorkerContext::for_test(std::sync::Arc::new(someipx_runtime::Runtime::new(1)));
+    ctx.host().sample_interfaces().unwrap();
+    ctx
+}
+fn definition(ctx: &Rc<WorkerContext>, port: u16) -> Definition {
     let text = format!(
         "schema_version=1\n[[domains]]\nname='d'\ninterface='test'\naddress='127.0.0.1'\n[[services]]\nudp_port={port}\ndomain='d'\nservice_id=4660\ninstance_id=1\nmajor=1\n[[services.methods]]\nid=1\ntransport='udp'\n"
     );
     let doc = someipx_config::ConfigDocument::parse("test", &text).unwrap();
+    let iface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
     Definition {
+        ctx: ctx.clone(),
         socket_buffers: doc.domains[0].socket_buffers,
         socket_qos: doc.domains[0].qos.udp(),
-        network_interface: if cfg!(target_os = "macos") {
-            "lo0"
-        } else {
-            "lo"
-        }
-        .into(),
-        network_generation: crate::host::network_generation(
-            if cfg!(target_os = "macos") {
-                "lo0"
-            } else {
-                "lo"
-            },
-            "127.0.0.1".parse().unwrap(),
-        )
-        .unwrap(),
+        network_interface: iface.into(),
+        network_generation: ctx
+            .host()
+            .network_generation(iface, "127.0.0.1".parse().unwrap())
+            .unwrap(),
         network_address: "127.0.0.1".parse().unwrap(),
         client_id_prefix: Default::default(),
         interface: doc.services[0].contract.clone(),
@@ -34,8 +35,9 @@ fn definition(port: u16) -> Definition {
         transport: Transport::Udp,
     }
 }
-fn client(definition: Definition, next: u32) -> Outbound {
+fn client(ctx: &Rc<WorkerContext>, definition: Definition, next: u32) -> Outbound {
     let outbound = Outbound::new(
+        ctx.clone(),
         crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig {
             static_subscription: None,
             contract: definition.interface.clone(),
@@ -139,17 +141,16 @@ fn stream_ids_recycle_immediately_and_datagram_ids_recycle_after_quarantine() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn narrow_client_prefix_supports_repeated_tcp_recovery_beyond_its_capacity() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let prefix = ClientIdPrefix {
                 value: 0x6a23,
                 bits: 15,
             };
-            let mut definition = definition(address.port());
+            let mut definition = definition(&ctx, address.port());
             definition.interface.domain = "prefix-tcp-recovery".into();
             definition.interface.methods[0].transport = Transport::Tcp;
             definition.interface.tcp_port = Some(address.port());
@@ -177,7 +178,7 @@ async fn narrow_client_prefix_supports_repeated_tcp_recovery_beyond_its_capacity
                 address: Some(address.ip()),
             })
             .unwrap();
-            let outbound = Outbound::new(route, &domain, None);
+            let outbound = Outbound::new(ctx.clone(), route, &domain, None);
             let server = tokio::task::spawn_local(async move {
                 let mut clients = std::collections::BTreeSet::new();
                 for _ in 0..8 {
@@ -197,7 +198,7 @@ async fn narrow_client_prefix_supports_repeated_tcp_recovery_beyond_its_capacity
                 }
                 assert!(clients.len() <= 2);
             });
-            let monitor = crate::execution::connection_monitor();
+            let monitor = ctx.connections();
             for _ in 0..8 {
                 assert_eq!(
                     outbound
@@ -239,12 +240,11 @@ async fn narrow_client_prefix_supports_repeated_tcp_recovery_beyond_its_capacity
 }
 #[tokio::test(flavor = "current_thread")]
 async fn notification_retry_preserves_fault_until_explicit_release_without_erasing_method_fault() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut def = definition(peer.local_addr().unwrap().port());
+            let mut def = definition(&ctx, peer.local_addr().unwrap().port());
             def.interface.domain = "notification-fault-lifetime".into();
             def.interface.service_id = 60000;
             def.interface.events.push(
@@ -282,12 +282,13 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
                 address: Some(peer.local_addr().unwrap().ip()),
             })
             .unwrap();
-            let monitor = crate::execution::connection_monitor();
+            let monitor = ctx.connections();
             let baseline = monitor.snapshot()["metrics"]["abandoned_recoveries"]
                 .as_u64()
                 .unwrap();
             for attempt in 0..2 {
                 let notifications = Notifications::connect(
+                    ctx.clone(),
                     &domain,
                     &route,
                     None,
@@ -323,7 +324,7 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
                 );
                 assert_eq!(view["metrics"]["abandoned_recoveries"], baseline);
             }
-            release_notifications(&service, &Transport::Udp);
+            release_notifications(&ctx, &service, &Transport::Udp);
             assert!(
                 !monitor.snapshot()["health"]["affected"]
                     .as_array()
@@ -342,7 +343,7 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
                 peer.send_to(&bytes[..n], source).await.unwrap();
                 peer
             });
-            let outbound = Outbound::new(route.clone(), &domain, None);
+            let outbound = Outbound::new(ctx.clone(), route.clone(), &domain, None);
             outbound
                 .call(
                     None,
@@ -364,6 +365,7 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
                 .clone();
             diagnostic.failed(io::ErrorKind::ConnectionReset);
             let notifications = Notifications::connect(
+                ctx.clone(),
                 &domain,
                 &route,
                 None,
@@ -372,7 +374,7 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
             )
             .unwrap();
             drop(notifications);
-            release_notifications(&service, &Transport::Udp);
+            release_notifications(&ctx, &service, &Transport::Udp);
             assert!(
                 monitor.snapshot()["health"]["affected"]
                     .as_array()
@@ -402,21 +404,20 @@ async fn notification_retry_preserves_fault_until_explicit_release_without_erasi
 }
 #[tokio::test(flavor = "current_thread")]
 async fn fixed_udp_ids_survive_wrap_and_owner_recreation_without_late_results() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new().run_until(async {
+        let ctx = test_ctx();
         let peer=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let local=std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let text=format!("schema_version=1\n[[domains]]\nname='fixed'\ninterface='{}'\naddress='127.0.0.1'\n[[remote_services]]\naddress='127.0.0.1'\ndomain='fixed'\nservice_id=4660\ninstance_id=1\nmajor=1\nudp_port={}\ngroups=[1]\nstatic_subscription={{groups=[1],local_endpoint='{}'}}\n[[remote_services.methods]]\nid=1\ntransport='udp'\n[[remote_services.events]]\nid=32769\ntransport='udp'\ngroups=[1]\n",if cfg!(target_os="macos") {"lo0"} else {"lo"},peer.local_addr().unwrap().port(),local);
         let document=someipx_config::ConfigDocument::parse("fixed",&text).unwrap();
         let mut store=someipx_config::ConfigStore::new(); store.attach("fixed",vec![document.clone()]).unwrap();
-        crate::endpoint_pool::prepare(store.effective()).unwrap();
+        ctx.endpoints().prepare(store.effective()).unwrap();
         let domain=&document.domains[0]; let route=crate::remote::Route::from_config(&document.remote_services[0]).unwrap();
-        let outbound=Outbound::new(route.clone(),domain, None);
-        let def=Definition { socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), network_interface:domain.interface.clone(), network_generation:crate::host::generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
+        let outbound=Outbound::new(ctx.clone(),route.clone(),domain, None);
+        let def=Definition { ctx: ctx.clone(), socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), network_interface:domain.interface.clone(), network_generation:ctx.host().generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
         let association=new_association(def,65535).unwrap();
         association.shared.members.borrow_mut().push(Rc::downgrade(&outbound.inner.service));
-        ASSOCIATIONS.with(|registry|registry.borrow_mut().push(Rc::downgrade(&association)));
+        ctx.outbound().associations.borrow_mut().push(Rc::downgrade(&association));
         outbound.inner.actors.borrow_mut().insert(Transport::Udp,association.clone());
         drop(association);
         let (trigger,release)=oneshot::channel();
@@ -443,22 +444,22 @@ async fn fixed_udp_ids_survive_wrap_and_owner_recreation_without_late_results() 
         let call=|outbound:Outbound,value:&'static [u8]|async move {assert_eq!(outbound.call(None,1,value.to_vec(),None,false,Duration::from_secs(1)).await.unwrap().unwrap().payload.as_ref(),value);};
         call(outbound.clone(),b"old").await;
         let wake=Rc::new(tokio::sync::Notify::new());
-        let notifications=Notifications::connect(domain,&route,None,Transport::Udp,wake.clone()).unwrap();
+        let notifications=Notifications::connect(ctx.clone(),domain,&route,None,Transport::Udp,wake.clone()).unwrap();
         assert_eq!(notifications.local_addr().unwrap(),local);
         let previous=notifications.readiness();
         call(outbound.clone(),b"wrap").await;
         assert!(previous.local_addr().is_none());
         assert_eq!(notifications.local_addr().unwrap_err().kind(),io::ErrorKind::ConnectionAborted);
         drop(notifications);
-        let mut notifications=Notifications::connect(domain,&route,None,Transport::Udp,wake).unwrap();
+        let mut notifications=Notifications::connect(ctx.clone(),domain,&route,None,Transport::Udp,wake).unwrap();
         assert_eq!(notifications.local_addr().unwrap(),local);
         trigger.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1),async {loop {match notifications.try_recv() {Ok((m,_))=>{assert_eq!(m.payload.as_ref(),[43]);break;},Err(e) if e.kind()==io::ErrorKind::WouldBlock=>tokio::task::yield_now().await,Err(e)=>panic!("{e}")}}}).await.unwrap();
         drop(notifications); drop(outbound); tokio::task::yield_now().await;
-        let replacement=Outbound::new(route,domain, None);
+        let replacement=Outbound::new(ctx.clone(),route,domain, None);
         call(replacement.clone(),b"recreated").await;
         drop(replacement); server.await.unwrap(); tokio::task::yield_now().await;
-        crate::endpoint_pool::prepare(&someipx_config::EffectiveConfig::default()).unwrap();
+        ctx.endpoints().prepare(&someipx_config::EffectiveConfig::default()).unwrap();
     }).await;
 }
 #[tokio::test(flavor = "current_thread")]
@@ -511,10 +512,9 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let path = std::env::temp_dir().join(format!(
                 "someipx-context-socket-{}-{}",
                 std::process::id(),
@@ -537,8 +537,8 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
             config
                 .security_profiles
                 .insert(profile.name.clone(), profile.clone());
-            crate::endpoint_pool::prepare(&config).unwrap();
-            let first = crate::endpoint_pool::security_profile(&profile).unwrap();
+            ctx.endpoints().prepare(&config).unwrap();
+            let first = ctx.endpoints().security_profile(&profile).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let target = listener.local_addr().unwrap();
             let next_trust = second_cert.clone();
@@ -600,7 +600,7 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                     result.unwrap();
                 }
             });
-            let mut definition = definition(target.port());
+            let mut definition = definition(&ctx, target.port());
             definition.interface.udp_port = None;
             definition.interface.tcp_port = Some(target.port());
             definition.interface.methods[0].transport = Transport::Tls;
@@ -621,7 +621,7 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                 discovery: None,
                 tp_reassembly_timeout_ms: 1000,
             };
-            let network_generation = crate::host::generation(&domain);
+            let network_generation = ctx.host().generation(&domain);
             let route = crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig {
                 static_subscription: None,
                 contract: definition.interface,
@@ -630,9 +630,15 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
             .unwrap();
             let mut sibling_route = route.clone();
             sibling_route.interface.service_id = 4661;
-            let a = Outbound::new(route.clone(), &domain, Some(first.clone()));
-            let b = Outbound::new(sibling_route.clone(), &domain, Some(first.clone()));
+            let a = Outbound::new(ctx.clone(), route.clone(), &domain, Some(first.clone()));
+            let b = Outbound::new(
+                ctx.clone(),
+                sibling_route.clone(),
+                &domain,
+                Some(first.clone()),
+            );
             let mut notifications = Notifications::connect(
+                ctx.clone(),
                 &domain,
                 &route,
                 Some(profile.clone()),
@@ -684,25 +690,28 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                 "releasing another Service must keep the shared valid connection"
             );
             let replacement = Outbound::new(
+                ctx.clone(),
                 route.clone(),
                 &domain,
-                Some(crate::endpoint_pool::security_profile(&profile).unwrap()),
+                Some(ctx.endpoints().security_profile(&profile).unwrap()),
             );
             call(&replacement, b"same cached context").await;
             notice(&mut notifications).await;
             assert_eq!(accepted.get(), 1);
-            crate::endpoint_pool::prepare(&someipx_config::EffectiveConfig::default()).unwrap();
+            ctx.endpoints()
+                .prepare(&someipx_config::EffectiveConfig::default())
+                .unwrap();
             std::fs::write(&trust, &next_trust).unwrap();
-            crate::endpoint_pool::prepare(&config).unwrap();
-            let fresh = crate::endpoint_pool::security_profile(&profile).unwrap();
+            ctx.endpoints().prepare(&config).unwrap();
+            let fresh = ctx.endpoints().security_profile(&profile).unwrap();
             assert_eq!(fresh.definition, first.definition);
             assert_ne!(fresh.context_generation, first.context_generation);
             assert_eq!(
-                crate::host::generation(&domain),
+                ctx.host().generation(&domain),
                 network_generation,
                 "only the loaded trust changed, not the route or network"
             );
-            let current = Outbound::new(route, &domain, Some(fresh.clone()));
+            let current = Outbound::new(ctx.clone(), route, &domain, Some(fresh.clone()));
             call(&current, b"new ca").await;
             assert_eq!(
                 accepted.get(),
@@ -723,7 +732,7 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                 .kind(),
                 io::ErrorKind::NotConnected
             );
-            let sibling = Outbound::new(sibling_route, &domain, Some(fresh));
+            let sibling = Outbound::new(ctx.clone(), sibling_route, &domain, Some(fresh));
             call(&sibling, b"new shared context").await;
             assert_eq!(accepted.get(), 2);
             drop(current);
@@ -736,24 +745,26 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                 .await
                 .unwrap()
                 .unwrap();
-            crate::endpoint_pool::prepare(&someipx_config::EffectiveConfig::default()).unwrap();
+            ctx.endpoints()
+                .prepare(&someipx_config::EffectiveConfig::default())
+                .unwrap();
         })
         .await;
 }
 #[tokio::test(flavor = "current_thread")]
 async fn a_response_from_a_prior_network_cannot_complete_its_pending_call() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    let observed = crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new().run_until(async {
+        let ctx = test_ctx();
+        let observed = ctx.host().sample_interfaces().unwrap();
         let peer=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let outbound=client(definition(peer.local_addr().unwrap().port()),1);
+        let outbound=client(&ctx, definition(&ctx, peer.local_addr().unwrap().port()),1);
         let call=outbound.call(None,1,b"old".to_vec(),None,false,Duration::from_secs(1));tokio::pin!(call);
         let mut bytes=[0;4096];
         let (n,local)=tokio::select!{result=&mut call=>panic!("completed before response: {result:?}"),packet=peer.recv_from(&mut bytes)=>packet.unwrap()};
         let request=Message::decode(&bytes[..n],4096, Default::default()).unwrap();
         let mut down=observed.interfaces.clone();
         for interface in &mut down{if interface.address==local.ip(){interface.up=false;}}
-        crate::host::observe_for_test(down);crate::host::observe_for_test(observed.interfaces.clone());
+        ctx.host().observe_for_test(down);ctx.host().observe_for_test(observed.interfaces.clone());
         peer.send_to(&Message{message_type:message_type::RESPONSE,..request}.encode().unwrap(),local).await.unwrap();
         let error=tokio::time::timeout(Duration::from_secs(1),&mut call).await.unwrap().unwrap_err();
         assert_eq!(error.kind(),io::ErrorKind::ConnectionAborted,"a correctly correlated old response still belongs to the retired network");
@@ -763,17 +774,16 @@ async fn a_response_from_a_prior_network_cannot_complete_its_pending_call() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn a_new_network_generation_cannot_acquire_a_still_live_old_association() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new().run_until(async {
-        let observed=crate::host::sample_interfaces().unwrap();
+        let ctx = test_ctx();
+        let observed=ctx.host().sample_interfaces().unwrap();
         let socket=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let target=socket.local_addr().unwrap();let mut definition=definition(target.port());
+        let target=socket.local_addr().unwrap();let mut definition=definition(&ctx, target.port());
         definition.interface.events.push(serde_json::from_value(serde_json::json!({"id":32769,"transport":"udp","groups":[1]})).unwrap());
         let domain=someipx_config::Domain{socket_buffers: Default::default(), qos: Default::default(), protocol:Default::default(),name:"d".into(),interface:definition.network_interface.clone(),address:target.ip(),client_id_prefix:Default::default(),discovery:None,tp_reassembly_timeout_ms:40};
         let route=crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig{static_subscription: None, contract:definition.interface,address: Some(target.ip())}).unwrap();
-        let old=Outbound::new(route.clone(),&domain, None);
-        let old_notifications=Notifications::connect(&domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap();
+        let old=Outbound::new(ctx.clone(),route.clone(),&domain, None);
+        let old_notifications=Notifications::connect(ctx.clone(),&domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap();
         let ready=|notifications:Notifications|async move {
             let local=tokio::time::timeout(Duration::from_secs(1),async{loop{match notifications.local_addr(){Ok(local)=>break local,Err(error) if error.kind()==io::ErrorKind::WouldBlock=>tokio::task::yield_now().await,Err(error)=>panic!("{error}")}}}).await.unwrap();(notifications,local)
         };
@@ -785,9 +795,9 @@ async fn a_new_network_generation_cannot_acquire_a_still_live_old_association() 
         }
         assert_eq!(transaction(&old,&socket).await,old_local);
         let mut down=observed.interfaces.clone();for interface in &mut down{if interface.interface==domain.interface&&interface.address==domain.address{interface.up=false;}}
-        crate::host::observe_for_test(down);crate::host::observe_for_test(observed.interfaces.clone());
-        let fresh=Outbound::new(route.clone(),&domain, None);
-        let fresh_notifications=Notifications::connect(&domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap();
+        ctx.host().observe_for_test(down);ctx.host().observe_for_test(observed.interfaces.clone());
+        let fresh=Outbound::new(ctx.clone(),route.clone(),&domain, None);
+        let fresh_notifications=Notifications::connect(ctx.clone(),&domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap();
         let(mut fresh_notifications,fresh_local)=ready(fresh_notifications).await;
         assert_ne!(fresh_local,old_local,"old owners are still alive, but may not donate their previous-generation descriptor");
         assert_eq!(transaction(&fresh,&socket).await,fresh_local);
@@ -800,21 +810,20 @@ async fn a_new_network_generation_cannot_acquire_a_still_live_old_association() 
 }
 #[tokio::test(flavor = "current_thread")]
 async fn one_physical_reader_serves_methods_and_notifications_in_both_orders_and_services() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new().run_until(async {
+        let ctx = test_ctx();
         for tcp in [false, true] {
             for method_first in [false, true] {
                 let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = if tcp { listener.local_addr().unwrap() } else { udp.local_addr().unwrap() };
-                let mut def = definition(address.port());
+                let mut def = definition(&ctx, address.port());
                 def.interface.events.push(serde_json::from_value(serde_json::json!({"id":32769,"transport":if tcp {"tcp"} else {"udp"},"groups":[1]})).unwrap());
                 if tcp { def.interface.tcp_port = Some(address.port()); def.interface.udp_port = None; def.interface.methods[0].transport = Transport::Tcp; }
                 let domain = someipx_config::Domain { socket_buffers: Default::default(), qos: Default::default(), protocol: Default::default(), name:"d".into(), interface:if cfg!(target_os="macos") {"lo0"} else {"lo"}.into(), address:address.ip(),  client_id_prefix:Default::default(), discovery:None, tp_reassembly_timeout_ms:40 };
                 let route = crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig { static_subscription: None, contract:def.interface.clone(), address: Some(address.ip()) }).unwrap();
                 let transport = if tcp { Transport::Tcp } else { Transport::Udp };
-                let outbound = Outbound::new(route.clone(), &domain, None);
+                let outbound = Outbound::new(ctx.clone(), route.clone(), &domain, None);
                 let (trigger, release) = oneshot::channel();
                 let server = tokio::task::spawn_local(async move {
                     let mut stream = if tcp { Some(listener.accept().await.unwrap().0) } else { None };
@@ -839,20 +848,20 @@ async fn one_physical_reader_serves_methods_and_notifications_in_both_orders_and
                 let call = |outbound:Outbound| async move { assert_eq!(outbound.call(None,1,b"shared".to_vec(),None,false,Duration::from_secs(1)).await.unwrap().unwrap().payload.as_ref(),b"shared"); };
                 if method_first { call(outbound.clone()).await; }
                 let wake=Rc::new(tokio::sync::Notify::new());
-                let mut notifications=Notifications::connect(&domain,&route,None,transport.clone(),wake.clone()).unwrap();
+                let mut notifications=Notifications::connect(ctx.clone(),&domain,&route,None,transport.clone(),wake.clone()).unwrap();
                 let wait_ready = |notifications:&Notifications| notifications.local_addr();
                 let local=tokio::time::timeout(Duration::from_secs(1), async { loop { if let Ok(local)=wait_ready(&notifications) {break local;} tokio::task::yield_now().await; } }).await.unwrap();
                 call(outbound.clone()).await;
                 let receive = |mut notifications:Notifications, expected| async move { tokio::time::timeout(Duration::from_secs(1),async { loop { match notifications.try_recv() { Ok((message,_))=>{ assert_eq!(message.payload.as_ref(),[expected]); break; }, Err(e) if e.kind()==io::ErrorKind::WouldBlock=>tokio::task::yield_now().await, Err(e)=>panic!("notification failed: {e}") } } }).await.unwrap(); notifications };
                 notifications=receive(notifications,42).await;
                 let mut other=route.clone(); other.interface.service_id=4661;
-                let other=Outbound::new(other,&domain, None);
+                let other=Outbound::new(ctx.clone(), other,&domain, None);
                 call(other.clone()).await;
                 notifications=receive(notifications,42).await;
                 drop(other);
                 drop(notifications);
                 call(outbound.clone()).await; // Removing events cannot close the method user's link.
-                let mut notifications=Notifications::connect(&domain,&route,None,transport,wake).unwrap();
+                let mut notifications=Notifications::connect(ctx.clone(),&domain,&route,None,transport,wake).unwrap();
                 assert_eq!(notifications.local_addr().unwrap(),local);
                 let readiness=notifications.readiness();
                 drop(outbound); // Removing methods cannot close the event user's link.
@@ -868,16 +877,15 @@ async fn one_physical_reader_serves_methods_and_notifications_in_both_orders_and
 }
 #[tokio::test(flavor = "current_thread")]
 async fn queued_datagram_prefix_cannot_restart_the_tail_tp_reception_clock() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new().run_until(async {
+        let ctx = test_ctx();
         let peer=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let socket=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
         let local=socket.local_addr().unwrap();
-        let service=Rc::new(definition(peer.local_addr().unwrap().port()).interface);
+        let service=Rc::new(definition(&ctx, peer.local_addr().unwrap().port()).interface);
         let members=Rc::new(RefCell::new(vec![Rc::downgrade(&service)]));
-        let diagnostic=crate::execution::connection(someipx_runtime::connections::Identity {domain:"tp-datagram-tail".into(),services:vec![],role:"outbound",transport:"udp",local:Some(local),peer:Some(peer.local_addr().unwrap()),recoverable:true});
+        let diagnostic=ctx.connection(someipx_runtime::connections::Identity {domain:"tp-datagram-tail".into(),services:vec![],role:"outbound",transport:"udp",local:Some(local),peer:Some(peer.local_addr().unwrap()),recoverable:true});
         let mut connection=datagram(Rc::new(socket),1416,members,40,Default::default(),diagnostic).await;
         let response=|session|Message {service_id:4660,method_id:1,client_id:1,session_id:session,interface_version:1,message_type:message_type::RESPONSE,return_code:0,payload:vec![7].into()};
         let mut bytes=Vec::new();
@@ -898,8 +906,6 @@ async fn queued_datagram_prefix_cannot_restart_the_tail_tp_reception_clock() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn blocked_response_and_rejection_delivery_keeps_tp_expiry_and_fifo() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     for rejection in [false, true] {
         let budget = someipx_wire::ByteBudget::new(1024);
         let mut reassembly = Reassembler::with_budget(budget.clone(), 4, 40);
@@ -1010,8 +1016,7 @@ async fn blocked_response_and_rejection_delivery_keeps_tp_expiry_and_fifo() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
+    let ctx = test_ctx();
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = peer.local_addr().unwrap();
@@ -1021,7 +1026,7 @@ async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
     let size = 16 * NETWORK_DATAGRAM_BURST;
     let job = SendJob {
         runtime_call: None,
-        binding: Rc::new(definition(address.port())),
+        binding: Rc::new(definition(&ctx, address.port())),
         _permit: Rc::new(Reservation {
             used: Rc::new(Cell::new(size)),
             bytes: size,
@@ -1072,12 +1077,11 @@ async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn response_requires_completed_send_at_reception_not_event_processing() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
-            let def = definition(12345);
-            let diagnostic = crate::execution::connection(someipx_runtime::connections::Identity {
+            let ctx = test_ctx();
+            let def = definition(&ctx, 12345);
+            let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
                 domain: "d".into(),
                 services: vec![],
                 role: "outbound",
@@ -1201,9 +1205,7 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn queued_and_pending_writes_retire_on_network_generation_change() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     let interfaces = someipx_platform::interfaces().unwrap();
-    crate::host::observe_for_test(interfaces.clone());
     struct Gate {
         bytes: Rc<RefCell<Vec<u8>>>,
         open: Rc<Cell<bool>>,
@@ -1242,7 +1244,9 @@ async fn queued_and_pending_writes_retire_on_network_generation_change() {
     }
     tokio::task::LocalSet::new()
         .run_until(async {
-            let definition = Rc::new(definition(12347));
+            let ctx = test_ctx();
+            ctx.host().observe_for_test(interfaces.clone());
+            let definition = Rc::new(definition(&ctx, 12347));
             let bytes = Rc::new(RefCell::new(Vec::new()));
             let open = Rc::new(Cell::new(false));
             let blocked = Rc::new(tokio::sync::Notify::new());
@@ -1253,7 +1257,7 @@ async fn queued_and_pending_writes_retire_on_network_generation_change() {
                 blocked: blocked.clone(),
                 waker: waker.clone(),
             };
-            let diagnostic = crate::execution::connection(someipx_runtime::connections::Identity {
+            let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
                 domain: "d".into(),
                 services: vec![],
                 role: "outbound",
@@ -1305,7 +1309,7 @@ async fn queued_and_pending_writes_retire_on_network_generation_change() {
                 !(interface.interface == definition.network_interface
                     && interface.address == definition.network_address)
             });
-            crate::host::observe_for_test(changed);
+            ctx.host().observe_for_test(changed);
             assert!(!definition.binding_current());
             // No writable wake, consumer progress, or request deadline is needed
             // to release either the current job or its queued successor.
@@ -1325,15 +1329,13 @@ async fn queued_and_pending_writes_retire_on_network_generation_change() {
             drop(connection);
         })
         .await;
-    crate::host::observe_for_test(interfaces);
 }
 #[tokio::test(flavor = "current_thread")]
 async fn send_completion_is_per_job_and_not_set_for_cancelled_or_failed_writes() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
-            let diagnostic = crate::execution::connection(someipx_runtime::connections::Identity {
+            let ctx = test_ctx();
+            let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
                 domain: "d".into(),
                 services: vec![],
                 role: "outbound",
@@ -1346,7 +1348,7 @@ async fn send_completion_is_per_job_and_not_set_for_cancelled_or_failed_writes()
             let mut connection = stream(socket, diagnostic, None, Default::default()).await;
             let make_job = |id, cancelled| SendJob {
                 runtime_call: None,
-                binding: Rc::new(definition(12346)),
+                binding: Rc::new(definition(&ctx, 12346)),
                 _permit: Rc::new(Reservation {
                     used: Rc::new(Cell::new(1)),
                     bytes: 1,
@@ -1407,12 +1409,12 @@ async fn send_completion_is_per_job_and_not_set_for_cancelled_or_failed_writes()
 }
 #[tokio::test(flavor = "current_thread")]
 async fn ending_failed_actor_abandons_only_its_connection_intent() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
-            let state = crate::execution::SharedState::new(someipx_runtime::Runtime::new(42));
-            let monitor = state.borrow().connections();
+            let state = std::sync::Arc::new(someipx_runtime::Runtime::new(42));
+            let ctx = WorkerContext::for_test(state.clone());
+            ctx.host().sample_interfaces().unwrap();
+            let monitor = state.connections();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::task::spawn_local(async move {
@@ -1437,7 +1439,7 @@ async fn ending_failed_actor_abandons_only_its_connection_intent() {
                 recoverable: true,
             });
             isolated.failed(io::ErrorKind::ConnectionReset);
-            let mut definition = definition(port);
+            let mut definition = definition(&ctx, port);
             definition.interface.tcp_port = Some(port);
             definition.interface.methods[0].transport = Transport::Tcp;
             let domain = someipx_config::Domain {
@@ -1458,6 +1460,7 @@ async fn ending_failed_actor_abandons_only_its_connection_intent() {
                 tp_reassembly_timeout_ms: 1000,
             };
             let outbound = Outbound::new(
+                ctx.clone(),
                 crate::remote::Route::from_config(&someipx_config::ConsumedServiceConfig {
                     static_subscription: None,
                     contract: definition.interface,
@@ -1499,10 +1502,9 @@ async fn ending_failed_actor_abandons_only_its_connection_intent() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn async_wrap_changes_port_and_quarantines_late_response() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let address = peer.local_addr().unwrap();
             let server = tokio::task::spawn_local(async move {
@@ -1524,7 +1526,7 @@ async fn async_wrap_changes_port_and_quarantines_late_response() {
                 peer.send_to(&late, old).await.unwrap();
                 peer.send_to(&bytes[..n], new).await.unwrap();
             });
-            let outbound = client(definition(address.port()), 65535);
+            let outbound = client(&ctx, definition(&ctx, address.port()), 65535);
             assert_eq!(
                 outbound
                     .call(
@@ -1563,10 +1565,9 @@ async fn async_wrap_changes_port_and_quarantines_late_response() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn async_continuous_131072_requests_cross_two_wraps() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let address = peer.local_addr().unwrap();
             let server = tokio::task::spawn_local(async move {
@@ -1580,7 +1581,7 @@ async fn async_continuous_131072_requests_cross_two_wraps() {
                 }
                 assert_eq!(sources.len(), 3);
             });
-            let outbound = client(definition(address.port()), 1);
+            let outbound = client(&ctx, definition(&ctx, address.port()), 1);
             for _ in 0..131072 {
                 assert_eq!(
                     outbound
@@ -1605,12 +1606,11 @@ async fn async_continuous_131072_requests_cross_two_wraps() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn cancelled_queued_call_does_not_transmit() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let def = definition(peer.local_addr().unwrap().port());
+            let def = definition(&ctx, peer.local_addr().unwrap().port());
             let (tx, rx) = mpsc::channel(8);
             let (result, receiver) = oneshot::channel();
             drop(receiver);
@@ -1693,10 +1693,9 @@ fn remote_outbound_config(
 
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_e2e_concurrent_methods_and_services_share_client_id_and_session_id() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let interface = if cfg!(target_os = "macos") {
                 "lo0"
             } else {
@@ -1711,8 +1710,8 @@ async fn ordinary_e2e_concurrent_methods_and_services_share_client_id_and_sessio
                 &[(1, false, true), (2, false, true), (3, true, true)],
             );
             let (route_b, _) = remote_outbound_config(interface, port, 0x1235, &[(1, false, true)]);
-            let outbound_a = Outbound::new(route_a, &domain, None);
-            let outbound_b = Outbound::new(route_b, &domain, None);
+            let outbound_a = Outbound::new(ctx.clone(), route_a, &domain, None);
+            let outbound_b = Outbound::new(ctx.clone(), route_b, &domain, None);
 
             let client_id = 0x0042;
             let session_id = 1;
@@ -1841,10 +1840,9 @@ async fn ordinary_e2e_concurrent_methods_and_services_share_client_id_and_sessio
 
 #[tokio::test(flavor = "current_thread")]
 async fn shared_association_uses_calling_service_ordinary_e2e_contract() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let interface = if cfg!(target_os = "macos") {
                 "lo0"
             } else {
@@ -1859,8 +1857,8 @@ async fn shared_association_uses_calling_service_ordinary_e2e_contract() {
                 remote_outbound_config(interface, port1, 0x2001, &[(1, false, true)]);
             let (route_plain_second, _) =
                 remote_outbound_config(interface, port1, 0x2002, &[(1, false, false)]);
-            let e2e_first = Outbound::new(route_e2e_first, &domain, None);
-            let plain_second = Outbound::new(route_plain_second, &domain, None);
+            let e2e_first = Outbound::new(ctx.clone(), route_e2e_first, &domain, None);
+            let plain_second = Outbound::new(ctx.clone(), route_plain_second, &domain, None);
 
             let prefix1 = ordinary_prefix(0x0051, 1, message_type::REQUEST);
             let server1 = tokio::task::spawn_local(async move {
@@ -1930,8 +1928,8 @@ async fn shared_association_uses_calling_service_ordinary_e2e_contract() {
                 remote_outbound_config(interface, port2, 0x2003, &[(1, false, false)]);
             let (route_e2e_second, _) =
                 remote_outbound_config(interface, port2, 0x2004, &[(1, false, true)]);
-            let plain_first = Outbound::new(route_plain_first, &domain2, None);
-            let e2e_second = Outbound::new(route_e2e_second, &domain2, None);
+            let plain_first = Outbound::new(ctx.clone(), route_plain_first, &domain2, None);
+            let e2e_second = Outbound::new(ctx.clone(), route_e2e_second, &domain2, None);
 
             let prefix2 = ordinary_prefix(0x0052, 7, message_type::REQUEST);
             let server2 = tokio::task::spawn_local(async move {
@@ -1997,9 +1995,8 @@ async fn shared_association_uses_calling_service_ordinary_e2e_contract() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
-    let def = definition(12345);
+    let ctx = test_ctx();
+    let def = definition(&ctx, 12345);
     let now = Instant::now();
     let deadline = now + Duration::from_secs(2);
     let used = Rc::new(Cell::new(0));
@@ -2125,10 +2122,9 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_e2e_udp_session_wrap_rotates_socket_and_isolates_late_responses() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let interface = if cfg!(target_os = "macos") {
                 "lo0"
             } else {
@@ -2138,7 +2134,7 @@ async fn ordinary_e2e_udp_session_wrap_rotates_socket_and_isolates_late_response
             let port = peer.local_addr().unwrap().port();
             let (route, domain) =
                 remote_outbound_config(interface, port, 0x3100, &[(1, false, true)]);
-            let outbound = Outbound::new(route, &domain, None);
+            let outbound = Outbound::new(ctx.clone(), route, &domain, None);
             let client_id = 0x0061;
             let mut buf = [0u8; 256];
 
@@ -2271,10 +2267,9 @@ async fn ordinary_e2e_udp_session_wrap_rotates_socket_and_isolates_late_response
 
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_e2e_tcp_session_wrap_rotates_connection() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
-    crate::host::sample_interfaces().unwrap();
     tokio::task::LocalSet::new()
         .run_until(async {
+            let ctx = test_ctx();
             let interface = if cfg!(target_os = "macos") {
                 "lo0"
             } else {
@@ -2287,7 +2282,7 @@ async fn ordinary_e2e_tcp_session_wrap_rotates_connection() {
             );
             let doc = someipx_config::ConfigDocument::parse("tcp-e2e.toml", &text).unwrap();
             let route = crate::remote::Route::from_config(&doc.remote_services[0]).unwrap();
-            let outbound = Outbound::new(route, &doc.domains[0], None);
+            let outbound = Outbound::new(ctx.clone(), route, &doc.domains[0], None);
             let client_id = 0x0062;
             let p_max = ordinary_prefix(client_id, u16::MAX, message_type::REQUEST);
             let p_wrap = ordinary_prefix(client_id, 1, message_type::REQUEST);

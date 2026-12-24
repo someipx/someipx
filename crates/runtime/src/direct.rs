@@ -1,26 +1,29 @@
-//! Automatic local direct-IPC grant coordination.
+//! Automatic local direct-IPC grant coordination per `DomainShard`.
 //!
 //! On Unix, single-provider ordinary methods and events bypass the
 //! daemon data hop over a shared `socketpair` while remaining bound to the
-//! online control sessions.
+//! online control sessions. Grant plans are returned directly from shard
+//! operations so socketpairs are created outside all locks with zero
+//! cross-thread staging contention.
 
-use crate::{App, Resource, Runtime};
+use crate::global::{AppRole, GlobalState, SessionRecord};
+use crate::registry::Resource;
+use crate::shard::{DomainShard, SHARD_BITS, encode_shard_id};
+use crate::{DirectGrantContext, DirectGrantInfo, DirectMember, Runtime};
 use someipx_config::valid_method_id;
 use someipx_ipc::{
     ControlResourceRef, DirectGrant, DirectPeerRef, DirectRole, Error, ErrorCode, Event, GrantKey,
-    ServiceKey, TerminationReason,
+    ServerMessage, ServiceKey, TerminationReason,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 /// Upper bound for holding a sent SCM_RIGHTS endpoint open in the daemon while
 /// waiting for the target SDK to acknowledge `recvmsg` via `DirectAttachAck`.
-/// Keeping each end open until the receiver installs it prevents macOS XNU's
-/// `unp_gc` from disconnecting an in-flight Unix socketpair whose only kernel
-/// reference sits in an `SCM_RIGHTS` control buffer.
 #[cfg(unix)]
 const DIRECT_ATTACH_FD_HOLD: Duration = Duration::from_secs(5);
 
@@ -30,13 +33,13 @@ pub struct DirectSummary {
     pub active_grants: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct GrantEntry {
     pub(crate) channel: Option<u64>,
     pub(crate) key: GrantKey,
     pub(crate) generation: u64,
-    pub(crate) caller: u64,
-    pub(crate) provider: u64,
+    pub(crate) caller: Arc<SessionRecord>,
+    pub(crate) provider: Arc<SessionRecord>,
     pub(crate) service: ServiceKey,
     pub(crate) methods: Vec<u16>,
     pub(crate) subscription: Option<u64>,
@@ -48,20 +51,19 @@ pub(crate) struct GrantEntry {
     pub(crate) caller_fd: Option<someipx_ipc::DirectEndpoint>,
 }
 
-#[derive(Default)]
 pub(crate) struct DirectCoordinator {
-    pending: Vec<DirectAttachment>,
-    next_grant_id: u64,
+    shard_id: u8,
+    next_grant_seq: u64,
     pub(crate) grants: HashMap<GrantKey, GrantEntry>,
     #[cfg(unix)]
     unacked_fds: VecDeque<(Instant, GrantKey)>,
 }
 
 impl DirectCoordinator {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(shard_id: u8) -> Self {
         Self {
-            pending: Vec::new(),
-            next_grant_id: 1,
+            shard_id,
+            next_grant_seq: 1,
             grants: HashMap::new(),
             #[cfg(unix)]
             unacked_fds: VecDeque::new(),
@@ -69,14 +71,14 @@ impl DirectCoordinator {
     }
 
     pub(crate) fn next_key(&mut self, issuer_boot: u64) -> GrantKey {
-        let grant_id = self.next_grant_id;
-        self.next_grant_id = self
-            .next_grant_id
+        let seq = self.next_grant_seq;
+        self.next_grant_seq = seq
             .checked_add(1)
+            .filter(|&next| next <= (u64::MAX >> SHARD_BITS))
             .expect("direct grant identity exhausted");
         GrantKey {
             issuer_boot,
-            grant_id,
+            grant_id: encode_shard_id(seq, self.shard_id),
         }
     }
 
@@ -87,23 +89,26 @@ impl DirectCoordinator {
     }
 }
 
-fn peer_ref(app: &App) -> Option<DirectPeerRef> {
-    let identity = app.peer_identity.as_ref()?;
+fn peer_ref_and_identity(
+    app: &SessionRecord,
+) -> Option<(DirectPeerRef, someipx_ipc::local_auth::PeerIdentity)> {
+    let identity = app.peer_identity.read().clone()?;
     identity.instance_token?;
-    Some(DirectPeerRef {
-        session: app.session,
-        application: app.name.clone(),
-    })
+    Some((
+        DirectPeerRef {
+            session: app.session,
+            application: app.name.clone(),
+        },
+        identity,
+    ))
 }
 
-impl Runtime {
-    fn has_other_local_service_owner(&self, provider: u64, service: &ServiceKey) -> bool {
+impl DomainShard {
+    fn has_other_local_service_owner(&self, provider_id: u64, service: &ServiceKey) -> bool {
         self.resources.values().any(|r| {
-            r.owner != provider
-                && self
-                    .apps
-                    .get(&r.owner)
-                    .is_some_and(|a| a.role == crate::AppRole::Local)
+            r.owner.id() != provider_id
+                && r.owner.role == AppRole::Local
+                && r.owner.is_alive_relaxed()
                 && match &r.resource {
                     Resource::Provide(s)
                     | Resource::Method(s, _)
@@ -114,17 +119,16 @@ impl Runtime {
         })
     }
 
-    fn is_sole_local_provider(&self, provider: u64, service: &ServiceKey) -> bool {
-        self.apps
-            .get(&provider)
-            .is_some_and(|a| a.role == crate::AppRole::Local)
-            && !self.has_other_local_service_owner(provider, service)
+    fn is_sole_local_provider(&self, provider: &SessionRecord, service: &ServiceKey) -> bool {
+        provider.role == AppRole::Local
+            && provider.is_alive_relaxed()
+            && !self.has_other_local_service_owner(provider.id(), service)
     }
 
     fn is_ordinary_method(
         &self,
-        caller: u64,
-        provider: u64,
+        caller: &SessionRecord,
+        provider: &SessionRecord,
         service: &ServiceKey,
         method: u16,
     ) -> bool {
@@ -137,15 +141,23 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn maybe_propose_direct_for_service(&mut self, service: &ServiceKey) {
-        if !cfg!(unix) || self.stopping {
+    pub(crate) fn maybe_propose_direct_for_service(
+        &mut self,
+        global: &GlobalState,
+        service: &ServiceKey,
+        out: &mut Vec<DirectAttachment>,
+    ) {
+        if !cfg!(unix) || global.is_stopping() {
             return;
         }
         if !self.local_offers.contains_key(service) {
             return;
         }
         let generation = self.provider_generation(service);
-        let tokens: Vec<(u64, u64, u32)> = self
+        let Some(minor) = self.service_minor(global, service) else {
+            return;
+        };
+        let tokens: Vec<(Arc<SessionRecord>, u64)> = self
             .access_tokens
             .iter()
             .filter_map(|(&token_handle, token)| {
@@ -156,26 +168,27 @@ impl Runtime {
                 let Resource::Use(s) = &owned.resource else {
                     return None;
                 };
-                if s != service {
+                if s != service || !owned.owner.is_alive_relaxed() {
                     return None;
                 }
-                let minor = self.service_minor(service)?;
-                Some((owned.owner, token_handle, minor))
+                Some((Arc::clone(&owned.owner), token_handle))
             })
             .collect();
-        for (caller, token_handle, minor) in tokens {
-            self.maybe_propose_direct_for_token(caller, token_handle, service, minor);
+        for (caller, token_handle) in tokens {
+            self.maybe_propose_direct_for_token(global, &caller, token_handle, service, minor, out);
         }
     }
 
     pub(crate) fn maybe_propose_direct_for_token(
         &mut self,
-        caller: u64,
+        global: &GlobalState,
+        caller: &Arc<SessionRecord>,
         token_handle: u64,
         service: &ServiceKey,
         minor: u32,
+        out: &mut Vec<DirectAttachment>,
     ) {
-        if !cfg!(unix) || self.stopping {
+        if !cfg!(unix) || global.is_stopping() {
             return;
         }
         if self.domain_effectively_offline(&service.domain) {
@@ -184,70 +197,60 @@ impl Runtime {
         if !self.local_offers.contains_key(service) {
             return;
         }
-        // Only single-provider services are eligible for direct communication; collaborative
-        // multi-provider services remain on the centralized path.
-        let providers: Vec<(u64, u64)> = self
+        let shard_idx = self.shard_index();
+        if caller.mark_shard_touched(shard_idx).is_err() {
+            return;
+        }
+        let providers: Vec<(Arc<SessionRecord>, u64)> = self
             .resources
             .iter()
             .filter_map(|(&h, r)| {
                 if let Resource::Provide(s) = &r.resource
                     && s == service
-                    && self
-                        .apps
-                        .get(&r.owner)
-                        .is_some_and(|a| a.role == crate::AppRole::Local)
-                    && self.provider(r.owner, service)
+                    && r.owner.role == AppRole::Local
+                    && self.provider(&r.owner, service)
                 {
-                    Some((r.owner, h))
+                    Some((Arc::clone(&r.owner), h))
                 } else {
                     None
                 }
             })
             .collect();
-        let unique_owners: HashSet<u64> = providers.iter().map(|(owner, _)| *owner).collect();
+        let unique_owners: HashSet<u64> = providers.iter().map(|(owner, _)| owner.id()).collect();
         if unique_owners.len() != 1 {
             return;
         }
-        let (provider, provider_handle) = providers[0];
-        if caller == provider || !self.is_sole_local_provider(provider, service) {
+        let (provider, provider_handle) = &providers[0];
+        if caller.id() == provider.id()
+            || !self.is_sole_local_provider(provider, service)
+            || provider.mark_shard_touched(shard_idx).is_err()
+        {
             return;
         }
-        let (Some(caller_app), Some(provider_app)) =
-            (self.apps.get(&caller), self.apps.get(&provider))
-        else {
-            return;
-        };
-        if caller_app.role != crate::AppRole::Local || provider_app.role != crate::AppRole::Local {
+        if caller.role != AppRole::Local || provider.role != AppRole::Local {
             return;
         }
-        let (Some(caller_peer), Some(provider_peer)) =
-            (peer_ref(caller_app), peer_ref(provider_app))
-        else {
-            return;
-        };
-        let (Some(caller_identity), Some(provider_identity)) = (
-            caller_app.peer_identity.clone(),
-            provider_app.peer_identity.clone(),
+        let (Some((caller_peer, caller_identity)), Some((provider_peer, provider_identity))) = (
+            peer_ref_and_identity(caller),
+            peer_ref_and_identity(provider),
         ) else {
             return;
         };
-        let caller_name = caller_app.name.clone();
-        let caller_session = caller_app.session;
-        let provider_name = provider_app.name.clone();
-        let provider_session = provider_app.session;
         let token_resource = ControlResourceRef {
-            session: caller_app.session,
+            session: caller.session,
             handle: token_handle,
         };
         let provider_resource = ControlResourceRef {
-            session: provider_app.session,
-            handle: provider_handle,
+            session: provider.session,
+            handle: *provider_handle,
         };
+        let provider_id = provider.id();
+        let caller_id = caller.id();
         let candidate_methods: Vec<u16> = self
             .resources
             .values()
             .filter_map(|r| match &r.resource {
-                Resource::Method(s, m) if r.owner == provider && s == service => Some(*m),
+                Resource::Method(s, m) if r.owner.id() == provider_id && s == service => Some(*m),
                 _ => None,
             })
             .collect();
@@ -273,18 +276,20 @@ impl Runtime {
                 .copied()
                 .filter(|&id| {
                     self.resources.values().any(|r| {
-                        r.owner == provider
-                            && matches!(&r.resource,Resource::Event(k,e) if k==service && *e==id)
+                        r.owner.id() == provider_id
+                            && matches!(&r.resource, Resource::Event(k, e) if k == service && *e == id)
                     })
                 })
                 .collect();
             groups.push((Some(handle), allowed));
         }
         let mut planned_channel = self.direct.grants.values().find_map(|g| {
-            (g.provider == provider && g.caller == caller && g.service == *service)
+            (g.provider.id() == provider_id && g.caller.id() == caller_id && g.service == *service)
                 .then_some(g.channel)
                 .flatten()
         });
+        let policy = self.current_authorizer(global);
+        let auth_gen = self.cached_auth_gen();
         for (subscription, mut members) in groups {
             members.sort_unstable();
             members.dedup();
@@ -303,23 +308,23 @@ impl Runtime {
                 } else {
                     Vec::new()
                 };
-                if let Some(policy) = &self.authorizer {
+                if let Some(policy) = &policy {
                     let direct_member = match subscription {
-                        Some(sub) => crate::DirectMember::Event {
+                        Some(sub) => DirectMember::Event {
                             id: member,
                             subscription: sub,
                         },
-                        None => crate::DirectMember::Method {
+                        None => DirectMember::Method {
                             id: member,
                             fire_and_forget: !fire_and_forget.is_empty(),
                         },
                     };
-                    let ctx = crate::DirectGrantContext {
-                        caller_application: &caller_name,
-                        caller_session,
+                    let ctx = DirectGrantContext {
+                        caller_application: &caller.name,
+                        caller_session: caller.session,
                         caller_identity: &caller_identity,
-                        provider_application: &provider_name,
-                        provider_session,
+                        provider_application: &provider.name,
+                        provider_session: provider.session,
                         provider_identity: &provider_identity,
                         service,
                         minor,
@@ -329,7 +334,7 @@ impl Runtime {
                         continue;
                     }
                 }
-                let key = self.direct.next_key(self.boot);
+                let key = self.direct.next_key(global.boot);
                 let generation = key.grant_id;
                 let channel = *planned_channel.get_or_insert(generation);
 
@@ -337,8 +342,8 @@ impl Runtime {
                     channel: None,
                     key,
                     generation,
-                    caller,
-                    provider,
+                    caller: Arc::clone(caller),
+                    provider: Arc::clone(provider),
                     service: service.clone(),
                     methods: vec![member],
                     subscription,
@@ -369,9 +374,11 @@ impl Runtime {
                     peer: provider_peer.clone(),
                     ..(*grant).clone()
                 });
-                self.direct.pending.push(DirectAttachment {
-                    provider,
-                    caller,
+                out.push(DirectAttachment {
+                    shard_id: shard_idx,
+                    auth_gen,
+                    provider: Arc::clone(provider),
+                    caller: Arc::clone(caller),
                     grant,
                     caller_grant,
                 });
@@ -379,30 +386,42 @@ impl Runtime {
         }
     }
 
-    pub fn take_direct_attachments(&mut self) -> Vec<DirectAttachment> {
-        std::mem::take(&mut self.direct.pending)
-    }
-
-    pub fn finish_direct_attachment(
+    pub(crate) fn finish_direct_attachment(
         &mut self,
+        global: &GlobalState,
         plan: DirectAttachment,
         pair: io::Result<Option<DirectPair>>,
     ) {
         let DirectAttachment {
+            shard_id,
+            auth_gen,
             provider,
             caller,
             mut grant,
             mut caller_grant,
         } = plan;
         let (key, generation) = (grant.key, grant.generation);
-        // A stop or disconnect may have overtaken socket creation.
-        if !self.direct.grants.contains_key(&key) {
+        // Re-verify all liveness, domain-online, and policy generation state
+        // atomically after unlocked socketpair creation. If `set_authorizer`
+        // bumped `authorizer_gen` even before scanning this shard, fail closed
+        // and drop the socketpair without emitting DirectAttach.
+        if !self.direct.grants.contains_key(&key)
+            || global.is_stopping()
+            || global
+                .authorizer_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                != auth_gen
+            || self.domain_effectively_offline(&grant.service.domain)
+            || !caller.is_alive()
+            || !provider.is_alive()
+        {
+            self.direct.grants.remove(&key);
             return;
         }
-        // Another control request can finish opening the same channel while
-        // this one was preparing its pair outside the runtime lock.
         let existing = self.direct.grants.values().find_map(|g| {
-            (g.provider == provider && g.caller == caller && g.service == grant.service)
+            (g.provider.id() == provider.id()
+                && g.caller.id() == caller.id()
+                && g.service == grant.service)
                 .then_some(g.channel)
                 .flatten()
         });
@@ -414,10 +433,7 @@ impl Runtime {
         } else if let Ok(Some((left, right))) = pair {
             grant.channel = generation;
             caller_grant.channel = generation;
-            (
-                Some(std::sync::Arc::new(left.into())),
-                Some(std::sync::Arc::new(right.into())),
-            )
+            (Some(Arc::new(left.into())), Some(Arc::new(right.into())))
         } else {
             self.direct.grants.remove(&key);
             return;
@@ -453,15 +469,13 @@ impl Runtime {
             (provider, grant, provider_fd),
             (caller, caller_grant, caller_fd),
         ];
-        // Queue the receiver first. The two control streams can still advance
-        // independently, so the SDK also handles data overtaking an extension.
         if peers[0].1.subscription.is_some() {
             peers.swap(0, 1);
         }
         for (app, grant, endpoint) in peers {
             let event = Event::DirectAttach { grant, endpoint };
-            if let Err(e) = self.try_send(app, someipx_ipc::ServerMessage::Event(event)) {
-                self.abort_grant_internal(key, generation, Some(app), &e.message);
+            if let Err(e) = global.try_send_to(shard_id, &app, ServerMessage::Event(event)) {
+                self.abort_grant_internal(global, key, generation, Some(app.id()), &e.message);
                 break;
             }
         }
@@ -470,28 +484,31 @@ impl Runtime {
     fn authorize_grant_close(&self, app: u64, key: GrantKey, generation: u64) -> Result<(), Error> {
         if let Some(entry) = self.direct.grants.get(&key) {
             if entry.generation != generation {
-                return Err(Self::err(
+                return Err(GlobalState::err(
                     ErrorCode::StaleHandle,
                     "grant generation mismatch",
                 ));
             }
-            let attached_match = entry.caller == app || entry.provider == app;
+            let attached_match = entry.caller.id() == app || entry.provider.id() == app;
             if !attached_match {
-                return Err(Self::err(ErrorCode::NotOwner, "not grant participant"));
+                return Err(GlobalState::err(
+                    ErrorCode::NotOwner,
+                    "not grant participant",
+                ));
             }
-            return Ok(());
         }
         Ok(())
     }
+
     pub(crate) fn handle_direct_attach_ack(&mut self, app: u64, key: GrantKey, generation: u64) {
         #[cfg(unix)]
         if let Some(entry) = self.direct.grants.get_mut(&key)
             && entry.generation == generation
         {
-            if entry.provider == app {
+            if entry.provider.id() == app {
                 entry.provider_fd = None;
             }
-            if entry.caller == app {
+            if entry.caller.id() == app {
                 entry.caller_fd = None;
             }
         }
@@ -520,18 +537,20 @@ impl Runtime {
 
     pub(crate) fn handle_direct_detach(
         &mut self,
+        global: &GlobalState,
         app: u64,
         key: GrantKey,
         generation: u64,
         reason: Error,
     ) -> Result<(), Error> {
         self.authorize_grant_close(app, key, generation)?;
-        self.abort_grant_internal(key, generation, Some(app), &reason.message);
+        self.abort_grant_internal(global, key, generation, Some(app), &reason.message);
         Ok(())
     }
 
     fn abort_grant_internal(
         &mut self,
+        global: &GlobalState,
         key: GrantKey,
         generation: u64,
         exclude_app: Option<u64>,
@@ -544,11 +563,12 @@ impl Runtime {
             self.direct.grants.insert(key, entry);
             return;
         }
-        let err = Self::err(ErrorCode::Cancelled, reason);
-        let caller = entry.caller;
-        if exclude_app != Some(caller) {
-            self.event(
-                caller,
+        let shard_idx = self.shard_index();
+        let err = GlobalState::err(ErrorCode::Cancelled, reason);
+        if exclude_app != Some(entry.caller.id()) {
+            global.event_to(
+                shard_idx,
+                &entry.caller,
                 Event::DirectDetach {
                     key,
                     generation,
@@ -556,10 +576,10 @@ impl Runtime {
                 },
             );
         }
-        let provider = entry.provider;
-        if exclude_app != Some(provider) {
-            self.event(
-                provider,
+        if exclude_app != Some(entry.provider.id()) {
+            global.event_to(
+                shard_idx,
+                &entry.provider,
                 Event::DirectDetach {
                     key,
                     generation,
@@ -571,6 +591,7 @@ impl Runtime {
 
     pub(crate) fn revoke_grants_matching(
         &mut self,
+        global: &GlobalState,
         predicate: impl Fn(&GrantEntry) -> bool,
         reason: &str,
     ) -> usize {
@@ -583,15 +604,15 @@ impl Runtime {
             .collect();
         let count = targets.len();
         for (key, generation) in targets {
-            self.abort_grant_internal(key, generation, None, reason);
+            self.abort_grant_internal(global, key, generation, None, reason);
         }
         count
     }
 
-    /// Revoke active local direct grants matching `predicate` and notify both peers.
-    pub fn revoke_direct_grants(
+    pub(crate) fn revoke_direct_grants(
         &mut self,
-        predicate: impl Fn(&crate::DirectGrantInfo<'_>) -> bool,
+        global: &GlobalState,
+        predicate: &impl Fn(&DirectGrantInfo<'_>) -> bool,
         reason: &str,
     ) -> usize {
         let targets: Vec<(GrantKey, u64)> = self
@@ -599,17 +620,17 @@ impl Runtime {
             .grants
             .values()
             .filter_map(|g| {
-                let caller = self.apps.get(&g.caller)?;
-                let provider = self.apps.get(&g.provider)?;
-                let info = crate::DirectGrantInfo {
+                let caller_peer = g.caller.peer_identity.read();
+                let provider_peer = g.provider.peer_identity.read();
+                let info = DirectGrantInfo {
                     key: g.key,
                     generation: g.generation,
-                    caller_session: caller.session,
-                    caller_application: &caller.name,
-                    caller_identity: caller.peer_identity.as_ref(),
-                    provider_session: provider.session,
-                    provider_application: &provider.name,
-                    provider_identity: provider.peer_identity.as_ref(),
+                    caller_session: g.caller.session,
+                    caller_application: &g.caller.name,
+                    caller_identity: caller_peer.as_ref(),
+                    provider_session: g.provider.session,
+                    provider_application: &g.provider.name,
+                    provider_identity: provider_peer.as_ref(),
                     service: &g.service,
                     methods: &g.methods,
                     subscription: g.subscription,
@@ -619,15 +640,13 @@ impl Runtime {
             .collect();
         let count = targets.len();
         for (key, generation) in targets {
-            self.abort_grant_internal(key, generation, None, reason);
+            self.abort_grant_internal(global, key, generation, None, reason);
         }
         count
     }
 
-    /// Re-evaluate all active local direct grants against the current `Authorizer`
-    /// and immediately revoke any that are no longer authorized.
-    pub fn revalidate_direct_grants(&mut self, reason: &str) -> usize {
-        let Some(policy) = self.authorizer.as_ref() else {
+    pub(crate) fn revalidate_direct_grants(&mut self, global: &GlobalState, reason: &str) -> usize {
+        let Some(policy) = self.current_authorizer(global) else {
             return 0;
         };
         let targets: Vec<(GrantKey, u64)> = self
@@ -635,36 +654,35 @@ impl Runtime {
             .grants
             .values()
             .filter_map(|g| {
-                let (Some(caller), Some(provider)) =
-                    (self.apps.get(&g.caller), self.apps.get(&g.provider))
+                if !g.caller.is_alive_relaxed() || !g.provider.is_alive_relaxed() {
+                    return Some((g.key, g.generation));
+                }
+                let caller_identity = g.caller.peer_identity.read().clone();
+                let provider_identity = g.provider.peer_identity.read().clone();
+                let (Some(caller_identity), Some(provider_identity)) =
+                    (caller_identity.as_ref(), provider_identity.as_ref())
                 else {
                     return Some((g.key, g.generation));
                 };
-                let (Some(caller_identity), Some(provider_identity)) = (
-                    caller.peer_identity.as_ref(),
-                    provider.peer_identity.as_ref(),
-                ) else {
-                    return Some((g.key, g.generation));
-                };
-                let minor = self.service_minor(&g.service).unwrap_or(0);
+                let minor = self.service_minor(global, &g.service).unwrap_or(0);
                 let allowed = g.methods.iter().all(|&id| {
                     let member = match g.subscription {
-                        Some(subscription) => crate::DirectMember::Event { id, subscription },
-                        None => crate::DirectMember::Method {
+                        Some(subscription) => DirectMember::Event { id, subscription },
+                        None => DirectMember::Method {
                             id,
                             fire_and_forget: matches!(
-                                self.method_mode(g.provider, &g.service, id),
+                                self.method_mode(&g.provider, &g.service, id),
                                 Ok(true)
                             ),
                         },
                     };
                     policy
-                        .authorize_direct(&crate::DirectGrantContext {
-                            caller_application: &caller.name,
-                            caller_session: caller.session,
+                        .authorize_direct(&DirectGrantContext {
+                            caller_application: &g.caller.name,
+                            caller_session: g.caller.session,
                             caller_identity,
-                            provider_application: &provider.name,
-                            provider_session: provider.session,
+                            provider_application: &g.provider.name,
+                            provider_session: g.provider.session,
                             provider_identity,
                             service: &g.service,
                             minor,
@@ -677,33 +695,79 @@ impl Runtime {
             .collect();
         let count = targets.len();
         for (key, generation) in targets {
-            self.abort_grant_internal(key, generation, None, reason);
+            self.abort_grant_internal(global, key, generation, None, reason);
         }
         count
     }
 
-    pub(crate) fn handle_direct_disconnect(&mut self, app: u64, reason: TerminationReason) {
+    pub(crate) fn handle_direct_disconnect(
+        &mut self,
+        global: &GlobalState,
+        app: u64,
+        reason: TerminationReason,
+    ) {
         let targets: Vec<_> = self
             .direct
             .grants
             .values()
-            .filter(|g| g.caller == app || g.provider == app)
+            .filter(|g| g.caller.id() == app || g.provider.id() == app)
             .map(|g| (g.key, g.generation))
             .collect();
+        let msg = format!("peer disconnected ({reason:?})");
         for (key, generation) in targets {
-            self.abort_grant_internal(
-                key,
-                generation,
-                Some(app),
-                &format!("peer disconnected ({reason:?})"),
-            );
+            self.abort_grant_internal(global, key, generation, Some(app), &msg);
         }
     }
+}
 
-    pub fn revoke_all_direct_grants(&mut self, reason: &str) -> usize {
-        self.revoke_grants_matching(|_| true, reason)
+impl Runtime {
+    pub fn finish_direct_attachment(
+        &self,
+        plan: DirectAttachment,
+        pair: io::Result<Option<DirectPair>>,
+    ) {
+        let shard_idx = plan.shard_id;
+        self.shards[shard_idx]
+            .lock()
+            .finish_direct_attachment(&self.global, plan, pair);
+    }
+
+    /// Revoke active local direct grants matching `predicate` across all shards.
+    pub fn revoke_direct_grants(
+        &self,
+        predicate: impl Fn(&DirectGrantInfo<'_>) -> bool,
+        reason: &str,
+    ) -> usize {
+        let mut total = 0;
+        for slot in &self.shards {
+            total += slot
+                .lock()
+                .revoke_direct_grants(&self.global, &predicate, reason);
+        }
+        total
+    }
+
+    /// Re-evaluate all active local direct grants against the current `Authorizer`
+    /// and immediately revoke any that are no longer authorized.
+    pub fn revalidate_direct_grants(&self, reason: &str) -> usize {
+        let mut total = 0;
+        for slot in &self.shards {
+            total += slot.lock().revalidate_direct_grants(&self.global, reason);
+        }
+        total
+    }
+
+    pub fn revoke_all_direct_grants(&self, reason: &str) -> usize {
+        let mut total = 0;
+        for slot in &self.shards {
+            total += slot
+                .lock()
+                .revoke_grants_matching(&self.global, |_| true, reason);
+        }
+        total
     }
 }
+
 #[cfg(all(test, unix))]
 #[path = "internal_tests/direct_tests.rs"]
 mod tests;
@@ -717,12 +781,20 @@ pub type DirectPair = (
 pub type DirectPair = ();
 
 pub struct DirectAttachment {
-    provider: u64,
-    caller: u64,
+    pub(crate) shard_id: usize,
+    auth_gen: u64,
+    provider: Arc<SessionRecord>,
+    caller: Arc<SessionRecord>,
     grant: Box<DirectGrant>,
     caller_grant: Box<DirectGrant>,
 }
+
 impl DirectAttachment {
+    #[inline]
+    pub fn shard_id(&self) -> usize {
+        self.shard_id
+    }
+
     pub fn socket_pair(&self) -> io::Result<Option<DirectPair>> {
         if self.grant.channel != self.grant.generation {
             return Ok(None);

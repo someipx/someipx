@@ -1,16 +1,30 @@
-//! One process-wide interface observation source; actors retain its network generation.
+//! Explicit interface observation source; actors retain its network generation.
+#[cfg(unix)]
+use crate::context::DaemonContext;
+use crate::context::WorkerContext;
 use parking_lot::{Mutex, RwLock};
 use someipx_config::{ConfigStore, Domain};
 use someipx_platform::InterfaceAddress;
 #[cfg(unix)]
 use someipx_runtime::limits::INTERFACE_POLL;
-use std::{cell::RefCell, collections::BTreeMap, io, net::IpAddr, rc::Rc, sync::OnceLock};
+#[cfg(unix)]
+use std::sync::Arc;
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    io,
+    net::IpAddr,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Observation {
     index: u32,
     up: bool,
     generation: u64,
 }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NetworkSnapshot {
     pub interfaces: Vec<InterfaceAddress>,
@@ -19,6 +33,7 @@ pub(crate) struct NetworkSnapshot {
     // borrowed interface name without allocating a compound key per send.
     observations: BTreeMap<String, BTreeMap<IpAddr, Observation>>,
 }
+
 impl NetworkSnapshot {
     fn observation(&self, interface: &str, address: IpAddr) -> Option<&Observation> {
         self.observations.get(interface)?.get(&address)
@@ -29,10 +44,12 @@ impl NetworkSnapshot {
             .map(|state| state.generation)
     }
 }
+
 struct Observations {
     snapshot: NetworkSnapshot,
     next: u64,
 }
+
 impl Default for Observations {
     fn default() -> Self {
         Self {
@@ -41,6 +58,7 @@ impl Default for Observations {
         }
     }
 }
+
 impl Observations {
     fn observe(&mut self, mut interfaces: Vec<InterfaceAddress>) -> io::Result<NetworkSnapshot> {
         interfaces.sort();
@@ -91,75 +109,112 @@ impl Observations {
         Ok(self.snapshot.clone())
     }
 }
-fn observations() -> &'static RwLock<Observations> {
-    static STATE: OnceLock<RwLock<Observations>> = OnceLock::new();
-    STATE.get_or_init(Default::default)
+
+/// Daemon-scoped interface state monitor replacing process-wide statics.
+pub struct HostMonitor {
+    observations: RwLock<Observations>,
+    changes: tokio::sync::watch::Sender<u64>,
+    sampling: Mutex<()>,
+    native: AtomicBool,
 }
-fn changes_sender() -> &'static tokio::sync::watch::Sender<u64> {
-    static CHANGES: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
-    CHANGES.get_or_init(|| tokio::sync::watch::channel(0).0)
-}
-pub(crate) fn changes() -> tokio::sync::watch::Receiver<u64> {
-    changes_sender().subscribe()
-}
-fn publish_interfaces(interfaces: Vec<InterfaceAddress>) -> io::Result<NetworkSnapshot> {
-    let mut state = observations().write();
-    let snapshot = state.observe(interfaces)?;
-    // Notify while the observation lock still excludes readers: a sender
-    // cannot observe a new binding without the corresponding wake being ready.
-    changes_sender().send_if_modified(|revision| {
-        if *revision == snapshot.revision {
-            false
-        } else {
-            *revision = snapshot.revision;
-            true
-        }
-    });
-    Ok(snapshot)
-}
-fn sampling() -> &'static Mutex<()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    &LOCK
-}
-/// Serialize enumeration, not configuration work. Publish only while holding a
-/// short snapshot lock, so reactors never wait for certificate loading or binds.
-pub(crate) fn sample_interfaces() -> io::Result<NetworkSnapshot> {
-    let _sample = sampling().lock();
-    match someipx_platform::interfaces() {
-        Ok(interfaces) => publish_interfaces(interfaces),
-        Err(error) => {
-            publish_interfaces(Vec::new())?;
-            Err(error)
-        }
+
+impl Default for HostMonitor {
+    fn default() -> Self {
+        Self::new()
     }
 }
-pub(crate) fn interface_snapshot() -> NetworkSnapshot {
-    observations().read().snapshot.clone()
+
+impl HostMonitor {
+    pub fn new() -> Self {
+        Self {
+            observations: RwLock::new(Observations::default()),
+            changes: tokio::sync::watch::channel(0).0,
+            sampling: Mutex::new(()),
+            native: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn publish_interfaces(&self, interfaces: Vec<InterfaceAddress>) -> io::Result<NetworkSnapshot> {
+        let mut state = self.observations.write();
+        let snapshot = state.observe(interfaces)?;
+        // Notify while the observation lock still excludes readers: a sender
+        // cannot observe a new binding without the corresponding wake being ready.
+        self.changes.send_if_modified(|revision| {
+            if *revision == snapshot.revision {
+                false
+            } else {
+                *revision = snapshot.revision;
+                true
+            }
+        });
+        Ok(snapshot)
+    }
+
+    /// Serialize enumeration, not configuration work. Publish only while holding a
+    /// short snapshot lock, so reactors never wait for certificate loading or binds.
+    pub(crate) fn sample_interfaces(&self) -> io::Result<NetworkSnapshot> {
+        let _sample = self.sampling.lock();
+        match someipx_platform::interfaces() {
+            Ok(interfaces) => self.publish_interfaces(interfaces),
+            Err(error) => {
+                self.publish_interfaces(Vec::new())?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn interface_snapshot(&self) -> NetworkSnapshot {
+        self.observations.read().snapshot.clone()
+    }
+
+    pub(crate) fn network_generation(&self, interface: &str, address: IpAddr) -> Option<u64> {
+        self.observations
+            .read()
+            .snapshot
+            .generation(interface, address)
+    }
+
+    pub fn generation(&self, domain: &Domain) -> Option<u64> {
+        self.network_generation(&domain.interface, domain.address)
+    }
+
+    pub fn online(&self, domain: &Domain) -> bool {
+        self.generation(domain).is_some()
+    }
+
+    pub fn monitor_name(&self) -> &'static str {
+        if !self.native.load(Ordering::Relaxed) {
+            "50ms polling"
+        } else if cfg!(target_os = "macos") {
+            "PF_ROUTE"
+        } else {
+            "NETLINK_ROUTE"
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_for_test(&self, interfaces: Vec<InterfaceAddress>) -> NetworkSnapshot {
+        let _sample = self.sampling.lock();
+        self.publish_interfaces(interfaces).unwrap()
+    }
 }
-pub(crate) fn network_generation(interface: &str, address: IpAddr) -> Option<u64> {
-    observations()
-        .read()
-        .snapshot
-        .generation(interface, address)
-}
-pub fn generation(domain: &Domain) -> Option<u64> {
-    network_generation(&domain.interface, domain.address)
-}
-pub fn online(domain: &Domain) -> bool {
-    generation(domain).is_some()
-}
-thread_local! {static STATES:RefCell<BTreeMap<String,Option<u64>>>=const{RefCell::new(BTreeMap::new())};}
+
 pub fn start(
-    runtime: crate::execution::SharedState,
+    ctx: Rc<WorkerContext>,
     configs: Rc<RefCell<ConfigStore>>,
     mut config_changes: tokio::sync::watch::Receiver<u64>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
-        let mut network = changes();
+        let mut network = ctx.host().changes();
+        let mut previous: BTreeMap<String, Option<u64>> = BTreeMap::new();
         while !*stop.borrow() {
             let effective = configs.borrow().effective().clone();
-            let snapshot = interface_snapshot();
+            let snapshot = ctx.host().interface_snapshot();
             let next: BTreeMap<_, _> = effective
                 .domains
                 .values()
@@ -170,56 +225,53 @@ pub fn start(
                     )
                 })
                 .collect();
-            let previous =
-                STATES.with(|states| std::mem::replace(&mut *states.borrow_mut(), next.clone()));
+            let prev = std::mem::replace(&mut previous, next.clone());
             for (domain, generation) in &next {
-                if previous.get(domain) != Some(generation) {
-                    let mut state = runtime.borrow_mut();
+                if prev.get(domain) != Some(generation) {
+                    let runtime = ctx.runtime();
                     // Invalidate previous network work even if a busy reactor
                     // observes only the final online state after down/up.
-                    if generation.is_some() && previous.get(domain).is_some_and(Option::is_some) {
-                        state.set_domain_online(domain, false);
+                    if generation.is_some() && prev.get(domain).is_some_and(Option::is_some) {
+                        runtime.set_domain_online(domain, false);
                     }
-                    state.set_domain_online(domain, generation.is_some());
+                    runtime.set_domain_online(domain, generation.is_some());
                     #[cfg(all(test, unix))]
                     if domain == "q04" && generation.is_none() {
-                        latency::APPLIED.set(Some(std::time::Instant::now()));
+                        ctx.record_latency_applied();
                     }
                 }
             }
-            for domain in previous.keys().filter(|domain| !next.contains_key(*domain)) {
-                runtime.borrow_mut().forget_domain(domain);
+            for domain in prev.keys().filter(|domain| !next.contains_key(*domain)) {
+                ctx.runtime().forget_domain(domain);
             }
-            tokio::select! {_=stop.changed()=>break,_=network.changed()=>{},_=config_changes.changed()=>{}}
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = network.changed() => {},
+                _ = config_changes.changed() => {},
+            }
         }
     })
 }
-static NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub fn monitor_name() -> &'static str {
-    if !NATIVE.load(std::sync::atomic::Ordering::Relaxed) {
-        "50ms polling"
-    } else if cfg!(target_os = "macos") {
-        "PF_ROUTE"
-    } else {
-        "NETLINK_ROUTE"
-    }
-}
+
 #[cfg(unix)]
 pub fn monitor(
+    daemon: Arc<DaemonContext>,
     configuration: crate::Configuration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
+        let host = Arc::clone(daemon.host());
         // Subscribe before the first enumeration to close the startup race.
         let mut events = someipx_platform::interface_events::InterfaceEvents::open()
             .inspect_err(|e| log::warn!("interface notifications unavailable: {e}; polling"))
             .ok();
-        NATIVE.store(events.is_some(), std::sync::atomic::Ordering::Relaxed);
+        host.native.store(events.is_some(), Ordering::Relaxed);
         let mut failed = false;
         let mut retry = tokio::time::interval(INTERFACE_POLL);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let result = tokio::task::spawn_blocking(sample_interfaces).await;
+            let sample_host = Arc::clone(&host);
+            let result = tokio::task::spawn_blocking(move || sample_host.sample_interfaces()).await;
             match result {
                 Ok(Ok(_)) => {
                     if failed {
@@ -240,13 +292,16 @@ pub fn monitor(
                     }
                     failed = true;
                     if failure.is_err() {
-                        let _ = publish_interfaces(Vec::new());
+                        let _ = host.publish_interfaces(Vec::new());
                     }
                 }
             }
             configuration.refresh_network();
             let Some(source) = &events else {
-                tokio::select! { _=stop.changed()=>return, _=tokio::time::sleep(INTERFACE_POLL)=>continue }
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = tokio::time::sleep(INTERFACE_POLL) => continue,
+                }
             };
             let audit = tokio::time::sleep(std::time::Duration::from_secs(2));
             tokio::pin!(audit);
@@ -259,7 +314,7 @@ pub fn monitor(
                     changed = source.changed() => {
                         if let Err(e) = changed {
                             log::warn!("interface notifications stopped: {e}; polling");
-                            NATIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                            host.native.store(false, Ordering::Relaxed);
                             events = None;
                         }
                         break;
@@ -269,11 +324,7 @@ pub fn monitor(
         }
     })
 }
-#[cfg(test)]
-pub(crate) fn observe_for_test(interfaces: Vec<InterfaceAddress>) -> NetworkSnapshot {
-    let _sample = sampling().lock();
-    publish_interfaces(interfaces).unwrap()
-}
+
 /// One receive interpretation per network domain, shared by all transports.
 pub fn receive_return_code(domain: &Domain) -> someipx_wire::ReceiveReturnCode {
     match domain.protocol.someip_receive_return_code {

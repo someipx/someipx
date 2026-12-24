@@ -1,5 +1,5 @@
 use super::*;
-use someipx_ipc::{Command, Reply, Session};
+use someipx_ipc::{Command, Reply};
 
 fn sample_service() -> ServiceKey {
     ServiceKey {
@@ -37,14 +37,14 @@ fn consumer_config(domain: &str) -> someipx_config::ConfigDocument {
 
 fn setup_direct_runtime() -> (
     Runtime,
-    Session,
+    crate::SessionHandle,
     crate::RuntimeReceiver,
-    Session,
+    crate::SessionHandle,
     crate::RuntimeReceiver,
     u64,
     u64,
 ) {
-    let mut r = Runtime::new(77);
+    let r = Runtime::new(77);
     let (ptx, prx) = crate::runtime_channel(32);
     let (ctx, crx) = crate::runtime_channel(32);
     let provider = r
@@ -53,8 +53,8 @@ fn setup_direct_runtime() -> (
     let caller = r
         .attach_configured("caller".into(), ctx, &consumer_config("local"))
         .unwrap();
-    r.set_peer_identity(provider.id, test_peer());
-    r.set_peer_identity(caller.id, test_peer());
+    r.set_peer_identity(&provider, test_peer());
+    r.set_peer_identity(&caller, test_peer());
     let service = sample_service();
     let Reply::Handle { handle: _ } = r
         .execute(
@@ -123,7 +123,7 @@ fn drain_events(rx: &mut crate::RuntimeReceiver) -> Vec<Event> {
 
 #[test]
 fn control_disconnect_revokes_active_grant() {
-    let (mut r, provider, mut prx, caller, mut crx, _, _) = setup_direct_runtime();
+    let (r, provider, mut prx, caller, mut crx, _, _) = setup_direct_runtime();
     let attach = |rx: &mut crate::RuntimeReceiver| {
         drain_events(rx)
             .into_iter()
@@ -139,14 +139,14 @@ fn control_disconnect_revokes_active_grant() {
     let (p, _left) = attach(&mut prx);
     let (c, _right) = attach(&mut crx);
     assert_eq!(p.key, c.key);
-    assert_eq!(p.provider_resource.session, provider);
-    r.disconnect_with_reason(caller.id, TerminationReason::ControlDisconnect);
+    assert_eq!(p.provider_resource.session, provider.session());
+    r.disconnect_with_reason(&caller, TerminationReason::ControlDisconnect);
     assert!(
         drain_events(&mut prx)
             .iter()
             .any(|e| matches!(e, Event::DirectDetach { key, .. } if *key == p.key))
     );
-    assert!(r.direct.grants.is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn ff_and_scoped_event_without_rr_revoke_independently() {
         "schema_version = 1\n[[domains]]\nname = 'local'\ninterface = 'lo'\naddress = '127.0.0.1'\n[[remote_services]]\ndomain = 'local'\nservice_id = 0x1234\ninstance_id = 1\nmajor = 1\nminor = 0\ngroups=[1]\n[[remote_services.events]]\nid=0x8001\ngroups=[1]\ntransport='tcp'\n[[remote_services.methods]]\nid = 2\ntransport = 'tcp'\nfire_and_forget = true\n",
     )
     .unwrap();
-    let mut r = Runtime::new(79);
+    let r = Runtime::new(79);
     let (ptx, mut prx) = crate::runtime_channel(32);
     let (ctx, mut crx) = crate::runtime_channel(32);
     let provider = r
@@ -170,8 +170,8 @@ fn ff_and_scoped_event_without_rr_revoke_independently() {
     let caller = r
         .attach_configured("caller".into(), ctx, &cons_cfg)
         .unwrap();
-    r.set_peer_identity(provider.id, test_peer());
-    r.set_peer_identity(caller.id, test_peer());
+    r.set_peer_identity(&provider, test_peer());
+    r.set_peer_identity(&caller, test_peer());
     let service = sample_service();
     r.execute(
         provider.id,
@@ -227,16 +227,22 @@ fn ff_and_scoped_event_without_rr_revoke_independently() {
         e,
         Event::DirectAttach { grant, .. } if grant.subscription == Some(handle) && grant.methods == [0x8001]
     )));
-    assert_eq!(r.direct.grants.len(), 2);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
     r.execute(caller.id, 11, Command::Release { handle })
         .unwrap();
-    assert_eq!(r.direct.grants.len(), 1);
-    assert!(r.direct.grants.values().all(|g| g.methods == [2]));
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 1);
+    assert!(
+        r.test_sole_shard()
+            .direct
+            .grants
+            .values()
+            .all(|g| g.methods == [2])
+    );
 }
 
 #[test]
 fn incremental_members_share_one_socketpair_and_revoke_individually() {
-    let mut r = Runtime::new(78);
+    let r = Runtime::new(78);
     let (ptx, mut prx) = crate::runtime_channel(32);
     let (ctx, mut crx) = crate::runtime_channel(32);
     let provider = r
@@ -245,8 +251,8 @@ fn incremental_members_share_one_socketpair_and_revoke_individually() {
     let caller = r
         .attach_configured("caller".into(), ctx, &consumer_config("local"))
         .unwrap();
-    r.set_peer_identity(provider.id, test_peer());
-    r.set_peer_identity(caller.id, test_peer());
+    r.set_peer_identity(&provider, test_peer());
+    r.set_peer_identity(&caller, test_peer());
     let service = sample_service();
     let Reply::Handle { handle: m1_handle } = r
         .execute(
@@ -357,24 +363,32 @@ fn incremental_members_share_one_socketpair_and_revoke_individually() {
     }
     assert_eq!(p_attaches.len(), 3);
     assert_eq!(c_attaches.len(), 3);
-    assert_eq!(r.direct.grants.len(), 3);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 3);
 
     r.execute(provider.id, 5, Command::Release { handle: m1_handle })
         .unwrap();
-    assert_eq!(r.direct.grants.len(), 2);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
     assert!(
-        r.direct
+        r.test_sole_shard()
+            .direct
             .grants
             .values()
             .all(|g| g.channel == Some(shared_channel))
     );
-    assert!(r.direct.grants.values().all(|g| g.methods != [1]));
+    assert!(
+        r.test_sole_shard()
+            .direct
+            .grants
+            .values()
+            .all(|g| g.methods != [1])
+    );
 
     r.execute(caller.id, 3, Command::Release { handle: sub })
         .unwrap();
-    assert_eq!(r.direct.grants.len(), 1);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 1);
     assert!(
-        r.direct
+        r.test_sole_shard()
+            .direct
             .grants
             .values()
             .all(|g| g.methods == [2] && g.channel == Some(shared_channel))
@@ -411,13 +425,13 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
         "schema_version = 1\n[[domains]]\nname = 'local'\ninterface = 'lo'\naddress = '127.0.0.1'\n[[remote_services]]\ndomain = 'local'\nservice_id = 0x1234\ninstance_id = 1\nmajor = 1\nminor = 0\ngroups = [1]\n[[remote_services.methods]]\nid = 1\ntransport = 'tcp'\n[[remote_services.methods]]\nid = 2\ntransport = 'tcp'\ne2e = { profile = 'p04m', data_id = 0x11223344, max_delta_counter = 1, source_id = 7 }\n[[remote_services.events]]\nid = 0x8001\ntransport = 'tcp'\ngroups = [1]\ne2e = { profile = 'p04', data_id = 0x55667788, max_delta_counter = 1 }\n",
     )
     .unwrap();
-    let mut r = Runtime::new(80);
+    let r = Runtime::new(80);
     let (ptx, _prx) = crate::runtime_channel(32);
     let (ctx, _crx) = crate::runtime_channel(32);
     let prov = r.attach_configured("prov".into(), ptx, &prov_e2e).unwrap();
     let cons = r.attach_configured("cons".into(), ctx, &cons_e2e).unwrap();
-    r.set_peer_identity(prov.id, test_peer());
-    r.set_peer_identity(cons.id, test_peer());
+    r.set_peer_identity(&prov, test_peer());
+    r.set_peer_identity(&cons, test_peer());
     let service = sample_service();
     for method in [1, 2] {
         r.execute(
@@ -470,6 +484,7 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
     )
     .unwrap();
     let mut granted: Vec<u16> = r
+        .test_sole_shard()
         .direct
         .grants
         .values()
@@ -489,7 +504,7 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
         "schema_version = 1\n[[domains]]\nname = 'local'\ninterface = 'lo'\naddress = '127.0.0.1'\n[[remote_services]]\ndomain = 'local'\nservice_id = 0x1234\ninstance_id = 1\nmajor = 1\nminor = 0\ngroups = [1]\n[[remote_services.methods]]\nid = 0x100\ntransport = 'tcp'\n[[remote_services.methods]]\nid = 0x101\ntransport = 'tcp'\n[[remote_services.events]]\nid = 0x8001\ngroups = [1]\ntransport = 'tcp'\n[[remote_services.fields]]\nname = 'f1'\ngetter = 0x100\nsetter = 0x101\nnotifier = 0x8001\n",
     )
     .unwrap();
-    let mut r_field = Runtime::new(81);
+    let r_field = Runtime::new(81);
     let (ptx, _prx) = crate::runtime_channel(32);
     let (ctx, _crx) = crate::runtime_channel(32);
     let prov = r_field
@@ -498,8 +513,8 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
     let cons = r_field
         .attach_configured("cons".into(), ctx, &cons_field)
         .unwrap();
-    r_field.set_peer_identity(prov.id, test_peer());
-    r_field.set_peer_identity(cons.id, test_peer());
+    r_field.set_peer_identity(&prov, test_peer());
+    r_field.set_peer_identity(&cons, test_peer());
     r_field
         .execute(
             prov.id,
@@ -548,10 +563,10 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
             },
         )
         .unwrap();
-    assert!(r_field.direct.grants.is_empty());
+    assert!(r_field.test_sole_shard().direct.grants.is_empty());
 
     // 3) Multi-provider collaborative service stays centralized.
-    let mut r_collab = Runtime::new(82);
+    let r_collab = Runtime::new(82);
     let (p1tx, _p1rx) = crate::runtime_channel(32);
     let (p2tx, _p2rx) = crate::runtime_channel(32);
     let (ctx, _crx) = crate::runtime_channel(32);
@@ -564,8 +579,8 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
     let cons = r_collab
         .attach_configured("cons".into(), ctx, &consumer_config("local"))
         .unwrap();
-    for id in [p1.id, p2.id, cons.id] {
-        r_collab.set_peer_identity(id, test_peer());
+    for handle in [&p1, &p2, &cons] {
+        r_collab.set_peer_identity(handle, test_peer());
     }
     r_collab
         .execute(
@@ -618,16 +633,16 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
         )
         .unwrap()
         .unwrap();
-    assert!(r_collab.direct.grants.is_empty());
+    assert!(r_collab.test_sole_shard().direct.grants.is_empty());
 
     // 4) Remote proxy service (cross-node) stays centralized.
-    let mut r_remote = Runtime::new(83);
+    let r_remote = Runtime::new(83);
     let (ptx, _prx) = crate::runtime_channel(32);
     let (ctx, _crx) = crate::runtime_channel(32);
     let cons = r_remote
         .attach_configured("cons".into(), ctx, &consumer_config("local"))
         .unwrap();
-    r_remote.set_peer_identity(cons.id, test_peer());
+    r_remote.set_peer_identity(&cons, test_peer());
     r_remote
         .execute(
             cons.id,
@@ -638,7 +653,7 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
         )
         .unwrap()
         .unwrap();
-    let period = r_remote.service_interests[&service];
+    let period = r_remote.test_sole_shard().service_interests[&service];
     let proxy = r_remote
         .attach_remote_proxy("remote-proxy".into(), ptx, &rr_config("local"), period)
         .unwrap();
@@ -669,18 +684,18 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
         .execute(cons.id, 2, Command::AcquireService { service, minor: 0 })
         .unwrap()
         .unwrap();
-    assert!(r_remote.direct.grants.is_empty());
+    assert!(r_remote.test_sole_shard().direct.grants.is_empty());
 }
 
 #[test]
 fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
-    let (mut r, _provider, mut prx, caller, _crx, _prov_handle, token) = setup_direct_runtime();
+    let (r, _provider, mut prx, caller, _crx, _prov_handle, token) = setup_direct_runtime();
     let service = sample_service();
-    assert_eq!(r.direct.grants.len(), 2);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
 
     // Going offline revokes active grants in that domain and blocks new proposals.
     r.set_domain_online(&service.domain, false);
-    assert!(r.direct.grants.is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
     assert!(
         drain_events(&mut prx)
             .iter()
@@ -688,28 +703,52 @@ fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
             .count()
             == 2
     );
-    r.maybe_propose_direct_for_token(caller.id, token, &service, 0);
-    assert!(r.direct.grants.is_empty());
+    {
+        let mut attachments = Vec::new();
+        r.test_sole_shard().maybe_propose_direct_for_token(
+            &r.global,
+            &caller.0,
+            token,
+            &service,
+            0,
+            &mut attachments,
+        );
+        assert!(attachments.is_empty());
+    }
+    assert!(r.test_sole_shard().direct.grants.is_empty());
 
     // Bringing the domain back online does not re-propose for a stale token epoch.
     r.set_domain_online(&service.domain, true);
-    r.access_tokens.get_mut(&token).unwrap().epoch += 1;
-    r.maybe_propose_direct_for_service(&service);
-    assert!(r.direct.grants.is_empty());
+    r.test_sole_shard()
+        .access_tokens
+        .get_mut(&token)
+        .unwrap()
+        .epoch += 1;
+    assert!(r.maybe_propose_direct_for_service(&service).is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
 
     // A matching epoch token is eligible again once the domain is online.
-    r.access_tokens.get_mut(&token).unwrap().epoch = r.provider_generation(&service);
-    r.maybe_propose_direct_for_service(&service);
-    assert_eq!(r.direct.grants.len(), 2);
+    let current_gen = r.test_sole_shard().provider_generation(&service);
+    r.test_sole_shard()
+        .access_tokens
+        .get_mut(&token)
+        .unwrap()
+        .epoch = current_gen;
+    for plan in r.maybe_propose_direct_for_service(&service) {
+        let pair = plan.socket_pair();
+        r.finish_direct_attachment(plan, pair);
+    }
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
 }
 
 #[test]
 fn direct_attach_holds_fds_until_ack_or_expiry() {
-    let (mut r, provider, mut prx, caller, mut crx, _, _) = setup_direct_runtime();
+    let (r, provider, mut prx, caller, mut crx, _, _) = setup_direct_runtime();
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
 
     let (first_key, first_gen) = r
+        .test_sole_shard()
         .direct
         .grants
         .values()
@@ -718,29 +757,48 @@ fn direct_attach_holds_fds_until_ack_or_expiry() {
         .expect("channel-opening grant holds both socketpair fds");
 
     // Wrong app cannot clear either fd.
-    r.handle_direct_attach_ack(99999, first_key, first_gen);
-    let entry = r.direct.grants.get(&first_key).unwrap();
-    assert!(entry.provider_fd.is_some());
-    assert!(entry.caller_fd.is_some());
+    r.test_sole_shard()
+        .handle_direct_attach_ack(99999, first_key, first_gen);
+    {
+        let shard = r.test_sole_shard();
+        let entry = shard.direct.grants.get(&first_key).unwrap();
+        assert!(entry.provider_fd.is_some());
+        assert!(entry.caller_fd.is_some());
+    }
 
     // Provider ack clears only provider_fd; caller ack clears caller_fd.
-    r.handle_direct_attach_ack(provider.id, first_key, first_gen);
-    let entry = r.direct.grants.get(&first_key).unwrap();
-    assert!(entry.provider_fd.is_none());
-    assert!(entry.caller_fd.is_some());
+    r.test_sole_shard()
+        .handle_direct_attach_ack(provider.id, first_key, first_gen);
+    {
+        let shard = r.test_sole_shard();
+        let entry = shard.direct.grants.get(&first_key).unwrap();
+        assert!(entry.provider_fd.is_none());
+        assert!(entry.caller_fd.is_some());
+    }
 
-    r.handle_direct_attach_ack(caller.id, first_key, first_gen);
-    let entry = r.direct.grants.get(&first_key).unwrap();
-    assert!(entry.provider_fd.is_none());
-    assert!(entry.caller_fd.is_none());
+    r.test_sole_shard()
+        .handle_direct_attach_ack(caller.id, first_key, first_gen);
+    {
+        let shard = r.test_sole_shard();
+        let entry = shard.direct.grants.get(&first_key).unwrap();
+        assert!(entry.provider_fd.is_none());
+        assert!(entry.caller_fd.is_none());
+    }
 
     // Expiry releases unacked fds if a peer never acknowledges.
-    r.direct.grants.get_mut(&first_key).unwrap().provider_fd = Some(std::sync::Arc::new(
+    r.test_sole_shard()
+        .direct
+        .grants
+        .get_mut(&first_key)
+        .unwrap()
+        .provider_fd = Some(std::sync::Arc::new(
         std::os::unix::net::UnixStream::pair().unwrap().0.into(),
     ));
-    r.expire_direct_attach_fds(Instant::now() + DIRECT_ATTACH_FD_HOLD + Duration::from_secs(1));
+    r.test_sole_shard()
+        .expire_direct_attach_fds(Instant::now() + DIRECT_ATTACH_FD_HOLD + Duration::from_secs(1));
     assert!(
-        r.direct
+        r.test_sole_shard()
+            .direct
             .grants
             .get(&first_key)
             .unwrap()
@@ -764,7 +822,7 @@ fn default_authorizer_denies_direct_grants_and_receives_peer_identity() {
         }
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let mut r = Runtime::new(101);
+    let r = Runtime::new(101);
     r.set_authorizer(Box::new(AllowCommands(seen.clone())));
     let (ptx, mut prx) = crate::runtime_channel(32);
     let (ctx, mut crx) = crate::runtime_channel(32);
@@ -776,8 +834,8 @@ fn default_authorizer_denies_direct_grants_and_receives_peer_identity() {
         .unwrap();
     let provider_peer = test_peer();
     let caller_peer = test_peer();
-    r.set_peer_identity(provider.id, provider_peer.clone());
-    r.set_peer_identity(caller.id, caller_peer.clone());
+    r.set_peer_identity(&provider, provider_peer.clone());
+    r.set_peer_identity(&caller, caller_peer.clone());
     let service = sample_service();
     for (id, method) in [(1, 1), (2, 2)] {
         r.execute(
@@ -830,8 +888,7 @@ fn default_authorizer_denies_direct_grants_and_receives_peer_identity() {
         },
     )
     .unwrap();
-    assert!(r.direct.grants.is_empty());
-    assert!(r.take_direct_attachments().is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
     assert!(
         !drain_events(&mut prx)
             .iter()
@@ -891,7 +948,7 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
     let provider_peer = test_peer();
     let caller_peer = test_peer();
     let allow_m1 = Arc::new(AtomicBool::new(true));
-    let mut r = Runtime::new(102);
+    let r = Runtime::new(102);
     r.set_authorizer(Box::new(Selective {
         caller_uid: caller_peer.uid,
         service: service.clone(),
@@ -905,8 +962,8 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
     let caller = r
         .attach_configured("caller".into(), ctx, &consumer_config("local"))
         .unwrap();
-    r.set_peer_identity(provider.id, provider_peer);
-    r.set_peer_identity(caller.id, caller_peer.clone());
+    r.set_peer_identity(&provider, provider_peer);
+    r.set_peer_identity(&caller, caller_peer.clone());
     for (id, method) in [(1, 1), (2, 2)] {
         r.execute(
             provider.id,
@@ -958,8 +1015,15 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
         },
     )
     .unwrap();
-    assert_eq!(r.direct.grants.len(), 1);
-    let grant = r.direct.grants.values().next().unwrap().clone();
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 1);
+    let grant = r
+        .test_sole_shard()
+        .direct
+        .grants
+        .values()
+        .next()
+        .unwrap()
+        .clone();
     assert_eq!(grant.methods, vec![1]);
     assert!(grant.subscription.is_none());
     let _ = drain_events(&mut prx);
@@ -968,7 +1032,7 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
     // Revoking via policy revalidation notifies both peers immediately.
     allow_m1.store(false, Ordering::SeqCst);
     assert_eq!(r.revalidate_direct_grants("policy tightened"), 1);
-    assert!(r.direct.grants.is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
     assert!(
         drain_events(&mut prx)
             .iter()
@@ -982,9 +1046,19 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
 
     // Re-allow, establish again, then revoke selectively via revoke_direct_grants.
     allow_m1.store(true, Ordering::SeqCst);
-    r.maybe_propose_direct_for_service(&service);
-    assert_eq!(r.direct.grants.len(), 1);
-    let grant2_key = r.direct.grants.values().next().unwrap().key;
+    for plan in r.maybe_propose_direct_for_service(&service) {
+        let pair = plan.socket_pair();
+        r.finish_direct_attachment(plan, pair);
+    }
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 1);
+    let grant2_key = r
+        .test_sole_shard()
+        .direct
+        .grants
+        .values()
+        .next()
+        .unwrap()
+        .key;
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
     let revoked = r.revoke_direct_grants(
@@ -996,7 +1070,7 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
         "external IAM revoke",
     );
     assert_eq!(revoked, 1);
-    assert!(r.direct.grants.is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
     assert!(
         drain_events(&mut prx)
             .iter()
@@ -1017,12 +1091,12 @@ fn set_authorizer_revokes_previously_unrestricted_direct_grants() {
             Ok(())
         }
     }
-    let (mut r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
-    assert_eq!(r.direct.grants.len(), 2);
+    let (r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
     r.set_authorizer(Box::new(DenyDirect));
-    assert!(r.direct.grants.is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
     assert_eq!(
         drain_events(&mut prx)
             .iter()
@@ -1041,15 +1115,14 @@ fn set_authorizer_revokes_previously_unrestricted_direct_grants() {
 
 #[test]
 fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
-    let (mut r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
+    let (r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
     let service = sample_service();
-    assert_eq!(r.direct.grants.len(), 2);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
 
     assert!(r.pause_domain(&service.domain));
-    assert!(r.direct.grants.is_empty());
-    assert!(r.take_direct_attachments().is_empty());
+    assert!(r.test_sole_shard().direct.grants.is_empty());
     assert_eq!(
         drain_events(&mut prx)
             .iter()
@@ -1065,15 +1138,14 @@ fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
         2
     );
 
-    assert!(r.resume_domain(&service.domain));
-    let plans = r.take_direct_attachments();
+    let (resumed, plans) = r.resume_domain(&service.domain);
+    assert!(resumed);
     assert_eq!(plans.len(), 2);
     for plan in plans {
         let pair = plan.socket_pair();
         r.finish_direct_attachment(plan, pair);
     }
-    assert!(r.take_direct_attachments().is_empty());
-    assert_eq!(r.direct.grants.len(), 2);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
     assert_eq!(
         drain_events(&mut prx)
             .iter()
@@ -1087,5 +1159,52 @@ fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
             .filter(|e| matches!(e, Event::DirectAttach { .. }))
             .count(),
         2
+    );
+}
+
+#[test]
+fn finish_direct_attachment_drops_grant_when_authorizer_gen_advances_before_shard_scan() {
+    struct DenyDirect;
+    impl crate::Authorizer for DenyDirect {
+        fn authorize(&self, _: &Command, _: &crate::AuthorizationContext<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let (r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
+    let service = sample_service();
+    assert!(r.pause_domain(&service.domain));
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
+
+    let (resumed, plans) = r.resume_domain(&service.domain);
+    assert!(resumed);
+    assert_eq!(plans.len(), 2);
+    let pairs: Vec<_> = plans.iter().map(DirectAttachment::socket_pair).collect();
+
+    // Simulate `set_authorizer` having published a stricter policy and bumped
+    // `authorizer_gen` before its sequential shard scan reaches this shard.
+    *r.global.authorizer.write() = Some(std::sync::Arc::new(DenyDirect));
+    r.global
+        .authorizer_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r.test_sole_shard().direct.grants.len(), 2);
+
+    for (plan, pair) in plans.into_iter().zip(pairs) {
+        r.finish_direct_attachment(plan, pair);
+    }
+
+    assert!(r.test_sole_shard().direct.grants.is_empty());
+    assert!(
+        !drain_events(&mut prx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectAttach { .. })),
+        "provider must not receive DirectAttach after authorizer generation advanced"
+    );
+    assert!(
+        !drain_events(&mut crx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectAttach { .. })),
+        "caller must not receive DirectAttach after authorizer generation advanced"
     );
 }

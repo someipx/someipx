@@ -1,16 +1,16 @@
 use super::*;
 fn command(
-    state: &crate::execution::SharedState,
-    session: someipx_ipc::Session,
+    state: &std::sync::Arc<someipx_runtime::Runtime>,
+    session: &someipx_runtime::SessionHandle,
     rx: &mut someipx_runtime::RuntimeReceiver,
     id: u64,
     command: someipx_ipc::Command,
 ) -> someipx_ipc::Reply {
-    state.borrow_mut().handle(
-        session.id,
+    state.handle(
+        session,
         someipx_ipc::Request {
             id,
-            session: Some(session),
+            session: Some(**session),
             command,
         },
     );
@@ -26,7 +26,6 @@ fn command(
 #[tokio::test(flavor = "current_thread")]
 async fn replacement_interest_drops_receivers_and_rejects_old_notification_and_ack_before_reconcile()
  {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new()
         .run_until(async {
             use someipx_ipc::{Command, Reply};
@@ -62,23 +61,23 @@ notifier=32769
                 ),
             )
             .unwrap();
-            crate::host::sample_interfaces().unwrap();
             let domain = &document.domains[0];
             let remote = &document.remote_services[0];
             let key = remote.contract.key();
             let service = api(&key);
             let mut store = someipx_config::ConfigStore::new();
             store.attach("interest", vec![document.clone()]).unwrap();
-            let state = crate::execution::SharedState::new(someipx_runtime::Runtime::new(1));
+            let state = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let ctx = WorkerContext::for_test(state.clone());
+            ctx.host().sample_interfaces().unwrap();
             let (tx, mut rx) = someipx_runtime::runtime_channel(128);
             let session = state
-                .borrow_mut()
                 .attach_configured("interest".into(), tx, &document)
                 .unwrap();
-            state.borrow_mut().set_domain_online(&domain.name, true);
+            state.set_domain_online(&domain.name, true);
             let Reply::Handle { handle: old } = command(
                 &state,
-                session,
+                &session,
                 &mut rx,
                 1,
                 Command::Subscribe {
@@ -89,7 +88,7 @@ notifier=32769
                 panic!()
             };
             let routes = BTreeMap::from([(key.clone(), Route::from_config(remote).unwrap())]);
-            let mut bridge = Bridge::new();
+            let mut bridge = Bridge::new(ctx.clone());
             let mut engine = DiscoveryEngine::bind(
                 "127.0.0.1:0".parse().unwrap(),
                 "127.0.0.1:9".parse().unwrap(),
@@ -114,14 +113,14 @@ notifier=32769
             assert_eq!(receiver.known_fields.len(), 1);
             command(
                 &state,
-                session,
+                &session,
                 &mut rx,
                 2,
                 Command::Release { handle: old },
             );
             let Reply::Handle { handle: _ } = command(
                 &state,
-                session,
+                &session,
                 &mut rx,
                 3,
                 Command::Subscribe {
@@ -170,9 +169,10 @@ notifier=32769
 }
 #[tokio::test(flavor = "current_thread")]
 async fn field_cache_is_bounded_replacement_never_keeps_stale_value_and_group_loss_clears_it() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new().run_until(async {
-            crate::host::sample_interfaces().unwrap();
+            let state = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let ctx = WorkerContext::for_test(state.clone());
+            ctx.host().sample_interfaces().unwrap();
             let document = someipx_config::ConfigDocument::parse("cache", &format!(r#"schema_version=1
 [[domains]]
 name="cache"
@@ -187,13 +187,12 @@ address="127.0.0.1"
             })).unwrap();
             let source = "127.0.0.1:30500".parse().unwrap();
             let route = Route { static_subscription: None, interface: interface.clone(), udp: Some(source), tcp: None };
-            let udp = secure_events::Receiver::unicast(domain, &route, None, Transport::Udp, Rc::new(tokio::sync::Notify::new())).unwrap();
-            let state = crate::execution::SharedState::new(someipx_runtime::Runtime::new(1));
+            let udp = secure_events::Receiver::unicast(ctx.clone(), domain, &route, None, Transport::Udp, Rc::new(tokio::sync::Notify::new())).unwrap();
             let mut declaration = document.clone();
             declaration.remote_services.push(someipx_config::ConsumedServiceConfig { address: Some("127.0.0.1".parse().unwrap()), contract: interface.clone(), static_subscription: None });
             let (tx, mut rx) = someipx_runtime::runtime_channel(64);
-            let session = state.borrow_mut().attach_configured("cache".into(), tx, &declaration).unwrap();
-            state.borrow_mut().handle(session.id,someipx_ipc::Request {id:1,session:Some(session),command:someipx_ipc::Command::Use {service:api(&interface.key())}});
+            let session = state.attach_configured("cache".into(), tx, &declaration).unwrap();
+            state.handle(&session,someipx_ipc::Request {id:1,session:Some(*session),command:someipx_ipc::Command::Use {service:api(&interface.key())}});
             let period = current_period(&state,&interface.key()).unwrap();
             let mut receiver = Receiver { period, udp, source, static_endpoint: Some(source), events: BTreeSet::from([32769,32770]), groups: BTreeSet::from([1]), field_subscribers: BTreeMap::new(), initial_consumers: BTreeMap::new(), active: BTreeSet::from([1]), consumers: BTreeSet::new(), known_fields: BTreeMap::new(), uncached_fields: BTreeSet::new(), missing_initials: BTreeMap::new(), field_events: BTreeSet::from([32769,32770]), confirmed_events: BTreeSet::from([32769,32770]), other_missing: BTreeSet::new(), retry_initial_at: BTreeMap::new(), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0, failed_multicast: BTreeSet::new() };
             receiver.notification(&interface.key(), &interface.events[0], true, None, vec![1; STATIC_FIELD_CACHE_BYTES - STATIC_FIELD_CACHE_ENTRY_BYTES].into(), &state);
@@ -213,7 +212,7 @@ address="127.0.0.1"
             receiver.active.insert(1);
             receiver.events.insert(32771);
             receiver.retain_current_fields(&interface);
-            let someipx_ipc::Reply::Handle {handle:subscription} = command(&state,session,&mut rx,2,someipx_ipc::Command::Subscribe {service:api(&interface.key()),events:vec![32769,32770,32771]}) else {panic!()};
+            let someipx_ipc::Reply::Handle {handle:subscription} = command(&state, &session,&mut rx,2,someipx_ipc::Command::Subscribe {service:api(&interface.key()),events:vec![32769,32770,32771]}) else {panic!()};
             receiver.known_fields.clear();
             receiver.uncached_fields = BTreeSet::from([32769,32770]);
             receiver.project_consumers(&interface.key(),&interface,&BTreeMap::from([(subscription,vec![32769,32770,32771])]),&state,true);
@@ -230,14 +229,14 @@ address="127.0.0.1"
             assert!(messages.iter().any(|message|matches!(message,someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Subscription{state:SubscriptionState::Active,..}))));
             let samples:Vec<_>=messages.iter().filter_map(|message|match message {someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Notification{event,payload,..})=>Some((*event,payload.as_slice())),_=>None}).collect();
             assert_eq!(samples,vec![(32770,&[2][..]),(32769,&[3][..])]);
-            state.borrow_mut().deliver_network_notification(api(&interface.key()),32771,None,vec![9].into(),None);
+            state.deliver_network_notification(api(&interface.key()),32771,None,vec![9].into(),None);
             assert!(rx.try_recv().is_err(),"a recovered Field cannot activate another unconfirmed eventgroup");
             // Dynamic recovery follows the actual 8 MiB stream allowance,
             // rather than the optional 2 MiB static replay cache.
             receiver.static_endpoint=None;
             receiver.known_fields.clear();
             receiver.missing_initials.insert(subscription,BTreeSet::from([32769]));
-            state.borrow_mut().network_subscription_status(&api(&interface.key()),&[32769],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
+            state.network_subscription_status(&api(&interface.key()),&[32769],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
             while rx.try_recv().is_ok() {}
             receiver.notification(&interface.key(),&interface.events[0],true,None,vec![6;3*1024*1024].into(),&state);
             assert!(!receiver.missing_initials.contains_key(&subscription));
@@ -247,14 +246,14 @@ address="127.0.0.1"
             other_route.interface.tcp_port=Some(30502);
             other_route.interface.events[1].transport=Transport::Tcp;
             other_route.tcp=Some("127.0.0.1:30502".parse().unwrap());
-            let udp = secure_events::Receiver::unicast(domain,&other_route,None,Transport::Tcp,Rc::new(tokio::sync::Notify::new())).unwrap();
+            let udp = secure_events::Receiver::unicast(ctx.clone(), domain,&other_route,None,Transport::Tcp,Rc::new(tokio::sync::Notify::new())).unwrap();
             let other = Receiver {period,udp,source,static_endpoint:None,events:BTreeSet::from([32770,32771]),groups:BTreeSet::from([1]),field_subscribers:BTreeMap::new(),initial_consumers:BTreeMap::new(),active:BTreeSet::from([1]),consumers:BTreeSet::new(),known_fields:BTreeMap::from([(32770,(None,vec![8].into()))]),uncached_fields:BTreeSet::new(),missing_initials:BTreeMap::new(),field_events:BTreeSet::from([32769,32770]),confirmed_events:BTreeSet::from([32770,32771]),other_missing:BTreeSet::new(),retry_initial_at:BTreeMap::new(),pending:BTreeMap::new(),multicast:BTreeMap::new(),last_multicast_group:0,failed_multicast:BTreeSet::new()};
             receiver.events=BTreeSet::from([32769]);
             receiver.confirmed_events=BTreeSet::from([32769]);
             receiver.missing_initials.insert(subscription,BTreeSet::from([32769,32770]));
-            state.borrow_mut().network_subscription_status(&api(&interface.key()),&[32769,32770,32771],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
+            state.network_subscription_status(&api(&interface.key()),&[32769,32770,32771],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
             while rx.try_recv().is_ok() {}
-            let mut bridge=Bridge::new();
+            let mut bridge=Bridge::new(ctx.clone());
             bridge.lanes[0].receivers.insert(interface.key(),receiver);
             bridge.lanes[1].receivers.insert(interface.key(),other);
             bridge.project_other_initial_failures(1);
@@ -277,9 +276,10 @@ address="127.0.0.1"
 }
 #[tokio::test(flavor = "current_thread")]
 async fn receiver_capacity_rejects_only_the_new_interest_and_recovers_after_release() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new().run_until(async {
-            crate::host::sample_interfaces().unwrap();
+            let state = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let ctx = WorkerContext::for_test(state.clone());
+            ctx.host().sample_interfaces().unwrap();
             let endpoints: Vec<_> = (0..=EVENT_RECEIVERS).map(|_|std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
             let mut document = someipx_config::ConfigDocument::parse("receiver-capacity", &format!("schema_version=1\n[[domains]]\nname='receiver-capacity'\ninterface='{}'\naddress='127.0.0.1'\n",if cfg!(target_os="macos") {"lo0"} else {"lo"})).unwrap();
             for (index,endpoint) in endpoints.iter().enumerate() {
@@ -293,26 +293,25 @@ async fn receiver_capacity_rejects_only_the_new_interest_and_recovers_after_rele
             drop(endpoints);
             let mut store = someipx_config::ConfigStore::new(); store.attach("receiver-capacity",vec![document.clone()]).unwrap();
             let effective = store.effective().clone();
-            crate::endpoint_pool::prepare(&effective).unwrap();
+            ctx.endpoints().prepare(&effective).unwrap();
 
             let domain = &effective.domains["receiver-capacity"];
             let routes: BTreeMap<_,_> = effective.remote_services.iter().map(|(key,remote)|(key.clone(),Route::from_config(remote).unwrap())).collect();
-            let state = crate::execution::SharedState::new(someipx_runtime::Runtime::new(1));
             let (tx,mut rx) = someipx_runtime::runtime_channel(1024);
-            let owner=state.borrow_mut().attach("capacity".into(),tx).unwrap();
+            let owner=state.attach("capacity".into(),tx).unwrap();
             let mut handles=Vec::new();
             for (index,key) in routes.keys().enumerate() {
-                let someipx_ipc::Reply::Handle{handle}=command(&state,owner,&mut rx,1+index as u64,someipx_ipc::Command::Subscribe{service:api(key),events:vec![32769]}) else {panic!()};
+                let someipx_ipc::Reply::Handle{handle}=command(&state, &owner,&mut rx,1+index as u64,someipx_ipc::Command::Subscribe{service:api(key),events:vec![32769]}) else {panic!()};
                 handles.push(handle);
             }
             let mut engine=DiscoveryEngine::bind("127.0.0.1:0".parse().unwrap(),"127.0.0.1:9".parse().unwrap(),1024).unwrap();
-            let mut bridge=Bridge::new();
+            let mut bridge=Bridge::new(ctx.clone());
             bridge.reconcile(domain,&effective,&routes,&state,&mut engine);
             assert_eq!(bridge.lanes[0].receivers.len(),EVENT_RECEIVERS);
             let rejected: Vec<_> = std::iter::from_fn(||rx.try_recv().ok()).filter_map(|message|match message {
                 someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Subscription{handle,state:SubscriptionState::Rejected})=>Some(handle),_=>None}).collect();
             assert_eq!(rejected,vec![handles[EVENT_RECEIVERS]]);
-            command(&state,owner,&mut rx,200,someipx_ipc::Command::Release{handle:handles[0]});
+            command(&state, &owner,&mut rx,200,someipx_ipc::Command::Release{handle:handles[0]});
             tokio::time::timeout(std::time::Duration::from_secs(5),async {
                 let mut retry = tokio::time::interval(std::time::Duration::from_millis(10));
                 loop {
@@ -320,7 +319,7 @@ async fn receiver_capacity_rejects_only_the_new_interest_and_recovers_after_rele
                     if bridge.lanes[0].receivers.len()==EVENT_RECEIVERS && bridge.lanes[0].receivers.contains_key(routes.keys().last().unwrap()) {break;}
                     retry.tick().await;
                 }
-            }).await.unwrap_or_else(|error|panic!("{error}; receivers={}; local_errors={:?}; snapshot={}",bridge.lanes[0].receivers.len(),bridge.lanes[0].receivers.values().filter_map(|receiver|receiver.udp.local_addr().err()).take(5).collect::<Vec<_>>(),state.borrow().connections().snapshot()));
+            }).await.unwrap_or_else(|error|panic!("{error}; receivers={}; local_errors={:?}; snapshot={}",bridge.lanes[0].receivers.len(),bridge.lanes[0].receivers.values().filter_map(|receiver|receiver.udp.local_addr().err()).take(5).collect::<Vec<_>>(),state.connections().snapshot()));
             tokio::time::timeout(std::time::Duration::from_secs(2),async {
                 while bridge.lanes[0].receivers[routes.keys().last().unwrap()].udp.local_addr().is_err() {tokio::task::yield_now().await;}
             }).await.unwrap();
@@ -329,20 +328,21 @@ async fn receiver_capacity_rejects_only_the_new_interest_and_recovers_after_rele
             assert!(!bridge.lanes[0].receivers.contains_key(routes.keys().next().unwrap()));
             assert!(std::iter::from_fn(||rx.try_recv().ok()).any(|message|matches!(message,
                 someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Subscription{handle,state:SubscriptionState::Active}) if handle==handles[EVENT_RECEIVERS])));
-            state.borrow_mut().disconnect(owner.id);
+            state.disconnect(&owner);
             bridge.reconcile(domain,&effective,&routes,&state,&mut engine);
             assert!(bridge.lanes[0].receivers.is_empty());
             assert!(bridge.lanes[0].reconnect_after.is_empty());
-            crate::endpoint_pool::prepare(&someipx_config::EffectiveConfig::default()).unwrap();
+            ctx.endpoints().prepare(&someipx_config::EffectiveConfig::default()).unwrap();
 
         }).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn exhausted_client_prefix_rejects_a_new_notification_interest() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new().run_until(async {
-            crate::host::sample_interfaces().unwrap();
+            let state=std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let ctx=WorkerContext::for_test(state.clone());
+            ctx.host().sample_interfaces().unwrap();
             let text=format!("schema_version=1\n[[domains]]\nname='prefix-exhaustion'\ninterface='{}'\naddress='127.0.0.1'\nclient_id_prefix={{value=27428,bits=15}}\n[[remote_services]]\naddress='127.0.0.1'\ndomain='prefix-exhaustion'\nservice_id=61003\ninstance_id=1\nmajor=1\nudp_port=30503\ngroups=[1]\n[[remote_services.events]]\nid=32769\ntransport='udp'\ngroups=[1]\n",if cfg!(target_os="macos") {"lo0"} else {"lo"});
             let document=someipx_config::ConfigDocument::parse("prefix-exhaustion",&text).unwrap();
             let domain=&document.domains[0];
@@ -351,25 +351,24 @@ async fn exhausted_client_prefix_rejects_a_new_notification_interest() {
             for service_id in [61001,61002] {
                 let mut interface=remote.contract.clone();interface.service_id=service_id;
                 let route=Route { static_subscription: None,interface,udp:Some(SocketAddr::from(([127,0,0,1],service_id-30000))),tcp:None};
-                held.push(crate::outbound::Notifications::connect(domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap());
+                held.push(crate::outbound::Notifications::connect(ctx.clone(),domain,&route,None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).unwrap());
             }
             let mut store=someipx_config::ConfigStore::new();store.attach("client",vec![document.clone()]).unwrap();
-            let state=crate::execution::SharedState::new(someipx_runtime::Runtime::new(1));
             let(tx,mut rx)=someipx_runtime::runtime_channel(32);
-            let session=state.borrow_mut().attach_configured("client".into(),tx,&document).unwrap();
+            let session=state.attach_configured("client".into(),tx,&document).unwrap();
             let declaration=someipx_config::ConfigDocument {schema_version:1,domains:document.domains.clone(),services:vec![remote.contract.clone().into()],remote_services:vec![],security_profiles:vec![],source:"proxy".into()};
             let(tx,_proxy_rx)=someipx_runtime::runtime_channel(32);
             let service=api(&remote.contract.key());
-            state.borrow_mut().handle(session.id,someipx_ipc::Request {id:1,session:Some(session),command:someipx_ipc::Command::Use {service:service.clone()}});
+            state.handle(&session,someipx_ipc::Request {id:1,session:Some(*session),command:someipx_ipc::Command::Use {service:service.clone()}});
             let period=current_period(&state,&remote.contract.key()).unwrap();
-            let proxy=state.borrow_mut().attach_remote_proxy("proxy".into(),tx,&declaration,period).unwrap();
-            state.borrow_mut().set_domain_online(&domain.name,true);
-            state.borrow_mut().discovery_status(service.clone(),true);
-            for (owner,id,command) in [(proxy,1,someipx_ipc::Command::Provide {service:service.clone()}),(session,1,someipx_ipc::Command::Use {service:service.clone()}),(session,2,someipx_ipc::Command::Subscribe {service:service.clone(),events:vec![32769]})] {
-                state.borrow_mut().handle(owner.id,someipx_ipc::Request {id,session:Some(owner),command});
+            let proxy=state.attach_remote_proxy("proxy".into(),tx,&declaration,period).unwrap();
+            state.set_domain_online(&domain.name,true);
+            state.discovery_status(service.clone(),true);
+            for (owner,id,command) in [(&proxy,1,someipx_ipc::Command::Provide {service:service.clone()}),(&session,1,someipx_ipc::Command::Use {service:service.clone()}),(&session,2,someipx_ipc::Command::Subscribe {service:service.clone(),events:vec![32769]})] {
+                state.handle(owner,someipx_ipc::Request {id,session:Some(**owner),command});
             }
             let routes=BTreeMap::from([(remote.contract.key(),Route::from_config(remote).unwrap())]);
-            let mut bridge=Bridge::new();
+            let mut bridge=Bridge::new(ctx.clone());
             let mut engine=DiscoveryEngine::bind("127.0.0.1:0".parse().unwrap(),"127.0.0.1:9".parse().unwrap(),32).unwrap();
             bridge.reconcile(domain,store.effective(),&routes,&state,&mut engine);
             let mut rejected=false;
@@ -377,7 +376,7 @@ async fn exhausted_client_prefix_rejects_a_new_notification_interest() {
                 rejected |= matches!(message,someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Subscription {state:SubscriptionState::Rejected,..}));
             }
             assert!(rejected,"namespace exhaustion must explicitly reject the subscription");
-            assert!(crate::outbound::Notifications::connect(domain,&Route::from_config(remote).unwrap(),None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).is_err());
+            assert!(crate::outbound::Notifications::connect(ctx.clone(),domain,&Route::from_config(remote).unwrap(),None,Transport::Udp,Rc::new(tokio::sync::Notify::new())).is_err());
             drop(held);
         }).await;
 }

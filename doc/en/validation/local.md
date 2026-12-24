@@ -41,7 +41,7 @@ The script runs these stages in order (aborting on the first failure):
 ### 2.1 Protocol and Core Runtime Unit Tests
 - **`crates/wire`**: SOME/IP and SD codecs, primitive/typed serialization, standard test vectors and corruption recovery for all 12 E2E profiles, and TP segmentation/out-of-order reassembly.
 - **`crates/ipc` & `crates/config`**: Control/data lane isolation, multi-slot large-frame buffer reuse and byte budgets, strict TOML conflict rejection, and atomic port reservation.
-- **`crates/transport` & `crates/runtime`**: Session cleanup, all-or-nothing readiness, half-cycle multicast replies, SD peer capacity protection, late-reply isolation, and single-outcome method call semantics.
+- **`crates/transport`, `crates/runtime` & `crates/daemon`**: Domain-sharded runtime concurrency (`multi_shard_tests`), session cleanup, all-or-nothing readiness, half-cycle multicast replies, SD peer capacity protection, late-reply isolation, and single-outcome method call semantics.
 - **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, C99 ABI symbol/header parity, callback lane isolation, and clean shutdown.
 
 Offline decoder mutation tests (8,192 rounds each by default; stress-testable via env var):
@@ -60,7 +60,7 @@ The ETS session wrap fixture sends its initial Offer after the receiver drains s
 Key integration scenarios covered by `scripts/test.sh`:
 - **Discovery & Subscriptions** (`discovery_minor.py`, `sd_subscription.py`, `static_events.py`): Version filtering, TTL transitions, dropped-ACK retries and late recovery, shared Eventgroup teardown, and capacity isolation.
 - **TP Reassembly Timeouts** (`tp_timeout.py`): Cleanup and normal reassembly across `80 / 800 / 2400 ms` timeout settings.
-- **Concurrency & Capacity Ceilings** (`application_races.py`, `full_sessions.py`, `loopback_business.py`): 128 in-flight call ceiling, diagnostic CLI availability at 128 full sessions, multi-app races, and zero resource leak on exit. For malformed-input concurrency see [Performance & Mixed-Load Validation](performance.md#malformed-input-with-live-traffic).
+- **Concurrency & Capacity Ceilings** (`application_races.py`, `multi_domain_concurrency.py`, `full_sessions.py`, `loopback_business.py`): Multi-domain concurrent centralized RR/events, cross-domain single-app cancel/disconnect and per-domain pause isolation, 128 in-flight call ceiling, diagnostic CLI availability at 128 full sessions, multi-app races, and zero resource leak on exit. For malformed-input concurrency see [Performance & Mixed-Load Validation](performance.md#malformed-input-with-live-traffic).
 - **Security & Fault Injection** (`certificate_matrix.py`, `slow_handshake.py`, `sd_secure_conditions.py`, `input_defense.py`, `log_storage_failure.py`): TLS/DTLS certificate validation (expired, revoked, untrusted CA, wrong subject), slow-handshake cancellation, CA rotation isolation, and full-disk log isolation.
 
 #### Business Socket Buffers
@@ -70,7 +70,7 @@ Run these focused checks when verifying per-domain UDP/TCP/TLS/DTLS socket buffe
 
 ```sh
 cargo test --locked -p someipx-platform
-cargo test --locked -p someipx-runtime changed_buffer_settings
+cargo test --locked -p someipx-daemon changed_buffer_settings
 python3 tests/integration/config_check.py
 python3 tests/integration/network_smoke.py
 python3 crates/platform/tests/verify_secure_daemon.py
@@ -161,7 +161,7 @@ All four bidirectional suites passed on the physical hosts (covering 0–64 KiB 
 ### 2.5 Interface-Loss Notification Latency Check
 
 ```sh
-cargo test --locked -p someipx-runtime --bin someipxd controlled_interface_loss_to_sdk_callback -- --nocapture
+cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_callback -- --nocapture
 ```
 
 Verifies the daemon delivers interface-loss callbacks within milliseconds even while subscription callbacks are saturated (excluding physical link-down and OS reporting time).
@@ -176,6 +176,6 @@ Verifies the daemon delivers interface-loss callbacks within milliseconds even w
 - Cross-compilation verified on host for Linux ARM64 (IPC, Rust SDK, C SDK) and Windows GNU `x86_64` C SDK DLL; Windows host execution remains pending.
 
 ## 3. Scope and Known Limitations
-- Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Native execution on Linux ARM64 (Raspberry Pi 4B, Debian 13, Kernel 6.18) passed all 10 crate unit-test suites, 44 Python integration scripts, `direct_rr.py`, `loopback_business.py`, `async_load.py`, `verify_secure_daemon.py`, and native C11 probes; `tests/integration/multicast_isolation.py` passed on both Linux ARM64 (Kernel 6.18) and Linux `x86_64` (Kernel 6.6) using dual network namespaces + `veth` + 802.1Q `vlan10`/`vlan20` (zero cross-interface multicast bleed on shared IPv4/IPv6 groups/ports and zero cross-NIC unicast bleed).
+- Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Both Linux ARM64 (Raspberry Pi 4B, Debian 13, Kernel 6.18) and Linux `x86_64` (Fedora 45, Kernel 7.2) passed all 17 `someipx-platform` unit tests (including IPv4/IPv6 DSCP and Linux `SO_PRIORITY` kernel socket marking) plus live `SIGHUP` TLS certificate rotation on `someipxd`; `tests/integration/multicast_isolation.py` passed on both Linux ARM64 (Kernel 6.18) and Linux `x86_64` (Kernel 6.6) using dual network namespaces + `veth` + 802.1Q `vlan10`/`vlan20` (zero cross-interface multicast bleed on shared IPv4/IPv6 groups/ports and zero cross-NIC unicast bleed).
 - For SD unicast Session ID wrap validation see [TC8 Validation](tc8.md#22-standalone-sd-session-id-wrap-check).
 - Coverage-guided fuzzing (`cargo-fuzz` / libFuzzer) has not yet been integrated.

@@ -52,15 +52,15 @@ AUTOSAR 规范中的每一条强制或建议要求均有唯一编号：
 | 报文头、消息类型与返回码 | FO §4.1.2–§4.1.3 | PR-037、PR-038、PR-039、PR-048 | `crates/wire/src/lib.rs`、`crates/wire/src/protocol.rs` | 已核实 ERROR 与返回码组合、内部保留码拦截；其余常规项测试通过 |
 | 数据类型与序列化 | FO §4.1.4–§4.1.5 | PR-064 | `crates/wire/src/codec.rs`、`crates/codegen/src/` | 已核对整数位域承载（00300）、网络序长度与标签（00759）、普通与带标签联合体长度差异（00126、00229）、动态数组与 TLV 跳字段（00114、00205、00217）、TLV 长度宽度继承（00241–00244）及报文偏移对齐（00569、00611） |
 | UDP 承载与多消息处理 | FO §4.2.1–§4.2.1.1 | PR-038、PR-040、PR-041 | `crates/transport/src/datagram.rs`、`crates/wire/src/lib.rs` | 已核实报文级错误处理与同数据报后续合法消息解析 |
-| TCP 承载与流解码 | FO §4.2.1.2 | PR-039、PR-040、PR-041 | `crates/wire/src/lib.rs`、`crates/platform/src/lib.rs`、`crates/runtime/src/async_gateway.rs`、`crates/runtime/src/outbound.rs` | 已核实基于 Length 的流式成帧与跨包解码、同流错误恢复与连接重连恢复 |
+| TCP 承载与流解码 | FO §4.2.1.2 | PR-039、PR-040、PR-041 | `crates/wire/src/lib.rs`、`crates/platform/src/lib.rs`、`crates/daemon/src/async_gateway.rs`、`crates/daemon/src/outbound.rs` | 已核实基于 Length 的流式成帧与跨包解码、同流错误恢复与连接重连恢复 |
 | TP 分片与重组 | FO §4.2.1.4 | PR-043、PR-044、PR-045、PR-046 | `crates/wire/src/tp.rs` | 13 条复核项中 12 条完全通过；1 条既定产品偏离（容忍有界乱序分片，见下文） |
-| Method 调用与延迟响应 | FO §4.2.2–§4.2.3 | PR-027–PR-031 | `crates/runtime/src/execution.rs`、`crates/runtime/src/outbound.rs` | 已核实区分 RR 与 FF 两种调用方式、异步延迟回复、迟到响应隔离与过载保护 |
-| Event、Notification 与 Field | FO §4.2.4–§4.2.5 | PR-025、PR-026、PR-032–PR-036 | `crates/runtime/src/event_bridge.rs` | 已核实共享订阅合并、协作提供中断保护与 Field 初始值补发机制 |
-| 报文错误与异常输入 | FO §4.2.6、§6.2 | PR-031、PR-048、PR-050 | `crates/wire/src/lib.rs`、`crates/runtime/src/async_gateway.rs` | 已核实非法 Getter 载荷拦截、未就绪错误码回复与格式损坏拒绝 |
+| Method 调用与延迟响应 | FO §4.2.2–§4.2.3 | PR-027–PR-031 | `crates/daemon/src/execution.rs`、`crates/daemon/src/outbound.rs` | 已核实区分 RR 与 FF 两种调用方式、异步延迟回复、迟到响应隔离与过载保护 |
+| Event、Notification 与 Field | FO §4.2.4–§4.2.5 | PR-025、PR-026、PR-032–PR-036 | `crates/daemon/src/event_bridge.rs` | 已核实共享订阅合并、协作提供中断保护与 Field 初始值补发机制 |
+| 报文错误与异常输入 | FO §4.2.6、§6.2 | PR-031、PR-048、PR-050 | `crates/wire/src/lib.rs`、`crates/daemon/src/async_gateway.rs` | 已核实非法 Getter 载荷拦截、未就绪错误码回复与格式损坏拒绝 |
 | SD 报文、Entry 与 Options 格式 | SD §5.1.2.2–§5.1.2.4 | PR-013–PR-018、PR-020–PR-024、PR-035 | `crates/wire/src/sd.rs`、`crates/transport/src/discovery.rs` | 15 项已核实条款全部通过 |
 | SD Offer、Find 与 Subscribe 条目 | SD §5.1.2.5 | 同上 | `crates/transport/src/discovery.rs` | 5 项已核实条款全部通过 |
-| SD 消息处理与 ACK/NACK | SD §5.1.4.6 | 同上 | `crates/transport/src/discovery.rs`、`crates/runtime/src/discovery.rs` | 12 项复核条款中 7 项通过；5 项受对端容量接纳边界约束（见已知偏差） |
-| SD 订阅、初值与 TTL 生命周期 | SD §5.1.6 | PR-020–PR-024、PR-035 | `crates/transport/src/discovery.rs`、`crates/runtime/src/event_bridge.rs` | 16 项复核条款中 15 项通过；1 项受对端容量接纳边界约束 |
+| SD 消息处理与 ACK/NACK | SD §5.1.4.6 | 同上 | `crates/transport/src/discovery.rs`、`crates/daemon/src/discovery.rs` | 12 项复核条款中 7 项通过；5 项受对端容量接纳边界约束（见已知偏差） |
+| SD 订阅、初值与 TTL 生命周期 | SD §5.1.6 | PR-020–PR-024、PR-035 | `crates/transport/src/discovery.rs`、`crates/daemon/src/event_bridge.rs` | 16 项复核条款中 15 项通过；1 项受对端容量接纳边界约束 |
 
 ---
 

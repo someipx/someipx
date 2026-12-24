@@ -1,5 +1,5 @@
 """Real daemon + independent Python TLS/OpenSSL DTLS clients (macOS runnable).
-Run after cargo build -p someipx-runtime. Temporary identities are test-only.
+Run after cargo build -p someipx-daemon. Temporary identities are test-only.
 """
 import json, os, pathlib, select, shutil, socket, ssl, struct, subprocess, tempfile, threading, time
 ROOT=pathlib.Path(__file__).resolve().parents[3]

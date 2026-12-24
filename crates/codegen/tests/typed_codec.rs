@@ -173,7 +173,7 @@ fn spawn_daemon(root: &Path) -> DaemonGuard {
         .unwrap_or_else(|| target_debug_dir(root).join("someipxd"));
     assert!(
         exe.exists(),
-        "someipxd binary missing at {}; run `cargo build -p someipx-runtime` first",
+        "someipxd binary missing at {}; run `cargo build -p someipx-daemon` first",
         exe.display()
     );
     let socket = unique_tmp_path("sx-codegen-roundtrip", "sock");

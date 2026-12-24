@@ -1,21 +1,20 @@
 //! Authenticated dual-lane IPC sessions.
-use crate::{Configuration, State, execution::Admission};
-use parking_lot::Mutex;
+use crate::{
+    Configuration,
+    context::{DaemonContext, WorkerContext},
+    execution::Admission,
+};
 use someipx_ipc::*;
 use someipx_runtime::limits::*;
-use someipx_runtime::{RuntimeLaneReceiver, RuntimeReceiver, runtime_channel};
-use std::{
-    collections::HashMap,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+use someipx_runtime::{
+    Runtime, RuntimeLaneReceiver, RuntimeReceiver, SessionHandle, runtime_channel,
 };
+use std::{rc::Rc, sync::Arc};
 use tokio::{
     net::UnixStream,
     sync::{oneshot, watch},
 };
-struct Binding {
+pub(crate) struct Binding {
     session: Session,
     expected_peer: someipx_ipc::local_auth::PeerIdentity,
     credential: String,
@@ -25,22 +24,17 @@ struct Binding {
         someipx_runtime::connections::Connection,
     )>,
 }
-static BINDINGS: OnceLock<Mutex<HashMap<Session, Binding>>> = OnceLock::new();
-static SOURCE: AtomicU64 = AtomicU64::new(1);
-fn bindings() -> &'static Mutex<HashMap<Session, Binding>> {
-    BINDINGS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 struct BoundSession {
-    state: State,
-    session: Session,
+    daemon: Arc<DaemonContext>,
+    session: SessionHandle,
     reason: TerminationReason,
 }
 impl Drop for BoundSession {
     fn drop(&mut self) {
-        bindings().lock().remove(&self.session);
-        self.state
-            .borrow_mut()
-            .disconnect_with_reason(self.session.id, self.reason);
+        self.daemon.bindings().lock().remove(&*self.session);
+        self.daemon
+            .runtime()
+            .disconnect_with_reason(&self.session, self.reason);
     }
 }
 fn error(code: ErrorCode, text: &str) -> Error {
@@ -57,6 +51,7 @@ async fn send(
 async fn bind_data(
     mut stream: UnixStream,
     permit: Admission,
+    ctx: &Rc<WorkerContext>,
     first: Frame<Request>,
     diagnostic: someipx_runtime::connections::Connection,
 ) {
@@ -72,7 +67,7 @@ async fn bind_data(
         return;
     };
     let binding = {
-        let mut registry = bindings().lock();
+        let mut registry = ctx.daemon().bindings().lock();
         if first.lane == Lane::Data
             && first.value.session == Some(session)
             && registry.get(&session).is_some_and(|b| {
@@ -126,8 +121,8 @@ async fn bind_data(
 }
 async fn reader(
     read: &mut (impl tokio::io::AsyncRead + Unpin),
-    state: &State,
-    session: Session,
+    ctx: &Rc<WorkerContext>,
+    session: &SessionHandle,
     lane: Lane,
 ) -> std::io::Result<()> {
     let buffers = ReceiveBuffers::new(IPC_QUEUE_BYTES);
@@ -153,9 +148,10 @@ async fn reader(
             ));
         }
         let close = matches!(frame.value.command, Command::Close);
+        let runtime = ctx.runtime();
         if received.rejected {
-            state.borrow_mut().reject_request(
-                session.id,
+            runtime.reject_request(
+                session,
                 frame.value,
                 Error::resource_exhausted(
                     ResourceCause::BytesExhausted,
@@ -163,24 +159,16 @@ async fn reader(
                 ),
             );
         } else if matches!(frame.value.command, Command::Snapshot) {
-            let prepared = state
-                .borrow_mut()
-                .prepare_session_snapshot(session.id, frame.value);
-            if let Some((id, data, permit)) = prepared {
+            if let Some((id, data, permit)) = runtime.prepare_session_snapshot(session, frame.value)
+            {
                 let value = data.into_value();
-                state
-                    .borrow()
-                    .complete_session_snapshot(session.id, id, value, permit);
+                runtime.complete_session_snapshot(session, id, value, permit);
             }
         } else {
-            let plans = {
-                let mut runtime = state.borrow_mut();
-                runtime.handle(session.id, frame.value);
-                runtime.take_direct_attachments()
-            };
+            let plans = runtime.handle(session, frame.value);
             for plan in plans {
                 let pair = plan.socket_pair();
-                state.borrow_mut().finish_direct_attachment(plan, pair);
+                runtime.finish_direct_attachment(plan, pair);
             }
         }
         if close {
@@ -191,7 +179,8 @@ async fn reader(
 async fn lane_writer(
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
     rx: &mut RuntimeLaneReceiver,
-    ipc_written: Option<&std::sync::Arc<AtomicU64>>,
+    ctx: &Rc<WorkerContext>,
+    session: &SessionHandle,
     trace: &someipx_runtime::request_trace::RequestTrace,
     lane: Lane,
 ) -> std::io::Result<()> {
@@ -206,16 +195,17 @@ async fn lane_writer(
             trace.ipc_dispatch(*token);
         }
         #[cfg(test)]
-        crate::host::latency::writing(&message);
+        ctx.record_latency_writing(&message);
+        #[cfg(not(test))]
+        let _ = ctx;
         send(write, &message, lane).await?;
         if let ServerMessage::Event(Event::Invocation {
             token,
             fire_and_forget: false,
             ..
         }) = &message
-            && let Some(tracker) = ipc_written
         {
-            tracker.fetch_max(*token, Ordering::Release);
+            session.record_ipc_written(*token);
         }
     }
     Ok(())
@@ -223,7 +213,7 @@ async fn lane_writer(
 async fn dual(
     control: UnixStream,
     data: UnixStream,
-    state: &State,
+    ctx: &Rc<WorkerContext>,
     mut bound: BoundSession,
     rx: RuntimeReceiver,
     mut stop: watch::Receiver<bool>,
@@ -232,21 +222,15 @@ async fn dual(
         someipx_runtime::connections::Connection,
     ),
 ) {
-    let session = bound.session;
+    let session = bound.session.clone();
     let (cr, mut cw) = control.into_split();
     let (dr, mut dw) = data.into_split();
     let mut cr = rights::ControlReader::plain(cr.as_ref());
     let mut dr = buffered_lane(dr);
     let (mut control_rx, mut data_rx) = rx.split();
-    let control_read = reader(&mut cr, state, session, Lane::Control);
-    let data_read = reader(&mut dr, state, session, Lane::Data);
-    let (trace, ipc_written) = {
-        let runtime = state.borrow();
-        (
-            runtime.request_trace.clone(),
-            runtime.app_ipc_written_tracker(session.id),
-        )
-    };
+    let control_read = reader(&mut cr, ctx, &session, Lane::Control);
+    let data_read = reader(&mut dr, ctx, &session, Lane::Data);
+    let trace = ctx.runtime().request_trace().clone();
     let control_write = async {
         use std::os::fd::AsFd;
         while let Some(queued) = control_rx.recv_queued().await {
@@ -263,18 +247,21 @@ async fn dual(
                 .await??;
             } else {
                 #[cfg(test)]
-                crate::host::latency::writing(message);
+                ctx.record_latency_writing(message);
                 send(&mut cw, message, Lane::Control).await?;
             }
         }
         Ok::<_, std::io::Error>(())
     };
     let data_trace = trace.clone();
+    let data_ctx = ctx.clone();
+    let data_session = session.clone();
     let data_write = async move {
         let result = lane_writer(
             &mut dw,
             &mut data_rx,
-            ipc_written.as_ref(),
+            &data_ctx,
+            &data_session,
             &data_trace,
             Lane::Data,
         )
@@ -295,7 +282,7 @@ async fn dual(
     };
     // Another worker can accept the same application as soon as the client
     // observes EOF. Release the old name before dropping either socket half.
-    let stopping = state.borrow().is_stopping();
+    let stopping = ctx.runtime().is_stopping();
     bound.reason = if stopping || closed_normally {
         TerminationReason::GracefulShutdown
     } else {
@@ -340,13 +327,13 @@ async fn dual(
     }
 }
 #[derive(Clone, Debug)]
-pub(crate) struct AdminPolicy {
+pub struct AdminPolicy {
     pub allowed_uids: std::collections::BTreeSet<u32>,
     pub require_admin_socket: bool,
 }
 impl AdminPolicy {
     #[cfg(test)]
-    pub(crate) fn for_current_user() -> Self {
+    pub fn for_current_user() -> Self {
         let mut allowed_uids = std::collections::BTreeSet::new();
         // SAFETY: `geteuid` has no preconditions and always succeeds.
         allowed_uids.insert(unsafe { libc::geteuid() });
@@ -379,7 +366,7 @@ fn is_admin(frame: &Frame<Request>) -> bool {
 
 async fn reply_admin(
     mut stream: UnixStream,
-    state: State,
+    runtime: Arc<Runtime>,
     config: Configuration,
     admin_policy: AdminPolicy,
     frame: Frame<Request>,
@@ -406,9 +393,7 @@ async fn reply_admin(
                 "caller UID is not authorized for administrative commands",
             ));
         }
-        state
-            .borrow()
-            .authorize_admin(id, &frame.value.command, &peer)?;
+        runtime.authorize_admin(id, &frame.value.command, &peer)?;
         match frame.value.command {
             Command::ReloadSecurity => {
                 config
@@ -424,11 +409,7 @@ async fn reply_admin(
                 if !config.has_domain(&domain) {
                     return Err(error(ErrorCode::Unavailable, "unknown domain"));
                 }
-                let mut active = {
-                    let mut runtime = state.borrow_mut();
-                    runtime.pause_domain(&domain);
-                    runtime.active_sd_domains()
-                };
+                let (_, mut active) = runtime.pause_domain_and_watch_sd(&domain);
                 // Wait until the domain's SD worker finishes StopOffer/StopSubscribe flush.
                 let wait = tokio::time::timeout(
                     SD_CLOSE_TIMEOUT + std::time::Duration::from_secs(1),
@@ -461,14 +442,10 @@ async fn reply_admin(
                 if !config.has_domain(&domain) {
                     return Err(error(ErrorCode::Unavailable, "unknown domain"));
                 }
-                let plans = {
-                    let mut runtime = state.borrow_mut();
-                    runtime.resume_domain(&domain);
-                    runtime.take_direct_attachments()
-                };
+                let (_, plans) = runtime.resume_domain(&domain);
                 for plan in plans {
                     let pair = plan.socket_pair();
-                    state.borrow_mut().finish_direct_attachment(plan, pair);
+                    runtime.finish_direct_attachment(plan, pair);
                 }
                 Ok(Reply::Accepted)
             }
@@ -486,9 +463,9 @@ async fn reply_admin(
 
 /// Serve a connection accepted on the dedicated `--admin-socket` listener.
 /// Accepts administrative commands and read-only observer queries; rejects app attaches.
-pub(crate) async fn serve_admin(
+pub async fn serve_admin(
     mut stream: UnixStream,
-    state: State,
+    runtime: Arc<Runtime>,
     config: Configuration,
     admin_policy: AdminPolicy,
     stop: watch::Receiver<bool>,
@@ -500,9 +477,9 @@ pub(crate) async fn serve_admin(
     .await
     {
         if is_admin(&frame) {
-            reply_admin(stream, state, config, admin_policy, frame, true, stop).await;
+            reply_admin(stream, runtime, config, admin_policy, frame, true, stop).await;
         } else if is_observer(&frame) {
-            reply_observer(stream, state, frame, stop).await;
+            reply_observer(stream, runtime, frame, stop).await;
         } else if frame.value.id != 0 && frame.value.session.is_none() {
             let _ = send(
                 &mut stream,
@@ -522,7 +499,7 @@ pub(crate) async fn serve_admin(
 
 async fn reply_observer(
     mut stream: UnixStream,
-    state: State,
+    runtime: Arc<Runtime>,
     frame: Frame<Request>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -534,12 +511,9 @@ async fn reply_observer(
         seconds,
     } = frame.value.command
     {
-        let capture = {
-            let runtime = state.borrow();
-            runtime
-                .authorize_observer(id, &frame.value.command, peer.as_ref())
-                .and_then(|()| runtime.request_trace.start(service_id, method, seconds))
-        };
+        let capture = runtime
+            .authorize_observer(id, &frame.value.command, peer.as_ref())
+            .and_then(|()| runtime.request_trace().start(service_id, method, seconds));
         let result = match capture {
             Ok(trace) => {
                 // Trace connections are one-shot. EOF releases the window immediately.
@@ -564,12 +538,13 @@ async fn reply_observer(
         .await;
         return;
     }
-    let permit = state.borrow().try_acquire_observer_snapshot_permit();
+    let permit = runtime.try_acquire_observer_snapshot_permit();
     let result = if permit.is_some() {
-        let captured = state.borrow().capture_observer_snapshot(id, peer.as_ref());
-        captured.map(|data| Reply::Snapshot {
-            value: data.into_value(),
-        })
+        runtime
+            .capture_observer_snapshot(id, peer.as_ref())
+            .map(|data| Reply::Snapshot {
+                value: data.into_value(),
+            })
     } else {
         Err(Error::resource_exhausted(
             ResourceCause::ItemsExhausted,
@@ -587,9 +562,9 @@ async fn reply_observer(
 
 /// Reserved handshakes allow read-only queries and authorized admin commands
 /// even when regular IPC slots are full, never attaching an application or data stream.
-pub(crate) async fn serve_reserved(
+pub async fn serve_reserved(
     mut stream: UnixStream,
-    state: State,
+    runtime: Arc<Runtime>,
     config: Configuration,
     admin_policy: AdminPolicy,
     stop: watch::Receiver<bool>,
@@ -601,9 +576,9 @@ pub(crate) async fn serve_reserved(
     .await
     {
         if is_observer(&frame) {
-            reply_observer(stream, state, frame, stop).await;
+            reply_observer(stream, runtime, frame, stop).await;
         } else if is_admin(&frame) {
-            reply_admin(stream, state, config, admin_policy, frame, false, stop).await;
+            reply_admin(stream, runtime, config, admin_policy, frame, false, stop).await;
         } else if frame.value.id != 0
             && frame.value.session.is_none()
             && matches!(frame.value.command, Command::Attach { .. })
@@ -623,8 +598,8 @@ pub(crate) async fn serve_reserved(
         }
     }
 }
-fn ipc_connection() -> someipx_runtime::connections::Connection {
-    let connection = crate::execution::connection(someipx_runtime::connections::Identity {
+fn ipc_connection(ctx: &Rc<WorkerContext>) -> someipx_runtime::connections::Connection {
+    let connection = ctx.connection(someipx_runtime::connections::Identity {
         domain: String::new(),
         services: Vec::new(),
         role: "ipc_pending",
@@ -639,7 +614,7 @@ fn ipc_connection() -> someipx_runtime::connections::Connection {
 pub(crate) async fn run(
     mut stream: UnixStream,
     permit: Admission,
-    state: State,
+    ctx: Rc<WorkerContext>,
     config: Configuration,
     admin_policy: AdminPolicy,
     allow_unconfigured: bool,
@@ -650,23 +625,32 @@ pub(crate) async fn run(
         result = tokio::time::timeout(IPC_HANDSHAKE_TIMEOUT, async {read_message_async::<Request>(&mut rights::ControlReader::plain(&stream), MAX_FRAME).await}) => match result {
             Ok(Ok(frame)) => frame,
             Ok(Err(error)) => {
-                if error.kind() != std::io::ErrorKind::UnexpectedEof { ipc_connection().failed(error.kind()); }
+                if error.kind() != std::io::ErrorKind::UnexpectedEof { ipc_connection(&ctx).failed(error.kind()); }
                 return;
             }
-            Err(_) => { ipc_connection().failed(std::io::ErrorKind::TimedOut); return; }
+            Err(_) => { ipc_connection(&ctx).failed(std::io::ErrorKind::TimedOut); return; }
         }
     };
     if is_observer(&first) {
-        reply_observer(stream, state, first, stop).await;
+        reply_observer(stream, Arc::clone(ctx.runtime()), first, stop).await;
         return;
     }
     if is_admin(&first) {
-        reply_admin(stream, state, config, admin_policy, first, false, stop).await;
+        reply_admin(
+            stream,
+            Arc::clone(ctx.runtime()),
+            config,
+            admin_policy,
+            first,
+            false,
+            stop,
+        )
+        .await;
         return;
     }
-    let diagnostic = ipc_connection();
+    let diagnostic = ipc_connection(&ctx);
     if matches!(first.value.command, Command::BindData { .. }) {
-        bind_data(stream, permit, first, diagnostic).await;
+        bind_data(stream, permit, &ctx, first, diagnostic).await;
         return;
     }
     if first.value.session.is_some() || first.value.id == 0 || first.lane != Lane::Control {
@@ -689,10 +673,7 @@ pub(crate) async fn run(
         .await;
         return;
     }
-    let source = format!(
-        "application:{name}:{}",
-        SOURCE.fetch_add(1, Ordering::Relaxed)
-    );
+    let source = format!("application:{name}:{}", ctx.daemon().next_source());
     let declaration = match config.change(&source, Some(text)).await {
         Ok(d) => d,
         Err(e) => {
@@ -734,7 +715,7 @@ pub(crate) async fn run(
             single.map(str::to_owned)
         })
         .or_else(|| config.sole_domain());
-    let target = crate::execution::session_worker(inferred_domain.as_deref());
+    let target = ctx.daemon().session_worker(inferred_domain.as_deref());
     let stream = match stream.into_std() {
         Ok(stream) => stream,
         Err(_) => {
@@ -751,15 +732,15 @@ pub(crate) async fn run(
         id,
         diagnostic,
     };
-    let prepared = if target != crate::execution::current_worker() {
-        match crate::execution::handoff(prepared, target) {
+    let prepared = if target != ctx.worker_index() {
+        match ctx.daemon().handoff(prepared, target) {
             Ok(()) => return,
             Err(prepared) => *prepared,
         }
     } else {
         prepared
     };
-    run_prepared(prepared, state, config, allow_unconfigured, stop).await;
+    run_prepared(prepared, ctx, config, allow_unconfigured, stop).await;
 }
 
 /// Validated logical session transferred to its final worker before core attach.
@@ -775,7 +756,7 @@ pub(crate) struct PreparedSession {
 }
 pub(crate) async fn run_prepared(
     prepared: PreparedSession,
-    state: State,
+    ctx: Rc<WorkerContext>,
     config: Configuration,
     allow_unconfigured: bool,
     mut stop: watch::Receiver<bool>,
@@ -798,7 +779,7 @@ pub(crate) async fn run_prepared(
     };
     let (tx, rx) = runtime_channel(SESSION_QUEUE_ITEMS);
     let attached = {
-        let mut runtime = state.borrow_mut();
+        let runtime = ctx.runtime();
         match declaration.as_ref() {
             Some(doc) => runtime.attach_configured(name, tx, doc),
             None if allow_unconfigured => runtime.attach(name, tx),
@@ -820,7 +801,9 @@ pub(crate) async fn run_prepared(
             .await;
         }
         Ok(session) => {
-            let (local_client_id, e2e_client_ids) = state.borrow().attach_client_ids(session.id);
+            let local_client_id = session.local_client_id();
+            let e2e_client_ids = session.e2e_client_ids();
+            let raw_session = *session;
             diagnostic.session(session.id, "ipc_control");
             if let Some(doc) = &declaration {
                 diagnostic.services(
@@ -835,10 +818,10 @@ pub(crate) async fn run_prepared(
                 );
             }
             diagnostic.ready(None, None);
-            crate::execution::record_session();
+            ctx.record_session();
             let bound = BoundSession {
-                state: state.clone(),
-                session,
+                daemon: Arc::clone(ctx.daemon()),
+                session: session.clone(),
                 reason: TerminationReason::ControlDisconnect,
             };
             let mut secret = [0u8; 32];
@@ -848,14 +831,13 @@ pub(crate) async fn run_prepared(
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>();
                 if let Ok(expected_peer) = someipx_ipc::local_auth::peer_identity(&stream) {
-                    state
-                        .borrow_mut()
-                        .set_peer_identity(session.id, expected_peer.clone());
+                    ctx.runtime()
+                        .set_peer_identity(&session, expected_peer.clone());
                     let (tx, joined) = oneshot::channel();
-                    bindings().lock().insert(
-                        session,
+                    ctx.daemon().bindings().lock().insert(
+                        raw_session,
                         Binding {
-                            session,
+                            session: raw_session,
                             expected_peer,
                             credential: credential.clone(),
                             sender: tx,
@@ -866,7 +848,7 @@ pub(crate) async fn run_prepared(
                         &ServerMessage::Result {
                             id,
                             result: Ok(Reply::BindRequired {
-                                session,
+                                session: raw_session,
                                 credential,
                             }),
                         },
@@ -887,7 +869,7 @@ pub(crate) async fn run_prepared(
                                 &ServerMessage::Result {
                                     id,
                                     result: Ok(Reply::Attached {
-                                        session,
+                                        session: raw_session,
                                         local_client_id,
                                         e2e_client_ids,
                                     }),
@@ -901,7 +883,7 @@ pub(crate) async fn run_prepared(
                             dual(
                                 stream,
                                 data,
-                                &state,
+                                &ctx,
                                 bound,
                                 rx,
                                 stop,

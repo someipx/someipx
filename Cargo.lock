@@ -531,6 +531,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "someipx-daemon"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ctrlc",
+ "getrandom",
+ "libc",
+ "log",
+ "openssl",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "someipx-config",
+ "someipx-ipc",
+ "someipx-observability",
+ "someipx-platform",
+ "someipx-runtime",
+ "someipx-sdk",
+ "someipx-transport",
+ "someipx-wire",
+ "tokio",
+]
+
+[[package]]
 name = "someipx-ipc"
 version = "0.1.0"
 dependencies = [
@@ -575,20 +599,13 @@ name = "someipx-runtime"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "ctrlc",
- "getrandom",
- "libc",
  "log",
- "openssl",
  "parking_lot",
  "serde",
  "serde_json",
  "someipx-config",
  "someipx-ipc",
  "someipx-observability",
- "someipx-platform",
- "someipx-sdk",
- "someipx-transport",
  "someipx-wire",
  "tokio",
 ]

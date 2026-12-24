@@ -16,18 +16,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 struct SdDiagnostics {
-    state: crate::execution::SharedState,
+    runtime: Arc<someipx_runtime::Runtime>,
     domain: String,
     last: Option<(DiscoveryStatus, usize)>,
 }
 impl SdDiagnostics {
-    fn new(state: crate::execution::SharedState, domain: String) -> Self {
-        state.borrow_mut().set_sd_diagnostics(&domain, None);
+    fn new(runtime: Arc<someipx_runtime::Runtime>, domain: String) -> Self {
+        runtime.set_sd_diagnostics(&domain, None);
         Self {
-            state,
+            runtime,
             domain,
             last: None,
         }
@@ -36,7 +37,7 @@ impl SdDiagnostics {
         if self.last == Some((status, deferred_instances)) {
             return;
         }
-        self.state.borrow_mut().set_sd_diagnostics(
+        self.runtime.set_sd_diagnostics(
             &self.domain,
             Some(serde_json::json!({
                 "peer_capacity": status.peer_capacity,
@@ -54,9 +55,7 @@ impl SdDiagnostics {
 }
 impl Drop for SdDiagnostics {
     fn drop(&mut self) {
-        self.state
-            .borrow_mut()
-            .set_sd_diagnostics(&self.domain, None);
+        self.runtime.set_sd_diagnostics(&self.domain, None);
     }
 }
 fn wire(k: &ServiceKey) -> WireService {
@@ -251,7 +250,7 @@ fn reconcile_offers(
     }
 }
 pub fn start(
-    state: crate::execution::SharedState,
+    ctx: Rc<crate::context::WorkerContext>,
     configs: Rc<RefCell<ConfigStore>>,
     routes: Rc<RefCell<BTreeMap<ServiceKey, Route>>>,
     routes_changes: tokio::sync::watch::Sender<u64>,
@@ -259,8 +258,9 @@ pub fn start(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
-        let mut host_changes = crate::host::changes();
-        let mut pause_changes = state.borrow().domain_pause_changes();
+        let runtime = Arc::clone(ctx.runtime());
+        let mut host_changes = ctx.host().changes();
+        let mut pause_changes = runtime.domain_pause_changes_for_shard(ctx.shard_index());
         let mut workers: BTreeMap<
             String,
             (
@@ -276,8 +276,8 @@ pub fn start(
                 .iter()
                 .filter(|(name, (old, generation, _, task))| {
                     domains.get(*name) != Some(old)
-                        || crate::host::generation(old) != Some(*generation)
-                        || state.borrow().is_domain_paused(name)
+                        || ctx.host().generation(old) != Some(*generation)
+                        || runtime.is_domain_paused(name)
                         || task.is_finished()
                 })
                 .map(|(name, _)| name.clone())
@@ -287,49 +287,45 @@ pub fn start(
                     let _ = stop.send(true);
                     let _ = join.await;
                     if !domains.contains_key(&name) {
-                        state.borrow().connections().forget_domain(&name);
+                        runtime.connections().forget_domain(&name);
                     }
                 }
             }
             for (name, domain) in domains {
-                if workers.contains_key(&name) || state.borrow().is_domain_paused(&name) {
+                if workers.contains_key(&name) || runtime.is_domain_paused(&name) {
                     continue;
                 }
-                let Some(network_generation) = crate::host::generation(&domain) else {
+                let Some(network_generation) = ctx.host().generation(&domain) else {
                     continue;
                 };
                 let (stop, worker_stop) = tokio::sync::watch::channel(false);
                 let worker_domain = domain.clone();
-                let state_for_guard = state.clone();
+                let runtime_for_guard = Arc::clone(&runtime);
                 let domain_name = name.clone();
-                state_for_guard
-                    .borrow_mut()
-                    .set_sd_domain_active(&domain_name, true);
-                let state = state.clone();
+                runtime_for_guard.set_sd_domain_active(&domain_name, true);
+                let worker_ctx = ctx.clone();
                 let configs = configs.clone();
                 let routes = routes.clone();
                 let routes_changes = routes_changes.clone();
                 let worker_config_changes = config_changes.clone();
                 let join = tokio::task::spawn_local(async move {
                     struct ActiveSdGuard {
-                        state: crate::execution::SharedState,
+                        runtime: Arc<someipx_runtime::Runtime>,
                         domain: String,
                     }
                     impl Drop for ActiveSdGuard {
                         fn drop(&mut self) {
-                            self.state
-                                .borrow_mut()
-                                .set_sd_domain_active(&self.domain, false);
+                            self.runtime.set_sd_domain_active(&self.domain, false);
                         }
                     }
                     let _active = ActiveSdGuard {
-                        state: state_for_guard,
+                        runtime: runtime_for_guard,
                         domain: domain_name,
                     };
                     run(
                         worker_domain,
                         network_generation,
-                        state,
+                        worker_ctx,
                         configs,
                         routes,
                         routes_changes,
@@ -360,14 +356,16 @@ pub fn start(
 async fn run(
     domain: Domain,
     network_generation: u64,
-    state: crate::execution::SharedState,
+    ctx: Rc<crate::context::WorkerContext>,
     configs: Rc<RefCell<ConfigStore>>,
     routes: Rc<RefCell<BTreeMap<ServiceKey, Route>>>,
     routes_changes: tokio::sync::watch::Sender<u64>,
     mut config_changes: tokio::sync::watch::Receiver<u64>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    if crate::host::generation(&domain) != Some(network_generation) {
+    let runtime = Arc::clone(ctx.runtime());
+    let domain_shard = runtime.shard_for_domain(&domain.name);
+    if ctx.host().generation(&domain) != Some(network_generation) {
         return;
     }
     let Ok(local_bind) =
@@ -375,17 +373,12 @@ async fn run(
     else {
         return;
     };
-    let (publications, mut control_changes) = {
-        let mut runtime = state.borrow_mut();
-        (
-            runtime.network_publication_wakeup(&domain.name),
-            runtime.control_changes(),
-        )
-    };
-    let mut host_changes = crate::host::changes();
-    let mut binding_changes = crate::endpoint_pool::binding_changes();
+    let publications = runtime.network_publication_wakeup(&domain.name);
+    let mut control_changes = runtime.control_changes_for_shard(domain_shard);
+    let mut host_changes = ctx.host().changes();
+    let mut binding_changes = ctx.endpoints().binding_changes();
     let Some(sd) = domain.discovery.clone() else {
-        let diagnostic = crate::execution::connection(someipx_runtime::connections::Identity {
+        let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
             domain: domain.name.clone(),
             services: Vec::new(),
             role: "static_control",
@@ -413,12 +406,12 @@ async fn run(
             }
         };
         diagnostic.ready(engine.local_addr().ok(), None);
-        let mut bridge = crate::event_bridge::Bridge::new();
+        let mut bridge = crate::event_bridge::Bridge::new(ctx.clone());
         let mut cached_effective = configs.borrow_mut().effective().clone();
         let mut cached_routes: BTreeMap<ServiceKey, Route> = BTreeMap::new();
         let mut reconcile_due = true;
         let mut next_reconcile = tokio::time::Instant::now();
-        while !*stop.borrow() && crate::host::generation(&domain) == Some(network_generation) {
+        while !*stop.borrow() && ctx.host().generation(&domain) == Some(network_generation) {
             if reconcile_due {
                 let current_rev = configs.borrow().effective().revision;
                 if current_rev != cached_effective.revision {
@@ -434,7 +427,7 @@ async fn run(
                     &domain,
                     &cached_effective,
                     &cached_routes,
-                    &state,
+                    &runtime,
                     &mut engine,
                 );
                 reconcile_due = false;
@@ -452,12 +445,12 @@ async fn run(
                     if configs.borrow().effective().revision != cached_effective.revision {
                         cached_effective = configs.borrow().effective().clone();
                     }
-                    if bridge.drain_publications(&domain, &cached_effective, &state, &engine) {
+                    if bridge.drain_publications(&domain, &cached_effective, &runtime, &engine) {
                         tokio::task::yield_now().await;
                     }
                 }
                 _ = bridge.notified() => {
-                    if bridge.drain_receivers(&cached_routes, &state) {
+                    if bridge.drain_receivers(&cached_routes, &runtime) {
                         reconcile_due = true;
                     }
                 }
@@ -468,13 +461,13 @@ async fn run(
         }
         return;
     };
-    let mut sd_diagnostics = SdDiagnostics::new(state.clone(), domain.name.clone());
+    let mut sd_diagnostics = SdDiagnostics::new(Arc::clone(&runtime), domain.name.clone());
     let mut local = local_bind;
     local.set_port(sd.bind_port());
     let Ok(sd_target) = someipx_platform::scope_socket_addr(sd.target, &domain.interface) else {
         return;
     };
-    let diagnostic = crate::execution::connection(someipx_runtime::connections::Identity {
+    let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
         domain: domain.name.clone(),
         services: Vec::new(),
         role: "discovery",
@@ -483,7 +476,9 @@ async fn run(
         peer: Some(sd_target),
         recoverable: true,
     });
-    let mut engine = match crate::endpoint_pool::discovery(local)
+    let mut engine = match ctx
+        .endpoints()
+        .discovery(local)
         .map_err(someipx_transport::Error::from)
         .and_then(|socket| DiscoveryEngine::with_datagram(socket, sd_target, DISCOVERY_ITEMS))
     {
@@ -505,8 +500,8 @@ async fn run(
     }
     diagnostic.ready(engine.local_addr().ok(), Some(sd_target));
     sd_diagnostics.update(engine.status(), 0);
-    let mut bridge = crate::event_bridge::Bridge::new();
-    engine.set_ack_validator(bridge.acknowledgement_validator(&domain.name, state.clone()));
+    let mut bridge = crate::event_bridge::Bridge::new(ctx.clone());
+    engine.set_ack_validator(bridge.acknowledgement_validator(&domain.name, Arc::clone(&runtime)));
     let offer_domain = domain.name.clone();
     let offer_address = domain.address;
     let offer_configs = configs.clone();
@@ -532,6 +527,7 @@ async fn run(
     let validator_address = domain.address;
     let validator_interface = domain.interface.clone();
     let validator_configs = configs.clone();
+    let validator_ctx = ctx.clone();
     engine.set_subscription_validator(Box::new(move |remote, group, options| {
         let key = key(&validator_domain, remote);
         let service = validator_configs
@@ -572,7 +568,7 @@ async fn run(
                         .multicast_groups
                         .iter()
                         .any(|multicast| multicast.group == group && multicast.threshold == 1)
-                    && crate::network::udp_notification_ready(&api(&key))
+                    && validator_ctx.gateway().udp_ready(&api(&key))
                 {
                     return true;
                 }
@@ -605,7 +601,7 @@ async fn run(
                         };
                         if event.transport == someipx_config::Transport::Udp {
                             return protocol == ip_protocol::UDP
-                                && crate::network::udp_notification_ready(&api(&key));
+                                && validator_ctx.gateway().udp_ready(&api(&key));
                         }
                         if protocol
                             != if event.transport == someipx_config::Transport::Dtls {
@@ -616,7 +612,7 @@ async fn run(
                         {
                             return false;
                         }
-                        let Some(lifetime) = crate::network::gateway::notification_lifetime(
+                        let Some(lifetime) = validator_ctx.gateway().notification_lifetime(
                             &api(&key),
                             peer,
                             &event.transport,
@@ -664,21 +660,18 @@ async fn run(
     let mut cached_routes: BTreeMap<ServiceKey, Route> = BTreeMap::new();
     let mut reconcile_due = true;
     let mut next_reconcile = tokio::time::Instant::now();
-    while !*stop.borrow() && crate::host::generation(&domain) == Some(network_generation) {
+    while !*stop.borrow() && ctx.host().generation(&domain) == Some(network_generation) {
         if reconcile_due {
             if configs.borrow().effective().revision != cached_effective.revision {
                 cached_effective = configs.borrow().effective().clone();
             }
             let effective = &cached_effective;
-            let (provided, used) = {
-                let r = state.borrow_mut();
-                (r.offered_services(), r.used_services())
-            };
+            let provided = runtime.offered_services_in_shard(domain_shard);
+            let used = runtime.used_services_in_shard(domain_shard);
             // Watch and Use share one set of wire queries and one domain Find policy.
             // Removing one intent must not cancel the other intent's discovery.
-            let mut wanted_queries: BTreeSet<_> = state
-                .borrow_mut()
-                .discovery_queries()
+            let mut wanted_queries: BTreeSet<_> = runtime
+                .discovery_queries_in_shard(domain_shard)
                 .into_iter()
                 .filter(|q| q.domain == domain.name)
                 .map(|q| {
@@ -746,7 +739,7 @@ async fn run(
                 discovered.remove(&k);
                 routes.borrow_mut().remove(&k);
                 routes_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
-                state.borrow_mut().discovery_status(api(&k), false);
+                runtime.discovery_status(api(&k), false);
             }
             let desired: BTreeMap<_, _> = provided
                 .into_iter()
@@ -769,7 +762,7 @@ async fn run(
                 })
                 .collect();
             reconcile_offers(&domain, &desired, &mut offered, &mut engine, |key| {
-                crate::network::udp_notification_ready(&api(key))
+                ctx.gateway().udp_ready(&api(key))
             });
             // Only acknowledge groups whose transport and Field initial capabilities exist.
             for k in offered.keys() {
@@ -803,11 +796,7 @@ async fn run(
                                 .filter_map(|f| f.notifier)
                                 .filter(|n| members.iter().any(|e| e.id == *n))
                                 .collect();
-                            state
-                                .borrow_mut()
-                                .field_initial_values(&api(k), &fields)
-                                .len()
-                                == fields.len()
+                            runtime.field_initial_values(&api(k), &fields).len() == fields.len()
                         })
                         .collect();
                     engine.update_groups(wire(k), groups);
@@ -848,7 +837,7 @@ async fn run(
                     entry.insert(route);
                 }
             }
-            bridge.reconcile(&domain, effective, &cached_routes, &state, &mut engine);
+            bridge.reconcile(&domain, effective, &cached_routes, &runtime, &mut engine);
             if let Err(e) = engine.poll_step()
                 && last_error.elapsed() > Duration::from_secs(1)
             {
@@ -860,7 +849,7 @@ async fn run(
             }
             // A new observation may arrive while poll_step handles its bounded
             // batch. Never publish those old-domain results into the new network.
-            if crate::host::generation(&domain) != Some(network_generation) {
+            if ctx.host().generation(&domain) != Some(network_generation) {
                 break;
             }
             // Do not rescan rejected instances while the shared cache remains full.
@@ -868,7 +857,7 @@ async fn run(
             let mut retries: std::collections::VecDeque<_> = pending_discovery
                 .iter()
                 .copied()
-                .take(state.borrow().discovery_capacity())
+                .take(runtime.discovery_capacity())
                 .collect();
             loop {
                 let event = engine.next_event().or_else(|| {
@@ -883,11 +872,7 @@ async fn run(
                 let Some(event) = event else { break };
                 if let Event::Available(remote) = &event {
                     let k = key(&domain.name, remote.key);
-                    if state
-                        .borrow_mut()
-                        .discovered(api(&k), remote.minor, true)
-                        .is_err()
-                    {
+                    if runtime.discovered(api(&k), remote.minor, true).is_err() {
                         if pending_discovery.insert(remote.key) {
                             log::warn!(
                                 "SD discovery cache full domain={} service={:#06x} instance={:#06x} major={}; deferring live Offer",
@@ -901,7 +886,7 @@ async fn run(
                     }
                     pending_discovery.remove(&remote.key);
                 }
-                bridge.event(&domain, effective, &state, &mut engine, &event);
+                bridge.event(&domain, effective, &runtime, &mut engine, &event);
                 match event {
                     Event::Available(remote) => {
                         let k = key(&domain.name, remote.key);
@@ -920,7 +905,7 @@ async fn run(
                         let Some(template) = template else { continue };
                         if remote.minor < template.minor {
                             log::warn!(target:"network.sd","route rejected service={k:?} peer={} reason=minor_version required={} offered={}",remote.peer,template.minor,remote.minor);
-                            state.borrow_mut().discovery_status(api(&k), false);
+                            runtime.discovery_status(api(&k), false);
                             continue;
                         }
                         if let Some(route) =
@@ -933,7 +918,7 @@ async fn run(
                             routes_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
                             cached_routes.insert(k.clone(), route);
                             discovered.insert(k.clone());
-                            state.borrow_mut().discovery_status(api(&k), true);
+                            runtime.discovery_status(api(&k), true);
                         } else {
                             log::warn!(target:"network.sd","route rejected service={k:?} peer={} reason=no_usable_endpoint",remote.peer);
                         }
@@ -947,8 +932,7 @@ async fn run(
                         pending_discovery.remove(&remote);
                         let k = key(&domain.name, remote);
                         if let Some(minor) = known_minor.remove(&k) {
-                            state
-                                .borrow_mut()
+                            runtime
                                 .discovered(api(&k), minor, false)
                                 .expect("removing discovery metadata cannot exhaust capacity");
                         }
@@ -956,7 +940,7 @@ async fn run(
                         routes_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
                         cached_routes.remove(&k);
                         discovered.remove(&k);
-                        state.borrow_mut().discovery_status(api(&k), false);
+                        runtime.discovery_status(api(&k), false);
                     }
                     _ => {}
                 }
@@ -988,12 +972,12 @@ async fn run(
                 if configs.borrow().effective().revision != cached_effective.revision {
                     cached_effective = configs.borrow().effective().clone();
                 }
-                if bridge.drain_publications(&domain, &cached_effective, &state, &engine) {
+                if bridge.drain_publications(&domain, &cached_effective, &runtime, &engine) {
                     tokio::task::yield_now().await;
                 }
             }
             _ = bridge.notified() => {
-                if bridge.drain_receivers(&cached_routes, &state) {
+                if bridge.drain_receivers(&cached_routes, &runtime) {
                     reconcile_due = true;
                 }
             }
@@ -1006,8 +990,7 @@ async fn run(
     // samples before waiting for the old SD socket's final bounded flush.
     drop(bridge);
     for (k, minor) in known_minor {
-        state
-            .borrow_mut()
+        runtime
             .discovered(api(&k), minor, false)
             .expect("removing discovery metadata cannot exhaust capacity");
     }
@@ -1017,7 +1000,7 @@ async fn run(
     for k in discovered {
         routes.borrow_mut().remove(&k);
         routes_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
-        state.borrow_mut().discovery_status(api(&k), false);
+        runtime.discovery_status(api(&k), false);
     }
     if let Err(error) = engine.close_async(SD_CLOSE_TIMEOUT).await {
         log::warn!(

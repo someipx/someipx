@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 if [ "${SX_SKIP_BUILD:-0}" != 1 ]; then
-  "${CARGO:-cargo}" build -p someipx-sdk-c -p someipx-runtime
+  "${CARGO:-cargo}" build -p someipx-sdk-c -p someipx-daemon
 fi
 export PYTHONPATH="$PWD/tests/integration${PYTHONPATH:+:$PYTHONPATH}"
 python3 scripts/check-c-exports.py

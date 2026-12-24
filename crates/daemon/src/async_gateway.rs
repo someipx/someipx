@@ -1,5 +1,7 @@
 //! Single-reactor network gateway with direct reads and independent bounded writers.
 //! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Protocol.
+use crate::context::WorkerContext;
+use crate::endpoint_pool::EndpointPool;
 use crate::stream_send::RcTcpWrite;
 use someipx_config::{ConfigStore, EffectiveProvidedService, Transport};
 use someipx_ipc::{Command, Reply, Request, ServerMessage, ServiceKey};
@@ -15,6 +17,7 @@ use std::{
     io,
     net::SocketAddr,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -22,7 +25,6 @@ use tokio::{
     sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
-pub type State = crate::execution::SharedState;
 pub type Configs = Rc<RefCell<ConfigStore>>;
 type Table = Rc<RefCell<Rc<Vec<EffectiveProvidedService>>>>;
 fn key(s: &EffectiveProvidedService) -> ServiceKey {
@@ -123,7 +125,39 @@ impl NotificationSession {
         }
     }
 }
-type Binding = Rc<dyn Fn() -> bool>;
+#[derive(Clone)]
+struct Binding {
+    endpoints: Option<Arc<EndpointPool>>,
+    check: Rc<dyn Fn() -> bool>,
+}
+impl Binding {
+    fn new(endpoints: Arc<EndpointPool>, check: impl Fn() -> bool + 'static) -> Self {
+        Self {
+            endpoints: Some(endpoints),
+            check: Rc::new(check),
+        }
+    }
+    #[cfg(test)]
+    fn from_fn(check: impl Fn() -> bool + 'static) -> Self {
+        Self {
+            endpoints: None,
+            check: Rc::new(check),
+        }
+    }
+    fn is_valid(&self) -> bool {
+        (self.check)()
+    }
+    async fn wait_invalidated(&self) {
+        if let Some(endpoints) = &self.endpoints {
+            endpoints.wait_invalidated(|| (self.check)()).await;
+        } else {
+            if !(self.check)() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
 enum WriteBody {
     Packets(Vec<bytes::Bytes>),
     Segments(Rc<[someipx_wire::Segment]>),
@@ -184,7 +218,7 @@ impl Writer {
         )
     }
     fn ready(&self) -> bool {
-        (self.binding)() && self.active.get() && !self.tx.is_closed()
+        self.binding.is_valid() && self.active.get() && !self.tx.is_closed()
     }
     fn send(&self, packets: Vec<Vec<u8>>, target: SocketAddr, scope: WriteScope) -> io::Result<()> {
         let size = packets.iter().map(Vec::len).sum();
@@ -308,7 +342,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWrite<'_, W> {
         cx: &mut std::task::Context<'_>,
         bytes: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        if !(self.binding)() || !self.scope.valid() {
+        if !self.binding.is_valid() || !self.scope.valid() {
             return std::task::Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "publication withdrawn",
@@ -331,7 +365,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWrite<'_, W> {
         cx: &mut std::task::Context<'_>,
         bytes: &[io::IoSlice<'_>],
     ) -> std::task::Poll<io::Result<usize>> {
-        if !(self.binding)() || !self.scope.valid() {
+        if !self.binding.is_valid() || !self.scope.valid() {
             return std::task::Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "publication withdrawn",
@@ -370,7 +404,7 @@ async fn write_stream_job<W: AsyncWrite + Unpin>(
     job: &mut WriteJob,
     tls: bool,
 ) -> io::Result<()> {
-    if !(job.binding)() {
+    if !job.binding.is_valid() {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "endpoint binding ended",
@@ -393,7 +427,7 @@ async fn write_stream_job<W: AsyncWrite + Unpin>(
     }
     let result = tokio::select! {
         biased;
-        _ = crate::endpoint_pool::wait_invalidated(|| (job.binding)()) => None,
+        _ = job.binding.wait_invalidated() => None,
         _ = job.scope.invalidated() => None,
         result = async {
             for packet in &job.packets {
@@ -406,7 +440,7 @@ async fn write_stream_job<W: AsyncWrite + Unpin>(
             Ok(())
         } => Some(result),
     };
-    if !(job.binding)() {
+    if !job.binding.is_valid() {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "endpoint binding ended during write",
@@ -479,7 +513,7 @@ async fn write_datagram_job(
     job: &mut WriteJob,
     scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
-    if !(job.binding)() {
+    if !job.binding.is_valid() {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "endpoint binding ended",
@@ -495,12 +529,12 @@ async fn write_datagram_job(
         .map_or(job.packets.len(), |segments| segments.len());
     // These futures register watches lazily on the first blocked record, then
     // retain them across the job instead of subscribing again for each TP part.
-    let binding_invalidated = crate::endpoint_pool::wait_invalidated(|| (job.binding)());
+    let binding_invalidated = job.binding.wait_invalidated();
     let scope_invalidated = job.scope.invalidated();
     tokio::pin!(binding_invalidated, scope_invalidated);
     let mut index = 0;
     while index < total {
-        if !(job.binding)() {
+        if !job.binding.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "endpoint binding ended",
@@ -628,7 +662,7 @@ async fn datagram_writer(
     while let Some(mut job) = writes.recv().await {
         job.scope.writing();
         if let Err(error) = write_datagram_job(socket, &mut job, &mut scratch).await {
-            if !(job.binding)() && error.kind() == io::ErrorKind::ConnectionAborted {
+            if !job.binding.is_valid() && error.kind() == io::ErrorKind::ConnectionAborted {
                 return;
             }
             if !continue_after_datagram_error(job.target, &error) {
@@ -702,66 +736,105 @@ struct Notification {
     service: EffectiveProvidedService,
     budget: usize,
 }
-thread_local! {
-    static REGISTRY: RefCell<HashMap<(ServiceKey, SocketAddr, Transport), Notification>> =
-        RefCell::new(HashMap::new());
+#[derive(Default)]
+pub(crate) struct GatewayRegistry {
+    entries: RefCell<HashMap<(ServiceKey, SocketAddr, Transport), Notification>>,
 }
 
-// Network ingress session names (`network-async-{generation}`) share the
-// process-wide `Runtime` session table across I/O workers, so generation IDs
-// must be globally unique rather than thread-local.
-static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_generation() -> u64 {
-    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Capture the actual accepted association, never a future connection at the
-/// same address. Queue pressure does not revoke this lifetime.
-pub fn notification_lifetime(
-    service: &ServiceKey,
-    peer: SocketAddr,
-    transport: &Transport,
-) -> Option<someipx_transport::discovery::SubscriptionLifetime> {
-    if *transport == Transport::Udp {
-        return None;
-    }
-    REGISTRY.with(|registry| {
-        let registry = registry.borrow();
+impl GatewayRegistry {
+    /// Capture the actual accepted association, never a future connection at the
+    /// same address. Queue pressure does not revoke this lifetime.
+    pub fn notification_lifetime(
+        &self,
+        service: &ServiceKey,
+        peer: SocketAddr,
+        transport: &Transport,
+    ) -> Option<someipx_transport::discovery::SubscriptionLifetime> {
+        if *transport == Transport::Udp {
+            return None;
+        }
+        let registry = self.entries.borrow();
         let entry = registry.get(&(service.clone(), peer, transport.clone()))?;
         if !entry.writer.ready() {
             return None;
         }
         let writer = entry.writer.clone();
         Some(Box::new(move || writer.ready()) as someipx_transport::discovery::SubscriptionLifetime)
-    })
-}
-pub fn udp_ready(service: &ServiceKey) -> bool {
-    REGISTRY.with(|r| {
-        r.borrow()
+    }
+
+    pub fn udp_ready(&self, service: &ServiceKey) -> bool {
+        self.entries
+            .borrow()
             .iter()
             .any(|((k, _, t), entry)| k == service && *t == Transport::Udp && entry.writer.ready())
-    })
-}
-pub fn notify(
-    fixed_session: bool,
-    service: &ServiceKey,
-    message: &Message,
-    targets: &[NotificationTarget],
-    transport: Option<Transport>,
-    validity: &someipx_runtime::PublicationValidity,
-) -> io::Result<()> {
-    if message.message_type != message_type::NOTIFICATION
-        || message.service_id != service.service_id
-        || message.interface_version != service.major
-    {
-        return Err(invalid("notification header or payload"));
     }
-    if targets.is_empty() {
-        return Ok(());
+
+    pub fn send_udp_notification(
+        &self,
+        service: &ServiceKey,
+        message: &Message,
+        fixed_session: bool,
+        targets: &[NotificationTarget],
+        validity: &someipx_runtime::PublicationValidity,
+    ) -> io::Result<()> {
+        self.notify(
+            fixed_session,
+            service,
+            message,
+            targets,
+            Some(Transport::Udp),
+            validity,
+        )
     }
-    REGISTRY.with(|registry| {
-        let registry = registry.borrow();
+
+    pub fn send_tcp_notification(
+        &self,
+        service: &ServiceKey,
+        message: &Message,
+        fixed_session: bool,
+        targets: &[NotificationTarget],
+        validity: &someipx_runtime::PublicationValidity,
+    ) -> io::Result<()> {
+        self.notify(
+            fixed_session,
+            service,
+            message,
+            targets,
+            Some(Transport::Tcp),
+            validity,
+        )
+    }
+
+    pub fn send_secure_notification(
+        &self,
+        service: &ServiceKey,
+        message: &Message,
+        fixed_session: bool,
+        targets: &[NotificationTarget],
+        validity: &someipx_runtime::PublicationValidity,
+    ) -> io::Result<()> {
+        self.notify(fixed_session, service, message, targets, None, validity)
+    }
+
+    pub fn notify(
+        &self,
+        fixed_session: bool,
+        service: &ServiceKey,
+        message: &Message,
+        targets: &[NotificationTarget],
+        transport: Option<Transport>,
+        validity: &someipx_runtime::PublicationValidity,
+    ) -> io::Result<()> {
+        if message.message_type != message_type::NOTIFICATION
+            || message.service_id != service.service_id
+            || message.interface_version != service.major
+        {
+            return Err(invalid("notification header or payload"));
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let registry = self.entries.borrow();
         let unavailable = || {
             io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -1001,33 +1074,26 @@ pub fn notify(
             }
         }
         first_error.map_or(Ok(()), Err)
-    })
-}
-struct SessionGuard {
-    state: State,
-    session: u64,
-    generation: u64,
-}
-impl Drop for SessionGuard {
-    fn drop(&mut self) {
-        REGISTRY.with(|r| {
-            r.borrow_mut()
-                .retain(|_, v| v.generation != self.generation)
-        });
-        self.state.borrow_mut().disconnect(self.session);
     }
-}
-fn register(
-    table: &[EffectiveProvidedService],
-    peer: SocketAddr,
-    t: &Transport,
-    writer: &Writer,
-    udp: Option<Rc<tokio::net::UdpSocket>>,
-    budget: usize,
-    generation: u64,
-) {
-    REGISTRY.with(|r| {
-        let mut r = r.borrow_mut();
+
+    fn unregister(&self, generation: u64) {
+        self.entries
+            .borrow_mut()
+            .retain(|_, v| v.generation != generation);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &self,
+        table: &[EffectiveProvidedService],
+        peer: SocketAddr,
+        t: &Transport,
+        writer: &Writer,
+        udp: Option<Rc<tokio::net::UdpSocket>>,
+        budget: usize,
+        generation: u64,
+    ) {
+        let mut r = self.entries.borrow_mut();
         r.retain(|(k, _, _), v| v.generation != generation || table.iter().any(|s| key(s) == *k));
         for s in table {
             r.insert(
@@ -1042,7 +1108,18 @@ fn register(
                 },
             );
         }
-    });
+    }
+}
+struct SessionGuard {
+    ctx: Rc<WorkerContext>,
+    session: someipx_runtime::SessionHandle,
+    generation: u64,
+}
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.ctx.gateway().unregister(self.generation);
+        self.ctx.runtime().disconnect(&self.session);
+    }
 }
 fn header(m: &Message) -> Message {
     Message {
@@ -1363,7 +1440,7 @@ impl Reader {
 }
 struct ConnectionContext {
     table: Table,
-    state: State,
+    ctx: Rc<WorkerContext>,
     stop: watch::Receiver<bool>,
     transport: Transport,
     peer: SocketAddr,
@@ -1375,7 +1452,7 @@ struct ConnectionContext {
 async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Writer) {
     let ConnectionContext {
         table,
-        state,
+        ctx,
         mut stop,
         transport,
         peer,
@@ -1384,12 +1461,10 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         receive_return_code,
         diagnostic,
     } = context;
-    let generation = next_generation();
+    let runtime = std::sync::Arc::clone(ctx.runtime());
+    let generation = ctx.daemon().next_gateway_generation();
     let (tx, mut rx) = runtime_channel(SESSION_QUEUE_ITEMS);
-    let session = match state
-        .borrow_mut()
-        .attach_network(format!("network-async-{generation}"), tx)
-    {
+    let session = match runtime.attach_network(format!("network-async-{generation}"), tx) {
         Ok(s) => s,
         Err(error) => {
             log::warn!(
@@ -1400,8 +1475,8 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         }
     };
     let _guard = SessionGuard {
-        state: state.clone(),
-        session: session.id,
+        ctx: ctx.clone(),
+        session: session.clone(),
         generation,
     };
     let datagram = matches!(transport, Transport::Udp | Transport::Dtls);
@@ -1429,7 +1504,7 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
             });
     let started = tokio::time::Instant::now();
     let mut operation = 0u64;
-    let trace = state.borrow().request_trace.clone();
+    let trace = runtime.request_trace().clone();
     struct ResponseRoute {
         original: Message,
         target: SocketAddr,
@@ -1539,7 +1614,7 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         Ok::<(), io::Error>(())
     };
     let responder = responder_work;
-    let binding_invalidated = crate::endpoint_pool::wait_invalidated(|| (writer.binding)());
+    let binding_invalidated = writer.binding.wait_invalidated();
     tokio::pin!(responder, binding_invalidated);
     let mut last_queue: Option<(usize, usize)> = None;
     loop {
@@ -1552,7 +1627,7 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
             diagnostic.queue(queue_state.0, Some(queue_state.1));
             last_queue = Some(queue_state);
         }
-        if services.is_empty() || *stop.borrow() || !(writer.binding)() {
+        if services.is_empty() || *stop.borrow() || !writer.binding.is_valid() {
             break;
         }
         if registered
@@ -1560,7 +1635,7 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
             .is_none_or(|previous| !Rc::ptr_eq(previous, &services))
         {
             diagnostic.services(services.iter().map(key).collect());
-            register(
+            ctx.gateway().register(
                 &services,
                 peer,
                 &transport,
@@ -1612,7 +1687,7 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                     let payload_len = borrowed_payload.map_or(m.payload.len(), <[u8]>::len);
                     let service = selected(&services, &m);
                     if let Some(service) = service {
-                        crate::execution::record_network(&service.domain, payload_len);
+                        ctx.record_network(&service.domain, payload_len);
                     }
                     let member = service.and_then(|s| {
                         s.methods
@@ -1732,11 +1807,11 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
                         );
                     }
                     let dispatch = || {
-                        state.borrow_mut().handle_inbound(
-                            session.id,
+                        runtime.handle_inbound(
+                            &session,
                             Request {
                                 id: op,
-                                session: Some(session),
+                                session: Some(*session),
                                 command: Command::Call {
                                     service: key(service.unwrap()),
                                     method: m.method_id,
@@ -2016,7 +2091,7 @@ async fn tcp_connection(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     table: Table,
-    state: State,
+    ctx: Rc<WorkerContext>,
     stop: watch::Receiver<bool>,
     settings: (
         u64,
@@ -2040,7 +2115,7 @@ async fn tcp_connection(
     connection(
         ConnectionContext {
             table,
-            state,
+            ctx,
             stop,
             transport: Transport::Tcp,
             peer,
@@ -2060,7 +2135,7 @@ async fn stream_connection<S: AsyncRead + AsyncWrite + Unpin + 'static>(
     stream: S,
     peer: SocketAddr,
     table: Table,
-    state: State,
+    ctx: Rc<WorkerContext>,
     stop: watch::Receiver<bool>,
     transport: Transport,
     settings: (
@@ -2085,7 +2160,7 @@ async fn stream_connection<S: AsyncRead + AsyncWrite + Unpin + 'static>(
     connection(
         ConnectionContext {
             table,
-            state,
+            ctx,
             stop,
             transport,
             peer,
@@ -2106,7 +2181,7 @@ async fn dtls_connection(
     session: someipx_platform::async_dtls::Session,
     peer: SocketAddr,
     table: Table,
-    state: State,
+    ctx: Rc<WorkerContext>,
     stop: watch::Receiver<bool>,
     settings: (
         u64,
@@ -2142,7 +2217,7 @@ async fn dtls_connection(
     connection(
         ConnectionContext {
             table,
-            state,
+            ctx,
             stop,
             transport: Transport::Dtls,
             peer,
@@ -2204,11 +2279,11 @@ struct EndpointConfig {
 async fn endpoint(
     settings: EndpointConfig,
     table: Table,
-    state: State,
+    ctx: Rc<WorkerContext>,
     stop: watch::Receiver<bool>,
     diagnostic: someipx_runtime::connections::Connection,
 ) -> io::Result<()> {
-    let result = endpoint_work(settings, table, state, stop, diagnostic.clone()).await;
+    let result = endpoint_work(settings, table, ctx, stop, diagnostic.clone()).await;
     if let Err(error) = &result {
         diagnostic.failed(error.kind());
     }
@@ -2217,7 +2292,7 @@ async fn endpoint(
 async fn endpoint_work(
     settings: EndpointConfig,
     table: Table,
-    state: State,
+    ctx: Rc<WorkerContext>,
     mut stop: watch::Receiver<bool>,
     diagnostic: someipx_runtime::connections::Connection,
 ) -> io::Result<()> {
@@ -2236,13 +2311,15 @@ async fn endpoint_work(
     } = settings;
     let contexts = profile
         .as_ref()
-        .map(crate::endpoint_pool::security_profile)
+        .map(|p| ctx.endpoints().security_profile(p))
         .transpose()?;
     let security = contexts.clone();
     let datagram = matches!(transport, Transport::Udp | Transport::Dtls);
     let secure = matches!(transport, Transport::Tls | Transport::Dtls);
-    let binding: Binding = Rc::new(move || {
-        crate::endpoint_pool::generation(addr, datagram, secure) == Some(epoch)
+    let endpoints = Arc::clone(ctx.endpoints());
+    let endpoints_check = Arc::clone(&endpoints);
+    let binding = Binding::new(endpoints, move || {
+        endpoints_check.generation(addr, datagram, secure) == Some(epoch)
             && security
                 .as_ref()
                 .is_none_or(crate::endpoint_pool::SecurityContexts::current)
@@ -2250,7 +2327,7 @@ async fn endpoint_work(
     let mut children = JoinSet::new();
     match transport {
         Transport::Udp => {
-            let raw = crate::endpoint_pool::udp(addr, false)?;
+            let raw = ctx.endpoints().udp(addr, false)?;
             diagnostic.ready(Some(raw.local_addr()?), None);
             raw.set_nonblocking(true)?;
             if drain {
@@ -2267,7 +2344,7 @@ async fn endpoint_work(
             connection(
                 ConnectionContext {
                     table,
-                    state,
+                    ctx,
                     stop,
                     transport: Transport::Udp,
                     peer: addr,
@@ -2282,7 +2359,7 @@ async fn endpoint_work(
             .await;
         }
         Transport::Tcp | Transport::Tls => {
-            let raw = crate::endpoint_pool::tcp(addr, transport == Transport::Tls)?;
+            let raw = ctx.endpoints().tcp(addr, transport == Transport::Tls)?;
             raw.set_nonblocking(true)?;
             if drain {
                 for _ in 0..4096 {
@@ -2305,7 +2382,7 @@ async fn endpoint_work(
             loop {
                 tokio::select! {
                     biased;
-                    _ = crate::endpoint_pool::wait_invalidated(|| binding()) => break,
+                    _ = binding.wait_invalidated() => break,
                     _  =  stop.changed() => break,
                     Some(_) = children.join_next(), if !children.is_empty() => {
                     },
@@ -2318,7 +2395,7 @@ async fn endpoint_work(
                                     log::warn!(target: "network.listener", "TCP accept backoff addr={addr} error={error}");
                                     tokio::select! {
                                         biased;
-                                        _ = crate::endpoint_pool::wait_invalidated(|| binding()) => break,
+                                        _ = binding.wait_invalidated() => break,
                                         _ = stop.changed() => break,
                                         _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                                     }
@@ -2330,29 +2407,29 @@ async fn endpoint_work(
                         if children.len() >= 64 {
                             continue;
                         }
-                        let (table, state, child_stop, t, p, c, binding) = (
+                        let (table, child_ctx, child_stop, t, p, c, binding) = (
                             table.clone(),
-                            state.clone(),
+                            ctx.clone(),
                             stop.clone(),
                             transport.clone(),
                             profile.clone(),
                             contexts.clone(),
                             binding.clone(),
                         );
-                        let connection=crate::execution::connection(someipx_runtime::connections::Identity{domain:table.borrow().first().map(|s|s.domain.clone()).unwrap_or_default(),services:table.borrow().iter().map(key).collect(),role:"inbound",transport:crate::execution::transport(&t),local:Some(addr),peer:Some(peer),recoverable:false});
+                        let connection=ctx.connection(someipx_runtime::connections::Identity{domain:table.borrow().first().map(|s|s.domain.clone()).unwrap_or_default(),services:table.borrow().iter().map(key).collect(),role:"inbound",transport:crate::execution::transport(&t),local:Some(addr),peer:Some(peer),recoverable:false});
                         children.spawn_local(async move {
                             if t == Transport::Tls {
                                 connection.handshaking();
                                 if let Some(acceptor)=c.and_then(|c|c.tls_server) {
                                     match someipx_platform::async_security::tls_accept(&acceptor,stream,someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos),Duration::from_millis(p.unwrap().handshake_timeout_ms)).await {
-                                        Ok(tls)=>stream_connection(tls,peer,table,state,child_stop,t,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
+                                        Ok(tls)=>stream_connection(tls,peer,table,child_ctx,child_stop,t,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
                                         Err(error)=>connection.failed(error.kind()),
                                     }
                                 } else {connection.failed(io::ErrorKind::InvalidInput);}
                             } else if let Err(error) = someipx_platform::configure_async_tcp_stream(&stream, someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos)) {
                                 connection.failed(error.kind());
                             } else {
-                                tcp_connection(stream, peer, table, state, child_stop, (tp_timeout_ms,receive_return_code,connection.clone(),binding)).await;
+                                tcp_connection(stream, peer, table, child_ctx, child_stop, (tp_timeout_ms,receive_return_code,connection.clone(),binding)).await;
                             }
                         });
                     },
@@ -2362,7 +2439,7 @@ async fn endpoint_work(
         Transport::Dtls => {
             #[cfg(unix)]
             {
-                let raw = crate::endpoint_pool::udp(addr, true)?;
+                let raw = ctx.endpoints().udp(addr, true)?;
                 raw.set_nonblocking(true)?;
                 if drain {
                     drain_udp(&raw).await;
@@ -2379,7 +2456,7 @@ async fn endpoint_work(
                 loop {
                     tokio::select! {
                         biased;
-                        _ = crate::endpoint_pool::wait_invalidated(|| binding()) => break,
+                        _ = binding.wait_invalidated() => break,
                         _ = stop.changed() => break,
                         Some(_) = children.join_next(), if !children.is_empty() => {
                         },
@@ -2393,20 +2470,20 @@ async fn endpoint_work(
                                 &interface,
                                 someipx_config::SocketTuning::new(socket_buffers.udp(), socket_qos),
                             )?;
-                            let (table, state, child_stop, context, peers, binding) = (
+                            let (table, child_ctx, child_stop, context, peers, binding) = (
                                 table.clone(),
-                                state.clone(),
+                                ctx.clone(),
                                 stop.clone(),
                                 context.clone(),
                                 peers.clone(),
                                 binding.clone(),
                             );
                             let timeout = Duration::from_millis(profile.handshake_timeout_ms);
-                            let connection=crate::execution::connection(someipx_runtime::connections::Identity{domain:table.borrow().first().map(|s|s.domain.clone()).unwrap_or_default(),services:table.borrow().iter().map(key).collect(),role:"inbound",transport:"dtls",local:Some(addr),peer:Some(peer),recoverable:false});
+                            let connection=ctx.connection(someipx_runtime::connections::Identity{domain:table.borrow().first().map(|s|s.domain.clone()).unwrap_or_default(),services:table.borrow().iter().map(key).collect(),role:"inbound",transport:"dtls",local:Some(addr),peer:Some(peer),recoverable:false});
                             connection.handshaking();
                             children.spawn_local(async move {
                                 match someipx_platform::async_dtls::Session::accept_with_context(raw,peer,&context,timeout,budget as u32).await {
-                                    Ok(session)=>dtls_connection(session,peer,table,state,child_stop,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
+                                    Ok(session)=>dtls_connection(session,peer,table,child_ctx,child_stop,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
                                     Err(error)=>connection.failed(error.kind()),
                                 }
                                 peers.borrow_mut().remove(&peer);
@@ -2456,7 +2533,7 @@ struct Worker {
     diagnostic: someipx_runtime::connections::Connection,
 }
 pub fn start(
-    state: State,
+    ctx: Rc<WorkerContext>,
     configs: Configs,
     mut config_changes: watch::Receiver<u64>,
     mut shutdown: watch::Receiver<bool>,
@@ -2465,9 +2542,11 @@ pub fn start(
     tokio::task::spawn_local(async move {
         let mut workers: BTreeMap<(String, SocketAddr, Transport), Worker> = BTreeMap::new();
         let mut used = BTreeMap::<(String, SocketAddr, Transport), u64>::new();
-        let mut host_changes = crate::host::changes();
-        let mut binding_changes = crate::endpoint_pool::binding_changes();
-        let mut pause_changes = state.borrow().domain_pause_changes();
+        let mut host_changes = ctx.host().changes();
+        let mut binding_changes = ctx.endpoints().binding_changes();
+        let mut pause_changes = ctx
+            .runtime()
+            .domain_pause_changes_for_shard(ctx.shard_index());
         let mut fallback = tokio::time::interval(Duration::from_millis(500));
         fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut first = true;
@@ -2487,7 +2566,7 @@ pub fn start(
                 break;
             }
             used.retain(|(_, addr, t), epoch| {
-                crate::endpoint_pool::generation(
+                ctx.endpoints().generation(
                     *addr,
                     matches!(t, Transport::Udp | Transport::Dtls),
                     secure,
@@ -2499,7 +2578,7 @@ pub fn start(
                 let Some(d) = effective.domains.get(&s.domain) else {
                     continue;
                 };
-                if !crate::host::online(d) || state.borrow().is_domain_paused(&d.name) {
+                if !ctx.host().online(d) || ctx.runtime().is_domain_paused(&d.name) {
                     continue;
                 }
                 for (t, port) in [
@@ -2547,12 +2626,14 @@ pub fn start(
                 .keys()
                 .filter(|k| {
                     !desired.contains_key(*k)
-                        || crate::endpoint_pool::generation(
-                            k.1,
-                            matches!(k.2, Transport::Udp | Transport::Dtls),
-                            secure,
-                        )
-                        .is_none()
+                        || ctx
+                            .endpoints()
+                            .generation(
+                                k.1,
+                                matches!(k.2, Transport::Udp | Transport::Dtls),
+                                secure,
+                            )
+                            .is_none()
                 })
                 .cloned()
                 .collect();
@@ -2564,7 +2645,7 @@ pub fn start(
                 }
             }
             for (k, (services, budget, profile, tp_timeout_ms, receive_return_code)) in desired {
-                let Some(epoch) = crate::endpoint_pool::generation(
+                let Some(epoch) = ctx.endpoints().generation(
                     k.1,
                     matches!(k.2, Transport::Udp | Transport::Dtls),
                     secure,
@@ -2572,7 +2653,8 @@ pub fn start(
                     continue;
                 };
                 let security_generation = profile.as_ref().and_then(|p| {
-                    crate::endpoint_pool::security_profile(p)
+                    ctx.endpoints()
+                        .security_profile(p)
                         .ok()
                         .map(|c| c.context_generation)
                 });
@@ -2606,19 +2688,18 @@ pub fn start(
                 let transport = k.2.clone();
                 let drain = used.insert(k.clone(), epoch) == Some(epoch);
                 let services = table.borrow().iter().map(key).collect::<Vec<_>>();
-                let diagnostic =
-                    crate::execution::connection(someipx_runtime::connections::Identity {
-                        domain: services
-                            .first()
-                            .map(|k| k.domain.clone())
-                            .unwrap_or_default(),
-                        services,
-                        role: "listener",
-                        transport: crate::execution::transport(&transport),
-                        local: Some(k.1),
-                        peer: None,
-                        recoverable: true,
-                    });
+                let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
+                    domain: services
+                        .first()
+                        .map(|k| k.domain.clone())
+                        .unwrap_or_default(),
+                    services,
+                    role: "listener",
+                    transport: crate::execution::transport(&transport),
+                    local: Some(k.1),
+                    peer: None,
+                    recoverable: true,
+                });
                 let domain = &effective.domains[&k.0];
                 let socket_qos = domain
                     .qos
@@ -2639,7 +2720,7 @@ pub fn start(
                         receive_return_code,
                     },
                     table.clone(),
-                    state.clone(),
+                    ctx.clone(),
                     rx,
                     diagnostic.clone(),
                 ));

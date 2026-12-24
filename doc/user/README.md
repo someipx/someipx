@@ -59,7 +59,7 @@ sh scripts/package.sh --zigbuild --vendored-openssl --target aarch64-unknown-lin
 
 ```sh
 cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 \
-  -p someipx-runtime -p someipx-codegen -p someipx-sdk-c --features vendored-openssl
+  -p someipx-daemon -p someipx-codegen -p someipx-sdk-c --features someipx-daemon/vendored-openssl
 ```
 
 macOS 仅支持 Apple 芯片。使用 Apple SDK 和 `aarch64-apple-darwin` 目标，不加 glibc 后缀。只给本机打包可直接运行 `sh scripts/package.sh`，默认使用原生工具链和系统 OpenSSL。也可通过 `CARGO_BUILD_TARGET` 指定目标，命令行的 `--target` 优先。

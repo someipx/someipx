@@ -67,8 +67,8 @@ elif [ "$mode" = --fast ]; then
 fi
 if "$need_build"; then
  "$task_cargo" "$builder" "$@" -p someipx-sdk --example tc8_ets
- if "$vendored"; then set -- "$@" --features someipx-runtime/vendored-openssl; fi
- "$task_cargo" "$builder" "$@" -p someipx-runtime -p someipx-sdk-c -p someipx-codegen
+ if "$vendored"; then set -- "$@" --features someipx-daemon/vendored-openssl; fi
+ "$task_cargo" "$builder" "$@" -p someipx-daemon -p someipx-sdk-c -p someipx-codegen
 fi
 for artifact in "someipxd$exe" "someipxctl$exe" "someipx-gen$exe" "$dynamic" libsomeipx_sdk_c.a $import_lib; do
  [ -f "$release_dir/$artifact" ] || { echo "Missing artifact: $release_dir/$artifact" >&2; exit 1; }

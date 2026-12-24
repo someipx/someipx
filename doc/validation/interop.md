@@ -49,7 +49,7 @@ python3 tests/interop/counter_peer.py \
 先在本地构建 release/debug 程序及 `network_acceptance` 示例，再运行 `tests/interop/run_vsomeip.py`（需要抓包权限）：
 
 ```sh
-cargo build --locked -p someipx-runtime -p someipx-sdk --bins --example network_acceptance
+cargo build --locked -p someipx-daemon -p someipx-sdk --bins --example network_acceptance
 python3 tests/interop/run_vsomeip.py \
   --ssh <peer-host> --remote-root /path/to/someipx-interop \
   --output target/vsomeip-interop
@@ -74,7 +74,7 @@ python3 tests/interop/run_vsomeip.py \
 使用 release 构建运行强制崩溃注入与持续收发验证（默认每个方向持续 1 小时，含启动前 3 轮与结束后 1 轮快速崩溃恢复）：
 
 ```sh
-cargo build --release --locked -p someipx-runtime -p someipx-sdk --bins --example network_acceptance
+cargo build --release --locked -p someipx-daemon -p someipx-sdk --bins --example network_acceptance
 python3 tests/interop/lifecycle.py \
   --ssh <peer-host> --remote-root /path/to/someipx-interop \
   --duration 3600 --restart-rounds 3 --output target/vsomeip-stability

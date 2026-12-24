@@ -16,11 +16,9 @@ fn template(udp: bool, tcp: bool) -> someipx_config::ServiceContract {
 
 #[tokio::test(flavor = "current_thread")]
 async fn domain_workers_replace_static_and_sd_bridges_after_missed_network_transition() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new()
         .run_until(async {
             let actual = someipx_platform::interfaces().unwrap();
-            crate::host::observe_for_test(actual.clone());
             let interface = if cfg!(target_os = "macos") {
                 "lo0"
             } else {
@@ -76,21 +74,22 @@ groups=[1]
                 store
                     .attach("network-period", vec![document.clone()])
                     .unwrap();
-                crate::endpoint_pool::prepare(store.effective()).unwrap();
+                let state = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+                let ctx = crate::context::WorkerContext::for_test(state.clone());
+                ctx.host().observe_for_test(actual.clone());
+                ctx.endpoints().prepare(store.effective()).unwrap();
                 let configs = Rc::new(RefCell::new(store));
-                let state = crate::execution::SharedState::new(someipx_runtime::Runtime::new(1));
                 let (tx, _rx) = someipx_runtime::runtime_channel(128);
                 let session = state
-                    .borrow_mut()
                     .attach_configured("network-period".into(), tx, &document)
                     .unwrap();
-                state.borrow_mut().set_domain_online(&domain.name, true);
+                state.set_domain_online(&domain.name, true);
                 let service = api(&document.remote_services[0].key());
-                state.borrow_mut().handle(
-                    session.id,
+                state.handle(
+                    &session,
                     someipx_ipc::Request {
                         id: 1,
-                        session: Some(session),
+                        session: Some(*session),
                         command: someipx_ipc::Command::Subscribe {
                             service,
                             events: vec![32769],
@@ -101,7 +100,7 @@ groups=[1]
                 let (routes_tx, _) = tokio::sync::watch::channel(0u64);
                 let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(0u64);
                 let worker = start(
-                    state.clone(),
+                    ctx.clone(),
                     configs.clone(),
                     Rc::new(RefCell::new(BTreeMap::new())),
                     routes_tx,
@@ -109,23 +108,25 @@ groups=[1]
                     stop,
                 );
                 let control = if sd { "discovery" } else { "static_control" };
-                let ids = |state: &crate::execution::SharedState| -> BTreeMap<String, u64> {
-                    state.borrow().connections().snapshot()["active"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter(|entry| {
-                            entry["domain"] == domain.name
-                                && (entry["role"] == control || entry["role"] == "event_multicast")
-                        })
-                        .map(|entry| {
-                            (
-                                entry["role"].as_str().unwrap().to_owned(),
-                                entry["id"].as_u64().unwrap(),
-                            )
-                        })
-                        .collect()
-                };
+                let ids =
+                    |state: &std::sync::Arc<someipx_runtime::Runtime>| -> BTreeMap<String, u64> {
+                        state.connections().snapshot()["active"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|entry| {
+                                entry["domain"] == domain.name
+                                    && (entry["role"] == control
+                                        || entry["role"] == "event_multicast")
+                            })
+                            .map(|entry| {
+                                (
+                                    entry["role"].as_str().unwrap().to_owned(),
+                                    entry["id"].as_u64().unwrap(),
+                                )
+                            })
+                            .collect()
+                    };
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 let old = loop {
                     let found = ids(&state);
@@ -135,11 +136,11 @@ groups=[1]
                     assert!(
                         tokio::time::Instant::now() < deadline,
                         "initial bridge: {:?}",
-                        state.borrow().connections().snapshot()
+                        state.connections().snapshot()
                     );
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 };
-                let old_generation = crate::host::generation(&domain).unwrap();
+                let old_generation = ctx.host().generation(&domain).unwrap();
                 // The manager sees only the final identical address list, not
                 // the intermediate disappearance already sampled by host.
                 let absent = actual
@@ -147,15 +148,15 @@ groups=[1]
                     .filter(|a| !(a.interface == interface && a.address == domain.address))
                     .cloned()
                     .collect();
-                crate::host::observe_for_test(absent);
-                crate::host::observe_for_test(actual.clone());
-                assert_ne!(crate::host::generation(&domain), Some(old_generation));
+                ctx.host().observe_for_test(absent);
+                ctx.host().observe_for_test(actual.clone());
+                assert_ne!(ctx.host().generation(&domain), Some(old_generation));
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 loop {
                     // Pool may need the old Bridge to drop before it can rebind.
-                    let _ = crate::endpoint_pool::refresh(
+                    let _ = ctx.endpoints().refresh(
                         configs.borrow_mut().effective(),
-                        &crate::host::interface_snapshot(),
+                        &ctx.host().interface_snapshot(),
                     );
                     let new = ids(&state);
                     if new.len() == 2 && new.iter().all(|(role, id)| old.get(role) != Some(id)) {
@@ -171,21 +172,20 @@ groups=[1]
                 worker.await.unwrap();
                 assert!(ids(&state).is_empty());
                 configs.borrow_mut().detach("network-period").unwrap();
-                crate::endpoint_pool::prepare(configs.borrow_mut().effective()).unwrap();
+                ctx.endpoints()
+                    .prepare(configs.borrow_mut().effective())
+                    .unwrap();
             }
-            crate::host::observe_for_test(actual);
         })
         .await;
 }
 #[tokio::test(flavor = "current_thread")]
 async fn rejected_discovery_recovers_from_live_offer_and_routes_only_after_admission() {
-    let _pool = crate::endpoint_pool::TEST_POOL.lock().await;
     tokio::task::LocalSet::new()
         .run_until(async {
             use someipx_ipc::{Command, Event as ApiEvent, Reply, Request, ServerMessage};
             use someipx_wire::sd::{Entry, Packet, entry_type};
             let actual = someipx_platform::interfaces().unwrap();
-            crate::host::observe_for_test(actual);
             let control = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let sd_port = std::net::UdpSocket::bind("127.0.0.1:0")
                 .unwrap()
@@ -229,12 +229,13 @@ transport="udp"
             store
                 .attach("discovery-cache", vec![document.clone()])
                 .unwrap();
-            crate::endpoint_pool::prepare(store.effective()).unwrap();
+            let state = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let ctx = crate::context::WorkerContext::for_test(state.clone());
+            ctx.host().observe_for_test(actual);
+            ctx.endpoints().prepare(store.effective()).unwrap();
             let configs = Rc::new(RefCell::new(store));
-            let state = crate::execution::SharedState::new(someipx_runtime::Runtime::new(1));
             let (tx, mut rx) = someipx_runtime::runtime_channel(128);
             let session = state
-                .borrow_mut()
                 .attach_configured("discovery-cache".into(), tx, &document)
                 .unwrap();
             let filler = ApiService {
@@ -246,7 +247,7 @@ transport="udp"
             for instance in 0..MAX_DISCOVERED_SERVICES {
                 let mut key = filler.clone();
                 key.instance_id = instance as u16;
-                state.borrow_mut().discovered(key, 0, true).unwrap();
+                state.discovered(key, 0, true).unwrap();
             }
             for (id, command) in [
                 (
@@ -266,11 +267,11 @@ transport="udp"
                     },
                 ),
             ] {
-                state.borrow_mut().handle(
-                    session.id,
+                state.handle(
+                    &session,
                     Request {
                         id,
-                        session: Some(session),
+                        session: Some(*session),
                         command,
                     },
                 );
@@ -281,7 +282,7 @@ transport="udp"
             let (routes_tx, _) = tokio::sync::watch::channel(0u64);
             let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(0u64);
             let worker = start(
-                state.clone(),
+                ctx.clone(),
                 configs.clone(),
                 routes.clone(),
                 routes_tx,
@@ -289,7 +290,7 @@ transport="udp"
                 stop,
             );
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while !state.borrow().connections().snapshot()["active"]
+            while !state.connections().snapshot()["active"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -329,11 +330,11 @@ transport="udp"
             // Observe actual input processing, not an arbitrary settling delay.
             let mut operation = 3;
             loop {
-                state.borrow_mut().handle(
-                    session.id,
+                state.handle(
+                    &session,
                     Request {
                         id: operation,
-                        session: Some(session),
+                        session: Some(*session),
                         command: Command::Snapshot,
                     },
                 );
@@ -361,7 +362,7 @@ transport="udp"
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(!routes.borrow().contains_key(&target));
-            state.borrow_mut().discovered(filler, 0, false).unwrap();
+            state.discovered(filler, 0, false).unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             let mut announcements = 0;
             loop {
@@ -387,11 +388,11 @@ transport="udp"
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // A subsequent Find replays precisely the version admitted above.
-            state.borrow_mut().handle(
-                session.id,
+            state.handle(
+                &session,
                 Request {
                     id: operation,
-                    session: Some(session),
+                    session: Some(*session),
                     command: Command::Find {
                         domain: domain.name.clone(),
                         service_id: 4660,
@@ -432,7 +433,9 @@ transport="udp"
             shutdown.send(true).unwrap();
             worker.await.unwrap();
             configs.borrow_mut().detach("discovery-cache").unwrap();
-            crate::endpoint_pool::prepare(configs.borrow_mut().effective()).unwrap();
+            ctx.endpoints()
+                .prepare(configs.borrow_mut().effective())
+                .unwrap();
         })
         .await;
 }

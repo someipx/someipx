@@ -87,6 +87,7 @@ impl DatagramReceiver {
         self.diagnostic.abandon();
     }
     fn launch<F, Fut>(
+        connections: &someipx_runtime::connections::Monitor,
         source: SocketAddr,
         wake: Rc<tokio::sync::Notify>,
         identity: someipx_runtime::connections::Identity,
@@ -96,7 +97,7 @@ impl DatagramReceiver {
         F: FnOnce(Rc<Cell<Option<SocketAddr>>>, EventSender) -> Fut + 'static,
         Fut: std::future::Future<Output = io::Result<()>> + 'static,
     {
-        let diagnostic = crate::execution::connection(identity);
+        let diagnostic = connections.register(identity);
         let readiness = Readiness::new();
         let local = readiness.local.clone();
         let failure: Failure = Rc::new(RefCell::new(None));
@@ -130,6 +131,7 @@ impl DatagramReceiver {
         }
     }
     pub fn from_multicast_socket(
+        ctx: &Rc<crate::context::WorkerContext>,
         socket: UdpSocket,
         group: SocketAddr,
         source: SocketAddr,
@@ -151,6 +153,7 @@ impl DatagramReceiver {
         socket.set_read_timeout(None)?;
         let socket = tokio::net::UdpSocket::from_std(socket)?;
         Ok(Self::launch(
+            ctx.connections(),
             source,
             wake,
             identity,
@@ -183,6 +186,7 @@ impl DatagramReceiver {
         ))
     }
     pub fn multicast(
+        ctx: &Rc<crate::context::WorkerContext>,
         group: SocketAddr,
         domain: &Domain,
         remote: &Route,
@@ -206,7 +210,7 @@ impl DatagramReceiver {
                 &domain.interface,
             )?,
         )?;
-        Self::from_multicast_socket(socket, group, source, domain, remote, wake)
+        Self::from_multicast_socket(ctx, socket, group, source, domain, remote, wake)
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         if let Some((kind, message)) = &*self.failure.borrow() {
@@ -248,16 +252,18 @@ pub enum Receiver {
 }
 impl Receiver {
     pub fn unicast(
+        ctx: Rc<crate::context::WorkerContext>,
         domain: &Domain,
         route: &Route,
         security: Option<someipx_config::SecurityProfile>,
         transport: someipx_config::Transport,
         wake: Rc<tokio::sync::Notify>,
     ) -> io::Result<Self> {
-        crate::outbound::Notifications::connect(domain, route, security, transport, wake)
+        crate::outbound::Notifications::connect(ctx, domain, route, security, transport, wake)
             .map(Self::Unicast)
     }
     pub fn from_multicast_socket(
+        ctx: &Rc<crate::context::WorkerContext>,
         socket: UdpSocket,
         group: SocketAddr,
         source: SocketAddr,
@@ -265,17 +271,18 @@ impl Receiver {
         remote: &Route,
         wake: Rc<tokio::sync::Notify>,
     ) -> io::Result<Self> {
-        DatagramReceiver::from_multicast_socket(socket, group, source, domain, remote, wake)
+        DatagramReceiver::from_multicast_socket(ctx, socket, group, source, domain, remote, wake)
             .map(Self::Datagram)
     }
     pub fn multicast(
+        ctx: &Rc<crate::context::WorkerContext>,
         group: SocketAddr,
         domain: &Domain,
         remote: &Route,
         source: SocketAddr,
         wake: Rc<tokio::sync::Notify>,
     ) -> io::Result<Self> {
-        DatagramReceiver::multicast(group, domain, remote, source, wake).map(Self::Datagram)
+        DatagramReceiver::multicast(ctx, group, domain, remote, source, wake).map(Self::Datagram)
     }
     pub fn abandon(&self) {
         match self {
@@ -366,10 +373,11 @@ mod readiness_tests {
         let origin = tokio::time::Instant::now();
         let mut expiry = tokio::time::interval(Duration::from_millis(5));
         let (sender, mut receiver) = mpsc::channel(2);
+        let connections = someipx_runtime::connections::Monitor::default();
         let tx = EventSender {
             tx: sender,
             wake: Rc::new(tokio::sync::Notify::new()),
-            diagnostic: crate::execution::connection(identity()),
+            diagnostic: connections.register(identity()),
             readiness: Readiness::new(),
             source: "127.0.0.1:30500".parse().unwrap(),
         };
@@ -449,10 +457,11 @@ mod readiness_tests {
         let origin = tokio::time::Instant::now();
         let mut expiry = tokio::time::interval(Duration::from_millis(5));
         let (sender, mut receiver) = mpsc::channel(2);
+        let connections = someipx_runtime::connections::Monitor::default();
         let tx = EventSender {
             tx: sender,
             wake: Rc::new(tokio::sync::Notify::new()),
-            diagnostic: crate::execution::connection(identity()),
+            diagnostic: connections.register(identity()),
             readiness: Readiness::new(),
             source: "127.0.0.1:30500".parse().unwrap(),
         };
@@ -529,7 +538,9 @@ mod readiness_tests {
                 let (connected, connection) = tokio::sync::oneshot::channel();
                 let (started, start) = tokio::sync::oneshot::channel();
                 let (closed, close) = tokio::sync::oneshot::channel();
+                let connections = someipx_runtime::connections::Monitor::default();
                 let mut receiver = DatagramReceiver::launch(
+                    &connections,
                     address,
                     Rc::new(tokio::sync::Notify::new()),
                     identity(),
@@ -568,6 +579,7 @@ mod readiness_tests {
                 assert!(receiver.local_addr().is_err());
                 let (started, start) = tokio::sync::oneshot::channel();
                 let receiver = DatagramReceiver::launch(
+                    &connections,
                     address,
                     Rc::new(tokio::sync::Notify::new()),
                     identity(),

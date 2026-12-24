@@ -60,7 +60,7 @@ To compile only the binaries and C libraries without creating a package:
 
 ```sh
 cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 \
-  -p someipx-runtime -p someipx-codegen -p someipx-sdk-c --features vendored-openssl
+  -p someipx-daemon -p someipx-codegen -p someipx-sdk-c --features someipx-daemon/vendored-openssl
 ```
 
 macOS support covers Apple silicon only. Use the Apple SDK and `aarch64-apple-darwin` without a glibc suffix. For the local host, simply run `sh scripts/package.sh` to use the native toolchain and system OpenSSL. `CARGO_BUILD_TARGET` is also honored, with `--target` taking precedence.

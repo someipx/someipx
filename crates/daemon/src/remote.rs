@@ -6,11 +6,12 @@ use someipx_config::{
 };
 use someipx_ipc::*;
 use someipx_runtime::limits::*;
-use someipx_runtime::{RuntimeReceiver, runtime_channel};
+use someipx_runtime::{Runtime, RuntimeReceiver, SessionHandle, runtime_channel};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
 };
 use tokio::{
     sync::watch,
@@ -47,8 +48,8 @@ impl Route {
         }
     }
 }
-type State = crate::execution::SharedState;
 struct Binding {
+    ctx: Rc<crate::context::WorkerContext>,
     domain: Domain,
     network_generation: u64,
     interest_period: u64,
@@ -57,7 +58,7 @@ struct Binding {
 }
 impl Binding {
     fn current(&self) -> bool {
-        crate::host::generation(&self.domain) == Some(self.network_generation)
+        self.ctx.host().generation(&self.domain) == Some(self.network_generation)
             && self
                 .security
                 .as_ref()
@@ -72,15 +73,15 @@ struct Worker {
     join: JoinHandle<()>,
 }
 struct Registration {
-    state: State,
-    session: Session,
+    runtime: Arc<Runtime>,
+    session: SessionHandle,
     service: ServiceKey,
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        let mut runtime = self.state.borrow_mut();
-        runtime.set_transport_ready(self.service.clone(), false);
-        runtime.disconnect(self.session.id);
+        self.runtime
+            .set_transport_ready(self.service.clone(), false);
+        self.runtime.disconnect(&self.session);
     }
 }
 const REMOTE_REGISTER_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
@@ -96,17 +97,17 @@ async fn wait_retry_backoff(stop: &mut watch::Receiver<bool>, delay: std::time::
 }
 
 async fn issue(
-    state: &State,
-    session: Session,
+    runtime: &Runtime,
+    session: &SessionHandle,
     seq: u64,
     command: Command,
     rx: &mut RuntimeReceiver,
 ) -> Result<(), Option<ErrorCode>> {
-    state.borrow_mut().handle(
-        session.id,
+    runtime.handle(
+        session,
         Request {
             id: seq,
-            session: Some(session),
+            session: Some(**session),
             command,
         },
     );
@@ -136,7 +137,7 @@ fn local_error(error: std::io::Error) -> Error {
     )
 }
 struct ForwardedCall {
-    state: State,
+    runtime: Arc<Runtime>,
     token: u64,
     completed: bool,
 }
@@ -145,9 +146,8 @@ impl Drop for ForwardedCall {
         if self.completed {
             return;
         }
-        let mut runtime = self.state.borrow_mut();
-        if runtime.request_pending(self.token) {
-            runtime.fail_request(
+        if self.runtime.request_pending(self.token) {
+            self.runtime.fail_request(
                 self.token,
                 Error::new(
                     ErrorCode::Transport,
@@ -158,12 +158,13 @@ impl Drop for ForwardedCall {
     }
 }
 async fn service_worker(
-    state: State,
+    ctx: Rc<crate::context::WorkerContext>,
     interface: ServiceContract,
     mut route: watch::Receiver<Route>,
     binding: Rc<Binding>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let runtime = Arc::clone(ctx.runtime());
     let domain = &binding.domain;
     let profile = &binding.profile;
     let interest_period = binding.interest_period;
@@ -182,7 +183,7 @@ async fn service_worker(
         security_profiles: profile.clone().into_iter().collect(),
         source: format!("remote-{service:?}"),
     };
-    let session = match state.borrow_mut().attach_remote_proxy(
+    let session = match runtime.attach_remote_proxy(
         format!("remote-{service:?}"),
         tx,
         &declaration,
@@ -200,15 +201,15 @@ async fn service_worker(
         }
     };
     let registration = Registration {
-        state: state.clone(),
-        session,
+        runtime: Arc::clone(&runtime),
+        session: session.clone(),
         service: service.clone(),
     };
     let mut next = 1;
     for method in &interface.methods {
         if let Err(code) = issue(
-            &state,
-            session,
+            &runtime,
+            &session,
             next,
             Command::RegisterMethod {
                 service: service.clone(),
@@ -230,8 +231,8 @@ async fn service_worker(
         next += 1;
     }
     if let Err(code) = issue(
-        &state,
-        session,
+        &runtime,
+        &session,
         next,
         Command::Provide {
             service: service.clone(),
@@ -253,8 +254,12 @@ async fn service_worker(
     let sequence = Rc::new(Cell::new(next));
     let last_ready = Rc::new(Cell::new(None::<bool>));
     let mut routed = route.borrow().clone();
-    let mut transport =
-        crate::outbound::Outbound::new(routed.clone(), domain, binding.security.clone());
+    let mut transport = crate::outbound::Outbound::new(
+        ctx.clone(),
+        routed.clone(),
+        domain,
+        binding.security.clone(),
+    );
     let mut calls = JoinSet::new();
     loop {
         if *stop.borrow() {
@@ -269,20 +274,20 @@ async fn service_worker(
                 while calls.join_next().await.is_some() {}
                 routed = route.borrow().clone();
                 last_ready.set(None);
-                transport = crate::outbound::Outbound::new(routed.clone(), domain,binding.security.clone());
+                transport = crate::outbound::Outbound::new(ctx.clone(), routed.clone(), domain, binding.security.clone());
             },
             message=rx.recv()=>{
                 let Some(message)=message else{break};
                 let ServerMessage::Event(Event::Invocation{token,method,payload,fire_and_forget,wire_prefix,..})=message else{continue};
-                if calls.len()>=REMOTE_CONCURRENT_CALLS {state.borrow_mut().fail_request(token,Error::new(ErrorCode::ResourceExhausted,"remote service concurrent request limit"));continue;}
-                let state=state.clone();let transport=transport.clone();let service=service.clone();let sequence=sequence.clone();let binding=binding.clone();let last_ready=last_ready.clone();
+                if calls.len()>=REMOTE_CONCURRENT_CALLS {runtime.fail_request(token,Error::new(ErrorCode::ResourceExhausted,"remote service concurrent request limit"));continue;}
+                let runtime=Arc::clone(&runtime);let call_session=session.clone();let transport=transport.clone();let service=service.clone();let sequence=sequence.clone();let binding=binding.clone();let last_ready=last_ready.clone();
                 let ordinary=routed.interface.member_e2e(method).is_some_and(|c|!c.protection.profile.method());
                 let policy=crate::host::receive_return_code(domain);
-                let guard = ForwardedCall { state: state.clone(), token, completed: false };
+                let guard = ForwardedCall { runtime: Arc::clone(&runtime), token, completed: false };
                 calls.spawn_local(async move{
                     let mut guard = guard;
-                    let Some(remaining)=state.borrow().request_remaining(token)else{guard.completed = true; return};
-                    let result=transport.call(Some((state.clone(),token)),method,payload,wire_prefix,fire_and_forget,remaining).await;
+                    let Some(remaining)=runtime.request_remaining(token)else{guard.completed = true; return};
+                    let result=transport.call(Some((Arc::clone(&runtime),token)),method,payload,wire_prefix,fire_and_forget,remaining).await;
                     // Capture the raw wire prefix BEFORE receive_return_code normalization
                     // so Ordinary Profile tamper detection (e.g. 0xc0 -> 0x00) stays intact.
                     let result=result.map(|reply|reply.map(|message|{
@@ -291,7 +296,6 @@ async fn service_worker(
                         (message.message_type,return_code,reply_prefix,Payload::from(message.payload))
                     }));
                     let dispatch = || {
-                        let mut runtime = state.borrow_mut();
                         let ok = result.is_ok();
                         if last_ready.get() != Some(ok)
                             && binding.current()
@@ -331,10 +335,10 @@ async fn service_worker(
                         };
                         sequence.set(next);
                         runtime.handle(
-                            session.id,
+                            &call_session,
                             Request {
                                 id,
-                                session: Some(session),
+                                session: Some(*call_session),
                                 command: Command::Reply {
                                     // The proxy only consumes invocations after registration.
                                     // The caller still receives the response and failures still propagate.
@@ -360,7 +364,7 @@ async fn service_worker(
     while calls.join_next().await.is_some() {}
 }
 pub fn start(
-    state: State,
+    ctx: Rc<crate::context::WorkerContext>,
     configs: Rc<RefCell<ConfigStore>>,
     discovered: Rc<RefCell<BTreeMap<ConfigKey, Route>>>,
     mut routes_changes: watch::Receiver<u64>,
@@ -368,11 +372,13 @@ pub fn start(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::task::spawn_local(async move {
+        let runtime = Arc::clone(ctx.runtime());
+        let shard = ctx.shard_index();
         let mut workers = BTreeMap::<ConfigKey, Worker>::new();
-        let mut control_changes = state.borrow().control_changes();
-        let mut host_changes = crate::host::changes();
-        let mut binding_changes = crate::endpoint_pool::binding_changes();
-        let mut pause_changes = state.borrow().domain_pause_changes();
+        let mut control_changes = runtime.control_changes_for_shard(shard);
+        let mut host_changes = ctx.host().changes();
+        let mut binding_changes = ctx.endpoints().binding_changes();
+        let mut pause_changes = runtime.domain_pause_changes_for_shard(shard);
         let mut fallback = tokio::time::interval(std::time::Duration::from_millis(500));
         fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -394,9 +400,8 @@ pub fn start(
                 .filter_map(|(key, remote)| Some((key.clone(), Route::from_config(remote)?)))
                 .collect();
             remotes.extend(discovered.borrow().clone());
-            let used: BTreeMap<ConfigKey, u64> = state
-                .borrow()
-                .used_services()
+            let used: BTreeMap<ConfigKey, u64> = runtime
+                .used_services_in_shard(shard)
                 .into_iter()
                 .map(|(service, period)| {
                     (
@@ -412,11 +417,11 @@ pub fn start(
                 .collect();
             remotes.retain(|key, _| {
                 used.contains_key(key)
-                    && !state.borrow().is_domain_paused(&key.domain)
+                    && !runtime.is_domain_paused(&key.domain)
                     && effective
                         .domains
                         .get(&key.domain)
-                        .is_some_and(crate::host::online)
+                        .is_some_and(|domain| ctx.host().online(domain))
             });
             let removed: Vec<_> = workers
                 .iter()
@@ -456,7 +461,7 @@ pub fn start(
                 let Some(domain) = effective.domains.get(&key.domain).cloned() else {
                     continue;
                 };
-                let Some(network_generation) = crate::host::generation(&domain) else {
+                let Some(network_generation) = ctx.host().generation(&domain) else {
                     continue;
                 };
                 let profile = remote
@@ -482,7 +487,7 @@ pub fn start(
                     let Some(profile) = profile.as_ref() else {
                         continue;
                     };
-                    match crate::endpoint_pool::security_profile(profile) {
+                    match ctx.endpoints().security_profile(profile) {
                         Ok(context) => Some(context),
                         Err(_) => continue,
                     }
@@ -495,6 +500,7 @@ pub fn start(
                     .unwrap_or_else(|| remote.interface.clone());
                 let interest_period = used[&key];
                 let binding = Rc::new(Binding {
+                    ctx: ctx.clone(),
                     domain,
                     network_generation,
                     interest_period,
@@ -504,7 +510,7 @@ pub fn start(
                 let (route, route_changes) = watch::channel(remote);
                 let (stop, receiver) = watch::channel(false);
                 let join = tokio::task::spawn_local(service_worker(
-                    state.clone(),
+                    ctx.clone(),
                     interface.clone(),
                     route_changes,
                     binding.clone(),
@@ -558,38 +564,39 @@ mod tests {
             instance_id: 1,
             major: 1,
         };
-        let mut runtime = someipx_runtime::Runtime::new(1);
+        let runtime = Arc::new(someipx_runtime::Runtime::new(1));
         let (tx, _rx) = runtime_channel(8);
         let consumer = runtime
             .attach_configured("consumer".into(), tx, &doc)
             .unwrap();
         runtime.handle(
-            consumer.id,
+            &consumer,
             Request {
                 id: 1,
-                session: Some(consumer),
+                session: Some(*consumer),
                 command: Command::Use {
                     service: service.clone(),
                 },
             },
         );
-        let state = crate::execution::SharedState::new(runtime);
-        let interest_period = state.borrow().used_service_period(&service).unwrap();
+        let ctx = crate::context::WorkerContext::for_test(Arc::clone(&runtime));
+        let interest_period = runtime.used_service_period(&service).unwrap();
         let route = Route::from_config(&doc.remote_services[0]).unwrap();
         let binding = Rc::new(Binding {
+            ctx: ctx.clone(),
             domain: doc.domains[0].clone(),
-            network_generation: crate::host::generation(&doc.domains[0]).unwrap_or(0),
+            network_generation: ctx.host().generation(&doc.domains[0]).unwrap_or(0),
             interest_period,
             profile: None,
             security: None,
         });
         let (tx, _owner_rx) = runtime_channel(8);
-        let owner = state.borrow_mut().attach("owner".into(), tx).unwrap();
-        state.borrow_mut().handle(
-            owner.id,
+        let owner = runtime.attach("owner".into(), tx).unwrap();
+        runtime.handle(
+            &owner,
             Request {
                 id: 1,
-                session: Some(owner),
+                session: Some(*owner),
                 command: Command::RegisterMethod {
                     service: service.clone(),
                     method: 1,
@@ -605,7 +612,7 @@ mod tests {
             let (stop_tx, stop_rx) = watch::channel(false);
             let started = std::time::Instant::now();
             let join = tokio::task::spawn_local(service_worker(
-                state.clone(),
+                ctx.clone(),
                 doc.remote_services[0].contract.clone(),
                 route_rx,
                 binding.clone(),
@@ -618,8 +625,7 @@ mod tests {
                 "conflicting remote proxy must back off instead of spinning"
             );
             assert!(
-                !state
-                    .borrow()
+                !runtime
                     .offered_services()
                     .iter()
                     .any(|(s, _)| s == &service),
