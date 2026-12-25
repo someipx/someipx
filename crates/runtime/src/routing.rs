@@ -324,7 +324,7 @@ impl DomainShard {
             return;
         }
         let p = self.remove_call(global, token).unwrap();
-        if p.deadline <= Instant::now() {
+        if p.deadline <= global.now() {
             self.finish_call(
                 global,
                 &p,
@@ -345,7 +345,7 @@ impl DomainShard {
             self.finish_call(
                 global,
                 &p,
-                Err(if p.deadline <= Instant::now() {
+                Err(if p.deadline <= global.now() {
                     GlobalState::err(ErrorCode::Timeout, "request deadline expired")
                 } else {
                     error
@@ -465,7 +465,7 @@ impl DomainShard {
         }
         if context
             .deadline
-            .is_some_and(|deadline| deadline <= Instant::now())
+            .is_some_and(|deadline| deadline <= global.now())
         {
             return Err(GlobalState::err(
                 ErrorCode::Timeout,
@@ -593,6 +593,7 @@ impl DomainShard {
                 let reply = self.alloc(global, caller, Resource::Provide(service.clone()))?;
                 self.invalidate_changed_access(global);
                 self.notify_service(global, &service);
+                self.maybe_propose_direct_for_service(global, &service, attachments);
                 reply
             }
             Command::Use { service } => {
@@ -669,11 +670,11 @@ impl DomainShard {
                     .map(|value| global.retain_payload(caller, value))
                     .transpose()?;
                 let value_wire_prefix = initial.as_ref().and(initial_wire_prefix);
-                self.alloc(
+                let reply = self.alloc(
                     global,
                     caller,
                     Resource::Field {
-                        service,
+                        service: service.clone(),
                         field_id: field,
                         getter,
                         setter,
@@ -681,7 +682,9 @@ impl DomainShard {
                         value: initial,
                         value_wire_prefix,
                     },
-                )?
+                )?;
+                self.maybe_propose_direct_for_service(global, &service, attachments);
+                reply
             }
             Command::Subscribe {
                 service,
@@ -818,6 +821,9 @@ impl DomainShard {
                 self.invalidate_changed_access(global);
                 if let Some(s) = affected {
                     self.notify_service(global, &s);
+                    if self.local_available(&s) {
+                        self.maybe_propose_direct_for_service(global, &s, attachments);
+                    }
                 }
                 match r.resource {
                     Resource::Use(service) => {
@@ -974,6 +980,9 @@ impl DomainShard {
                 let (s, n) = (service.clone(), *notifier);
                 if !initialized {
                     self.refresh_local_offers();
+                    if self.local_available(&s) {
+                        self.maybe_propose_direct_for_service(global, &s, attachments);
+                    }
                 }
                 if notify
                     && self.provider(caller, &s)
@@ -1006,7 +1015,8 @@ impl DomainShard {
                     .calls_lease
                     .try_acquire(&global.calls_quota, charged_bytes)
                 {
-                    let reason = if charged_bytes > CENTRALIZED_CALLS_MEMORY_BYTES {
+                    let limit = global.calls_quota.limit();
+                    let reason = if charged_bytes > limit {
                         ResourceReason::SingleItemTooLarge
                     } else {
                         ResourceReason::BytesExhausted
@@ -1015,7 +1025,7 @@ impl DomainShard {
                         ResourceKind::DaemonCentralizedCalls,
                         reason,
                         format_args!(
-                            "boot={} session={app} operation={operation} app={} stage=call_admission used={} limit={CENTRALIZED_CALLS_MEMORY_BYTES} requested={charged_bytes}",
+                            "boot={} session={app} operation={operation} app={} stage=call_admission used={} limit={limit} requested={charged_bytes}",
                             global.boot,
                             caller.name,
                             self.calls_lease.used()
@@ -1077,7 +1087,7 @@ impl DomainShard {
                 if rc != return_code::OK {
                     p.site.progress.sdk_failure = sdk_failure;
                 }
-                if p.deadline <= Instant::now() {
+                if p.deadline <= global.now() {
                     self.finish_call(
                         global,
                         &p,
@@ -1485,11 +1495,12 @@ impl Runtime {
 
     pub fn request_remaining(&self, token: u64) -> Option<Duration> {
         let s = decode_shard_id(token, self.shards.len())?;
+        let now = self.global.now();
         self.shards[s]
             .lock()
             .calls
             .get(&token)
-            .and_then(|p| p.deadline.checked_duration_since(Instant::now()))
+            .and_then(|p| p.deadline.checked_duration_since(now))
             .filter(|d| !d.is_zero())
     }
 
@@ -1534,7 +1545,7 @@ impl Runtime {
 
     /// Expire timed-out calls and unacked direct FDs on a single shard.
     pub fn expire_shard(&self, shard_index: usize) {
-        self.expire_shard_at(shard_index, Instant::now());
+        self.expire_shard_at(shard_index, self.global.now());
     }
 
     pub(crate) fn expire_shard_at(&self, shard_index: usize, now: Instant) {
@@ -1551,7 +1562,7 @@ impl Runtime {
     }
 
     pub fn expire(&self) {
-        self.expire_at(Instant::now());
+        self.expire_at(self.global.now());
     }
 
     pub(crate) fn expire_at(&self, now: Instant) {
@@ -1693,7 +1704,8 @@ impl Runtime {
                 }),
             },
             deadline: timeout_ms.map(|timeout| {
-                Instant::now()
+                self.global
+                    .now()
                     .checked_add(Duration::from_millis(timeout))
                     .unwrap()
             }),
@@ -2582,7 +2594,7 @@ impl Runtime {
         }
         if context
             .deadline
-            .is_some_and(|deadline| deadline <= Instant::now())
+            .is_some_and(|deadline| deadline <= self.global.now())
         {
             return Err(GlobalState::err(
                 ErrorCode::Timeout,

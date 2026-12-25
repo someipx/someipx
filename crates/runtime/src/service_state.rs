@@ -312,7 +312,7 @@ impl DomainShard {
         }
     }
 
-    pub(crate) fn current_service_interests(&self) -> BTreeSet<ServiceKey> {
+    pub(crate) fn current_service_interests(&self, now: Instant) -> BTreeSet<ServiceKey> {
         let mut interests: BTreeSet<_> = self
             .resources
             .values()
@@ -328,7 +328,6 @@ impl DomainShard {
                 None
             })
             .collect();
-        let now = Instant::now();
         for pending in self.calls.values() {
             if pending.deadline <= now
                 || !pending.caller.is_alive_relaxed()
@@ -402,7 +401,7 @@ impl DomainShard {
     }
 
     pub(crate) fn refresh_service_interests(&mut self, global: &GlobalState) {
-        let current = self.current_service_interests();
+        let current = self.current_service_interests(global.now());
         let mut changed = false;
         self.service_interests.retain(|service, _| {
             if current.contains(service) {
@@ -434,7 +433,11 @@ impl DomainShard {
         }
     }
 
-    pub(crate) fn used_service_period(&self, service: &ServiceKey) -> Option<u64> {
+    pub(crate) fn used_service_period(
+        &self,
+        global: &GlobalState,
+        service: &ServiceKey,
+    ) -> Option<u64> {
         let period = *self.service_interests.get(service)?;
         if self
             .local_interest_counts
@@ -445,7 +448,7 @@ impl DomainShard {
         {
             return Some(period);
         }
-        let now = Instant::now();
+        let now = global.now();
         let active_call = self.calls.values().any(|pending| {
             pending.deadline > now
                 && pending.caller.is_alive_relaxed()
@@ -465,7 +468,7 @@ impl DomainShard {
         active_call.then_some(period)
     }
 
-    pub(crate) fn used_services(&self) -> Vec<(ServiceKey, u64)> {
+    pub(crate) fn used_services(&self, global: &GlobalState) -> Vec<(ServiceKey, u64)> {
         if !self.uncovered_remote_interests {
             return self
                 .service_interests
@@ -473,7 +476,7 @@ impl DomainShard {
                 .map(|(service, period)| (service.clone(), *period))
                 .collect();
         }
-        let current = self.current_service_interests();
+        let current = self.current_service_interests(global.now());
         self.service_interests
             .iter()
             .filter(|(service, _)| current.contains(*service))
@@ -1415,19 +1418,21 @@ impl Runtime {
 
     pub fn used_service_period(&self, service: &ServiceKey) -> Option<u64> {
         let shard_idx = self.shard_for_domain(&service.domain);
-        self.shards[shard_idx].lock().used_service_period(service)
+        self.shards[shard_idx]
+            .lock()
+            .used_service_period(&self.global, service)
     }
 
     pub fn used_services(&self) -> Vec<(ServiceKey, u64)> {
         let mut out = Vec::new();
         for slot in &self.shards {
-            out.extend(slot.lock().used_services());
+            out.extend(slot.lock().used_services(&self.global));
         }
         out
     }
 
     pub fn used_services_in_shard(&self, shard: usize) -> Vec<(ServiceKey, u64)> {
-        self.shards[shard].lock().used_services()
+        self.shards[shard].lock().used_services(&self.global)
     }
 
     pub fn discovery_status(&self, service: ServiceKey, discovered: bool) {

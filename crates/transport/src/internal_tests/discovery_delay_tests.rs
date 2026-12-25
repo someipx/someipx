@@ -453,3 +453,86 @@ fn wildcard_find_uses_each_offers_response_policy() {
     .unwrap();
     assert_eq!(offer.entries[0].instance, 2);
 }
+
+#[test]
+fn simulated_engine_virtual_clock_drives_exact_deadlines_and_validity() {
+    let local: SocketAddr = "10.10.0.1:30490".parse().unwrap();
+    let multicast: SocketAddr = "239.255.43.91:30490".parse().unwrap();
+    let peer: SocketAddr = "10.10.0.2:30490".parse().unwrap();
+    let mut engine = DiscoveryEngine::simulated(local, multicast, 64, 0x51a0).unwrap();
+    engine
+        .provide(
+            key(),
+            1,
+            2,
+            vec![OptionValue::ipv4([10, 10, 0, 1], 30500, false, false)],
+            vec![1],
+            OfferConfig {
+                schedule: OfferTiming {
+                    initial_ms: 50,
+                    repetition_base_ms: 100,
+                    repetitions: 1,
+                    cyclic_ms: 1000,
+                },
+                response_min_ms: 10,
+                response_max_ms: 30,
+            },
+        )
+        .unwrap();
+    assert_eq!(engine.clock_ms(), 0);
+    engine.advance_clock(49).unwrap();
+    assert!(engine.pop_outbound().is_none());
+    engine.advance_clock(1).unwrap();
+    let (dst, raw) = engine.pop_outbound().expect("initial Offer at t=50ms");
+    assert_eq!(dst, multicast);
+    assert_eq!(engine.outbound_session(multicast), Some((2, true)));
+    let msg = Message::decode(&raw, 1400, Default::default()).unwrap();
+    assert_eq!(msg.session_id, 1);
+
+    let mut sub =
+        Entry::eventgroup(entry_type::SUBSCRIBE_EVENTGROUP, 0x1234, 1, 1, 1, 0, 2).unwrap();
+    sub.first_count = 1;
+    let sub_pkt = Packet {
+        reboot: true,
+        unicast: true,
+        entries: vec![sub],
+        options: vec![OptionValue::ipv4([10, 10, 0, 2], 30600, false, false)],
+    };
+    engine
+        .inject_datagram(crate::datagram::Datagram {
+            bytes: sub_pkt.encode(1).unwrap().encode().unwrap(),
+            source: peer,
+            destination: local.ip(),
+            interface: 0,
+        })
+        .unwrap();
+    assert!(engine.has_peer(peer));
+    let (ack_dst, _) = engine.pop_outbound().expect("unicast ACK");
+    assert_eq!(ack_dst, peer);
+    assert_eq!(engine.outbound_session(peer), Some((2, true)));
+    let Some(Event::Subscribed { registration, .. }) = engine.next_event() else {
+        panic!("expected Event::Subscribed");
+    };
+    let validity = engine
+        .provider_subscription_validity(registration)
+        .expect("live validity");
+    assert!(validity.is_valid());
+
+    // Subscribe accepted at t=50ms with TTL=2s expires at exact t=2050ms.
+    engine.advance_clock(1999).unwrap();
+    while engine.pop_outbound().is_some() {}
+    assert_eq!(engine.clock_ms(), 2049);
+    assert!(validity.is_valid());
+    assert_eq!(engine.inspect().provided_subscriptions, 1);
+
+    engine.advance_clock(1).unwrap();
+    assert_eq!(engine.clock_ms(), 2050);
+    assert!(!validity.is_valid());
+    assert_eq!(engine.inspect().provided_subscriptions, 0);
+    assert_eq!(engine.inspect().expired_provided_subscriptions, 0);
+    assert_eq!(
+        engine.outbound_session(peer),
+        Some((2, true)),
+        "subscription TTL expiry must not reset peer outbound Session ID"
+    );
+}

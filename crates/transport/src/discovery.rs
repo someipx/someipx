@@ -160,14 +160,21 @@ struct RegistrationValidity {
     live: Cell<bool>,
     lease: Cell<Lease>,
     origin: Cell<Instant>,
+    virtual_clock: Option<Rc<Cell<u64>>>,
     association: RefCell<Option<SubscriptionLifetime>>,
 }
 impl SubscriptionValidity {
-    fn new(origin: Instant, lease: Lease, association: Option<SubscriptionLifetime>) -> Self {
+    fn new(
+        origin: Instant,
+        virtual_clock: Option<Rc<Cell<u64>>>,
+        lease: Lease,
+        association: Option<SubscriptionLifetime>,
+    ) -> Self {
         Self(Rc::new(RegistrationValidity {
             live: Cell::new(true),
             lease: Cell::new(lease),
             origin: Cell::new(origin),
+            virtual_clock,
             association: RefCell::new(association),
         }))
     }
@@ -182,14 +189,17 @@ impl SubscriptionValidity {
                 .is_none_or(|valid| valid())
     }
     pub fn is_valid(&self) -> bool {
-        self.valid_at(
-            self.0
+        let now = match &self.0.virtual_clock {
+            Some(clock) => clock.get(),
+            None => self
+                .0
                 .origin
                 .get()
                 .elapsed()
                 .as_millis()
                 .min(u64::MAX as u128) as u64,
-        )
+        };
+        self.valid_at(now)
     }
     /// Report an actual failure of a write involving this registration.
     pub fn fail(&self) {
@@ -376,8 +386,85 @@ struct Sender {
     datagram_ip: IpAddr,
     sd: SocketAddr,
 }
+enum TransportBackend {
+    Socket(crate::datagram::DatagramSocket),
+    Simulated {
+        local: SocketAddr,
+        interface: u32,
+        sent: RefCell<VecDeque<(SocketAddr, Vec<u8>)>>,
+    },
+}
+impl TransportBackend {
+    #[inline]
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::Socket(socket) => socket.local_addr(),
+            Self::Simulated { local, .. } => *local,
+        }
+    }
+    #[inline]
+    fn interface_index(&self) -> u32 {
+        match self {
+            Self::Socket(socket) => socket.interface_index(),
+            Self::Simulated { interface, .. } => *interface,
+        }
+    }
+    fn send_to(&self, bytes: &[u8], target: SocketAddr) -> Result<(), Error> {
+        match self {
+            Self::Socket(socket) => socket.send_to(bytes, target),
+            Self::Simulated { sent, .. } => {
+                sent.borrow_mut().push_back((target, bytes.to_vec()));
+                Ok(())
+            }
+        }
+    }
+    fn recv(&self, timeout: Duration) -> Result<crate::datagram::Datagram, Error> {
+        match self {
+            Self::Socket(socket) => socket.recv(timeout),
+            Self::Simulated { .. } => Err(Error::Timeout),
+        }
+    }
+    fn try_recv(&self) -> Result<crate::datagram::Datagram, Error> {
+        match self {
+            Self::Socket(socket) => socket.try_recv(),
+            Self::Simulated { .. } => Err(Error::Timeout),
+        }
+    }
+    #[cfg(any(unix, test))]
+    fn nonblocking_descriptors(
+        &self,
+    ) -> Result<(std::net::UdpSocket, Option<std::net::UdpSocket>), Error> {
+        match self {
+            Self::Socket(socket) => socket.nonblocking_descriptors(),
+            Self::Simulated { .. } => Err(WireError::Configuration.into()),
+        }
+    }
+}
+/// Read-only structural and lease snapshot of [`DiscoveryEngine`] for deterministic verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveryInspection {
+    pub now_ms: u64,
+    pub peer_capacity: usize,
+    pub peers: usize,
+    pub peer_capacity_drops: u64,
+    pub multicast_next_session: u16,
+    pub multicast_reboot: bool,
+    pub active_offers: usize,
+    pub withdrawing_offers: usize,
+    pub active_remotes: usize,
+    pub expired_unreported_remotes: usize,
+    pub wanted_subscriptions: usize,
+    pub active_wanted_subscriptions: usize,
+    pub expired_active_wanted_subscriptions: usize,
+    pub provided_subscriptions: usize,
+    pub expired_provided_subscriptions: usize,
+    pub delayed_actions: usize,
+    pub scheduled_finds: usize,
+    pub queued_events: usize,
+    pub outbound_packets: usize,
+}
 pub struct DiscoveryEngine {
-    udp: crate::datagram::DatagramSocket,
+    udp: TransportBackend,
     #[cfg(unix)]
     readiness: Option<DatagramReadiness>,
     nonblocking: bool,
@@ -385,6 +472,8 @@ pub struct DiscoveryEngine {
     batching: bool,
     target: SocketAddr,
     origin: Instant,
+    virtual_clock: Option<Rc<Cell<u64>>>,
+    delay_rng: Option<u64>,
     peers: HashMap<SocketAddr, Peer>,
     multicast_session: SendSession,
     peer_capacity_drops: u64,
@@ -444,7 +533,7 @@ impl DiscoveryEngine {
             return Err(WireError::Configuration.into());
         }
         Ok(Self {
-            udp,
+            udp: TransportBackend::Socket(udp),
             #[cfg(unix)]
             readiness: None,
             nonblocking: false,
@@ -452,6 +541,8 @@ impl DiscoveryEngine {
             batching: false,
             target,
             origin: Instant::now(),
+            virtual_clock: None,
+            delay_rng: None,
             peers: HashMap::new(),
             multicast_session: SendSession::default(),
             peer_capacity_drops: 0,
@@ -481,6 +572,190 @@ impl DiscoveryEngine {
             #[cfg(test)]
             send_failures: VecDeque::new(),
         })
+    }
+    /// Construct an in-memory virtual-clock SOME/IP-SD engine starting at `0 ms`
+    /// with deterministic seeded jitter selection and zero OS UDP sockets.
+    pub fn simulated(
+        local: SocketAddr,
+        target: SocketAddr,
+        max_objects: usize,
+        seed: u64,
+    ) -> Result<Self, Error> {
+        if max_objects == 0
+            || local.ip().is_unspecified()
+            || local.ip().is_multicast()
+            || local.port() == 0
+            || local.is_ipv4() != target.is_ipv4()
+        {
+            return Err(WireError::Configuration.into());
+        }
+        Ok(Self {
+            udp: TransportBackend::Simulated {
+                local,
+                interface: 0,
+                sent: RefCell::new(VecDeque::new()),
+            },
+            #[cfg(unix)]
+            readiness: None,
+            nonblocking: false,
+            outbound: VecDeque::new(),
+            batching: false,
+            target,
+            origin: Instant::now(),
+            virtual_clock: Some(Rc::new(Cell::new(0))),
+            delay_rng: Some(seed ^ 0x9e37_79b9_7f4a_7c15),
+            peers: HashMap::new(),
+            multicast_session: SendSession::default(),
+            peer_capacity_drops: 0,
+            send_errors: 0,
+            offered: HashMap::new(),
+            remote: HashMap::new(),
+            remote_losses: HashMap::new(),
+            wanted: HashMap::new(),
+            provided: HashMap::new(),
+            provider_subscription_revision: 0,
+            next_provider_registration: Some(1),
+            static_subscribers: HashMap::new(),
+            finds: vec![],
+            find_schedule: HashMap::new(),
+            find_timing: None,
+            events: VecDeque::new(),
+            max_objects,
+            retry_delay_ms: 500,
+            retry_max: 3,
+            subscription_validator: None,
+            offer_validator: None,
+            ack_validator: None,
+            subscription_response_range: (0, 0),
+            allowed_subscriber_addresses: BTreeSet::new(),
+            reply_to_find_without_unicast_flag: true,
+            delayed: VecDeque::new(),
+            #[cfg(test)]
+            send_failures: VecDeque::new(),
+        })
+    }
+    fn sample_delay(&mut self, min: u64, max: u64) -> Result<u64, Error> {
+        if min > max || max > 60_000 {
+            return Err(WireError::Configuration.into());
+        }
+        if min == max {
+            return Ok(min);
+        }
+        if let Some(state) = &mut self.delay_rng {
+            let width = max - min + 1;
+            loop {
+                *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = *state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                let value = z ^ (z >> 31);
+                let limit = u64::MAX - u64::MAX % width;
+                if value < limit {
+                    return Ok(min + value % width);
+                }
+            }
+        }
+        random_delay(min, max)
+    }
+    pub fn clock_ms(&self) -> u64 {
+        self.now()
+    }
+    /// Advance the virtual monotonic clock by `delta_ms` and drive all due SD
+    /// timers and ready outbound transmissions.
+    pub fn advance_clock(&mut self, delta_ms: u64) -> Result<(), Error> {
+        let Some(clock) = &self.virtual_clock else {
+            return Err(WireError::Configuration.into());
+        };
+        clock.set(clock.get().saturating_add(delta_ms));
+        self.flush_all_ready()?;
+        let tick_res = self.tick();
+        let flush_res = self.flush_all_ready();
+        tick_res.and(flush_res)
+    }
+    /// Feed an inbound UDP datagram into the simulated SD engine and flush
+    /// resulting outbound transmissions.
+    pub fn inject_datagram(&mut self, datagram: crate::datagram::Datagram) -> Result<(), Error> {
+        if self.virtual_clock.is_none() {
+            return Err(WireError::Configuration.into());
+        }
+        let recv_res = self.receive_datagram(datagram);
+        let flush_res = self.flush_all_ready();
+        recv_res.and(flush_res)
+    }
+    fn flush_all_ready(&mut self) -> Result<(), Error> {
+        let max_passes = self.outbound.len() / 32 + 2;
+        for _ in 0..max_passes {
+            if self.next_send_index().is_none() {
+                break;
+            }
+            self.flush_outbound()?;
+        }
+        Ok(())
+    }
+    /// Pop the oldest transmitted raw wire datagram `(target, bytes)` in simulated mode.
+    pub fn pop_outbound(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+        match &self.udp {
+            TransportBackend::Socket(_) => None,
+            TransportBackend::Simulated { sent, .. } => sent.borrow_mut().pop_front(),
+        }
+    }
+    /// Check whether `peer` holds an admitted logical peer slot.
+    pub fn has_peer(&self, peer: SocketAddr) -> bool {
+        self.peers.contains_key(&peer)
+    }
+    /// Inspect `(next_session_id, reboot_flag)` for multicast `target` or an admitted unicast `peer`.
+    pub fn outbound_session(&self, target: SocketAddr) -> Option<(u16, bool)> {
+        if target == self.target || target.ip().is_multicast() {
+            Some((self.multicast_session.next, self.multicast_session.reboot))
+        } else {
+            self.peers
+                .get(&target)
+                .map(|peer| (peer.send.next, peer.send.reboot))
+        }
+    }
+    /// Capture a read-only structural and lease snapshot at the current clock instant.
+    pub fn inspect(&self) -> DiscoveryInspection {
+        let now = self.now();
+        let active_offers = self.offered.values().filter(|o| !o.withdrawing).count();
+        let withdrawing_offers = self.offered.values().filter(|o| o.withdrawing).count();
+        let active_remotes = self.remote.values().filter(|r| r.lease.valid(now)).count();
+        let expired_unreported_remotes =
+            self.remote.values().filter(|r| !r.lease.valid(now)).count();
+        let wanted_subscriptions = self.wanted.len();
+        let active_wanted_subscriptions = self
+            .wanted
+            .values()
+            .filter(|s| s.state == SubscriptionState::Active && s.lease.valid(now))
+            .count();
+        let expired_active_wanted_subscriptions = self
+            .wanted
+            .values()
+            .filter(|s| s.state == SubscriptionState::Active && !s.lease.valid(now))
+            .count();
+        let provided_subscriptions = self.provided.len();
+        let expired_provided_subscriptions =
+            self.provided.values().filter(|s| !s.valid(now)).count();
+        DiscoveryInspection {
+            now_ms: now,
+            peer_capacity: self.max_objects,
+            peers: self.peers.len(),
+            peer_capacity_drops: self.peer_capacity_drops,
+            multicast_next_session: self.multicast_session.next,
+            multicast_reboot: self.multicast_session.reboot,
+            active_offers,
+            withdrawing_offers,
+            active_remotes,
+            expired_unreported_remotes,
+            wanted_subscriptions,
+            active_wanted_subscriptions,
+            expired_active_wanted_subscriptions,
+            provided_subscriptions,
+            expired_provided_subscriptions,
+            delayed_actions: self.delayed.len(),
+            scheduled_finds: self.find_schedule.len(),
+            queued_events: self.events.len() + self.deferred_events(),
+            outbound_packets: self.outbound.len(),
+        }
     }
     /// Trusted deployment alternatives to the IP source of the Subscribe datagram.
     pub fn set_allowed_subscriber_addresses(&mut self, addresses: BTreeSet<IpAddr>) {
@@ -530,7 +805,7 @@ impl DiscoveryEngine {
             }
             Delayed::Subscribe(..) => self.subscription_response_range,
         };
-        let delay = random_delay(range.0, range.1)?;
+        let delay = self.sample_delay(range.0, range.1)?;
         self.delayed
             .push_back((self.now().saturating_add(delay), action));
         Ok(delay)
@@ -559,7 +834,10 @@ impl DiscoveryEngine {
         Ok(())
     }
     fn now(&self) -> u64 {
-        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+        match &self.virtual_clock {
+            Some(clock) => clock.get(),
+            None => self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        }
     }
     fn deferred_events(&self) -> usize {
         self.outbound
@@ -1447,14 +1725,10 @@ impl DiscoveryEngine {
     }
     fn start_find(&mut self, query: FindIdentity) -> Result<(), Error> {
         if let Some((minimum, maximum, base, repetitions)) = self.find_timing {
+            let delay = self.sample_delay(minimum, maximum)?;
             self.find_schedule.insert(
                 query,
-                (
-                    self.now().saturating_add(random_delay(minimum, maximum)?),
-                    0,
-                    base,
-                    repetitions,
-                ),
+                (self.now().saturating_add(delay), 0, base, repetitions),
             );
         }
         Ok(())
@@ -3103,7 +3377,12 @@ impl DiscoveryEngine {
                         previous.validity.renew(self.origin, lease, association);
                         previous.validity.clone()
                     } else {
-                        SubscriptionValidity::new(self.origin, lease, association)
+                        SubscriptionValidity::new(
+                            self.origin,
+                            self.virtual_clock.clone(),
+                            lease,
+                            association,
+                        )
                     };
                     if previous_registration.is_none() {
                         self.next_provider_registration = registration.generation.checked_add(1);

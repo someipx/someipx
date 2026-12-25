@@ -91,6 +91,20 @@ impl DirectCoordinator {
             active_grants: self.grants.len(),
         }
     }
+
+    pub(crate) fn unacked_fd_count(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.grants
+                .values()
+                .filter(|g| g.provider_fd.is_some() || g.caller_fd.is_some())
+                .count()
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
 }
 
 fn peer_ref_and_identity(
@@ -108,7 +122,11 @@ fn peer_ref_and_identity(
 }
 
 impl DomainShard {
-    fn has_other_local_service_owner(&self, provider_id: u64, service: &ServiceKey) -> bool {
+    pub(crate) fn has_other_local_service_owner(
+        &self,
+        provider_id: u64,
+        service: &ServiceKey,
+    ) -> bool {
         self.resources.values().any(|r| {
             r.owner.id() != provider_id
                 && r.owner.role == AppRole::Local
@@ -467,7 +485,7 @@ impl DomainShard {
             entry.caller_fd = caller_fd.clone();
             self.direct
                 .unacked_fds
-                .push_back((Instant::now() + DIRECT_ATTACH_FD_HOLD, key));
+                .push_back((global.now() + DIRECT_ATTACH_FD_HOLD, key));
         }
         global.flight_recorder.record(
             "direct",

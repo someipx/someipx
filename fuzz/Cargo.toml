@@ -11,7 +11,10 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 someipx-config = { path = "../crates/config" }
 someipx-ipc = { path = "../crates/ipc" }
+someipx-runtime = { path = "../crates/runtime" }
+someipx-transport = { path = "../crates/transport" }
 someipx-wire = { path = "../crates/wire" }
+tokio = "=1.46.1"
 
 [[bin]]
 name = "wire_message"
@@ -41,4 +44,14 @@ doc = false
 [[bin]]
 name = "config_toml"
 path = "fuzz_targets/config_toml.rs"
+doc = false
+
+[[bin]]
+name = "runtime_stateful"
+path = "fuzz_targets/runtime_stateful.rs"
+doc = false
+
+[[bin]]
+name = "sd_stateful"
+path = "fuzz_targets/sd_stateful.rs"
 doc = false
