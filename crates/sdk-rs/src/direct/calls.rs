@@ -1242,7 +1242,18 @@ impl DirectManager {
                 true,
             ) {
                 Ok(_) => delivered.push(handle),
-                Err(e) if matches!(e.code, ErrorCode::Disconnected | ErrorCode::StaleHandle) => {}
+                // A departing or revoked direct subscriber may close its peer
+                // socket (`EPIPE`/`ECONNRESET` -> `ErrorCode::Transport`, which
+                // `send_one_way` already detached via `fail_all`) before the
+                // local reader thread or daemon `DirectDetach` marks the grant
+                // `Disconnected`. Leave `handle` out of `delivered` so remaining
+                // subscribers (including centralized fallback) still receive the
+                // publication without failing the provider's `publish_event`.
+                Err(e)
+                    if matches!(
+                        e.code,
+                        ErrorCode::Disconnected | ErrorCode::StaleHandle | ErrorCode::Transport
+                    ) => {}
                 Err(e) if e.code == ErrorCode::ResourceExhausted => {
                     delivered.push(handle);
                     failure.get_or_insert(e);

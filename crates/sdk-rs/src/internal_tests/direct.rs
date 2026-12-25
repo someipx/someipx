@@ -2221,3 +2221,167 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
     );
     assert_eq!(run_case(err(ErrorCode::Cancelled, "policy revoked")), None);
 }
+
+#[test]
+fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
+    use someipx_ipc::{ControlResourceRef, DirectGrant, DirectPeerRef, ServiceKey};
+
+    let manager = Arc::new(DirectManager::new(
+        "provider".into(),
+        Session {
+            boot: 1,
+            id: 2,
+            generation: 1,
+        },
+        test_pools(),
+    ));
+    // `make_pair_on_reactor` spawns only the writer task (no reader task), so
+    // dropping `dead_peer` guarantees the very next synchronous write inside
+    // `publish_local` observes `EPIPE` (`ErrorCode::Transport`) before any
+    // reader EOF handler can transition the connection to `Disconnected`.
+    let (conn_dead, dead_peer, _app_dead) = make_pair_on_reactor(
+        &manager,
+        DirectRole::Provider,
+        Session {
+            boot: 1,
+            id: 10,
+            generation: 1,
+        },
+        "sub-departing",
+    );
+    let (conn_live, mut live_peer, _app_live) = make_pair_on_reactor(
+        &manager,
+        DirectRole::Provider,
+        Session {
+            boot: 1,
+            id: 11,
+            generation: 1,
+        },
+        "sub-live",
+    );
+
+    let make_grant = |grant_id: u64, generation: u64, peer_id: u64, sub_handle: u64| DirectGrant {
+        channel: grant_id,
+        key: test_grant_key(grant_id),
+        generation,
+        role: DirectRole::Provider,
+        service: ServiceKey {
+            domain: "local".into(),
+            service_id: 0x1234,
+            instance_id: 1,
+            major: 1,
+        },
+        minor: 0,
+        methods: vec![0x8001],
+        fire_and_forget: vec![0x8001],
+        subscription: Some(sub_handle),
+        provider_resource: ControlResourceRef {
+            session: Session {
+                boot: 1,
+                id: 2,
+                generation: 1,
+            },
+            handle: 11,
+        },
+        token_resource: ControlResourceRef {
+            session: Session {
+                boot: 1,
+                id: peer_id,
+                generation: 1,
+            },
+            handle: 22,
+        },
+        peer: DirectPeerRef {
+            session: Session {
+                boot: 1,
+                id: peer_id,
+                generation: 1,
+            },
+            application: format!("sub-{peer_id}"),
+        },
+    };
+
+    let grant_dead = Arc::new(make_grant(501, 1, 10, 701));
+    let grant_live = Arc::new(make_grant(502, 2, 11, 702));
+    conn_dead.submit.lock().grants.insert(1, grant_dead.clone());
+    conn_live.submit.lock().grants.insert(2, grant_live.clone());
+    {
+        let mut st = manager.state.lock();
+        st.daemon_online = true;
+        st.grants.insert(
+            (grant_dead.key, 1),
+            GrantRecord {
+                subscription: Some(701),
+                role: DirectRole::Provider,
+                service: test_service(),
+                methods: [0x8001].into_iter().collect(),
+                token_handle: 22,
+                conn: conn_dead.clone(),
+            },
+        );
+        st.grants.insert(
+            (grant_live.key, 2),
+            GrantRecord {
+                subscription: Some(702),
+                role: DirectRole::Provider,
+                service: test_service(),
+                methods: [0x8001].into_iter().collect(),
+                token_handle: 22,
+                conn: conn_live.clone(),
+            },
+        );
+    }
+
+    // Close the departing subscriber peer socket; `publish_local` must detach
+    // `conn_dead`, omit `701` from `delivered` (so centralized fallback can
+    // deliver if still subscribed), deliver to `702`, and return `failure = None`.
+    drop(dead_peer);
+    let (delivered, failure) = manager
+        .publish_local(
+            test_service(),
+            0x8001,
+            None,
+            &Payload::from(b"fanout-payload".as_slice()),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(delivered, vec![702]);
+    assert!(
+        failure.is_none(),
+        "unexpected publish_local failure: {failure:?}"
+    );
+    assert!(conn_dead.closed.load(Ordering::Acquire));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let msg = rt
+        .block_on(read_direct_frame_async(&mut live_peer, MAX_FRAME))
+        .unwrap();
+    match msg {
+        someipx_ipc::direct::DirectMessage::Request {
+            method, payload, ..
+        } => {
+            assert_eq!(method, 0x8001);
+            assert_eq!(payload.as_slice(), b"fanout-payload");
+        }
+        other => panic!("expected direct event frame, got {other:?}"),
+    }
+
+    // Also verify when ONLY a departing subscriber was registered: `delivered`
+    // is empty and `failure` is `None` so `publish_direct` returns `Ok(false)`
+    // and falls through to full centralized `Command::Publish`.
+    drop(live_peer);
+    let (delivered_after, failure_after) = manager
+        .publish_local(
+            test_service(),
+            0x8001,
+            None,
+            &Payload::from(b"central-fallback".as_slice()),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert!(delivered_after.is_empty());
+    assert!(failure_after.is_none());
+}
