@@ -1,7 +1,8 @@
 //! Code generator turning `.sidl` data definitions, a shared serialization profile,
-//! and optional rare per-type overrides into standalone Rust and C99 codecs.
+//! and optional rare per-type overrides into standalone Rust, C99, and C++17 codecs.
 
 pub mod c_gen;
+pub mod cpp_gen;
 pub mod parser;
 pub mod rust_gen;
 pub mod schema;
@@ -74,4 +75,8 @@ pub fn generate_c_code(
         c_gen::generate_c_header(schema, guard_name, symbol_prefix),
         c_gen::generate_c_source(schema, header_include, symbol_prefix),
     )
+}
+
+pub fn generate_cpp_code(schema: &Schema, guard_name: &str, namespace: &str) -> String {
+    cpp_gen::generate_cpp_header(schema, guard_name, namespace)
 }

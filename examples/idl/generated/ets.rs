@@ -1704,10 +1704,7 @@ impl Tagged {
                 match tag.data_id {
                     1 => {
                         if opt_choice.is_some() { return Err(CodecError::DuplicateTlvTag(1)); }
-                        let val = reader.read_scoped(tag.wire_type.length_width(LengthWidth::Four)?, |reader| {
-                            let inner = Choice::decode_body(reader)?;
-                            Ok(inner)
-                        })?;
+                        let val = reader.read_framed(tag.wire_type.length_width(LengthWidth::Four)?, 0, Choice::decode_body)?;
                         opt_choice = Some(val);
                     }
                     2 => {

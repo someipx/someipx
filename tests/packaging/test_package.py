@@ -154,7 +154,7 @@ class PackageContents(unittest.TestCase):
             'README.zh-CN.md',
             'crates/sdk-rs/src/lib.rs', 'crates/sdk-rs/src/nested/handler.rs',
             'crates/codegen/tests/typed_codec.rs', 'crates/codegen/tests/codec_vectors.json',
-            'examples/idl/ets.sidl', 'examples/idl/generated/ets.c',
+            'examples/idl/ets.sidl', 'examples/idl/generated/ets.c', 'examples/idl/generated/ets.hpp',
             'doc/design.md', 'doc/standards.md', 'doc/user/README.md',
             'doc/en/design.md', 'doc/en/standards.md', 'doc/en/user/README.md',
             'doc/diagrams/runtime-architecture.drawio.svg',

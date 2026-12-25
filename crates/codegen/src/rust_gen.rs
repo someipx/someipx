@@ -429,6 +429,18 @@ fn emit_tlv_field_encode(out: &mut String, f: &FieldDef, width: LengthWidth) {
         // For dynamic String / Vec inside TLV, the TLV Length8/16/32 field IS the length prefix.
         match &f.ty {
             FieldType::String(cfg) if cfg.fixed_bytes.is_none() => {
+                if !cfg.null_terminated {
+                    let err = if cfg.encoding == StringEncoding::Utf8 {
+                        "InvalidUtf8"
+                    } else {
+                        "InvalidUtf16"
+                    };
+                    writeln!(
+                        out,
+                        "{indent}if {var_name}.as_bytes().contains(&0) {{ return Err(CodecError::{err}); }}"
+                    )
+                    .unwrap();
+                }
                 let unprefixed = string_spec_tlv_rust(cfg, len_width);
                 writeln!(out, "{indent}{unprefixed}").unwrap();
                 writeln!(
@@ -544,6 +556,18 @@ fn emit_tlv_struct_decode(out: &mut String, def: &StructDef) {
                         cfg.bom
                     )
                     .unwrap();
+                    if !cfg.null_terminated {
+                        let err = if cfg.encoding == StringEncoding::Utf8 {
+                            "InvalidUtf8"
+                        } else {
+                            "InvalidUtf16"
+                        };
+                        writeln!(
+                            out,
+                            "                        if val.as_bytes().contains(&0) {{ return Err(CodecError::{err}); }}"
+                        )
+                        .unwrap();
+                    }
                     writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
                 }
                 FieldType::Vec {
@@ -596,27 +620,27 @@ fn emit_tlv_struct_decode(out: &mut String, def: &StructDef) {
                     writeln!(out, "                        }})?;").unwrap();
                     writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
                 }
+                FieldType::Named { name, .. } => {
+                    writeln!(
+                        out,
+                        "                        let val = reader.read_framed({lw_expr}, 0, {name}::decode_body)?;"
+                    )
+                    .unwrap();
+                    writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
+                }
                 _ => {
                     writeln!(
                         out,
                         "                        let val = reader.read_scoped({lw_expr}, |reader| {{"
                     )
                     .unwrap();
-                    if let FieldType::Named { name, .. } = &f.ty {
-                        writeln!(
-                            out,
-                            "                            let inner = {name}::decode_body(reader)?;"
-                        )
-                        .unwrap();
-                    } else {
-                        emit_decode_expr(
-                            out,
-                            "inner",
-                            &f.ty,
-                            f.byte_order,
-                            "                            ",
-                        );
-                    }
+                    emit_decode_expr(
+                        out,
+                        "inner",
+                        &f.ty,
+                        f.byte_order,
+                        "                            ",
+                    );
                     writeln!(out, "                            Ok(inner)").unwrap();
                     writeln!(out, "                        }})?;").unwrap();
                     writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
@@ -699,6 +723,18 @@ fn emit_encode_expr(
             writeln!(out, "{indent}{stmt}").unwrap();
         }
         FieldType::String(cfg) => {
+            if !cfg.null_terminated {
+                let err = if cfg.encoding == StringEncoding::Utf8 {
+                    "InvalidUtf8"
+                } else {
+                    "InvalidUtf16"
+                };
+                writeln!(
+                    out,
+                    "{indent}if {expr}.as_bytes().contains(&0) {{ return Err(CodecError::{err}); }}"
+                )
+                .unwrap();
+            }
             let spec = string_spec_expr(*cfg);
             writeln!(out, "{indent}writer.write_string({borrow}{expr}, {spec})?;").unwrap();
         }
@@ -750,6 +786,18 @@ fn emit_decode_expr(out: &mut String, var: &str, ty: &FieldType, order: ByteOrde
         FieldType::String(cfg) => {
             let spec = string_spec_expr(*cfg);
             writeln!(out, "{indent}let {var} = reader.read_string({spec})?;").unwrap();
+            if !cfg.null_terminated {
+                let err = if cfg.encoding == StringEncoding::Utf8 {
+                    "InvalidUtf8"
+                } else {
+                    "InvalidUtf16"
+                };
+                writeln!(
+                    out,
+                    "{indent}if {var}.as_bytes().contains(&0) {{ return Err(CodecError::{err}); }}"
+                )
+                .unwrap();
+            }
         }
         FieldType::Vec {
             elem,

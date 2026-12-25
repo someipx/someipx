@@ -306,13 +306,78 @@ fn emit_c_enum_decl(out: &mut String, def: &EnumDef) {
     writeln!(out).unwrap();
 }
 
+pub fn is_c_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "auto"
+            | "bool"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "true"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+            | "_Alignas"
+            | "_Alignof"
+            | "_Atomic"
+            | "_Bool"
+            | "_Complex"
+            | "_Generic"
+            | "_Imaginary"
+            | "_Noreturn"
+            | "_Static_assert"
+            | "_Thread_local"
+    )
+}
+
+pub fn c_ident(name: &str) -> String {
+    if is_c_keyword(name) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
 fn emit_c_struct_decl(out: &mut String, def: &StructDef) {
     writeln!(out, "struct {} {{", def.name).unwrap();
+    if def.fields.is_empty() {
+        writeln!(out, "    uint8_t _unused;").unwrap();
+    }
     for f in &def.fields {
         if f.optional {
             writeln!(out, "    bool has_{};", f.name).unwrap();
         }
-        let decl = c_field_decl(&f.ty, &f.name);
+        let fname = c_ident(&f.name);
+        let decl = c_field_decl(&f.ty, &fname);
         writeln!(out, "    {decl};").unwrap();
     }
     writeln!(out, "}};\n").unwrap();
@@ -337,7 +402,7 @@ fn emit_c_union_decl(out: &mut String, def: &UnionDef) {
     writeln!(out, "    {}Tag tag;", def.name).unwrap();
     writeln!(out, "    union {{").unwrap();
     for v in &def.variants {
-        let v_name = to_snake_case(&v.name);
+        let v_name = c_ident(&to_snake_case(&v.name));
         let decl = c_field_decl(&v.ty, &v_name);
         writeln!(out, "        {decl};").unwrap();
     }
@@ -464,7 +529,7 @@ fn emit_framed_encoder(out: &mut String, name: &str, snake: &str, width: usize, 
         .unwrap();
         writeln!(out, "    return sx_w_patch_len(w, off, {width}, false, w->pos - off - {width} - {excluded});").unwrap();
     }
-    writeln!(out, "}}\nstatic sx_codec_result sx_encode_body_{snake}(sx_wbuf *w, const {name} *value) {{\n    sx_codec_result rc = SX_CODEC_OK;").unwrap();
+    writeln!(out, "}}\nstatic sx_codec_result sx_encode_body_{snake}(sx_wbuf *w, const {name} *value) {{\n    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;").unwrap();
 }
 
 fn emit_framed_decoder(out: &mut String, name: &str, snake: &str, width: usize, excluded: usize) {
@@ -487,7 +552,7 @@ fn emit_framed_decoder(out: &mut String, name: &str, snake: &str, width: usize, 
         .unwrap();
         writeln!(out, "    sx_rbuf sub = {{r->buf + r->pos, len, 0, r->offset + r->pos}}; r->pos += len; return sx_decode_body_{snake}(&sub, out_value);").unwrap();
     }
-    writeln!(out, "}}\nstatic sx_codec_result sx_decode_body_{snake}(sx_rbuf *cur, {name} *out_value) {{\n    sx_codec_result rc = SX_CODEC_OK;").unwrap();
+    writeln!(out, "}}\nstatic sx_codec_result sx_decode_body_{snake}(sx_rbuf *cur, {name} *out_value) {{\n    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;").unwrap();
 }
 
 fn emit_c_union_impl(out: &mut String, def: &UnionDef) {
@@ -501,7 +566,7 @@ fn emit_c_union_impl(out: &mut String, def: &UnionDef) {
     writeln!(out, "    switch (value->tag) {{").unwrap();
     for v in &def.variants {
         let v_upper = to_upper_snake_case(&v.name);
-        let v_snake = to_snake_case(&v.name);
+        let v_snake = c_ident(&to_snake_case(&v.name));
         writeln!(out, "    case {prefix}_{v_upper}: {{").unwrap();
         writeln!(
             out,
@@ -535,7 +600,7 @@ fn emit_c_union_impl(out: &mut String, def: &UnionDef) {
     writeln!(out, "    switch (sel) {{").unwrap();
     for v in &def.variants {
         let v_upper = to_upper_snake_case(&v.name);
-        let v_snake = to_snake_case(&v.name);
+        let v_snake = c_ident(&to_snake_case(&v.name));
         writeln!(out, "    case {}: {{", v.selector).unwrap();
         writeln!(out, "        out_value->tag = {prefix}_{v_upper};").unwrap();
         emit_c_decode_field(
@@ -559,7 +624,7 @@ fn emit_c_union_impl(out: &mut String, def: &UnionDef) {
     writeln!(out, "    switch (value->tag) {{").unwrap();
     for v in &def.variants {
         let v_upper = to_upper_snake_case(&v.name);
-        let v_snake = to_snake_case(&v.name);
+        let v_snake = c_ident(&to_snake_case(&v.name));
         writeln!(out, "    case {prefix}_{v_upper}:").unwrap();
         emit_c_free_field(
             out,
@@ -588,15 +653,15 @@ fn emit_c_struct_impl(out: &mut String, def: &StructDef) {
             let FieldType::Primitive(p) = field.ty else {
                 unreachable!()
             };
-            let (name, mask, shift) = (&field.name, range.mask(), range.offset);
+            let (fname, mask, shift) = (c_ident(&field.name), range.mask(), range.offset);
             if p != Primitive::Bool && usize::from(range.width) < p.byte_width() * 8 {
                 writeln!(
                     out,
-                    "    if (value->{name} > UINT64_C({mask})) return SX_CODEC_BOUNDS_EXCEEDED;"
+                    "    if (value->{fname} > UINT64_C({mask})) return SX_CODEC_BOUNDS_EXCEEDED;"
                 )
                 .unwrap();
             }
-            writeln!(out, "    bits |= (uint64_t)value->{name} << {shift};").unwrap();
+            writeln!(out, "    bits |= (uint64_t)value->{fname} << {shift};").unwrap();
         }
         emit_c_prim_write(
             out,
@@ -611,9 +676,10 @@ fn emit_c_struct_impl(out: &mut String, def: &StructDef) {
         }
     } else {
         for (idx, f) in def.fields.iter().enumerate() {
+            let fname = c_ident(&f.name);
             emit_c_encode_field(
                 out,
-                &format!("(&value->{})", f.name),
+                &format!("(&value->{fname})"),
                 &f.ty,
                 f.byte_order,
                 "    ",
@@ -643,7 +709,7 @@ fn emit_c_struct_impl(out: &mut String, def: &StructDef) {
             writeln!(
                 out,
                 "    out_value->{} = (bits >> {}) & UINT64_C({});",
-                field.name,
+                c_ident(&field.name),
                 range.offset,
                 range.mask()
             )
@@ -653,10 +719,11 @@ fn emit_c_struct_impl(out: &mut String, def: &StructDef) {
         emit_c_tlv_struct_decode(out, def);
     } else {
         for (idx, f) in def.fields.iter().enumerate() {
+            let fname = c_ident(&f.name);
             emit_c_decode_field(
                 out,
                 "cur",
-                &format!("(&out_value->{})", f.name),
+                &format!("(&out_value->{fname})"),
                 &f.ty,
                 f.byte_order,
                 "    ",
@@ -677,18 +744,13 @@ fn emit_c_struct_impl(out: &mut String, def: &StructDef) {
     )
     .unwrap();
     for (idx, f) in def.fields.iter().enumerate() {
+        let fname = c_ident(&f.name);
         if f.optional {
             writeln!(out, "    if (value->has_{}) {{", f.name).unwrap();
-            emit_c_free_field(
-                out,
-                &format!("(&value->{})", f.name),
-                &f.ty,
-                "        ",
-                idx,
-            );
+            emit_c_free_field(out, &format!("(&value->{fname})"), &f.ty, "        ", idx);
             writeln!(out, "    }}").unwrap();
         } else {
-            emit_c_free_field(out, &format!("(&value->{})", f.name), &f.ty, "    ", idx);
+            emit_c_free_field(out, &format!("(&value->{fname})"), &f.ty, "    ", idx);
         }
     }
     writeln!(out, "}}\n").unwrap();
@@ -716,7 +778,8 @@ fn emit_c_tlv_field_encode(
         "{indent}rc = sx_w_u16(w, {tag_val}U, {tag_le}); if (rc != SX_CODEC_OK) return rc;"
     )
     .unwrap();
-    let ptr = format!("(&value->{})", f.name);
+    let fname = c_ident(&f.name);
+    let ptr = format!("(&value->{fname})");
     if len_w == 0 {
         emit_c_encode_field(out, &ptr, &f.ty, f.byte_order, indent, uid);
     } else {
@@ -724,8 +787,7 @@ fn emit_c_tlv_field_encode(
             FieldType::String(cfg) if cfg.fixed_bytes.is_none() => {
                 writeln!(
                     out,
-                    "{indent}rc = sx_w_dyn_str(w, value->{}, {len_w}, {tag_le}, {}, {}, {}); if (rc != SX_CODEC_OK) return rc;",
-                    f.name,
+                    "{indent}rc = sx_w_dyn_str(w, value->{fname}, {len_w}, {tag_le}, {}, {}, {}); if (rc != SX_CODEC_OK) return rc;",
                     c_encoding(cfg.encoding),
                     c_bool(cfg.null_terminated),
                     c_bool(cfg.bom)
@@ -856,7 +918,8 @@ fn emit_c_tlv_struct_decode(out: &mut String, def: &StructDef) {
         if f.optional {
             writeln!(out, "            out_value->has_{} = true;", f.name).unwrap();
         }
-        let ptr = format!("(&out_value->{})", f.name);
+        let fname = c_ident(&f.name);
+        let ptr = format!("(&out_value->{fname})");
         if len_w == 0 {
             emit_c_decode_field(out, "cur", &ptr, &f.ty, f.byte_order, "            ", idx);
         } else {
@@ -880,11 +943,10 @@ fn emit_c_tlv_struct_decode(out: &mut String, def: &StructDef) {
                 FieldType::String(cfg) if cfg.fixed_bytes.is_none() => {
                     writeln!(
                         out,
-                        "            rc = sx_r_str_body(&tsub_{idx}, tlen_{idx}, {}, {}, {}, false, &out_value->{}); if (rc != SX_CODEC_OK) return rc;",
+                        "            rc = sx_r_str_body(&tsub_{idx}, tlen_{idx}, {}, {}, {}, false, &out_value->{fname}); if (rc != SX_CODEC_OK) return rc;",
                         c_encoding(cfg.encoding),
                         c_bool(cfg.null_terminated),
-                        c_bool(cfg.bom),
-                        f.name
+                        c_bool(cfg.bom)
                     )
                     .unwrap();
                 }
@@ -1867,7 +1929,7 @@ SX_CODEC_HELPER sx_codec_result sx_r_str_body(sx_rbuf *r, size_t byte_len, sx_st
             while (content_len > 0U && raw[content_len - 1U] == 0U) --content_len;
         }
         size_t i = 0;
-        while (i < content_len) { uint32_t cp = 0; rc = sx_utf8_next(raw, content_len, &i, &cp); if (rc != SX_CODEC_OK) return rc; }
+        while (i < content_len) { uint32_t cp = 0; rc = sx_utf8_next(raw, content_len, &i, &cp); if (rc != SX_CODEC_OK) return rc; if (cp == 0U) return SX_CODEC_INVALID_UTF8; }
         char *buf = (char *)malloc(content_len + 1U);
         if (buf == NULL) return SX_CODEC_OUT_OF_MEMORY;
         if (content_len > 0U) memcpy(buf, raw, content_len);
@@ -1896,6 +1958,7 @@ SX_CODEC_HELPER sx_codec_result sx_r_str_body(sx_rbuf *r, size_t byte_len, sx_st
     size_t out_pos = 0;
     for (size_t i = 0; i < content_units; ++i) {
         uint16_t u1 = sx_get_u16(raw + i * 2U, le);
+        if (u1 == 0U) { free(buf); return SX_CODEC_INVALID_UTF16; }
         uint32_t cp = 0;
         if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
             if (i + 1U >= content_units) { free(buf); return SX_CODEC_INVALID_UTF16; }

@@ -534,18 +534,12 @@ impl TaggedReading {
                 match tag.data_id {
                     3 => {
                         if opt_payload.is_some() { return Err(CodecError::DuplicateTlvTag(3)); }
-                        let val = reader.read_scoped(tag.wire_type.length_width(LengthWidth::Four)?, |reader| {
-                            let inner = SensorPayload::decode_body(reader)?;
-                            Ok(inner)
-                        })?;
+                        let val = reader.read_framed(tag.wire_type.length_width(LengthWidth::Four)?, 0, SensorPayload::decode_body)?;
                         opt_payload = Some(val);
                     }
                     4 => {
                         if opt_metadata.is_some() { return Err(CodecError::DuplicateTlvTag(4)); }
-                        let val = reader.read_scoped(tag.wire_type.length_width(LengthWidth::Four)?, |reader| {
-                            let inner = DiagnosticMeta::decode_body(reader)?;
-                            Ok(inner)
-                        })?;
+                        let val = reader.read_framed(tag.wire_type.length_width(LengthWidth::Four)?, 0, DiagnosticMeta::decode_body)?;
                         opt_metadata = Some(val);
                     }
                     _ => reader.skip_tlv_value(tag.wire_type, LengthWidth::Four)?,

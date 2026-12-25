@@ -362,7 +362,7 @@ SX_CODEC_HELPER sx_codec_result sx_r_str_body(sx_rbuf *r, size_t byte_len, sx_st
             while (content_len > 0U && raw[content_len - 1U] == 0U) --content_len;
         }
         size_t i = 0;
-        while (i < content_len) { uint32_t cp = 0; rc = sx_utf8_next(raw, content_len, &i, &cp); if (rc != SX_CODEC_OK) return rc; }
+        while (i < content_len) { uint32_t cp = 0; rc = sx_utf8_next(raw, content_len, &i, &cp); if (rc != SX_CODEC_OK) return rc; if (cp == 0U) return SX_CODEC_INVALID_UTF8; }
         char *buf = (char *)malloc(content_len + 1U);
         if (buf == NULL) return SX_CODEC_OUT_OF_MEMORY;
         if (content_len > 0U) memcpy(buf, raw, content_len);
@@ -391,6 +391,7 @@ SX_CODEC_HELPER sx_codec_result sx_r_str_body(sx_rbuf *r, size_t byte_len, sx_st
     size_t out_pos = 0;
     for (size_t i = 0; i < content_units; ++i) {
         uint16_t u1 = sx_get_u16(raw + i * 2U, le);
+        if (u1 == 0U) { free(buf); return SX_CODEC_INVALID_UTF16; }
         uint32_t cp = 0;
         if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
             if (i + 1U >= content_units) { free(buf); return SX_CODEC_INVALID_UTF16; }
@@ -607,7 +608,7 @@ static sx_codec_result sx_encode_inner_common_datatypes(sx_wbuf *w, const Common
     return sx_encode_body_common_datatypes(w, value);
 }
 static sx_codec_result sx_encode_body_common_datatypes(sx_wbuf *w, const CommonDatatypes *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_bool(w, (*(&value->boolean))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u8(w, (*(&value->u8_value))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u16(w, (*(&value->u16_value)), false); if (rc != SX_CODEC_OK) return rc;
@@ -624,7 +625,7 @@ static sx_codec_result sx_decode_inner_common_datatypes(sx_rbuf *r, CommonDataty
     return sx_decode_body_common_datatypes(r, out_value);
 }
 static sx_codec_result sx_decode_body_common_datatypes(sx_rbuf *cur, CommonDatatypes *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_bool(cur, &(*(&out_value->boolean))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_u8(cur, &(*(&out_value->u8_value))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_u16(cur, false, &(*(&out_value->u16_value))); if (rc != SX_CODEC_OK) return rc;
@@ -678,7 +679,7 @@ static sx_codec_result sx_encode_inner_common_datatypes_reply(sx_wbuf *w, const 
     return sx_encode_body_common_datatypes_reply(w, value);
 }
 static sx_codec_result sx_encode_body_common_datatypes_reply(sx_wbuf *w, const CommonDatatypesReply *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_f64(w, (*(&value->f64_value)), false); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_f32(w, (*(&value->f32_value)), false); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u32(w, (uint32_t)((*(&value->i32_value))), false); if (rc != SX_CODEC_OK) return rc;
@@ -695,7 +696,7 @@ static sx_codec_result sx_decode_inner_common_datatypes_reply(sx_rbuf *r, Common
     return sx_decode_body_common_datatypes_reply(r, out_value);
 }
 static sx_codec_result sx_decode_body_common_datatypes_reply(sx_rbuf *cur, CommonDatatypesReply *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_f64(cur, false, &(*(&out_value->f64_value))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_f32(cur, false, &(*(&out_value->f32_value))); if (rc != SX_CODEC_OK) return rc;
     { uint32_t tmp = 0; rc = sx_r_u32(cur, false, &tmp); if (rc != SX_CODEC_OK) return rc; (*(&out_value->i32_value)) = (int32_t)tmp; }
@@ -749,7 +750,7 @@ static sx_codec_result sx_encode_inner_ets_bitfields(sx_wbuf *w, const EtsBitfie
     return sx_encode_body_ets_bitfields(w, value);
 }
 static sx_codec_result sx_encode_body_ets_bitfields(sx_wbuf *w, const EtsBitfields *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u8(w, (*(&value->first))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u16(w, (*(&value->second)), false); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u32(w, (*(&value->third)), false); if (rc != SX_CODEC_OK) return rc;
@@ -760,7 +761,7 @@ static sx_codec_result sx_decode_inner_ets_bitfields(sx_rbuf *r, EtsBitfields *o
     return sx_decode_body_ets_bitfields(r, out_value);
 }
 static sx_codec_result sx_decode_body_ets_bitfields(sx_rbuf *cur, EtsBitfields *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_u8(cur, &(*(&out_value->first))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_u16(cur, false, &(*(&out_value->second))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_u32(cur, false, &(*(&out_value->third))); if (rc != SX_CODEC_OK) return rc;
@@ -808,7 +809,7 @@ static sx_codec_result sx_encode_inner_byte_value(sx_wbuf *w, const ByteValue *v
     return sx_encode_body_byte_value(w, value);
 }
 static sx_codec_result sx_encode_body_byte_value(sx_wbuf *w, const ByteValue *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u8(w, (*(&value->value))); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -817,7 +818,7 @@ static sx_codec_result sx_decode_inner_byte_value(sx_rbuf *r, ByteValue *out_val
     return sx_decode_body_byte_value(r, out_value);
 }
 static sx_codec_result sx_decode_body_byte_value(sx_rbuf *cur, ByteValue *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_u8(cur, &(*(&out_value->value))); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -863,7 +864,7 @@ static sx_codec_result sx_encode_inner_signed_byte(sx_wbuf *w, const SignedByte 
     return sx_encode_body_signed_byte(w, value);
 }
 static sx_codec_result sx_encode_body_signed_byte(sx_wbuf *w, const SignedByte *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u8(w, (uint8_t)((*(&value->value)))); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -872,7 +873,7 @@ static sx_codec_result sx_decode_inner_signed_byte(sx_rbuf *r, SignedByte *out_v
     return sx_decode_body_signed_byte(r, out_value);
 }
 static sx_codec_result sx_decode_body_signed_byte(sx_rbuf *cur, SignedByte *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     { uint8_t tmp = 0; rc = sx_r_u8(cur, &tmp); if (rc != SX_CODEC_OK) return rc; (*(&out_value->value)) = (int8_t)tmp; }
     return SX_CODEC_OK;
 }
@@ -918,7 +919,7 @@ static sx_codec_result sx_encode_inner_wide_signed(sx_wbuf *w, const WideSigned 
     return sx_encode_body_wide_signed(w, value);
 }
 static sx_codec_result sx_encode_body_wide_signed(sx_wbuf *w, const WideSigned *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u64(w, (uint64_t)((*(&value->value))), false); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -927,7 +928,7 @@ static sx_codec_result sx_decode_inner_wide_signed(sx_rbuf *r, WideSigned *out_v
     return sx_decode_body_wide_signed(r, out_value);
 }
 static sx_codec_result sx_decode_body_wide_signed(sx_rbuf *cur, WideSigned *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     { uint64_t tmp = 0; rc = sx_r_u64(cur, false, &tmp); if (rc != SX_CODEC_OK) return rc; (*(&out_value->value)) = (int64_t)tmp; }
     return SX_CODEC_OK;
 }
@@ -973,7 +974,7 @@ static sx_codec_result sx_encode_inner_real_value(sx_wbuf *w, const RealValue *v
     return sx_encode_body_real_value(w, value);
 }
 static sx_codec_result sx_encode_body_real_value(sx_wbuf *w, const RealValue *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_f64(w, (*(&value->value)), false); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -982,7 +983,7 @@ static sx_codec_result sx_decode_inner_real_value(sx_rbuf *r, RealValue *out_val
     return sx_decode_body_real_value(r, out_value);
 }
 static sx_codec_result sx_decode_body_real_value(sx_rbuf *cur, RealValue *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_f64(cur, false, &(*(&out_value->value))); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1028,7 +1029,7 @@ static sx_codec_result sx_encode_inner_static_array(sx_wbuf *w, const StaticArra
     return sx_encode_body_static_array(w, value);
 }
 static sx_codec_result sx_encode_body_static_array(sx_wbuf *w, const StaticArray *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     for (size_t i_0 = 0; i_0 < 5U; ++i_0) {
         rc = sx_w_u8(w, (*(&(*(&value->value))[i_0]))); if (rc != SX_CODEC_OK) return rc;
     }
@@ -1039,7 +1040,7 @@ static sx_codec_result sx_decode_inner_static_array(sx_rbuf *r, StaticArray *out
     return sx_decode_body_static_array(r, out_value);
 }
 static sx_codec_result sx_decode_body_static_array(sx_rbuf *cur, StaticArray *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     for (size_t i_0 = 0; i_0 < 5U; ++i_0) {
         rc = sx_r_u8(cur, &(*(&(*(&out_value->value))[i_0]))); if (rc != SX_CODEC_OK) return rc;
     }
@@ -1087,7 +1088,7 @@ static sx_codec_result sx_encode_inner_byte_array(sx_wbuf *w, const ByteArray *v
     return sx_encode_body_byte_array(w, value);
 }
 static sx_codec_result sx_encode_body_byte_array(sx_wbuf *w, const ByteArray *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     if ((&value->value)->len > 0 && (&value->value)->items == NULL) return SX_CODEC_INVALID_ARGUMENT;
     { size_t vp_0 = 0; rc = sx_w_reserve(w, 4, &vp_0); if (rc != SX_CODEC_OK) return rc; size_t vb_0 = w->pos;
       for (size_t i_0 = 0; i_0 < (&value->value)->len; ++i_0) {
@@ -1101,7 +1102,7 @@ static sx_codec_result sx_decode_inner_byte_array(sx_rbuf *r, ByteArray *out_val
     return sx_decode_body_byte_array(r, out_value);
 }
 static sx_codec_result sx_decode_body_byte_array(sx_rbuf *cur, ByteArray *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     { size_t vlen_0 = 0; rc = sx_r_len_field(cur, 4, false, &vlen_0); if (rc != SX_CODEC_OK) return rc;
       if (vlen_0 > cur->len - cur->pos) return SX_CODEC_TRUNCATED;
       sx_rbuf vsub_0 = { cur->buf + cur->pos, vlen_0, 0, cur->offset + cur->pos }; cur->pos += vlen_0;
@@ -1166,7 +1167,7 @@ static sx_codec_result sx_encode_inner_short_array(sx_wbuf *w, const ShortArray 
     return sx_encode_body_short_array(w, value);
 }
 static sx_codec_result sx_encode_body_short_array(sx_wbuf *w, const ShortArray *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     if ((&value->value)->len > 0 && (&value->value)->items == NULL) return SX_CODEC_INVALID_ARGUMENT;
     { size_t vp_0 = 0; rc = sx_w_reserve(w, 1, &vp_0); if (rc != SX_CODEC_OK) return rc; size_t vb_0 = w->pos;
       for (size_t i_0 = 0; i_0 < (&value->value)->len; ++i_0) {
@@ -1180,7 +1181,7 @@ static sx_codec_result sx_decode_inner_short_array(sx_rbuf *r, ShortArray *out_v
     return sx_decode_body_short_array(r, out_value);
 }
 static sx_codec_result sx_decode_body_short_array(sx_rbuf *cur, ShortArray *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     { size_t vlen_0 = 0; rc = sx_r_len_field(cur, 1, false, &vlen_0); if (rc != SX_CODEC_OK) return rc;
       if (vlen_0 > cur->len - cur->pos) return SX_CODEC_TRUNCATED;
       sx_rbuf vsub_0 = { cur->buf + cur->pos, vlen_0, 0, cur->offset + cur->pos }; cur->pos += vlen_0;
@@ -1245,7 +1246,7 @@ static sx_codec_result sx_encode_inner_medium_array(sx_wbuf *w, const MediumArra
     return sx_encode_body_medium_array(w, value);
 }
 static sx_codec_result sx_encode_body_medium_array(sx_wbuf *w, const MediumArray *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     if ((&value->value)->len > 0 && (&value->value)->items == NULL) return SX_CODEC_INVALID_ARGUMENT;
     { size_t vp_0 = 0; rc = sx_w_reserve(w, 2, &vp_0); if (rc != SX_CODEC_OK) return rc; size_t vb_0 = w->pos;
       for (size_t i_0 = 0; i_0 < (&value->value)->len; ++i_0) {
@@ -1259,7 +1260,7 @@ static sx_codec_result sx_decode_inner_medium_array(sx_rbuf *r, MediumArray *out
     return sx_decode_body_medium_array(r, out_value);
 }
 static sx_codec_result sx_decode_body_medium_array(sx_rbuf *cur, MediumArray *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     { size_t vlen_0 = 0; rc = sx_r_len_field(cur, 2, false, &vlen_0); if (rc != SX_CODEC_OK) return rc;
       if (vlen_0 > cur->len - cur->pos) return SX_CODEC_TRUNCATED;
       sx_rbuf vsub_0 = { cur->buf + cur->pos, vlen_0, 0, cur->offset + cur->pos }; cur->pos += vlen_0;
@@ -1324,7 +1325,7 @@ static sx_codec_result sx_encode_inner_limited_array(sx_wbuf *w, const LimitedAr
     return sx_encode_body_limited_array(w, value);
 }
 static sx_codec_result sx_encode_body_limited_array(sx_wbuf *w, const LimitedArray *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     if ((&value->value)->len < 3U) return SX_CODEC_BOUNDS_EXCEEDED;
     if ((&value->value)->len > 5U) return SX_CODEC_BOUNDS_EXCEEDED;
     if ((&value->value)->len > 0 && (&value->value)->items == NULL) return SX_CODEC_INVALID_ARGUMENT;
@@ -1340,7 +1341,7 @@ static sx_codec_result sx_decode_inner_limited_array(sx_rbuf *r, LimitedArray *o
     return sx_decode_body_limited_array(r, out_value);
 }
 static sx_codec_result sx_decode_body_limited_array(sx_rbuf *cur, LimitedArray *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     { size_t vlen_0 = 0; rc = sx_r_len_field(cur, 4, false, &vlen_0); if (rc != SX_CODEC_OK) return rc;
       if (vlen_0 > cur->len - cur->pos) return SX_CODEC_TRUNCATED;
       sx_rbuf vsub_0 = { cur->buf + cur->pos, vlen_0, 0, cur->offset + cur->pos }; cur->pos += vlen_0;
@@ -1407,7 +1408,7 @@ static sx_codec_result sx_encode_inner_matrix(sx_wbuf *w, const Matrix *value) {
     return sx_encode_body_matrix(w, value);
 }
 static sx_codec_result sx_encode_body_matrix(sx_wbuf *w, const Matrix *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     if ((&value->value)->len > 0 && (&value->value)->items == NULL) return SX_CODEC_INVALID_ARGUMENT;
     { size_t vp_0 = 0; rc = sx_w_reserve(w, 4, &vp_0); if (rc != SX_CODEC_OK) return rc; size_t vb_0 = w->pos;
       for (size_t i_0 = 0; i_0 < (&value->value)->len; ++i_0) {
@@ -1426,7 +1427,7 @@ static sx_codec_result sx_decode_inner_matrix(sx_rbuf *r, Matrix *out_value) {
     return sx_decode_body_matrix(r, out_value);
 }
 static sx_codec_result sx_decode_body_matrix(sx_rbuf *cur, Matrix *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     { size_t vlen_0 = 0; rc = sx_r_len_field(cur, 4, false, &vlen_0); if (rc != SX_CODEC_OK) return rc;
       if (vlen_0 > cur->len - cur->pos) return SX_CODEC_TRUNCATED;
       sx_rbuf vsub_0 = { cur->buf + cur->pos, vlen_0, 0, cur->offset + cur->pos }; cur->pos += vlen_0;
@@ -1512,7 +1513,7 @@ static sx_codec_result sx_encode_inner_utf_eight(sx_wbuf *w, const UtfEight *val
     return sx_encode_body_utf_eight(w, value);
 }
 static sx_codec_result sx_encode_body_utf_eight(sx_wbuf *w, const UtfEight *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_dyn_str(w, *(&value->value), 4, false, SX_ENC_UTF8, true, true); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1521,7 +1522,7 @@ static sx_codec_result sx_decode_inner_utf_eight(sx_rbuf *r, UtfEight *out_value
     return sx_decode_body_utf_eight(r, out_value);
 }
 static sx_codec_result sx_decode_body_utf_eight(sx_rbuf *cur, UtfEight *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_dyn_str(cur, 4, false, SX_ENC_UTF8, true, true, (&out_value->value)); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1568,7 +1569,7 @@ static sx_codec_result sx_encode_inner_utf_sixteen(sx_wbuf *w, const UtfSixteen 
     return sx_encode_body_utf_sixteen(w, value);
 }
 static sx_codec_result sx_encode_body_utf_sixteen(sx_wbuf *w, const UtfSixteen *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_dyn_str(w, *(&value->value), 4, false, SX_ENC_UTF16BE, true, true); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1577,7 +1578,7 @@ static sx_codec_result sx_decode_inner_utf_sixteen(sx_rbuf *r, UtfSixteen *out_v
     return sx_decode_body_utf_sixteen(r, out_value);
 }
 static sx_codec_result sx_decode_body_utf_sixteen(sx_rbuf *cur, UtfSixteen *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_dyn_str(cur, 4, false, SX_ENC_UTF16BE, true, true, (&out_value->value)); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1624,7 +1625,7 @@ static sx_codec_result sx_encode_inner_fixed_eight(sx_wbuf *w, const FixedEight 
     return sx_encode_body_fixed_eight(w, value);
 }
 static sx_codec_result sx_encode_body_fixed_eight(sx_wbuf *w, const FixedEight *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_fixed_str(w, *(&value->value), 64U, SX_ENC_UTF8, true, true); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1633,7 +1634,7 @@ static sx_codec_result sx_decode_inner_fixed_eight(sx_rbuf *r, FixedEight *out_v
     return sx_decode_body_fixed_eight(r, out_value);
 }
 static sx_codec_result sx_decode_body_fixed_eight(sx_rbuf *cur, FixedEight *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_fixed_str(cur, 64U, SX_ENC_UTF8, true, true, (&out_value->value)); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1680,7 +1681,7 @@ static sx_codec_result sx_encode_inner_fixed_sixteen(sx_wbuf *w, const FixedSixt
     return sx_encode_body_fixed_sixteen(w, value);
 }
 static sx_codec_result sx_encode_body_fixed_sixteen(sx_wbuf *w, const FixedSixteen *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_fixed_str(w, *(&value->value), 64U, SX_ENC_UTF16BE, true, true); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1689,7 +1690,7 @@ static sx_codec_result sx_decode_inner_fixed_sixteen(sx_rbuf *r, FixedSixteen *o
     return sx_decode_body_fixed_sixteen(r, out_value);
 }
 static sx_codec_result sx_decode_body_fixed_sixteen(sx_rbuf *cur, FixedSixteen *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_fixed_str(cur, 64U, SX_ENC_UTF16BE, true, true, (&out_value->value)); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1797,7 +1798,7 @@ static sx_codec_result sx_encode_inner_choice(sx_wbuf *w, const Choice *value) {
     return sx_w_patch_len(w, off, 4, false, w->pos - off - 4 - 4);
 }
 static sx_codec_result sx_encode_body_choice(sx_wbuf *w, const Choice *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     switch (value->tag) {
     case CHOICE_FLAG: {
         rc = sx_w_len_field(w, 4, false, (size_t)1); if (rc != SX_CODEC_OK) return rc;
@@ -1852,7 +1853,7 @@ static sx_codec_result sx_decode_inner_choice(sx_rbuf *r, Choice *out_value) {
     sx_rbuf sub = {r->buf + r->pos, len, 0, r->offset + r->pos}; r->pos += len; return sx_decode_body_choice(&sub, out_value);
 }
 static sx_codec_result sx_decode_body_choice(sx_rbuf *cur, Choice *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     size_t sel = 0;
     rc = sx_r_len_field(cur, 4, false, &sel); if (rc != SX_CODEC_OK) return rc;
     switch (sel) {
@@ -1960,7 +1961,7 @@ static sx_codec_result sx_encode_inner_summands(sx_wbuf *w, const Summands *valu
     return sx_encode_body_summands(w, value);
 }
 static sx_codec_result sx_encode_body_summands(sx_wbuf *w, const Summands *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u8(w, (*(&value->first))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u16(w, (*(&value->second)), false); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
@@ -1970,7 +1971,7 @@ static sx_codec_result sx_decode_inner_summands(sx_rbuf *r, Summands *out_value)
     return sx_decode_body_summands(r, out_value);
 }
 static sx_codec_result sx_decode_body_summands(sx_rbuf *cur, Summands *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_u8(cur, &(*(&out_value->first))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_u16(cur, false, &(*(&out_value->second))); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
@@ -2017,7 +2018,7 @@ static sx_codec_result sx_encode_inner_sum(sx_wbuf *w, const Sum *value) {
     return sx_encode_body_sum(w, value);
 }
 static sx_codec_result sx_encode_body_sum(sx_wbuf *w, const Sum *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u32(w, (*(&value->value)), false); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -2026,7 +2027,7 @@ static sx_codec_result sx_decode_inner_sum(sx_rbuf *r, Sum *out_value) {
     return sx_decode_body_sum(r, out_value);
 }
 static sx_codec_result sx_decode_body_sum(sx_rbuf *cur, Sum *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_u32(cur, false, &(*(&out_value->value))); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -2072,7 +2073,7 @@ static sx_codec_result sx_encode_inner_flags8_big(sx_wbuf *w, const Flags8Big *v
     return sx_encode_body_flags8_big(w, value);
 }
 static sx_codec_result sx_encode_body_flags8_big(sx_wbuf *w, const Flags8Big *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2085,7 +2086,7 @@ static sx_codec_result sx_decode_inner_flags8_big(sx_rbuf *r, Flags8Big *out_val
     return sx_decode_body_flags8_big(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags8_big(sx_rbuf *cur, Flags8Big *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint8_t bits = 0;
     rc = sx_r_u8(cur, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2134,7 +2135,7 @@ static sx_codec_result sx_encode_inner_flags8_little(sx_wbuf *w, const Flags8Lit
     return sx_encode_body_flags8_little(w, value);
 }
 static sx_codec_result sx_encode_body_flags8_little(sx_wbuf *w, const Flags8Little *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2147,7 +2148,7 @@ static sx_codec_result sx_decode_inner_flags8_little(sx_rbuf *r, Flags8Little *o
     return sx_decode_body_flags8_little(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags8_little(sx_rbuf *cur, Flags8Little *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint8_t bits = 0;
     rc = sx_r_u8(cur, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2196,7 +2197,7 @@ static sx_codec_result sx_encode_inner_flags16_big(sx_wbuf *w, const Flags16Big 
     return sx_encode_body_flags16_big(w, value);
 }
 static sx_codec_result sx_encode_body_flags16_big(sx_wbuf *w, const Flags16Big *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2209,7 +2210,7 @@ static sx_codec_result sx_decode_inner_flags16_big(sx_rbuf *r, Flags16Big *out_v
     return sx_decode_body_flags16_big(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags16_big(sx_rbuf *cur, Flags16Big *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint16_t bits = 0;
     rc = sx_r_u16(cur, false, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2258,7 +2259,7 @@ static sx_codec_result sx_encode_inner_flags16_little(sx_wbuf *w, const Flags16L
     return sx_encode_body_flags16_little(w, value);
 }
 static sx_codec_result sx_encode_body_flags16_little(sx_wbuf *w, const Flags16Little *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2271,7 +2272,7 @@ static sx_codec_result sx_decode_inner_flags16_little(sx_rbuf *r, Flags16Little 
     return sx_decode_body_flags16_little(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags16_little(sx_rbuf *cur, Flags16Little *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint16_t bits = 0;
     rc = sx_r_u16(cur, true, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2320,7 +2321,7 @@ static sx_codec_result sx_encode_inner_flags32_big(sx_wbuf *w, const Flags32Big 
     return sx_encode_body_flags32_big(w, value);
 }
 static sx_codec_result sx_encode_body_flags32_big(sx_wbuf *w, const Flags32Big *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2333,7 +2334,7 @@ static sx_codec_result sx_decode_inner_flags32_big(sx_rbuf *r, Flags32Big *out_v
     return sx_decode_body_flags32_big(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags32_big(sx_rbuf *cur, Flags32Big *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint32_t bits = 0;
     rc = sx_r_u32(cur, false, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2382,7 +2383,7 @@ static sx_codec_result sx_encode_inner_flags32_little(sx_wbuf *w, const Flags32L
     return sx_encode_body_flags32_little(w, value);
 }
 static sx_codec_result sx_encode_body_flags32_little(sx_wbuf *w, const Flags32Little *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2395,7 +2396,7 @@ static sx_codec_result sx_decode_inner_flags32_little(sx_rbuf *r, Flags32Little 
     return sx_decode_body_flags32_little(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags32_little(sx_rbuf *cur, Flags32Little *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint32_t bits = 0;
     rc = sx_r_u32(cur, true, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2444,7 +2445,7 @@ static sx_codec_result sx_encode_inner_flags64_big(sx_wbuf *w, const Flags64Big 
     return sx_encode_body_flags64_big(w, value);
 }
 static sx_codec_result sx_encode_body_flags64_big(sx_wbuf *w, const Flags64Big *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2457,7 +2458,7 @@ static sx_codec_result sx_decode_inner_flags64_big(sx_rbuf *r, Flags64Big *out_v
     return sx_decode_body_flags64_big(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags64_big(sx_rbuf *cur, Flags64Big *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint64_t bits = 0;
     rc = sx_r_u64(cur, false, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2506,7 +2507,7 @@ static sx_codec_result sx_encode_inner_flags64_little(sx_wbuf *w, const Flags64L
     return sx_encode_body_flags64_little(w, value);
 }
 static sx_codec_result sx_encode_body_flags64_little(sx_wbuf *w, const Flags64Little *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->active << 0;
     if (value->high > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -2519,7 +2520,7 @@ static sx_codec_result sx_decode_inner_flags64_little(sx_rbuf *r, Flags64Little 
     return sx_decode_body_flags64_little(r, out_value);
 }
 static sx_codec_result sx_decode_body_flags64_little(sx_rbuf *cur, Flags64Little *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint64_t bits = 0;
     rc = sx_r_u64(cur, true, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->active = (bits >> 0) & UINT64_C(1);
@@ -2568,7 +2569,7 @@ static sx_codec_result sx_encode_inner_packed_values(sx_wbuf *w, const PackedVal
     return sx_encode_body_packed_values(w, value);
 }
 static sx_codec_result sx_encode_body_packed_values(sx_wbuf *w, const PackedValues *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_encode_inner_flags8_big(w, (&value->flags_8_big)); if (rc != SX_CODEC_OK) return rc;
     rc = sx_encode_inner_flags8_little(w, (&value->flags_8_little)); if (rc != SX_CODEC_OK) return rc;
     rc = sx_encode_inner_flags16_big(w, (&value->flags_16_big)); if (rc != SX_CODEC_OK) return rc;
@@ -2584,7 +2585,7 @@ static sx_codec_result sx_decode_inner_packed_values(sx_rbuf *r, PackedValues *o
     return sx_decode_body_packed_values(r, out_value);
 }
 static sx_codec_result sx_decode_body_packed_values(sx_rbuf *cur, PackedValues *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_decode_inner_flags8_big(cur, (&out_value->flags_8_big)); if (rc != SX_CODEC_OK) return rc;
     rc = sx_decode_inner_flags8_little(cur, (&out_value->flags_8_little)); if (rc != SX_CODEC_OK) return rc;
     rc = sx_decode_inner_flags16_big(cur, (&out_value->flags_16_big)); if (rc != SX_CODEC_OK) return rc;
@@ -2645,7 +2646,7 @@ static sx_codec_result sx_encode_inner_nested(sx_wbuf *w, const Nested *value) {
     return sx_encode_body_nested(w, value);
 }
 static sx_codec_result sx_encode_body_nested(sx_wbuf *w, const Nested *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_encode_inner_packed_values(w, (&value->flags)); if (rc != SX_CODEC_OK) return rc;
     for (size_t i_1 = 0; i_1 < 2U; ++i_1) {
         for (size_t i_19 = 0; i_19 < 2U; ++i_19) {
@@ -2660,7 +2661,7 @@ static sx_codec_result sx_decode_inner_nested(sx_rbuf *r, Nested *out_value) {
     return sx_decode_body_nested(r, out_value);
 }
 static sx_codec_result sx_decode_body_nested(sx_rbuf *cur, Nested *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_decode_inner_packed_values(cur, (&out_value->flags)); if (rc != SX_CODEC_OK) return rc;
     for (size_t i_1 = 0; i_1 < 2U; ++i_1) {
         for (size_t i_20 = 0; i_20 < 2U; ++i_20) {
@@ -2715,7 +2716,7 @@ static sx_codec_result sx_encode_inner_tagged(sx_wbuf *w, const Tagged *value) {
     return sx_w_patch_len(w, off, 4, false, w->pos - off - 4 - 0);
 }
 static sx_codec_result sx_encode_body_tagged(sx_wbuf *w, const Tagged *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u16(w, 28673U, false); if (rc != SX_CODEC_OK) return rc;
     { size_t tp_0 = 0; rc = sx_w_reserve(w, 4, &tp_0); if (rc != SX_CODEC_OK) return rc; size_t tb_0 = w->pos;
       rc = sx_encode_body_choice(w, (&value->choice)); if (rc != SX_CODEC_OK) return rc;
@@ -2733,7 +2734,7 @@ static sx_codec_result sx_decode_inner_tagged(sx_rbuf *r, Tagged *out_value) {
     sx_rbuf sub = {r->buf + r->pos, len, 0, r->offset + r->pos}; r->pos += len; return sx_decode_body_tagged(&sub, out_value);
 }
 static sx_codec_result sx_decode_body_tagged(sx_rbuf *cur, Tagged *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     bool seen_choice = false;
     bool seen_note = false;
     while (cur->pos < cur->len) {
@@ -2817,7 +2818,7 @@ static sx_codec_result sx_encode_inner_trigger_timing(sx_wbuf *w, const TriggerT
     return sx_encode_body_trigger_timing(w, value);
 }
 static sx_codec_result sx_encode_body_trigger_timing(sx_wbuf *w, const TriggerTiming *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u32(w, (*(&value->delay)), false); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u32(w, (*(&value->duration)), false); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u32(w, (*(&value->interval)), false); if (rc != SX_CODEC_OK) return rc;
@@ -2828,7 +2829,7 @@ static sx_codec_result sx_decode_inner_trigger_timing(sx_rbuf *r, TriggerTiming 
     return sx_decode_body_trigger_timing(r, out_value);
 }
 static sx_codec_result sx_decode_body_trigger_timing(sx_rbuf *cur, TriggerTiming *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_u32(cur, false, &(*(&out_value->delay))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_u32(cur, false, &(*(&out_value->duration))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_r_u32(cur, false, &(*(&out_value->interval))); if (rc != SX_CODEC_OK) return rc;

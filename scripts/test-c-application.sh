@@ -16,6 +16,7 @@ ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include example
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_typed_codec_probe.c examples/idl/generated/vehicle.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/typed-codec-probe"
 ${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_embed_hooks_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/embed-hooks-probe"
 ${CXX:-c++} -std=c++17 -fno-exceptions -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include examples/cpp_application_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-probe"
+${CXX:-c++} -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include -Iexamples examples/cpp_typed_codec_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-typed-codec-probe"
 python3 - "$work/config.toml" "$work/discovery.toml" "$work/contract.toml" "$work/probe-config.toml" "$work/min-workers.toml" <<'PY'
 import pathlib,platform,socket,sys
 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
@@ -60,7 +61,7 @@ while [ ! -S "$work/socket" ]; do
   i=$((i+1)); [ "$i" -lt 100 ] || { cat "$work/someipxd.log" "$work/console.log"; exit 1; }
   sleep 0.05
 done
-if ! python3 - "$work/discovery-probe" "$work/probe" "$work/socket" "$work/config.toml" "$work/discovery.toml" "$work/contract-probe" "$work/contract.toml" "$work/typed-codec-probe" "$work/probe-config.toml" "$work/embed-hooks-probe" "$work/min-workers.toml" "$work/cpp-probe" <<'PY'
+if ! python3 - "$work/discovery-probe" "$work/probe" "$work/socket" "$work/config.toml" "$work/discovery.toml" "$work/contract-probe" "$work/contract.toml" "$work/typed-codec-probe" "$work/probe-config.toml" "$work/embed-hooks-probe" "$work/min-workers.toml" "$work/cpp-probe" "$work/cpp-typed-codec-probe" <<'PY'
 import ctypes,json,os,pathlib,socket,subprocess,sys,threading
 from ipc import send as ipc_send, recv as ipc_recv
 from log_record import parse_record
@@ -138,6 +139,17 @@ subprocess.run([sys.argv[10],'threads',sys.argv[3],sys.argv[11]],check=True,time
 subprocess.run([sys.argv[10],'log',sys.argv[3],sys.argv[11]],check=True,timeout=20)
 cpp = subprocess.run([sys.argv[12],sys.argv[3],sys.argv[4]],check=True,timeout=20,capture_output=True,text=True)
 print(cpp.stdout,end='')
+cpp_typed = subprocess.run([sys.argv[13],sys.argv[3],sys.argv[4],'both'],check=True,timeout=20,capture_output=True,text=True)
+print(cpp_typed.stdout,end='')
+c_prov = subprocess.Popen([sys.argv[8],sys.argv[3],sys.argv[4],'provider'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+try:
+    assert c_prov.stdout.readline().strip() == 'READY'
+    subprocess.run([sys.argv[13],sys.argv[3],sys.argv[4],'consumer'],check=True,timeout=20)
+    assert c_prov.wait(timeout=20) == 0, c_prov.stderr.read()
+finally:
+    if c_prov.poll() is None:
+        c_prov.kill()
+        c_prov.wait()
 records = app + parse_stderr(contract.stderr) + parse_stderr(disc.stderr)
 def logs(target):
     return [r['text'] for r in records if r['target']==target]
