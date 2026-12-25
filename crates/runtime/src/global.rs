@@ -32,7 +32,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const QUOTA_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -215,7 +215,17 @@ impl ShardedQuota {
         }
     }
 
-    #[cfg(test)]
+    #[inline]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    #[inline]
+    pub(crate) fn chunk(&self) -> usize {
+        self.chunk
+    }
+
+    #[inline]
     pub(crate) fn leased(&self) -> usize {
         self.leased.load(Ordering::Acquire)
     }
@@ -238,7 +248,7 @@ impl QuotaLease {
         self.used
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(crate) fn reserved(&self) -> usize {
         self.reserved
     }
@@ -332,8 +342,32 @@ impl Default for DiagnosticsState {
     }
 }
 
+/// Construction parameters for [`crate::Runtime`]: domain shard count,
+/// hierarchical byte quotas, and optional monotonic clock source for
+/// deterministic virtual-time execution.
+pub struct RuntimeConfig {
+    pub worker_count: usize,
+    pub registry_quota_bytes: usize,
+    pub calls_quota_bytes: usize,
+    pub quota_chunk_bytes: usize,
+    pub clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            worker_count: 1,
+            registry_quota_bytes: REGISTRY_MEMORY_BYTES,
+            calls_quota_bytes: CENTRALIZED_CALLS_MEMORY_BYTES,
+            quota_chunk_bytes: QUOTA_CHUNK_BYTES,
+            clock: None,
+        }
+    }
+}
+
 pub(crate) struct GlobalState {
     pub(crate) boot: u64,
+    pub(crate) clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
     pub(crate) stopping: AtomicBool,
     pub(crate) sessions: RwLock<SessionTable>,
     pub(crate) authorizer_update_mu: Mutex<()>,
@@ -363,18 +397,37 @@ pub(crate) struct GlobalState {
 }
 
 impl GlobalState {
-    pub(crate) fn new(boot: u64) -> Self {
+    pub(crate) fn with_config(boot: u64, config: &RuntimeConfig) -> Self {
+        assert!(
+            config.registry_quota_bytes > 0 && config.calls_quota_bytes > 0,
+            "quota limits must be positive"
+        );
+        assert!(
+            config.quota_chunk_bytes > 0,
+            "quota_chunk_bytes must be positive"
+        );
         let flight_recorder = Arc::new(flight_recorder::FlightRecorder::default());
+        let client_ids = match &config.clock {
+            Some(clock) => {
+                let c = Arc::clone(clock);
+                Arc::new(ClientIdPool::with_clock(move || c()))
+            }
+            None => Arc::new(ClientIdPool::new()),
+        };
         Self {
             boot,
+            clock: config.clock.clone(),
             stopping: AtomicBool::new(false),
             sessions: RwLock::new(SessionTable::default()),
             authorizer_update_mu: Mutex::new(()),
             authorizer_gen: AtomicU64::new(0),
             authorizer: RwLock::new(None),
-            client_ids: Arc::new(ClientIdPool::new()),
-            registry_quota: ShardedQuota::new(REGISTRY_MEMORY_BYTES, QUOTA_CHUNK_BYTES),
-            calls_quota: ShardedQuota::new(CENTRALIZED_CALLS_MEMORY_BYTES, QUOTA_CHUNK_BYTES),
+            client_ids,
+            registry_quota: ShardedQuota::new(
+                config.registry_quota_bytes,
+                config.quota_chunk_bytes,
+            ),
+            calls_quota: ShardedQuota::new(config.calls_quota_bytes, config.quota_chunk_bytes),
             registry_rejections: RejectionTracker::new(),
             calls_rejections: RejectionTracker::new(),
             discovered_count: AtomicUsize::new(0),
@@ -393,6 +446,14 @@ impl GlobalState {
             scheduler_over_10ms: AtomicU64::new(0),
             has_failed_sessions: AtomicBool::new(false),
             failed_sessions: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn now(&self) -> Instant {
+        match &self.clock {
+            Some(clock) => clock(),
+            None => Instant::now(),
         }
     }
 

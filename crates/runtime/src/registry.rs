@@ -7,7 +7,6 @@ use crate::Runtime;
 #[cfg(test)]
 use crate::direct::DirectAttachment;
 use crate::global::{AppRole, GlobalState, SessionRecord};
-use crate::limits::REGISTRY_MEMORY_BYTES;
 use crate::metrics::{FastMap, member_index_key, provide_index_key};
 use crate::routing::OperationContext;
 use crate::shard::DomainShard;
@@ -783,7 +782,8 @@ impl DomainShard {
             .registry_lease
             .try_acquire(&global.registry_quota, charged_bytes)
         {
-            let reason = if charged_bytes > REGISTRY_MEMORY_BYTES {
+            let limit = global.registry_quota.limit();
+            let reason = if charged_bytes > limit {
                 ResourceReason::SingleItemTooLarge
             } else {
                 ResourceReason::BytesExhausted
@@ -792,7 +792,7 @@ impl DomainShard {
                 ResourceKind::DaemonRegistry,
                 reason,
                 format_args!(
-                    "boot={} session={} app={} stage=registry_alloc used={} limit={REGISTRY_MEMORY_BYTES} requested={charged_bytes}",
+                    "boot={} session={} app={} stage=registry_alloc used={} limit={limit} requested={charged_bytes}",
                     global.boot,
                     owner.id(),
                     owner.name,

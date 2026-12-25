@@ -23,10 +23,10 @@ pub use channel::{
     QueuedMessage, RuntimeLaneReceiver, RuntimeReceiver, RuntimeSender, runtime_channel,
 };
 pub use client_id::{ClientIdLease, ClientIdPool, client_id_quarantine};
-pub use global::SessionHandle;
+pub use global::{RuntimeConfig, SessionHandle};
 pub use metrics::FastBuildHasher;
 pub use service_state::{NetworkPublication, PublicationValidity};
-pub use snapshot::SnapshotData;
+pub use snapshot::{QuotaInspection, RuntimeInspection, ShardInspection, SnapshotData};
 
 #[cfg(test)]
 use channel::*;
@@ -170,12 +170,24 @@ impl Runtime {
 
     /// Construct a runtime with `worker_count` domain shards (`1..=MAX_REACTORS`).
     pub fn with_shards(boot: u64, worker_count: usize) -> Self {
+        Self::with_config(
+            boot,
+            RuntimeConfig {
+                worker_count,
+                ..RuntimeConfig::default()
+            },
+        )
+    }
+
+    /// Construct a runtime with explicit shard count, hierarchical byte quotas,
+    /// and optional monotonic clock source.
+    pub fn with_config(boot: u64, config: RuntimeConfig) -> Self {
         assert!(
-            (1..=MAX_REACTORS).contains(&worker_count),
+            (1..=MAX_REACTORS).contains(&config.worker_count),
             "worker_count must be in 1..={MAX_REACTORS}"
         );
-        let global = Arc::new(GlobalState::new(boot));
-        let shards = (0..worker_count)
+        let global = Arc::new(GlobalState::with_config(boot, &config));
+        let shards = (0..config.worker_count)
             .map(|s| ShardSlot::new(s as u8))
             .collect::<Vec<_>>()
             .into_boxed_slice();

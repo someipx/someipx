@@ -6,12 +6,12 @@ use crate::global::{AppRole, GlobalState};
 use crate::limits::*;
 use crate::registry::Resource;
 use crate::routing::CallSite;
+use crate::shard::decode_shard_id;
 use crate::{AuthorizationContext, Runtime};
 use someipx_ipc::{ServiceKey, SubscriptionState};
 use someipx_observability as logging;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
-use std::time::Instant;
 
 fn text(value: &str) -> String {
     value.chars().take(DIAGNOSTIC_TEXT_CHARS).collect()
@@ -438,7 +438,7 @@ impl Runtime {
         };
 
         // Phase 2: Sequentially lock and release Shard[0..W].
-        let now = Instant::now();
+        let now = self.global.now();
         let mut resources_count = 0usize;
         let mut pending_count = 0usize;
         let mut registry_bytes = 0usize;
@@ -627,4 +627,421 @@ impl Runtime {
     pub(crate) fn snapshot(&self) -> serde_json::Value {
         self.capture_snapshot().into_value()
     }
+
+    /// Capture a read-only structural and byte-quota invariant snapshot across
+    /// `GlobalState` and all `DomainShard`s in strict lock-hierarchy order.
+    pub fn inspect(&self) -> RuntimeInspection {
+        let shard_count = self.shards.len();
+        let (
+            live_sessions,
+            active_sessions,
+            active_network_sessions,
+            retained_field_bytes_total,
+            recorded_in_flight,
+        ) = {
+            let table = self.global.sessions.read();
+            let mut live = HashSet::with_capacity(table.apps.len());
+            let mut app_sessions = 0usize;
+            let mut net_sessions = 0usize;
+            let mut retained_bytes = 0usize;
+            let mut inflight = HashSet::new();
+            for (&id, app) in &table.apps {
+                if !app.is_alive() {
+                    continue;
+                }
+                live.insert(id);
+                if app.role == AppRole::NetworkIngress {
+                    net_sessions += 1;
+                } else {
+                    app_sessions += 1;
+                }
+                retained_bytes = retained_bytes.saturating_add(app.retained_payloads.used());
+                let adm = app.admission.lock();
+                for (&op_id, op) in &adm.in_flight_ops {
+                    inflight.insert((id, op_id, op.shard));
+                }
+            }
+            (live, app_sessions, net_sessions, retained_bytes, inflight)
+        };
+
+        let mut shards = Vec::with_capacity(shard_count);
+        let mut active_shard_calls = HashSet::new();
+        let mut total_reg_reserved = 0usize;
+        let mut total_reg_used = 0usize;
+        let mut total_reg_exact = 0usize;
+        let mut total_calls_reserved = 0usize;
+        let mut total_calls_used = 0usize;
+        let mut total_calls_exact = 0usize;
+
+        for (s, slot) in self.shards.iter().enumerate() {
+            let shard = slot.lock();
+            let registry_used_bytes = shard.registry_lease.used();
+            let registry_reserved_bytes = shard.registry_lease.reserved();
+            let exact_resource_charged_bytes: usize =
+                shard.resources.values().map(|r| r.charged_bytes).sum();
+            let calls_used_bytes = shard.calls_lease.used();
+            let calls_reserved_bytes = shard.calls_lease.reserved();
+            let exact_call_charged_bytes: usize =
+                shard.calls.values().map(|c| c.charged_bytes).sum();
+
+            total_reg_reserved = total_reg_reserved.saturating_add(registry_reserved_bytes);
+            total_reg_used = total_reg_used.saturating_add(registry_used_bytes);
+            total_reg_exact = total_reg_exact.saturating_add(exact_resource_charged_bytes);
+            total_calls_reserved = total_calls_reserved.saturating_add(calls_reserved_bytes);
+            total_calls_used = total_calls_used.saturating_add(calls_used_bytes);
+            total_calls_exact = total_calls_exact.saturating_add(exact_call_charged_bytes);
+
+            let mut zombie_session_references = 0usize;
+            let mut dangling_token_references = 0usize;
+            let mut orphan_direct_grants = 0usize;
+            let mut index_inconsistencies = 0usize;
+
+            let mut expected_provider_counts: HashMap<ServiceKey, usize> = HashMap::new();
+            let mut expected_use_counts: HashMap<ServiceKey, usize> = HashMap::new();
+            let mut expected_local_interests: HashMap<ServiceKey, usize> = HashMap::new();
+
+            for (&handle, r) in &shard.resources {
+                if decode_shard_id(handle, shard_count) != Some(s) {
+                    index_inconsistencies += 1;
+                }
+                if !r.owner.is_alive() || !live_sessions.contains(&r.owner.id()) {
+                    zombie_session_references += 1;
+                }
+                let local_owner = r.owner.role == AppRole::Local;
+                match &r.resource {
+                    Resource::Provide(svc) => {
+                        *expected_provider_counts.entry(svc.clone()).or_insert(0) += 1;
+                    }
+                    Resource::Use(svc) => {
+                        *expected_use_counts.entry(svc.clone()).or_insert(0) += 1;
+                        if local_owner {
+                            *expected_local_interests.entry(svc.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    Resource::Subscribe(svc, _) if local_owner => {
+                        *expected_local_interests.entry(svc.clone()).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            if shard.provider_counts.len() != expected_provider_counts.len()
+                || shard
+                    .provider_counts
+                    .iter()
+                    .any(|(k, v)| expected_provider_counts.get(k) != Some(v))
+            {
+                index_inconsistencies += 1;
+            }
+            if shard.use_counts.len() != expected_use_counts.len()
+                || shard
+                    .use_counts
+                    .iter()
+                    .any(|(k, v)| expected_use_counts.get(k) != Some(v))
+            {
+                index_inconsistencies += 1;
+            }
+            if shard.local_interest_counts.len() != expected_local_interests.len()
+                || shard
+                    .local_interest_counts
+                    .iter()
+                    .any(|(k, v)| expected_local_interests.get(k) != Some(v))
+            {
+                index_inconsistencies += 1;
+            }
+
+            for handles in shard.method_index.values() {
+                if handles.is_empty()
+                    || handles.iter().any(|h| {
+                        !matches!(
+                            shard.resources.get(h).map(|r| &r.resource),
+                            Some(Resource::Method(..) | Resource::Field { .. })
+                        )
+                    })
+                {
+                    index_inconsistencies += 1;
+                }
+            }
+            for handles in shard.subscribers_index.values() {
+                if handles.is_empty()
+                    || handles.iter().any(|h| {
+                        !matches!(
+                            shard.resources.get(h).map(|r| &r.resource),
+                            Some(Resource::Subscribe(..))
+                        )
+                    })
+                {
+                    index_inconsistencies += 1;
+                }
+            }
+            for handles in shard.provide_index.values() {
+                if handles.is_empty()
+                    || handles.iter().any(|h| {
+                        !matches!(
+                            shard.resources.get(h).map(|r| &r.resource),
+                            Some(Resource::Provide(..))
+                        )
+                    })
+                {
+                    index_inconsistencies += 1;
+                }
+            }
+            for svc in shard.local_offers.keys() {
+                if !shard.compute_local_available(svc) {
+                    index_inconsistencies += 1;
+                }
+            }
+
+            for (owner_id, svc) in shard.provider_epochs.keys() {
+                if !live_sessions.contains(owner_id)
+                    || !shard.resources.values().any(|r| {
+                        r.owner.id() == *owner_id
+                            && matches!(&r.resource, Resource::Provide(k) if k == svc)
+                    })
+                {
+                    zombie_session_references += 1;
+                }
+            }
+
+            for &handle in shard.access_tokens.keys() {
+                if !matches!(
+                    shard.resources.get(&handle).map(|r| &r.resource),
+                    Some(Resource::Use(_))
+                ) {
+                    dangling_token_references += 1;
+                }
+            }
+            for (&child, &parent) in &shard.access_children {
+                if !matches!(
+                    shard.resources.get(&child).map(|r| &r.resource),
+                    Some(Resource::Subscribe(..))
+                ) || !shard.access_tokens.contains_key(&parent)
+                {
+                    dangling_token_references += 1;
+                }
+            }
+            for &handle in shard.subscription_states.keys() {
+                if !matches!(
+                    shard.resources.get(&handle).map(|r| &r.resource),
+                    Some(Resource::Subscribe(..))
+                ) {
+                    dangling_token_references += 1;
+                }
+            }
+            for &handle in shard.local_subscription_periods.keys() {
+                if !matches!(
+                    shard.resources.get(&handle).map(|r| &r.resource),
+                    Some(Resource::Subscribe(..))
+                ) {
+                    dangling_token_references += 1;
+                }
+            }
+            for &handle in shard.network_active.keys() {
+                if !matches!(
+                    shard.resources.get(&handle).map(|r| &r.resource),
+                    Some(Resource::Subscribe(..))
+                ) {
+                    dangling_token_references += 1;
+                }
+            }
+
+            for (&token, call) in &shard.calls {
+                if decode_shard_id(token, shard_count) != Some(s) {
+                    index_inconsistencies += 1;
+                }
+                if !call.caller.is_alive()
+                    || !live_sessions.contains(&call.caller.id())
+                    || !call.handler.is_alive()
+                    || !live_sessions.contains(&call.handler.id())
+                {
+                    zombie_session_references += 1;
+                }
+                if !shard.resources.contains_key(&call.handler_handle)
+                    || call.access.is_some_and(|tok| {
+                        !shard
+                            .access_tokens
+                            .get(&tok)
+                            .is_some_and(|t| !t.invalidated)
+                    })
+                {
+                    dangling_token_references += 1;
+                }
+                active_shard_calls.insert((call.caller.id(), call.operation, s as u8));
+            }
+
+            for g in shard.direct.grants.values() {
+                if !g.caller.is_alive()
+                    || !live_sessions.contains(&g.caller.id())
+                    || !g.provider.is_alive()
+                    || !live_sessions.contains(&g.provider.id())
+                {
+                    zombie_session_references += 1;
+                }
+                let provider_ok = shard
+                    .resources
+                    .get(&g.provider_resource.handle)
+                    .is_some_and(|r| {
+                        r.owner.id() == g.provider.id()
+                            && matches!(&r.resource, Resource::Provide(svc) if svc == &g.service)
+                    });
+                let token_ok = shard
+                    .resources
+                    .get(&g.token_resource.handle)
+                    .is_some_and(|r| {
+                        r.owner.id() == g.caller.id()
+                            && matches!(&r.resource, Resource::Use(svc) if svc == &g.service)
+                    })
+                    && shard
+                        .access_tokens
+                        .get(&g.token_resource.handle)
+                        .is_some_and(|t| {
+                            !t.invalidated && t.epoch == shard.provider_generation(&g.service)
+                        });
+                let members_ok = match g.subscription {
+                    Some(sub) => {
+                        shard.resources.get(&sub).is_some_and(|r| {
+                            r.owner.id() == g.caller.id()
+                                && matches!(
+                                    &r.resource,
+                                    Resource::Subscribe(svc, evs)
+                                        if svc == &g.service
+                                            && g.methods.iter().all(|e| evs.contains(e))
+                                )
+                        }) && g.methods.iter().all(|e| {
+                            shard.resources.values().any(|r| {
+                                r.owner.id() == g.provider.id()
+                                    && matches!(
+                                        &r.resource,
+                                        Resource::Event(svc, id) if svc == &g.service && id == e
+                                    )
+                            })
+                        })
+                    }
+                    None => g.methods.iter().all(|m| {
+                        shard.resources.values().any(|r| {
+                            r.owner.id() == g.provider.id()
+                                && matches!(
+                                    &r.resource,
+                                    Resource::Method(svc, id) if svc == &g.service && id == m
+                                )
+                        })
+                    }),
+                };
+                if g.channel.is_none()
+                    || !g.caller.is_alive()
+                    || !g.provider.is_alive()
+                    || shard.domain_effectively_offline(&g.service.domain)
+                    || shard.has_other_local_service_owner(g.provider.id(), &g.service)
+                    || !provider_ok
+                    || !token_ok
+                    || !members_ok
+                {
+                    orphan_direct_grants += 1;
+                }
+            }
+
+            shards.push(ShardInspection {
+                shard_id: s,
+                registry_used_bytes,
+                registry_reserved_bytes,
+                exact_resource_charged_bytes,
+                calls_used_bytes,
+                calls_reserved_bytes,
+                exact_call_charged_bytes,
+                resource_count: shard.resources.len(),
+                pending_call_count: shard.calls.len(),
+                call_deadline_heap_len: shard.call_deadlines.len(),
+                access_token_count: shard.access_tokens.len(),
+                access_child_count: shard.access_children.len(),
+                direct_grant_count: shard.direct.grants.len(),
+                unacked_direct_fd_count: shard.direct.unacked_fd_count(),
+                network_publication_items: shard.network_publications.items,
+                network_publication_bytes: shard.network_publications.bytes,
+                zombie_session_references,
+                dangling_token_references,
+                orphan_direct_grants,
+                index_inconsistencies,
+            });
+        }
+
+        let orphan_in_flight_ops = recorded_in_flight
+            .symmetric_difference(&active_shard_calls)
+            .count();
+
+        RuntimeInspection {
+            active_sessions,
+            active_network_sessions,
+            total_in_flight_ops_recorded: recorded_in_flight.len(),
+            orphan_in_flight_ops,
+            retained_field_bytes_total,
+            discovered_count: self.global.discovered_count.load(Ordering::Acquire),
+            registry_quota: QuotaInspection {
+                limit_bytes: self.global.registry_quota.limit(),
+                chunk_bytes: self.global.registry_quota.chunk(),
+                global_leased_bytes: self.global.registry_quota.leased(),
+                total_shard_reserved_bytes: total_reg_reserved,
+                total_shard_used_bytes: total_reg_used,
+                exact_live_charged_bytes: total_reg_exact,
+            },
+            calls_quota: QuotaInspection {
+                limit_bytes: self.global.calls_quota.limit(),
+                chunk_bytes: self.global.calls_quota.chunk(),
+                global_leased_bytes: self.global.calls_quota.leased(),
+                total_shard_reserved_bytes: total_calls_reserved,
+                total_shard_used_bytes: total_calls_used,
+                exact_live_charged_bytes: total_calls_exact,
+            },
+            shards,
+        }
+    }
+}
+
+/// Exact byte-quota state across global `ShardedQuota` and per-shard leases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaInspection {
+    pub limit_bytes: usize,
+    pub chunk_bytes: usize,
+    pub global_leased_bytes: usize,
+    pub total_shard_reserved_bytes: usize,
+    pub total_shard_used_bytes: usize,
+    pub exact_live_charged_bytes: usize,
+}
+
+/// Per-shard structural consistency and resource counts for deterministic verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardInspection {
+    pub shard_id: usize,
+    pub registry_used_bytes: usize,
+    pub registry_reserved_bytes: usize,
+    pub exact_resource_charged_bytes: usize,
+    pub calls_used_bytes: usize,
+    pub calls_reserved_bytes: usize,
+    pub exact_call_charged_bytes: usize,
+    pub resource_count: usize,
+    pub pending_call_count: usize,
+    pub call_deadline_heap_len: usize,
+    pub access_token_count: usize,
+    pub access_child_count: usize,
+    pub direct_grant_count: usize,
+    pub unacked_direct_fd_count: usize,
+    pub network_publication_items: usize,
+    pub network_publication_bytes: usize,
+    pub zombie_session_references: usize,
+    pub dangling_token_references: usize,
+    pub orphan_direct_grants: usize,
+    pub index_inconsistencies: usize,
+}
+
+/// Read-only structural and quota snapshot across `GlobalState` and all `DomainShard`s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeInspection {
+    pub active_sessions: usize,
+    pub active_network_sessions: usize,
+    pub total_in_flight_ops_recorded: usize,
+    pub orphan_in_flight_ops: usize,
+    pub retained_field_bytes_total: usize,
+    pub discovered_count: usize,
+    pub registry_quota: QuotaInspection,
+    pub calls_quota: QuotaInspection,
+    pub shards: Vec<ShardInspection>,
 }
