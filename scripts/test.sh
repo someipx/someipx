@@ -123,6 +123,7 @@ python3 scripts/run-integration.py \
     tests/integration/domain_control.py \
     tests/integration/multi_domain_concurrency.py \
     tests/integration/tcp_lifecycle.py \
+    tests/integration/ipv6_secure_e2e_interop.py \
   --serial \
     tests/integration/multicast_fairness.py \
     tests/integration/multicast_isolation.py \
@@ -130,7 +131,8 @@ python3 scripts/run-integration.py \
     "tests/integration/loopback_business.py --network-check --duration 3" \
     "tests/integration/loopback_business.py --burst" \
     "tests/integration/async_load.py --daemon $async_load_daemon --duration 1 --output target/mixed-load.json" \
-    crates/platform/tests/verify_secure_daemon.py
+    crates/platform/tests/verify_secure_daemon.py \
+    tests/integration/adversarial_flood.py
 
 SX_SKIP_BUILD=1 CARGO="$task_cargo" sh scripts/test-c-application.sh
 
