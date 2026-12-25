@@ -580,7 +580,20 @@ impl DomainShard {
         reason: Error,
     ) -> Result<(), Error> {
         self.authorize_grant_close(app, key, generation)?;
-        self.abort_grant_internal(global, key, generation, Some(app), &reason.message);
+        let code = if self
+            .direct
+            .grants
+            .get(&key)
+            .is_some_and(|e| e.caller.id() == app && e.provider.id() != app)
+            && matches!(
+                reason.code,
+                ErrorCode::StaleHandle | ErrorCode::Disconnected
+            ) {
+            reason.code
+        } else {
+            ErrorCode::Cancelled
+        };
+        self.abort_grant_with_code(global, key, generation, Some(app), code, &reason.message);
         Ok(())
     }
 
@@ -590,6 +603,25 @@ impl DomainShard {
         key: GrantKey,
         generation: u64,
         exclude_app: Option<u64>,
+        reason: &str,
+    ) {
+        self.abort_grant_with_code(
+            global,
+            key,
+            generation,
+            exclude_app,
+            ErrorCode::Cancelled,
+            reason,
+        );
+    }
+
+    fn abort_grant_with_code(
+        &mut self,
+        global: &GlobalState,
+        key: GrantKey,
+        generation: u64,
+        exclude_app: Option<u64>,
+        code: ErrorCode,
         reason: &str,
     ) {
         let Some(entry) = self.direct.grants.remove(&key) else {
@@ -608,7 +640,7 @@ impl DomainShard {
             format!("grant={} gen={} reason={reason}", key.grant_id, generation),
         );
         let shard_idx = self.shard_index();
-        let err = GlobalState::err(ErrorCode::Cancelled, reason);
+        let err = GlobalState::err(code, reason);
         if exclude_app != Some(entry.caller.id()) {
             global.event_to(
                 shard_idx,
@@ -639,6 +671,16 @@ impl DomainShard {
         predicate: impl Fn(&GrantEntry) -> bool,
         reason: &str,
     ) -> usize {
+        self.revoke_grants_matching_with_code(global, predicate, ErrorCode::Cancelled, reason)
+    }
+
+    pub(crate) fn revoke_grants_matching_with_code(
+        &mut self,
+        global: &GlobalState,
+        predicate: impl Fn(&GrantEntry) -> bool,
+        code: ErrorCode,
+        reason: &str,
+    ) -> usize {
         let targets: Vec<(GrantKey, u64)> = self
             .direct
             .grants
@@ -648,7 +690,7 @@ impl DomainShard {
             .collect();
         let count = targets.len();
         for (key, generation) in targets {
-            self.abort_grant_internal(global, key, generation, None, reason);
+            self.abort_grant_with_code(global, key, generation, None, code.clone(), reason);
         }
         count
     }
@@ -754,12 +796,19 @@ impl DomainShard {
             .direct
             .grants
             .values()
-            .filter(|g| g.caller.id() == app || g.provider.id() == app)
-            .map(|g| (g.key, g.generation))
+            .filter_map(|g| {
+                if g.caller.id() == app && g.provider.id() != app {
+                    Some((g.key, g.generation, ErrorCode::Disconnected))
+                } else if g.caller.id() == app || g.provider.id() == app {
+                    Some((g.key, g.generation, ErrorCode::Cancelled))
+                } else {
+                    None
+                }
+            })
             .collect();
         let msg = format!("peer disconnected ({reason:?})");
-        for (key, generation) in targets {
-            self.abort_grant_internal(global, key, generation, Some(app), &msg);
+        for (key, generation, code) in targets {
+            self.abort_grant_with_code(global, key, generation, Some(app), code, &msg);
         }
     }
 }

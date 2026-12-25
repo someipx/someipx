@@ -12,11 +12,17 @@ pub(super) struct ProviderSlot {
     pub(super) service: ServiceId,
     pub(super) methods: HashMap<u16, ProviderMethodEntry>,
     pub(super) open: bool,
+    pub(super) caller_detached: bool,
     pub(super) cancelled: SeenWindow,
     pub(super) seen_requests: SeenWindow,
-    // Grant-wide gate flipped false on revoke/stop/unregister so queued work
-    // never enters business code after the dispatch entrance closes.
+    // Grant-wide RR gate flipped false on any slot close (including peer EOF or
+    // caller detach) so queued RR work does not run after its caller is gone.
     pub(super) gate: Arc<AtomicBool>,
+    // Flipped false only on authority/provider/daemon revocation (`stop_offer`,
+    // `unregister_request_handler`, `on_control_disconnect`, or hard daemon
+    // `DirectDetach`), allowing already-transmitted Fire-and-Forget requests to
+    // complete when the caller closes its token/socket immediately after send.
+    pub(super) authority_gate: Arc<AtomicBool>,
 }
 
 impl ProviderSlot {
@@ -41,15 +47,25 @@ impl ProviderSlot {
             service,
             methods,
             open,
+            caller_detached: false,
             cancelled: SeenWindow::default(),
             seen_requests: SeenWindow::default(),
             gate: Arc::new(AtomicBool::new(true)),
+            authority_gate: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub(super) fn close_peer_detached(&mut self) {
+        self.open = false;
+        self.caller_detached = true;
+        self.gate.store(false, Ordering::Release);
     }
 
     pub(super) fn close_all(&mut self) {
         self.open = false;
+        self.caller_detached = false;
         self.gate.store(false, Ordering::Release);
+        self.authority_gate.store(false, Ordering::Release);
         for entry in self.methods.values() {
             entry.gate.store(false, Ordering::Release);
         }
@@ -100,7 +116,7 @@ impl DirectConnection {
         };
 
         // Lock order: provider -> book (never reverse!).
-        let (grant_key, service, gate, method_entry, handler_opt, reject_code) = {
+        let (grant_key, service, gate, authority_gate, method_entry, handler_opt, reject_code) = {
             let mut provider = self.provider.lock();
             let Some(entry) = provider.slots.get_mut(&generation) else {
                 drop(provider);
@@ -116,17 +132,28 @@ impl DirectConnection {
             let grant_key = entry.key;
             let service = entry.service;
             let gate = entry.gate.clone();
+            let authority_gate = entry.authority_gate.clone();
             let method_entry = entry
                 .methods
                 .get(&method)
                 .map(|m| (m.generation, m.gate.clone()));
-            if !entry.open || method_entry.is_none() {
-                let code = if !entry.open {
+            let slot_admitted = entry.open
+                || (ff && entry.caller_detached && authority_gate.load(Ordering::Acquire));
+            if !slot_admitted || method_entry.is_none() {
+                let code = if !slot_admitted {
                     return_code::NOT_READY
                 } else {
                     return_code::UNKNOWN_METHOD
                 };
-                (grant_key, service, gate, None, None, Some(code))
+                (
+                    grant_key,
+                    service,
+                    gate,
+                    authority_gate,
+                    None,
+                    None,
+                    Some(code),
+                )
             } else if !entry.seen_requests.record(op_id) || entry.cancelled.contains(op_id) {
                 return;
             } else if expired_check == Some(true) {
@@ -137,6 +164,7 @@ impl DirectConnection {
                     grant_key,
                     service,
                     gate,
+                    authority_gate,
                     None,
                     None,
                     Some(return_code::MALFORMED_MESSAGE),
@@ -146,6 +174,7 @@ impl DirectConnection {
                     grant_key,
                     service,
                     gate,
+                    authority_gate,
                     None,
                     None,
                     Some(return_code::NOT_READY),
@@ -157,12 +186,21 @@ impl DirectConnection {
                         .requests
                         .get(&(service, method))
                         .map(|(_, h)| (h.clone(), offer_generation));
-                    (grant_key, service, gate, method_entry, handler, None)
+                    (
+                        grant_key,
+                        service,
+                        gate,
+                        authority_gate,
+                        method_entry,
+                        handler,
+                        None,
+                    )
                 } else {
                     (
                         grant_key,
                         service,
                         gate,
+                        authority_gate,
                         None,
                         None,
                         Some(return_code::NOT_READY),
@@ -348,7 +386,8 @@ impl DirectConnection {
             reservation,
             move || {
                 // Fast check before taking locks for final admission.
-                if !gate.load(Ordering::Acquire) {
+                let active_gate = if ff { &authority_gate } else { &gate };
+                if !active_gate.load(Ordering::Acquire) {
                     conn.send_provider_error(
                         ff,
                         generation,
@@ -373,7 +412,42 @@ impl DirectConnection {
                 };
                 // Final admission under the shared provider -> book guard right
                 // before invoking user code, then release internal locks first.
-                let final_check = {
+                let final_check = if ff {
+                    let provider = conn.provider.lock();
+                    if !authority_gate.load(Ordering::Acquire)
+                        || !method_gate.load(Ordering::Acquire)
+                        || deadline.is_expired() != Some(false)
+                    {
+                        Err(None)
+                    } else if let Some(entry) = provider.slots.get(&generation) {
+                        let method_ok = entry.methods.get(&method).is_some_and(|m| {
+                            m.generation == method_gen
+                                && Arc::ptr_eq(&m.gate, &method_gate)
+                                && m.gate.load(Ordering::Acquire)
+                        });
+                        if entry.key != grant_key || !method_ok || entry.cancelled.contains(op_id) {
+                            Err(None)
+                        } else if app.book.lock().request_still_admitted(
+                            service,
+                            method,
+                            offer_generation,
+                            &handler,
+                        ) {
+                            Ok(())
+                        } else {
+                            Err(None)
+                        }
+                    } else if app.book.lock().request_still_admitted(
+                        service,
+                        method,
+                        offer_generation,
+                        &handler,
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(None)
+                    }
+                } else {
                     let provider = conn.provider.lock();
                     if conn.closed.load(Ordering::Acquire) || provider.closed {
                         Err(Some(return_code::NOT_READY))

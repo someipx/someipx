@@ -495,23 +495,34 @@ def compile_helpers(work: Path, openssl_cli: str) -> dict:
 
     # 3. Compile Rust SDK application helper via rustc against built libsomeipx_sdk rlib.
     rust_app = work / 'ipv6_e2e_app_rs'
+    cargo = os.environ.get('CARGO') or shutil.which('cargo') or str(Path.home() / '.cargo/bin/cargo')
     rustc = os.environ.get('RUSTC') or shutil.which('rustc') or str(Path.home() / '.cargo/bin/rustc')
-    rlibs = sorted(deps_dir.glob('libsomeipx_sdk-*.rlib'), key=lambda p: p.stat().st_mtime, reverse=True)
-    assert rlibs, f'no libsomeipx_sdk-*.rlib found in {deps_dir}; build workspace first'
-    last_err = None
-    for candidate in rlibs:
-        res = subprocess.run([
-            rustc, '--edition=2024', str(HERE / 'ipv6_e2e_app.rs'),
-            '-L', f'dependency={deps_dir}',
-            '--extern', f'someipx_sdk={candidate}',
-            '-o', str(rust_app),
-        ], capture_output=True, text=True)
-        if res.returncode == 0:
-            last_err = None
-            break
-        last_err = res.stderr
-    if last_err is not None:
-        raise RuntimeError(f'failed to compile ipv6_e2e_app.rs:\n{last_err}')
+    meta = subprocess.run(
+        [cargo, 'build', '--locked', '--offline', '-p', 'someipx-sdk', '--message-format=json'],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    )
+    sdk_rlib = None
+    dep_dirs = [deps_dir]
+    for raw_line in meta.stdout.splitlines():
+        if not raw_line.startswith('{'):
+            continue
+        msg = json.loads(raw_line)
+        if msg.get('reason') != 'compiler-artifact':
+            continue
+        for fname in msg.get('filenames', []):
+            fpath = Path(fname)
+            if fpath.parent not in dep_dirs:
+                dep_dirs.append(fpath.parent)
+            if msg.get('target', {}).get('name') == 'someipx_sdk' and fname.endswith('.rlib'):
+                sdk_rlib = fpath
+    assert sdk_rlib is not None and sdk_rlib.is_file(), 'cargo build -p someipx-sdk did not emit an .rlib'
+    rustc_cmd = [rustc, '--edition=2024', str(HERE / 'ipv6_e2e_app.rs')]
+    for dep_dir in dep_dirs:
+        rustc_cmd.extend(['-L', f'dependency={dep_dir}'])
+    rustc_cmd.extend(['--extern', f'someipx_sdk={sdk_rlib}', '-o', str(rust_app)])
+    res = subprocess.run(rustc_cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f'failed to compile ipv6_e2e_app.rs:\n{res.stderr}')
 
     return {
         'dtls_bridge': dtls_bridge,

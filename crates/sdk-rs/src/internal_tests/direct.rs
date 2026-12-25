@@ -1955,3 +1955,269 @@ fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions
     let _ = server.join();
     let _ = other_server.join();
 }
+
+#[test]
+fn queued_fire_and_forget_survives_peer_eof_but_aborts_on_authority_revocation() {
+    let manager = Arc::new(DirectManager::new(
+        "provider".into(),
+        Session {
+            boot: 1,
+            id: 2,
+            generation: 1,
+        },
+        test_pools(),
+    ));
+    let (conn_eof, _peer_eof, app) = make_pair_on_reactor(
+        &manager,
+        DirectRole::Provider,
+        Session {
+            boot: 1,
+            id: 1,
+            generation: 1,
+        },
+        "caller-eof",
+    );
+    let (conn_revoked, _peer_revoked, _) = make_pair_on_reactor(
+        &manager,
+        DirectRole::Provider,
+        Session {
+            boot: 1,
+            id: 3,
+            generation: 1,
+        },
+        "caller-revoked",
+    );
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let rr_hits = Arc::new(AtomicUsize::new(0));
+    let rr_hits_clone = rr_hits.clone();
+    let rr_handler: RequestHandler = Arc::new(move |req, resp| {
+        if rr_hits_clone.fetch_add(1, Ordering::AcqRel) == 0 {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(2));
+        }
+        resp.submit(MethodResponse::response(ReturnCode::Ok, req.payload));
+    });
+
+    let (ff_tx, ff_rx) = mpsc::channel();
+    let ff_handler: RequestHandler = Arc::new(move |req, _resp| {
+        let _ = ff_tx.send(req.payload.as_slice().to_vec());
+    });
+
+    {
+        let mut book = app.book.lock();
+        book.open_local_offer(test_service());
+        book.requests.insert((test_service(), 1), (1, rr_handler));
+        book.requests.insert((test_service(), 4), (1, ff_handler));
+    }
+    conn_eof.provider.lock().slots.insert(
+        1,
+        ProviderSlot::new(
+            test_grant_key(301),
+            test_service(),
+            &[1, 4].into_iter().collect(),
+            true,
+        ),
+    );
+    conn_revoked.provider.lock().slots.insert(
+        2,
+        ProviderSlot::new(
+            test_grant_key(302),
+            test_service(),
+            &[4].into_iter().collect(),
+            true,
+        ),
+    );
+
+    let ld = local_deadline(Duration::from_secs(5));
+    // Hold the single business worker inside the first RR invocation.
+    conn_eof.handle_request(
+        false,
+        &app,
+        1,
+        DIRECT_OP_BIT | 1,
+        1,
+        ld,
+        None,
+        Payload::new(),
+        None,
+        0,
+    );
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Queue an FF and an RR on conn_eof, then simulate peer socket EOF before worker runs them.
+    conn_eof.handle_request(
+        true,
+        &app,
+        1,
+        DIRECT_OP_BIT | 2,
+        4,
+        ld,
+        None,
+        Payload::from(b"ff-before-eof".to_vec()),
+        None,
+        13,
+    );
+    conn_eof.handle_request(
+        false,
+        &app,
+        1,
+        DIRECT_OP_BIT | 3,
+        1,
+        ld,
+        None,
+        Payload::new(),
+        None,
+        0,
+    );
+    conn_eof.fail_all("read_error", DirectConnection::disconnected_err());
+
+    // Queue an FF on conn_revoked, then simulate hard policy revocation before worker runs it.
+    conn_revoked.handle_request(
+        true,
+        &app,
+        2,
+        DIRECT_OP_BIT | 4,
+        4,
+        ld,
+        None,
+        Payload::from(b"ff-revoked".to_vec()),
+        None,
+        10,
+    );
+    conn_revoked.fail_all(
+        "daemon_detach",
+        err(ErrorCode::Cancelled, "policy tightened"),
+    );
+
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        ff_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        b"ff-before-eof"
+    );
+    assert!(
+        ff_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "hard-revoked FF must not execute"
+    );
+    assert_eq!(
+        rr_hits.load(Ordering::Acquire),
+        1,
+        "queued RR after peer EOF must not execute"
+    );
+}
+
+#[test]
+fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
+    use someipx_ipc::direct::{DirectMessage, FLAG_ONE_WAY, encode_direct_frame};
+    use someipx_ipc::{ControlResourceRef, DirectGrant, DirectPeerRef, ServiceKey};
+    use std::io::Write;
+
+    let run_case = |reason: Error| -> Option<Vec<u8>> {
+        let manager = Arc::new(DirectManager::new(
+            "provider".into(),
+            Session {
+                boot: 1,
+                id: 2,
+                generation: 1,
+            },
+            test_pools(),
+        ));
+        let (dummy, b, app) = make_pair_on_reactor(
+            &manager,
+            DirectRole::Provider,
+            Session {
+                boot: 1,
+                id: 1,
+                generation: 1,
+            },
+            "caller",
+        );
+        drop(b);
+        dummy.fail_all("test_replaced", DirectConnection::disconnected_err());
+
+        let (ff_tx, ff_rx) = mpsc::channel();
+        let ff_handler: RequestHandler = Arc::new(move |req, _resp| {
+            let _ = ff_tx.send(req.payload.as_slice().to_vec());
+        });
+        {
+            let mut book = app.book.lock();
+            book.open_local_offer(test_service());
+            book.requests.insert((test_service(), 4), (1, ff_handler));
+        }
+
+        let (provider_sock, mut caller_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        let key = test_grant_key(401);
+        let grant = DirectGrant {
+            channel: 1,
+            key,
+            generation: 1,
+            role: DirectRole::Provider,
+            service: ServiceKey {
+                domain: "local".into(),
+                service_id: 0x1234,
+                instance_id: 1,
+                major: 1,
+            },
+            minor: 0,
+            methods: vec![4],
+            fire_and_forget: vec![4],
+            subscription: None,
+            provider_resource: ControlResourceRef {
+                session: app.client().session(),
+                handle: 11,
+            },
+            token_resource: ControlResourceRef {
+                session: Session {
+                    boot: 1,
+                    id: 1,
+                    generation: 1,
+                },
+                handle: 22,
+            },
+            peer: DirectPeerRef {
+                session: Session {
+                    boot: 1,
+                    id: 1,
+                    generation: 1,
+                },
+                application: "caller".into(),
+            },
+        };
+        let mut manager_state = manager.state.lock();
+        manager_state.owner_boot = app.client().session().boot;
+        manager_state.owner_session = app.client().session().id;
+        manager_state.owner_generation = app.client().session().generation;
+        drop(manager_state);
+
+        manager.attach(&app, grant, Some(Arc::new(provider_sock.into())));
+        assert_eq!(manager.grant_count(), 1);
+
+        // Deliver DirectDetach on control plane BEFORE the reader sees the FF frame + EOF.
+        manager.handle_direct_revoke(key, 1, reason);
+        assert_eq!(manager.grant_count(), 0);
+
+        let frame_msg = DirectMessage::Request {
+            generation: 1,
+            operation_id: DIRECT_OP_BIT | 9,
+            method: 4,
+            flags: FLAG_ONE_WAY,
+            deadline: local_deadline(Duration::from_secs(5)),
+            wire_prefix: None,
+            payload: Payload::from(b"overtaken-ff".to_vec()),
+        };
+        let (head, _) = encode_direct_frame(&frame_msg, MAX_FRAME).unwrap();
+        let _ = caller_sock.write_all(head.as_slice());
+        let _ = caller_sock.write_all(b"overtaken-ff");
+        drop(caller_sock);
+
+        ff_rx.recv_timeout(Duration::from_millis(250)).ok()
+    };
+
+    assert_eq!(
+        run_case(err(ErrorCode::StaleHandle, "service released")).as_deref(),
+        Some(b"overtaken-ff".as_slice())
+    );
+    assert_eq!(run_case(err(ErrorCode::Cancelled, "policy revoked")), None);
+}

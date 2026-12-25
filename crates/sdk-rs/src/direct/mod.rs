@@ -268,6 +268,7 @@ struct GrantRecord {
 #[derive(Default)]
 struct DirectState {
     grants: HashMap<(GrantKey, u64), GrantRecord>,
+    draining: Vec<Weak<DirectConnection>>,
 
     daemon_client: Option<Arc<Client>>,
     daemon_online: bool,

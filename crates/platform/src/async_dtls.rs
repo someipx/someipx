@@ -32,26 +32,27 @@ const COOKIE_EPOCH_SECONDS: u64 = 60;
 const COOKIE_LEN: usize = 32;
 const LISTEN_BURST_LIMIT: usize = 16;
 
+#[repr(C)]
+struct BioAddr {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
     fn BIO_new_dgram(fd: libc::c_int, close_flag: libc::c_int) -> *mut ffi::BIO;
     fn BIO_test_flags(b: *const ffi::BIO, flags: libc::c_int) -> libc::c_int;
-    fn BIO_ADDR_new() -> *mut ffi::BIO_ADDR;
-    fn BIO_ADDR_free(ap: *mut ffi::BIO_ADDR);
-    fn BIO_ADDR_family(ap: *const ffi::BIO_ADDR) -> libc::c_int;
-    fn BIO_ADDR_rawaddress(
-        ap: *const ffi::BIO_ADDR,
-        p: *mut libc::c_void,
-        l: *mut usize,
-    ) -> libc::c_int;
-    fn BIO_ADDR_rawport(ap: *const ffi::BIO_ADDR) -> libc::c_ushort;
-    fn DTLSv1_listen(s: *mut ffi::SSL, client: *mut ffi::BIO_ADDR) -> libc::c_int;
+    fn BIO_ADDR_new() -> *mut BioAddr;
+    fn BIO_ADDR_free(ap: *mut BioAddr);
+    fn BIO_ADDR_family(ap: *const BioAddr) -> libc::c_int;
+    fn BIO_ADDR_rawaddress(ap: *const BioAddr, p: *mut libc::c_void, l: *mut usize) -> libc::c_int;
+    fn BIO_ADDR_rawport(ap: *const BioAddr) -> libc::c_ushort;
+    fn DTLSv1_listen(s: *mut ffi::SSL, client: *mut BioAddr) -> libc::c_int;
     fn DTLS_get_data_mtu(ssl: *const ffi::SSL) -> usize;
 }
 fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-struct BioAddrGuard(*mut ffi::BIO_ADDR);
+struct BioAddrGuard(*mut BioAddr);
 impl BioAddrGuard {
     fn new() -> io::Result<Self> {
         let ptr = unsafe { BIO_ADDR_new() };
@@ -60,7 +61,7 @@ impl BioAddrGuard {
         }
         Ok(Self(ptr))
     }
-    fn as_mut_ptr(&mut self) -> *mut ffi::BIO_ADDR {
+    fn as_mut_ptr(&mut self) -> *mut BioAddr {
         self.0
     }
     fn to_socket_addr(&self) -> io::Result<SocketAddr> {

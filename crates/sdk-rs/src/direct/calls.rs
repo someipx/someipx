@@ -10,6 +10,47 @@ pub(super) struct DirectResultCommitter {
     pub(super) completion: MethodCompletion,
 }
 
+pub(super) struct DirectSentCommitter {
+    pub(super) op_id: u64,
+    pub(super) pool: Arc<Callbacks>,
+    pub(super) reservation: CallbackReservation,
+    pub(super) accepted_work: CallbackGuard,
+    pub(super) context: u64,
+    pub(super) completion: MethodCompletion,
+}
+
+impl DirectSentCommitter {
+    pub(super) fn commit_sent(self) {
+        self.completion.deliver(
+            MethodResult {
+                e2e: None,
+                request_id: self.op_id,
+                context: self.context,
+                outcome: RequestOutcome::Sent,
+            },
+            &self.pool,
+            self.reservation,
+            None,
+            self.accepted_work,
+        );
+    }
+
+    pub(super) fn commit_error(self, error: Error) {
+        self.completion.deliver(
+            MethodResult {
+                e2e: None,
+                request_id: self.op_id,
+                context: self.context,
+                outcome: RequestOutcome::Failed(error),
+            },
+            &self.pool,
+            self.reservation,
+            None,
+            self.accepted_work,
+        );
+    }
+}
+
 impl DirectResultCommitter {
     /// Deliver an immutable failure without requiring additional result payload capacity.
     pub(super) fn commit_error(self, op_id: u64, error: Error) {
@@ -991,9 +1032,9 @@ impl DirectManager {
             .get(&route.generation)
             .is_some_and(|g| g.fire_and_forget.contains(&method));
         if is_ff {
-            let id = route
+            let (id, sync_committer) = route
                 .conn
-                .send_one_way(
+                .send_one_way_with_committer(
                     submit,
                     route.generation,
                     method,
@@ -1001,21 +1042,13 @@ impl DirectManager {
                     protected_payload,
                     local_deadline,
                     false,
+                    Some((pool, reservation, accepted_work, context, completion)),
                 )
                 .map_err(DirectMiss::Err)?;
             drop(tx_guard);
-            completion.deliver(
-                MethodResult {
-                    e2e: None,
-                    request_id: id,
-                    context,
-                    outcome: RequestOutcome::Sent,
-                },
-                &pool,
-                reservation,
-                None,
-                accepted_work,
-            );
+            if let Some(committer) = sync_committer {
+                committer.commit_sent();
+            }
             return Ok(id);
         }
         let e2e_check = reply_check.map(|check| Box::new((inner.clone(), service, check)));
@@ -1070,7 +1103,7 @@ impl DirectConnection {
     #[allow(clippy::too_many_arguments)]
     fn send_one_way(
         self: &Arc<Self>,
-        mut submit: parking_lot::MutexGuard<'_, DirectSubmit>,
+        submit: parking_lot::MutexGuard<'_, DirectSubmit>,
         generation: u64,
         member: u16,
         wire_prefix: Option<[u8; 8]>,
@@ -1078,6 +1111,37 @@ impl DirectConnection {
         deadline: LocalDeadline,
         check_expired: bool,
     ) -> Result<u64, Error> {
+        let (id, _) = self.send_one_way_with_committer(
+            submit,
+            generation,
+            member,
+            wire_prefix,
+            payload,
+            deadline,
+            check_expired,
+            None,
+        )?;
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_one_way_with_committer(
+        self: &Arc<Self>,
+        mut submit: parking_lot::MutexGuard<'_, DirectSubmit>,
+        generation: u64,
+        member: u16,
+        wire_prefix: Option<[u8; 8]>,
+        payload: Payload,
+        deadline: LocalDeadline,
+        check_expired: bool,
+        committer_parts: Option<(
+            Arc<Callbacks>,
+            CallbackReservation,
+            CallbackGuard,
+            u64,
+            MethodCompletion,
+        )>,
+    ) -> Result<(u64, Option<DirectSentCommitter>), Error> {
         let Some(grant) = submit.grants.get(&generation).cloned() else {
             return Err(Self::disconnected_err());
         };
@@ -1096,23 +1160,39 @@ impl DirectConnection {
             &mut head,
         )
         .map_err(io_error)?;
-        let result = self.send_with_submit_locked(
+        let committer =
+            committer_parts.map(|(pool, reservation, accepted_work, context, completion)| {
+                DirectSentCommitter {
+                    op_id: id,
+                    pool,
+                    reservation,
+                    accepted_work,
+                    context,
+                    completion,
+                }
+            });
+        let result = self.send_with_submit_locked_inner(
             &mut submit,
             DirectHead(head, len),
             payload,
             QueuedOp::None,
+            committer,
             grant.generation,
             Some(deadline),
             check_expired,
             "send_one_way",
         );
         drop(submit);
-        result.inspect_err(|e| {
+        let disposition = result.inspect_err(|e| {
             if e.code == ErrorCode::Transport {
                 self.fail_all("one_way_write", e.clone())
             }
         })?;
-        Ok(id)
+        let sync_committer = match disposition {
+            SendDisposition::CompletedSync(c) => c,
+            SendDisposition::Queued => None,
+        };
+        Ok((id, sync_committer))
     }
 }
 

@@ -540,7 +540,17 @@ impl DomainShard {
             handle,
         });
         if let Some(token_ref) = token_ref {
-            self.revoke_grants_matching(global, |g| g.token_resource == token_ref, message);
+            let grant_code = if matches!(code, ErrorCode::StaleHandle | ErrorCode::Disconnected) {
+                code.clone()
+            } else {
+                ErrorCode::Cancelled
+            };
+            self.revoke_grants_matching_with_code(
+                global,
+                |g| g.token_resource == token_ref,
+                grant_code,
+                message,
+            );
         }
         let pending: Vec<_> = self
             .calls

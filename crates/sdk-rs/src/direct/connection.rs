@@ -2,8 +2,42 @@
 
 use super::*;
 
+pub(super) struct PendingOneWaySend(Option<DirectSentCommitter>);
+
+impl PendingOneWaySend {
+    pub(super) fn new(committer: DirectSentCommitter) -> Self {
+        Self(Some(committer))
+    }
+
+    pub(super) fn commit_sent(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.commit_sent();
+        }
+    }
+
+    pub(super) fn commit_error(&mut self, error: Error) {
+        if let Some(c) = self.0.take() {
+            c.commit_error(error);
+        }
+    }
+}
+
+impl Drop for PendingOneWaySend {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.commit_error(DirectConnection::disconnected_err());
+        }
+    }
+}
+
+pub(super) enum SendDisposition {
+    CompletedSync(Option<DirectSentCommitter>),
+    Queued,
+}
+
 pub(super) enum QueuedOp {
     None,
+    OneWay(Box<PendingOneWaySend>),
     Request(u64),
     ReplyAck(u64),
 }
@@ -20,7 +54,7 @@ pub(super) struct DirectQueued {
 
 impl DirectQueued {
     fn one_way(&self) -> bool {
-        matches!(self.op, QueuedOp::None) && self.deadline.is_some()
+        matches!(self.op, QueuedOp::None | QueuedOp::OneWay(_)) && self.deadline.is_some()
     }
     pub(super) fn total_len(&self) -> usize {
         self.head.as_slice().len() + self.payload.len()
@@ -257,6 +291,33 @@ impl DirectConnection {
         check_expired: bool,
         stage: &'static str,
     ) -> Result<bool, Error> {
+        self.send_with_submit_locked_inner(
+            submit,
+            head,
+            payload,
+            op,
+            None,
+            generation,
+            deadline,
+            check_expired,
+            stage,
+        )
+        .map(|d| matches!(d, SendDisposition::CompletedSync(_)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_with_submit_locked_inner(
+        &self,
+        submit: &mut DirectSubmit,
+        head: DirectHead,
+        payload: Payload,
+        op: QueuedOp,
+        one_way_committer: Option<DirectSentCommitter>,
+        generation: u64,
+        deadline: Option<LocalDeadline>,
+        check_expired: bool,
+        stage: &'static str,
+    ) -> Result<SendDisposition, Error> {
         if submit.closed || self.closed.load(Ordering::Acquire) {
             return Err(Self::disconnected_err());
         }
@@ -361,7 +422,7 @@ impl DirectConnection {
                         ResourceKind::DirectSendQueue,
                         ResourceCause::ItemsExhausted,
                     );
-                    return Ok(true);
+                    return Ok(SendDisposition::CompletedSync(one_way_committer));
                 }
                 Ok(n) => written = n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -369,9 +430,13 @@ impl DirectConnection {
             }
         }
 
+        let queued_op = match one_way_committer {
+            Some(c) => QueuedOp::OneWay(Box::new(PendingOneWaySend::new(c))),
+            None => op,
+        };
         self.outstanding.fetch_add(1, Ordering::Release);
         tx_slot.send(DirectQueued {
-            op,
+            op: queued_op,
             generation,
             deadline,
             written,
@@ -389,7 +454,7 @@ impl DirectConnection {
             ResourceKind::DirectSendQueue,
             ResourceCause::ItemsExhausted,
         );
-        Ok(false)
+        Ok(SendDisposition::Queued)
     }
 
     pub(super) fn record_rejection(
@@ -462,6 +527,21 @@ impl DirectConnection {
         &self,
         generation: u64,
     ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
+        self.detach_grant_inner(generation, true)
+    }
+
+    pub(super) fn detach_grant_preserving_ff(
+        &self,
+        generation: u64,
+    ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
+        self.detach_grant_inner(generation, false)
+    }
+
+    fn detach_grant_inner(
+        &self,
+        generation: u64,
+        revoke_authority: bool,
+    ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
         let (submit_empty, calls, acks) = {
             let mut submit = self.submit.lock();
             submit.grants.remove(&generation);
@@ -498,7 +578,11 @@ impl DirectConnection {
         let provider_empty = {
             let mut provider = self.provider.lock();
             if let Some(mut s) = provider.slots.remove(&generation) {
-                s.close_all();
+                if revoke_authority {
+                    s.close_all();
+                } else {
+                    s.close_peer_detached();
+                }
             }
             provider.slots.is_empty()
         };
@@ -506,8 +590,81 @@ impl DirectConnection {
         (submit_empty && provider_empty, calls, acks)
     }
 
+    pub(super) fn begin_caller_detach_drain(
+        &self,
+        generation: u64,
+    ) -> Option<Vec<PendingDirectAck>> {
+        let acks = {
+            let mut submit = self.submit.lock();
+            if submit.closed
+                || self.closed.load(Ordering::Acquire)
+                || !submit
+                    .grants
+                    .get(&generation)
+                    .is_some_and(|g| !g.fire_and_forget.is_empty())
+            {
+                return None;
+            }
+            let ack_ids: Vec<u64> = submit
+                .pending_acks
+                .iter()
+                .filter_map(|(&id, a)| (a.generation == generation).then_some(id))
+                .collect();
+            let mut acks = Vec::with_capacity(ack_ids.len());
+            for id in ack_ids {
+                if let Some(ack) = submit.remove_ack(id) {
+                    acks.push(ack);
+                }
+            }
+            acks
+        };
+        let mut provider = self.provider.lock();
+        let slot = provider.slots.get_mut(&generation)?;
+        slot.close_peer_detached();
+        Some(acks)
+    }
+
+    pub(super) fn revoke_draining_provider(
+        self: &Arc<Self>,
+        service: ServiceId,
+        methods: Option<&[u16]>,
+        reason: &Error,
+    ) {
+        let gens: Vec<u64> = {
+            let provider = self.provider.lock();
+            provider
+                .slots
+                .iter()
+                .filter(|(_, s)| {
+                    s.service == service
+                        && methods.is_none_or(|ms| ms.iter().any(|m| s.methods.contains_key(m)))
+                })
+                .map(|(&generation, _)| generation)
+                .collect()
+        };
+        for generation in gens {
+            let (is_empty, calls, acks) = self.detach_grant(generation);
+            if is_empty {
+                self.fail_all("local_detach", reason.clone());
+            }
+            for (id, call) in calls {
+                call.deliver.commit_error(id, reason.clone());
+            }
+            for ack in acks {
+                ack.completion.finish(Err(reason.clone()));
+            }
+        }
+    }
+
     pub(super) fn fail_all(self: &Arc<Self>, stage: &str, reason: Error) {
+        let peer_closed = stage == "read_error" || stage == "caller_detach_drain";
         if self.closed.swap(true, Ordering::AcqRel) {
+            if !peer_closed {
+                let mut provider = self.provider.lock();
+                for s in provider.slots.values_mut() {
+                    s.close_all();
+                }
+            }
             return;
         }
         self.stop.send_replace(true);
@@ -530,7 +687,11 @@ impl DirectConnection {
                 .slots
                 .iter_mut()
                 .map(|(&generation, s)| {
-                    s.close_all();
+                    if peer_closed {
+                        s.close_peer_detached();
+                    } else {
+                        s.close_all();
+                    }
                     (generation, s.key)
                 })
                 .collect();
@@ -901,6 +1062,8 @@ async fn drain_backlog(
         job.written += n;
         if job.written < job.total_len() {
             drain_direct_frame(conn, output, job).await?
+        } else if let QueuedOp::OneWay(committer) = &mut job.op {
+            committer.commit_sent();
         }
     }
     conn.outstanding.fetch_sub(extra, Ordering::Release);
@@ -914,13 +1077,16 @@ async fn drain_backlog(
 pub(super) async fn drain_direct_frame(
     conn: &DirectConnection,
     output: &local_transport::Output,
-    job: DirectQueued,
+    mut job: DirectQueued,
 ) -> io::Result<()> {
     let total = job.total_len();
     let mut written = job.written;
     let mut write_deadline: Option<tokio::time::Instant> = None;
     loop {
         if written >= total {
+            if let QueuedOp::OneWay(committer) = &mut job.op {
+                committer.commit_sent();
+            }
             return Ok(());
         }
         enum Attempt {
@@ -932,8 +1098,9 @@ pub(super) async fn drain_direct_frame(
             // Before the very first byte leaves this process, drop cancelled,
             // revoked, or already-expired requests immediately.
             if written == 0 {
-                match job.op {
+                match &mut job.op {
                     QueuedOp::Request(op_id) => {
+                        let op_id = *op_id;
                         let valid = submit
                             .pending
                             .get(&op_id)
@@ -956,7 +1123,18 @@ pub(super) async fn drain_direct_frame(
                             return Ok(());
                         }
                     }
+                    QueuedOp::OneWay(committer) => {
+                        if job.deadline.is_some_and(|d| d.is_expired() != Some(false)) {
+                            drop(submit);
+                            committer.commit_error(err(
+                                ErrorCode::Timeout,
+                                "application request deadline elapsed before send",
+                            ));
+                            return Ok(());
+                        }
+                    }
                     QueuedOp::ReplyAck(op_id) => {
+                        let op_id = *op_id;
                         let valid = submit
                             .pending_acks
                             .get(&op_id)
@@ -983,22 +1161,22 @@ pub(super) async fn drain_direct_frame(
                 Ok(n) => {
                     written += n;
                     if written >= total {
-                        match job.op {
+                        match &job.op {
                             QueuedOp::Request(op_id) => {
-                                if let Some(call) = submit.pending.get_mut(&op_id)
+                                if let Some(call) = submit.pending.get_mut(op_id)
                                     && call.generation == job.generation
                                 {
                                     call.sent = true;
                                 }
                             }
                             QueuedOp::ReplyAck(op_id) => {
-                                if let Some(ack) = submit.pending_acks.get_mut(&op_id)
+                                if let Some(ack) = submit.pending_acks.get_mut(op_id)
                                     && ack.generation == job.generation
                                 {
                                     ack.sent = true;
                                 }
                             }
-                            QueuedOp::None => {}
+                            QueuedOp::OneWay(_) | QueuedOp::None => {}
                         }
                         Attempt::Done
                     } else {
@@ -1011,7 +1189,12 @@ pub(super) async fn drain_direct_frame(
             }
         };
         match attempt {
-            Attempt::Done => return Ok(()),
+            Attempt::Done => {
+                if let QueuedOp::OneWay(committer) = &mut job.op {
+                    committer.commit_sent();
+                }
+                return Ok(());
+            }
             Attempt::Wait => {
                 let until = *write_deadline
                     .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
