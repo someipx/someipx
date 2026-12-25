@@ -17,7 +17,7 @@ Two call styles are reported:
 
 All 120 local benchmark runs across both hosts used local direct transport (zero centralized forwarding, zero errors, zero timeouts). The daemon ran with 9 default threads at 8.6–9.6 MiB RSS; the provider used 4.4–5.2 MiB RSS. Daemon CPU was `0.00–1.00 µs/call` on x86_64 and `0.00–0.33 µs/call` for 64 B–64 KiB (`33.33 µs/call` at 512 KiB) on ARM64.
 
-### 1.1 Linux x86_64 (Intel Core i7-14700F, 28 vCPU, WSL2 Ubuntu 22.04.5, Kernel 6.6.87)
+### 1.1 Linux x86_64 (28 vCPU, Linux Kernel 6.6.87)
 
 | Case | Payload / Concurrency | Samples/Round | Throughput (calls/s, CV) | P50 (µs) | P95 (µs) | P99 (µs) | Total CPU (µs/call) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -36,7 +36,7 @@ All 120 local benchmark runs across both hosts used local direct transport (zero
 | Event fan-out | 64 KiB, 8 subscribers | 400 | 6,203 (6.87%) | 156.65 | 192.21 | 228.59 | 425.00 |
 | In-process loopback | 64 B, 1 client | 20,000 | 11,616 (2.00%) | 85.30 | 91.87 | 118.97 | 85.00 |
 
-### 1.2 Linux ARM64 (Raspberry Pi 4B Cortex-A72, 4 cores, Debian 13, Kernel 6.18.60, `ondemand`)
+### 1.2 Linux ARM64 (4-Core Cortex-A72, Linux Kernel 6.18.60, `ondemand`)
 
 | Case | Payload / Concurrency | Samples/Round | Throughput (calls/s, CV) | P50 (µs) | P95 (µs) | P99 (µs) | Total CPU (µs/call) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -73,15 +73,15 @@ All 120 local benchmark runs across both hosts used local direct transport (zero
 
 To measure lock-contention elimination and multi-core scaling after splitting the single global `Mutex<Runtime>` into worker-aligned `DomainShard`s (with lock-free connection queue counters and per-shard padded metrics), 5 interleaved before/after rounds were executed on two physical Linux hosts and across their physical Gigabit Ethernet link using an identical benchmark driver source (`tests/performance/driver.rs` SHA-256 unchanged, `cargo zigbuild --release --locked --target {x86_64,aarch64}-unknown-linux-gnu.2.31 --features someipx-daemon/vendored-openssl`, `rustc 1.99.1`, `zig 0.17.1`, `--log-mode console-error`, median reported, `errors == 0` in every run):
 
-- **Host A (Linux `x86_64`)**: AMD Ryzen 5 5600H (6 cores / 12 threads, up to 4.28 GHz, 13 GiB RAM), Fedora 45, Kernel `7.2.15-300.fc45.x86_64`, glibc 2.44, Gigabit NIC `br-home`.
-- **Host B (Linux `ARM64`)**: Raspberry Pi 4B (Broadcom BCM2711 Cortex-A72, 4 cores at 1.5 GHz, 3.7 GiB RAM), Debian 13, Kernel `6.18.60+rpt-rpi-v8`, glibc 2.41, Gigabit NIC `eth0`.
+- **Node A (Linux `x86_64`)**: 6-core / 12-thread `x86_64` (up to 4.28 GHz, 13 GiB RAM), Linux Kernel 7.2, glibc 2.44, Gigabit Ethernet.
+- **Node B (Linux `ARM64`)**: 4-core Cortex-A72 (1.5 GHz, 3.7 GiB RAM), Linux Kernel 6.18, glibc 2.41, Gigabit Ethernet.
 - **Multi-domain centralized workloads**:
   - `multi-domain-rr`: 4 independent domains (`perf-0`–`perf-3`, hashing 1:1 onto 4 workers and 4 `DomainShard`s), 1 TCP echo peer and 2 client sessions per domain (8 clients total), all routed centrally through `someipxd` (`direct.active_grants == 0`, `centralized_calls_forwarded_delta == total_ops`).
   - `multi-domain-events`: 4 independent domains, each served by two collaborative local provider sessions (keeping `direct.active_grants == 0` so local direct channels are bypassed) with 1 local publisher and 2 local subscribers per domain (8 subscribers total), measuring **4-domain collaborative local publish and multi-subscriber centralized delivery** (`DomainShard` enqueueing, `event_bridge` draining, and local subscriber fan-out, rather than cross-host wire subscriptions).
 
 Cells show `single-lock baseline → domain-sharded`:
 
-#### Linux `x86_64` (AMD Ryzen 5 5600H, Single-Host 5-Round Medians)
+#### Linux `x86_64` (6-Core, Single-Node 5-Round Medians)
 
 | Scenario (`--workers 4`) | Ops/Round | Throughput (ops/s) | Delta | P50 (µs) | P99 (µs) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -96,9 +96,9 @@ Cells show `single-lock baseline → domain-sharded`:
 
 - **Multi-worker scaling**: On `x86_64`, domain-sharded `multi-domain-rr` scales from `--workers 1` (`20,251` ops/s at 64 B; `19,865` ops/s at 1400 B) to `43,573` and `42,349` ops/s at `--workers 4` (**2.15× and 2.13×**, with measured daemon CPU scaling from `100.0%` to `384.5%` and `376.8%`).
 
-#### Linux `ARM64` (Raspberry Pi 4B Cortex-A72, Single-Host 5-Round Medians)
+#### Linux `ARM64` (4-Core Cortex-A72, Single-Node 5-Round Medians)
 
-In single-host mode, `someipxd` (~202% CPU) and the co-located 8-client + 4-echo driver process (~198% CPU) saturate all 4 Cortex-A72 cores:
+In single-node mode, `someipxd` (~202% CPU) and the co-located 8-client + 4-echo driver process (~198% CPU) saturate all 4 Cortex-A72 cores:
 
 | Scenario (`--workers 4`) | Ops/Round | Throughput (ops/s) | Delta | P50 (µs) | P99 (µs) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -111,11 +111,11 @@ In single-host mode, `someipxd` (~202% CPU) and the co-located 8-client + 4-echo
 | Single-domain direct `ipc` 64 B (`async`), 1 client | 5,000 | 10,577 → 10,526 | -0.5% | 94.0 → 93.7 | 114.4 → 121.5 | 0 → 0 | 0.00 → 0.00 | Tick only |
 | Single-domain direct `ipc` 1400 B (`async`), 1 client | 5,000 | 10,381 → 10,277 | -1.0% | 95.9 → 96.1 | 116.6 → 129.5 | 0 → 0 | 0.00 → 0.00 | Tick only |
 
-- **Multi-worker scaling**: Even with the driver sharing half of the 4-core CPU budget, domain-sharded `multi-domain-rr` on Raspberry Pi 4B scales positively from `--workers 1` (`7,612` ops/s at 64 B; `6,796` ops/s at 1400 B) to `8,603` (**+13.0%**) and `7,714` ops/s (**+13.5%**) at `--workers 4`, cutting P99 latency by **21.3%** vs. the single-lock baseline.
+- **Multi-worker scaling**: Even with the driver sharing half of the 4-core CPU budget, domain-sharded `multi-domain-rr` on the ARM64 node scales positively from `--workers 1` (`7,612` ops/s at 64 B; `6,796` ops/s at 1400 B) to `8,603` (**+13.0%**) and `7,714` ops/s (**+13.5%**) at `--workers 4`, cutting P99 latency by **21.3%** vs. the single-lock baseline.
 
-#### Physical Gigabit Ethernet Dual-Host 4-Domain 8-Client Centralized RR (Pi `eth0` ↔ Fedora `br-home`, 5-Round Medians)
+#### Physical Gigabit Ethernet Dual-Node 4-Domain 8-Client Centralized RR (ARM64 ↔ `x86_64`, 5-Round Medians)
 
-Fedora hosted 4 remote TCP SOME/IP echo domains while Raspberry Pi 4B ran `someipxd --workers 4` and 8 local C99 SDK clients (1 synchronous in-flight call per client, 24,000 physical-LAN calls/round; aggregate rate is RTT-bounded across 8 synchronous clients):
+The `x86_64` node hosted 4 remote TCP SOME/IP echo domains while the ARM64 node ran `someipxd --workers 4` and 8 local C99 SDK clients (1 synchronous in-flight call per client, 24,000 physical-LAN calls/round; aggregate rate is RTT-bounded across 8 synchronous clients):
 
 | Payload | Throughput (calls/s) | P50 (µs) | P95 (µs) | P99 (µs) | Daemon CPU (µs/call) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -130,7 +130,7 @@ Fedora hosted 4 remote TCP SOME/IP echo domains while Raspberry Pi 4B ran `somei
 ### 2.1 Physical Wired Dual-Host Comparison vs. vSomeIP 3.8.0 (2026-12-21)
 <a id="linux-dual-host-vs-vsomeip"></a>
 
-Client on Fedora `x86_64` (~1.5 ms base LAN RTT), provider on Raspberry Pi 4B (see [Physical Dual-Host Setup](local.md#physical-dual-host-validation), default buffers, all 4 cores pinned to `performance` 1500 MHz to eliminate `ondemand` frequency jitter). 5 interleaved rounds comparing someipx against unmodified [vSomeIP 3.8.0](interop.md#11-building-the-vsomeip-380-peer) (90 measurements total, zero errors), driven by `tests/performance/rr_window.py` with standalone router + echo processes on both stacks (vSomeIP SD disabled, debounce/retention `0`, log level `error`). Provider CPU sums `/proc/<pid>/task/<tid>/schedstat` col 1 across router and echo threads divided by total calls including warmup.
+Client on the `x86_64` node (~1.5 ms base LAN RTT), provider on the ARM64 node (see [Physical Dual-Host Setup](local.md#physical-dual-host-validation), default buffers, all 4 cores pinned to `performance` 1500 MHz to eliminate `ondemand` frequency jitter). 5 interleaved rounds comparing someipx against unmodified [vSomeIP 3.8.0](interop.md#11-building-the-vsomeip-380-peer) (90 measurements total, zero errors), driven by `tests/performance/rr_window.py` with standalone router + echo processes on both stacks (vSomeIP SD disabled, debounce/retention `0`, log level `error`). Provider CPU sums `/proc/<pid>/task/<tid>/schedstat` col 1 across router and echo threads divided by total calls including warmup.
 
 Cells show `someipx / vSomeIP` ("16 in-flight" = pipelined window of 16):
 
@@ -168,16 +168,16 @@ Reverse direction (ARM64 client → x86_64 provider, ~0.3 ms base RTT), 3 rounds
 <a id="physical-gigabit-link-measurements"></a>
 <a id="physical-dual-host-tiers"></a>
 
-Tested on the Raspberry Pi ↔ Fedora Gigabit link with `tests/acceptance/physical.py --topic udp-load`:
+Tested on the ARM64 ↔ `x86_64` Gigabit link with `tests/acceptance/physical.py --topic udp-load`:
 
 - **64 KiB UDP concurrent echo**: With adequate socket receive buffers (e.g., `net.core.rmem_max >= 4 MiB`) and serial warmup of new UDP 5-tuples, concurrency `4 / 16 / 32` passed with zero drops or timeouts across repeated rounds. Timeouts in misconfigured environments stem from two causes: (1) default `net.core.rmem_max` (212 KiB) cannot hold a ~1.1 MiB 16-way TP reply burst (`RcvbufErrors`); (2) un-warmed UDP flows switching from software to hardware fast-path on intermediate switches interleave segments across sessions, triggering `PRS_SOMEIP_00742` / `00750` superseding (`tp_session_superseded` with 0 kernel drops).
 - **16-subscriber 64 KiB unicast events**:
 
-| Rate Tier | Pi → Fedora | Fedora → Pi |
+| Rate Tier | ARM64 → `x86_64` | `x86_64` → ARM64 |
 | --- | --- | --- |
 | 10 / 25 / 50 Hz (~84 / 210 / 419 Mbit/s) | 4800/4800, 0 drops | 4800/4800, 0 drops |
 | 50 Hz (16 real SDK receivers) | 4800/4800, 0 kernel drops | 4800/4800, 0 kernel drops |
-| 100 Hz (~892 Mbit/s line rate, 4 MiB buffers) | Python receiver 4800/4800 | 16 SDK receivers 4690/4800 (Pi single-core inbound reassembly bound) |
+| 100 Hz (~892 Mbit/s line rate, 4 MiB buffers) | Python receiver 4800/4800 | 16 SDK receivers 4690/4800 (ARM64 single-core inbound reassembly bound) |
 | 200 Hz overload (~1.68 Gbit/s) | Expected drops; recovers immediately to 1600/1600 at 10 Hz | Expected drops; recovers immediately to 1600/1600 at 10 Hz |
 
 ---
@@ -185,15 +185,15 @@ Tested on the Raspberry Pi ↔ Fedora Gigabit link with `tests/acceptance/physic
 ## 3. Cross-Host Endurance (6-Hour Soak)
 <a id="six-hour-physical-soak"></a>
 
-Run on 2026-11-18 for 6 hours on the Pi ↔ Fedora physical link with bidirectional mixed traffic (64 B / 64 KiB UDP & TCP echo, FF, Fields, unicast/multicast TP & TCP events), injecting malformed packets and missing TP segments every 5 s, alternating `SIGKILL` and graceful provider stops every 240 s, and restarting the forward daemon every 4 cycles while keeping the reverse daemon resident:
+Run on 2026-11-18 for 6 hours on the ARM64 ↔ `x86_64` physical link with bidirectional mixed traffic (64 B / 64 KiB UDP & TCP echo, FF, Fields, unicast/multicast TP & TCP events), injecting malformed packets and missing TP segments every 5 s, alternating `SIGKILL` and graceful provider stops every 240 s, and restarting the forward daemon every 4 cycles while keeping the reverse daemon resident:
 
 - Completed 183,106 mixed traffic cycles, 7,626 malformed/TP-recovery rounds, 78 app restarts per direction, and 19 forward daemon restarts—with zero errors, corruptions, duplicates, reorders, or event gaps during healthy windows.
 - 360 per-minute samples showed flattening RSS in the second half; after stopping traffic, apps, resources, and pending calls returned to `0` and FDs dropped back to `16`.
 
 | Resident Daemon | RSS Start / End / Peak (KiB) | Full / Last-3h Slope (KiB/h) | FD Range |
 | --- | ---: | ---: | ---: |
-| Fedora Provider | 10,968 / 16,800 / 16,800 | 266.2 / 35.3 | 16–29 |
-| Pi Consumer | 8,936 / 13,916 / 14,200 | 562.8 / 67.2 | 16–31 |
+| `x86_64` Provider | 10,968 / 16,800 / 16,800 | 266.2 / 35.3 | 16–29 |
+| ARM64 Consumer | 8,936 / 13,916 / 14,200 | 562.8 / 67.2 | 16–31 |
 
 ---
 
@@ -202,7 +202,7 @@ Run on 2026-11-18 for 6 hours on the Pi ↔ Fedora physical link with bidirectio
 - **Cross-host single-call fixed overhead**: +29–32 µs P50 vs. vSomeIP 3.8.0 at 64 B / 1400 B stems from daemon-side Tokio task scheduling, per-shard state lock, byte-budget accounting, and single-writer forwarding; echo app CPU is on par.
 - **Same-domain multi-client shard serialization**: Partitioning runtime state by network domain eliminates cross-domain lock contention (`lock_contended == 0` under 4 domains × 8 clients at `--workers 4`); multiple local sessions attached to the *same* network domain share that domain's worker and `DomainShard` sequentially by design, contending on the shard lock only when multi-domain applications access that domain from other workers.
 - **Cross-process UDS queueing**: Single-writer UDS queueing adds ~22 µs across both hops; idle direct UDS writes were prototyped and rejected due to coordination complexity vs. marginal gain.
-- **Near-gigabit inbound reassembly**: Pi Cortex-A72 hits single-worker inbound reassembly ceiling at 100 Hz × 16 subscribers × 64 KiB UDP.
+- **Near-gigabit inbound reassembly**: The 4-core Cortex-A72 ARM64 node hits its single-worker inbound reassembly ceiling at 100 Hz × 16 subscribers × 64 KiB UDP.
 - **Unmerged experiments**: Method-pattern indexes, domain-keyed member indexes, inline first-request proxy forwarding, immediate `WouldBlock` vectored retry, direct publish-result pop, idle UDS direct writes, split TCP readers, reused close-notify waits, stack `MaybeUninit` buffers, and empty-buffer TCP fast paths were evaluated and dropped (skipping redundant proxy ACKs was merged).
 
 ---

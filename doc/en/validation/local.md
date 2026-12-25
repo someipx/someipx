@@ -115,14 +115,18 @@ All platforms run `sh scripts/test-package.sh TARGET ARCHIVE` to verify SHA-256 
 4. The Linux workflow dispatches [macOS Release](../../../.github/workflows/release-macos.yml) independently and finishes without waiting for a Mac. Dry runs skip publication on both platforms and stop Mac verification if `main` moved before dispatch. For publication the Mac workflow builds the original tag and checks its commit and release ID before adding the archive and checksum. The repository must allow adding assets to published releases.
 5. If dispatch fails, rerun just the dispatch job. If the Mac build or upload fails, rerun failed jobs in macOS Release. Existing assets with matching digests are skipped. Conflicting files stop the upload. Linux assets stay unchanged.
 
-#### Cross-Target Packaging from macOS
+#### Cross-Compiling and Packaging from the Build Host
 <a id="cross-target-packaging-from-macos"></a>
 
-Build Linux GNU delivery packages pinned to glibc 2.31 using `cargo zigbuild` and vendored OpenSSL:
+For constrained embedded Linux targets (such as ARM64 boards or target ECU nodes), **always cross-compile binaries, test executables, and SDK packages on the development host with `cargo zigbuild`** and sync only the compiled artifacts and scripts to the target—do not run whole-workspace `cargo build`, `clippy`, or `cargo-fuzz` natively on embedded Linux boards (only when a check must dynamically link a target-only system module such as OpenSSL 3 `pkcs11-provider` without a local sysroot should you run a minimal single-crate build on the target):
 
 ```sh
 sh scripts/package.sh --zigbuild --vendored-openssl --target aarch64-unknown-linux-gnu.2.31
 sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linux-gnu.2.31
+
+# Cross-compile unit-test binaries only and copy them to the target for execution
+cargo zigbuild --locked --target aarch64-unknown-linux-gnu.2.31 --features someipx-daemon/vendored-openssl \
+  --no-run -p someipx-platform -p someipx-daemon
 ```
 
 Verified status:
@@ -130,15 +134,15 @@ Verified status:
 - **macOS (`arm64`)** runs natively with the dynamic library at `@rpath/libsomeipx_sdk_c.dylib`.
 - **Windows (`x86_64-pc-windows-gnu`)**: Toolchain build, C DLL/import-lib link, and offline checks pass; not yet executed on Windows (named-pipe local IPC not yet implemented). QNX has not been built (requires vendor SDP).
 
-#### Physical Dual-Host Gigabit Link (Raspberry Pi & Fedora)
+#### Physical Dual-Host Gigabit Link (Linux ARM64 & `x86_64`)
 <a id="physical-dual-host-validation"></a>
 
 Dual-host tests use two Gigabit-Ethernet-connected Linux hosts (MTU 1500); the controller only orchestrates start/stop and result collection over SSH while all SOME/IP traffic crosses physical NICs:
 
-| Role | Hardware & OS | Example Business Interface |
+| Role | Reference Hardware & Kernel | Example Business Interface |
 | --- | --- | --- |
-| ARM64 Host | Raspberry Pi 4B (quad-core Cortex-A72, `aarch64`), Debian 13, Kernel 6.18 | `eth0` (GbE) |
-| x86_64 Host | AMD Ryzen 5 5600H (`x86_64`), Fedora 45, Kernel 7.2 | `br0` (GbE) |
+| ARM64 Node | Quad-core Cortex-A72 (`aarch64`, 3.7 GiB RAM), Linux Kernel 6.18 | `eth0` (GbE) |
+| x86_64 Node | 6-core / 12-thread `x86_64` (13 GiB RAM), Linux Kernel 7.2 | `eth1` (GbE) |
 
 After deploying the packages and cross-compiled examples (`network_acceptance`, `e2e_peer`, `performance-server`) to both hosts, run bidirectional functional, C99, E2E, and TLS/DTLS validation (replacing `<arm64-host>`, `<x86-host>`, IPs, and interfaces with your environment):
 
@@ -156,7 +160,7 @@ for topic in c e2e security; do
 done
 ```
 
-All four bidirectional suites passed on the physical hosts (covering 0–64 KiB UDP/TCP, FF, unicast/multicast TP events, Fields, Offer expiry and token recovery, C99 typed communication, `P04`/`P07`/`P07m`/`P08m`/`P44m` E2E fault injection and recovery, and strict TLS/DTLS certificate rejection; `--no-capture` is used when the Pi lacks `tcpdump`). For throughput and 6-hour soak results see [Performance & Endurance Validation](performance.md#physical-gigabit-link-measurements).
+All four bidirectional suites passed on the physical hosts (covering 0–64 KiB UDP/TCP, FF, unicast/multicast TP events, Fields, Offer expiry and token recovery, C99 typed communication, `P04`/`P07`/`P07m`/`P08m`/`P44m` E2E fault injection and recovery, and strict TLS/DTLS certificate rejection; `--no-capture` is used when a target node lacks `tcpdump`). For throughput and 6-hour soak results see [Performance & Endurance Validation](performance.md#physical-gigabit-link-measurements).
 
 ### 2.4 Standard Data Types and Cross-Language E2E Validation
 <a id="standard-types-cross-language-validation"></a>
@@ -183,6 +187,6 @@ Verifies the daemon delivers interface-loss callbacks within milliseconds even w
 - Cross-compilation verified on host for Linux ARM64 (IPC, Rust SDK, C SDK) and Windows GNU `x86_64` C SDK DLL; Windows host execution remains pending.
 
 ## 3. Scope and Known Limitations
-- Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Linux ARM64 (Raspberry Pi 4B, Debian 13, Kernel 6.18.60) and Linux `x86_64` (Fedora 45, Kernel 7.2) passed `someipx-platform` native unit tests (covering IPv4/IPv6 DSCP, Linux `SO_PRIORITY`, `IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`, kernel `TCP_USER_TIMEOUT` readback, and stateless DTLS cookie flood defense), Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` unit tests, live `someipxd` accepted-socket keepalive timers (`ss -tio`), live SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` mTLS (TLS + DTLS) and online certificate reload (`tests/integration/pkcs11_security.py --require-softhsm`), `g++ 14` C++17 (`-fno-exceptions`) & C99 UBSAN checks, and dual-namespace 802.1Q VLAN `tests/integration/multicast_isolation.py`. Note: the Raspberry Pi `rpt-rpi-v8` kernel uses a 39-bit user VA space where Debian 13 `gcc 14` ASAN's 48-bit mapping aborts at startup; full C99/C++17 ASAN+UBSAN passed on macOS ARM64.
+- Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Linux ARM64 (4-core Cortex-A72, Kernel 6.18.60) and Linux `x86_64` (Kernel 7.2) passed `someipx-platform` native unit tests (covering IPv4/IPv6 DSCP, Linux `SO_PRIORITY`, `IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`, kernel `TCP_USER_TIMEOUT` readback, and stateless DTLS cookie flood defense), Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` unit tests, live `someipxd` accepted-socket keepalive timers (`ss -tio`), live SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` mTLS (TLS + DTLS) and online certificate reload (`tests/integration/pkcs11_security.py --require-softhsm`), `g++ 14` C++17 (`-fno-exceptions`) & C99 UBSAN checks, and dual-namespace 802.1Q VLAN `tests/integration/multicast_isolation.py`. Note: the tested embedded ARM64 kernel uses a 39-bit user VA space (`CONFIG_ARM64_VA_BITS_39`) where `gcc 14` ASAN's 48-bit mapping aborts at startup; full C99/C++17 ASAN+UBSAN passed on macOS ARM64.
 - For SD unicast Session ID wrap validation see [TC8 Validation](tc8.md#22-standalone-sd-session-id-wrap-check).
 - All six coverage-guided `cargo-fuzz` targets (`wire_message`, `wire_sd`, `wire_tp`, `wire_e2e`, `ipc_frame`, `config_toml`) completed an initial 20 s/target campaign on Apple Silicon macOS (`rustc 1.103.0-nightly`, `cargo-fuzz 0.13.2`, LLVM ASAN) totaling 13.32M executions with zero crashes, panics, or sanitizer findings; sustained multi-hour / scheduled CI campaigns remain open.

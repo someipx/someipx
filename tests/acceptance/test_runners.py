@@ -36,7 +36,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(fanout_status('in_link', row, dict(sent, max_lateness_us=8000)), 'invalid_pacing')
 
     def test_sdk_fanout_config_and_tp_metric_deltas(self):
-        prov, cons = sdk_fanout_configs('192.0.2.10', 'eth0', '192.0.2.20', 'br-home',
+        prov, cons = sdk_fanout_configs('192.0.2.10', 'eth0', '192.0.2.20', 'eth1',
                                         instances=16, udp_receive_bytes=4194304)
         self.assertEqual(prov.count('[[services]]'), 16)
         self.assertEqual(prov.count('repetitions='), 1)

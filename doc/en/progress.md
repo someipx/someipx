@@ -12,7 +12,7 @@ The core daemon-centric and local-direct communication stack is implemented and 
 - Rust and C99 applications attach independently for SOME/IP-SD discovery, events, RR/FF methods, and Field getter/setter/notifier operations;
 - Supports UDP, TCP, transparent SOME/IP-TP segmentation/reassembly, and TLS/DTLS secure channels;
 - Ships `someipx-gen` (`.sidl` + `profiles.toml`) for cross-language Rust and C99 standard-type serialization;
-- Validated across local loopback, cross-VM regressions, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server and §5.1.6 ETS suites, plus a 6-hour physical dual-host Gigabit soak (Raspberry Pi 4B ↔ Fedora) with fault injection and restarts.
+- Validated across local loopback, cross-VM regressions, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server and §5.1.6 ETS suites, plus a 6-hour physical dual-host Gigabit soak (Linux ARM64 ↔ Linux `x86_64`) with fault injection and restarts.
 
 The main CI and macOS regression run independently. [Manual releases](validation/local.md#publishing-the-sdk-with-github-actions) publish Linux x86-64 and ARM64 first and add the macOS ARM64 archive to the same release after verification.
 
@@ -24,7 +24,7 @@ The [local regression](validation/local.md) synchronizes the initial Offer in th
 
 1. **Cross-platform deployment**: Validated primarily on macOS and Linux (`x86_64`/`aarch64`); Windows local IPC, QNX, and target automotive ECU qualification belong to Phase 2.
 2. **Standard data types & E2E**: Protected echo and events pass on both Rust and C99 providers; full 65,537-message unicast SD Session ID wrap passes locally; real ECU / CP-AP peer validation remains pending (`PR-064`).
-3. **Long-duration & target ECU benchmarks**: Linux ARM64 local direct (6 points) and [cross-host network baselines](validation/performance.md#2-cross-host-network-baseline) meet the current `Q01` reference baseline (local small-packet P50 78–87 µs, 11,000+ calls/s; 64 KiB 4,600+ calls/s; provider RSS 15–16 MiB), pending final target ECU qualification. Physical GbE passed the 6-hour soak and 16-subscriber 64 KiB event tiers (zero drops at 50 Hz both ways; Pi 100 Hz send zero drops, 16-SDK receive 4690/4800 bounded by single-core Pi reassembly), and 4/16/32 concurrent 64 KiB UDP echo passed with zero drops under sufficient receive buffers and flow warmup. >8 h soak and target ECU `Q01`–`Q03` remain open.
+3. **Long-duration & target ECU benchmarks**: Linux ARM64 local direct (6 points) and [cross-host network baselines](validation/performance.md#2-cross-host-network-baseline) meet the current `Q01` reference baseline (local small-packet P50 78–87 µs, 11,000+ calls/s; 64 KiB 4,600+ calls/s; provider RSS 15–16 MiB), pending final target ECU qualification. Physical GbE passed the 6-hour soak and 16-subscriber 64 KiB event tiers (zero drops at 50 Hz both ways; ARM64 node 100 Hz send zero drops, 16-SDK receive 4690/4800 bounded by single-core ARM64 reassembly), and 4/16/32 concurrent 64 KiB UDP echo passed with zero drops under sufficient receive buffers and flow warmup. >8 h soak and target ECU `Q01`–`Q03` remain open.
 
 ## 2. Status Definitions
 
@@ -130,7 +130,7 @@ Of 64 requirements: **52 Implemented**, **12 Partial**, **0 Not Implemented**.
 | Requirement | Status | Current Status & Tested Scope | Remaining Work |
 | --- | --- | --- | --- |
 | PR-057 Performance Benchmarking | Partial | Linux `x86_64` & `ARM64` [local IPC](validation/performance.md#1-local-ipc-baseline), [cross-host baselines](validation/performance.md#2-cross-host-network-baseline), and [domain-sharded multi-domain benchmarks](validation/performance.md#14-multi-domain-centralized-domain-sharding-comparison) completed (ARM64 local direct leads vSomeIP 3.8.0 across all 6 tiers; 4-domain 8-client `--workers 4` eliminates runtime lock contention to `0` across `x86_64`, `ARM64`, and physical Gigabit Ethernet while lifting `x86_64` multi-domain RR throughput by 36.9%–39.4%; 64 KiB UDP 4/16/32 and [large-UDP tiers](validation/performance.md#physical-dual-host-tiers) zero-drop) | Target automotive ECU qualification (`Q01`–`Q03`) |
-| PR-058 Capacity Measurement | Partial | Capacity rejections and recovery swept across apps, services, calls, and TP; [16-subscriber events](validation/performance.md#physical-dual-host-tiers) pass 50 Hz baseline and 200 Hz recovery (Pi 100 Hz send 4800/4800, SDK recv 4690/4800) | Combined target workload & final `Q02` numbers |
+| PR-058 Capacity Measurement | Partial | Capacity rejections and recovery swept across apps, services, calls, and TP; [16-subscriber events](validation/performance.md#physical-dual-host-tiers) pass 50 Hz baseline and 200 Hz recovery (ARM64 100 Hz send 4800/4800, SDK recv 4690/4800) | Combined target workload & final `Q02` numbers |
 | PR-059 Standard Overload Behavior | Implemented | Guaranteed SD reply reservation, send-gated Session/Reboot advance, and overload `E_NOT_READY` recovery tested | Additional overload combinations |
 | PR-060 Mixed Workload Measurement | Partial | 300 s local mixed stress, 8-way TP + 4-target events, and 6-hour physical mixed soak passed | Target hardware qualification |
 | PR-061 Long-Term Stability | Partial | [6-hour physical soak](validation/performance.md#six-hour-physical-soak) passed (78 app restarts/direction, 19 forward daemon restarts, flattening RSS, clean zeroing) | >8 h / multi-day soak, continuous single-app run, target ECU `Q03` |
@@ -151,7 +151,7 @@ Detailed validation procedures and scopes live in [Local Regression](validation/
 3. **Linux/macOS & constrained `aarch64` deployment**: End-to-end target deployment, resource footprint, and exit qualification.
 
 ### 4.2 Expanded Validation Scope
-1. **Physical dual-host topologies**: Expand beyond Raspberry Pi ↔ Fedora ([dual-host results](validation/local.md#physical-dual-host-validation)) to automotive ECUs.
+1. **Physical dual-host topologies**: Expand beyond the Linux ARM64 ↔ `x86_64` test bench ([dual-host results](validation/local.md#physical-dual-host-validation)) to automotive ECUs.
 2. **Multi-NIC / VLAN / IPv6 physical networks**: Real multi-NIC VLAN isolation, IP changes, and repeated link toggles.
 3. **High-concurrency TP & complex races**: Evaluate multi-session same-source bursts, single-loop near-gigabit inbound scaling, and secure multi-group unsubscribe + Field initial-value races.
 4. **Malformed input (Fuzz)**: All six `cargo-fuzz` targets under `fuzz/` completed an initial 13.32M-execution coverage-guided + ASAN campaign with zero crashes; sustained multi-hour corpus campaigns, sustained fragment floods, and TLS/DTLS malformed concurrency remain open.
@@ -168,8 +168,8 @@ Detailed validation procedures and scopes live in [Local Regression](validation/
 - Windows daemon local IPC is unimplemented; QNX has only partial Unix code reuse.
 - Interface-loss latency is verified on controlled injection and Linux virtual interfaces (excluding physical link-down/OS delay); the 200 ms target awaits physical ECU verification.
 - Local log retention rotates by file count (oldest overwritten); remote UDP logging is best-effort.
-- Linux `SO_PRIORITY` and `TCP_USER_TIMEOUT` return `Unsupported` by design when configured on non-Linux hosts such as macOS. `SO_PRIORITY` kernel marking and readback have been verified on Linux `x86_64` (Kernel 7.2) and Linux ARM64 (Kernel 6.18), and `TCP_USER_TIMEOUT` kernel readback plus live `someipxd` accepted-socket keepalive timers have been verified on Linux ARM64 (Raspberry Pi 4B, Kernel 6.18).
-- TLS/DTLS mutual authentication (mTLS), RFC 6347 stateless DTLS cookie exchange (`DTLSv1_listen`), OpenSSL 3 `OSSL_STORE` private-key URI loading, and atomic online certificate/CRL reload (`SIGHUP` and `someipxctl security reload`) are implemented and verified end-to-end on Linux ARM64 (Debian 13, OpenSSL 3.5 + `pkcs11-provider 1.0` + `SoftHSMv2 2.6.1`) via `tests/integration/pkcs11_security.py --require-softhsm`; physical hardware HSM tokens await target ECU qualification.
+- Linux `SO_PRIORITY` and `TCP_USER_TIMEOUT` return `Unsupported` by design when configured on non-Linux hosts such as macOS. `SO_PRIORITY` kernel marking and readback have been verified on Linux `x86_64` (Kernel 7.2) and Linux ARM64 (Kernel 6.18), and `TCP_USER_TIMEOUT` kernel readback plus live `someipxd` accepted-socket keepalive timers have been verified on Linux ARM64 (Kernel 6.18).
+- TLS/DTLS mutual authentication (mTLS), RFC 6347 stateless DTLS cookie exchange (`DTLSv1_listen`), OpenSSL 3 `OSSL_STORE` private-key URI loading, and atomic online certificate/CRL reload (`SIGHUP` and `someipxctl security reload`) are implemented and verified end-to-end on Linux ARM64 (OpenSSL 3.5 + `pkcs11-provider 1.0` + `SoftHSMv2 2.6.1`) via `tests/integration/pkcs11_security.py --require-softhsm`; physical hardware HSM tokens await target ECU qualification.
 - No uniform hard ceiling on single message size; practical limits depend on available shared byte budgets.
 - `someipx-gen` supports `.sidl`, `profiles.toml`, and overrides (no direct ARXML import); dynamic runtime config reload and declarative out-of-process IAM policy files are not included (in-process `DaemonBuilder`, `Authorizer`, and `authorize_direct` are provided).
 

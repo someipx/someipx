@@ -12,7 +12,7 @@
 - Rust 与 C 应用可独立接入，完成服务发现（SOME/IP-SD）、事件订阅、方法调用（RR/FF）、Field 读写通知；
 - 支持 UDP、TCP、透明 TP 分片重组以及 TLS/DTLS 安全通道；
 - 已提供 `.sidl` 与 `profiles.toml` 代码生成器（`someipx-gen`），支持 Rust 与 C99 跨语言标准类型序列化；
-- 已在本机回环与跨虚拟机环境完成回归、vSomeIP 3.8.0 双向互操作、TC8 §5.1.5 Server 及 §5.1.6 ETS 核心验证；另完成树莓派与 Fedora 物理双机六小时双向混合通信、异常输入与重启恢复。
+- 已在本机回环与跨虚拟机环境完成回归、vSomeIP 3.8.0 双向互操作、TC8 §5.1.5 Server 及 §5.1.6 ETS 核心验证；另完成 Linux ARM64 与 x86_64 物理双机六小时双向混合通信、异常输入与重启恢复。
 
 主 CI 与 macOS 回归已分开。[手动发布](validation/local.md#在-github-actions-发布-sdk)先交付 Linux x86-64 和 ARM64 包，macOS ARM64 包通过验证后补传到同一版本。
 
@@ -24,7 +24,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 1. **跨平台部署**：目前主要在 macOS 与 Linux（x86_64/aarch64）完成验证；Windows 与 QNX 平台支持及真实嵌入式部署验收排期在第二阶段。
 2. **标准数据类型与 E2E**：受保护的回显和事件已在 Rust 与 C99 提供端验证；ETS 的单播 Session ID 已在本机通过完整网络回绕，真实 ECU 验收尚未开展（PR-064）。
-3. **长期性能与实网压力测试**：Linux ARM64 本机直连 6 档与[跨机网络基线](validation/performance.md#2-跨机网络基线)均已满足当前 Q01 参考基线（本机小包 P50 为 78～87 µs、吞吐 11,000+ 次/秒，64 KiB 吞吐 4,600+ 次/秒，提供端常驻内存约 15～16 MiB），但尚未在目标 ECU 完成 Q01 终验。物理有线链路已完成六小时持续运行测试与 16 订阅端 64 KiB 事件分档测试（50 Hz 双向零丢包，树莓派 100 Hz 发送零丢包、16 实例 SDK 接收受单核限制为 4690/4800），大 UDP 突发在五元组预热与足够接收缓冲下双方向并发 4 / 16 / 32 均零丢包通过。8 小时以上稳定性测试及目标 ECU 的 Q01～Q03 指标仍待完成。
+3. **长期性能与实网压力测试**：Linux ARM64 本机直连 6 档与[跨机网络基线](validation/performance.md#2-跨机网络基线)均已满足当前 Q01 参考基线（本机小包 P50 为 78～87 µs、吞吐 11,000+ 次/秒，64 KiB 吞吐 4,600+ 次/秒，提供端常驻内存约 15～16 MiB），但尚未在目标 ECU 完成 Q01 终验。物理有线链路已完成六小时持续运行测试与 16 订阅端 64 KiB 事件分档测试（50 Hz 双向零丢包，ARM64 节点 100 Hz 发送零丢包、16 实例 SDK 接收受单核限制为 4690/4800），大 UDP 突发在五元组预热与足够接收缓冲下双方向并发 4 / 16 / 32 均零丢包通过。8 小时以上稳定性测试及目标 ECU 的 Q01～Q03 指标仍待完成。
 
 ## 2. 状态定义
 
@@ -44,7 +44,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 | 需求 | 状态 | 现状与已测范围 | 还缺什么 |
 | --- | --- | --- | --- |
-| PR-001 二期目标平台支持 | 部分实现 | macOS 与 Linux 已有本机回归；Mac 交叉包已在 [Linux ARM64 与 x86_64 物理主机](validation/local.md#树莓派与-fedora-物理有线双机)之间双向通信，Windows GNU 已链接 C SDK 和程序，详见[交叉构建实测](validation/local.md#从-macos-检查跨目标交付包) | Windows 本地通信后端、QNX 厂商 SDP 构建，以及车载目标设备的网络上下线与资源测量 |
+| PR-001 二期目标平台支持 | 部分实现 | macOS 与 Linux 已有本机回归；Mac 交叉包已在 [Linux ARM64 与 x86_64 物理主机](validation/local.md#物理有线双机验证)之间双向通信，Windows GNU 已链接 C SDK 和程序，详见[交叉构建实测](validation/local.md#从-macos-检查跨目标交付包) | Windows 本地通信后端、QNX 厂商 SDP 构建，以及车载目标设备的网络上下线与资源测量 |
 | PR-002 应用独立接入 | 已实现 | 多应用独立接入完成 RR/FF、Event 与 Field 通信已通过本机验证 | 复杂实网多拓扑测试 |
 | PR-003 SDK 交付与使用资料 | 已实现 | Rust/C SDK、C99 与零依赖 C++17 RAII 头文件（`someipx.hpp`）、示例与手册齐全；两种 Linux 交付包已在目标机运行，交付包内容、离线测试及 macOS 解压目录中的手册命令与 C/C++ ASAN/UBSAN 验证通过，范围见[本机验证](validation/local.md#23-c-sdk-与发布交付包验证) | Windows 仍待目标机验证 |
 | PR-004 独立配置组合 | 已实现 | 多文件合并无序一致；冲突配置明确拒绝并定位双方来源已测 | 更多端点失败组合 |
@@ -118,7 +118,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | --- | --- | --- | --- |
 | PR-049 外部 IAM 接入 | 已实现 | 不可伪造的操作上下文传递与策略扩展契约已通过替代组件验证 | 车端正式 IAM（不属一期范围） |
 | PR-050 异常输入防护 | 已实现 | 固定种子变异、12 种 E2E Profile 变异测试、6 目标 `cargo-fuzz` + LLVM ASAN（1,332 万次零崩溃）、随机种子 `FastBuildHasher` 防碰撞、满表回收、300 秒非法 IPC 混合压力测试及 C/C++ ASAN/UBSAN 检查已通过；本机短时压力测试与[物理双机六小时异常并发](validation/performance.md#六小时物理双机实测)正常业务均正确，退出资源归零 | 持续多小时 `cargo-fuzz` 语料探索、持续碎片洪泛及 TLS/DTLS 异常流量与业务并发 |
-| PR-051 TLS 与 DTLS | 已实现 | TLS/DTLS 证书与 mTLS 校验、RFC 6347 无状态 DTLS Cookie 交换（含伪造源地址洪泛单测）、慢握手取消、弱加密套件排除、在线证书更新，以及 Linux ARM64 上 SoftHSMv2 + OpenSSL 3.5 `pkcs11-provider` 实时 TLS/DTLS 双向握手与重载已通过；[物理双机](validation/local.md#树莓派与-fedora-物理有线双机)已完成双向通信及过期、非信任、名称不符证书拒收 | 物理硬件 HSM、二期目标平台与第三方加密互通 |
+| PR-051 TLS 与 DTLS | 已实现 | TLS/DTLS 证书与 mTLS 校验、RFC 6347 无状态 DTLS Cookie 交换（含伪造源地址洪泛单测）、慢握手取消、弱加密套件排除、在线证书更新，以及 Linux ARM64 上 SoftHSMv2 + OpenSSL 3.5 `pkcs11-provider` 实时 TLS/DTLS 双向握手与重载已通过；[物理双机](validation/local.md#物理有线双机验证)已完成双向通信及过期、非信任、名称不符证书拒收 | 物理硬件 HSM、二期目标平台与第三方加密互通 |
 | PR-052 诊断数据保护 | 已实现 | 状态导出脱敏、内存事件记录器不保存载荷与密钥、日志不输出载荷/密钥及写入失败不影响主业务已测 | 真实文件系统满盘恢复复测 |
 | PR-053 日志与问题定位 | 部分实现 | 已验证统一可插拔日志管线（默认 `stderr`、显式轮转文件、Rust/C 外部回调、双时间戳、十六进制协议 ID、可配置无锁令牌桶限流与运行期动态调级）、零磁盘 I/O 内存事件记录器（`someipxctl events`）及集中调用关联 | 目标 ECU 实测与日志存储压力验收 |
 | PR-054 状态与诊断 | 已实现 | `status`、`events` 与 `trace` 只读诊断在 128 满会话时仍可用，退出资源归零已测 | 目标平台并发验收 |
@@ -130,13 +130,13 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | 需求 | 状态 | 现状与已测范围 | 还缺什么 |
 | --- | --- | --- | --- |
 | PR-057 性能测量与对标 | 部分实现 | 已完成 Linux x86_64 与 ARM64 的[本机跨进程基线](validation/performance.md#1-本机跨进程调用基线)、[跨机网络基线](validation/performance.md#2-跨机网络基线)及[按域分片多域并发实测](validation/performance.md#14-多网络域集中路径按域分片前后对照)（ARM64 本机直连 6 档领先 vSomeIP 3.8.0；4 域 8 客户端 `--workers 4` 在 x86_64 与 ARM64 单机及物理有线双机上均将运行时锁争用降至 0，x86_64 多域集中 RR 吞吐提升 36.9%～39.4%；64 KiB UDP 并发 4 / 16 / 32 与[物理有线大 UDP 分档](validation/performance.md#物理双机分档结果)零丢包通过） | 在目标车载 ECU 上验证最终性能指标（Q01～Q03） |
-| PR-058 容量与资源测量 | 部分实现 | 分档测量应用、服务、在途调用与重组容量拒绝及释放恢复；[16 端点事件测量](validation/performance.md#物理双机分档结果)通过 50 Hz 基线与 200 Hz 恢复，优化后树莓派 100 Hz 发送 4800/4800、SDK 接收 4690/4800 | 目标环境组合负载与 Q02 数值 |
+| PR-058 容量与资源测量 | 部分实现 | 分档测量应用、服务、在途调用与重组容量拒绝及释放恢复；[16 端点事件测量](validation/performance.md#物理双机分档结果)通过 50 Hz 基线与 200 Hz 恢复，优化后 ARM64 节点 100 Hz 发送 4800/4800、SDK 接收 4690/4800 | 目标环境组合负载与 Q02 数值 |
 | PR-059 标准过载行为 | 已实现 | 容量内保留 SD 回复、成功才推进 Session/Reboot 及过载 `E_NOT_READY` 恢复已测 | 其余过载组合 |
 | PR-060 混合负载测量 | 部分实现 | 完成 300 秒本机混合压力测试、8 路大 TP 与 4 目标事件并发；物理双机六小时双向小/大 UDP/TCP、FF、事件、Field 与异常输入并发通过 | 目标硬件部署验收 |
 | PR-061 长期稳定性 | 部分实现 | 完成[物理双机六小时持续运行测试](validation/performance.md#六小时物理双机实测)，双向 78 轮应用恢复、正向 19 轮守护进程重启；常驻进程 RSS 后半程趋平，退出资源归零 | 8 小时以上及多日稳定性测试、单应用进程全程持续运行与目标 ECU 的 Q03 数值 |
 | PR-062 网络不可用处理 | 已实现 | 受控注入与 Linux 虚拟接口下线均在毫秒级通知应用，不受订阅回调繁忙阻塞 | 真实物理网卡及 ECU 200 ms 验收；本轮为避免断网未执行物理断链 |
 | PR-063 独立互操作与 TC8 | 部分实现 | vSomeIP 3.8.0（含两项修复补丁）双向业务与崩溃恢复通过；TC8 §5.1.5 Server（93 项）与 §5.1.6 ETS（含受保护回显和事件，结果见验证文档）已通过（见 [TC8 验证](validation/tc8.md)） | 第三方加密、IPv6 与 E2E 互通，以及真实 ECU 验收 |
-| PR-064 标准类型序列化 | 部分实现 | `someipx-gen` 生成 Rust/C99 编解码通过字节布局、C 内存释放及 ETS 主要类型验证；12 种 E2E Profile 的标准测试向量、双守护进程保护通信及两个 E2E ETS 用例通过；普通和方法专用 Profile 均由应用侧 SDK 执行；[树莓派与 Fedora](validation/local.md#树莓派与-fedora-物理有线双机)双向保护通信、损坏检查与恢复通过 | CP/AP 对端 E2E 互通及真实 ECU 验收（覆盖范围见[标准遵循](standards.md#4-e2e-保护范围)） |
+| PR-064 标准类型序列化 | 部分实现 | `someipx-gen` 生成 Rust/C99 编解码通过字节布局、C 内存释放及 ETS 主要类型验证；12 种 E2E Profile 的标准测试向量、双守护进程保护通信及两个 E2E ETS 用例通过；普通和方法专用 Profile 均由应用侧 SDK 执行；[Linux ARM64 与 x86_64 物理双机](validation/local.md#物理有线双机验证)双向保护通信、损坏检查与恢复通过 | CP/AP 对端 E2E 互通及真实 ECU 验收（覆盖范围见[标准遵循](standards.md#4-e2e-保护范围)） |
 | PR-065 标准可追溯性 | 已实现 | 代码注释标注条款编号，`standards.md` 记录复核范围与已知偏差 | 随后续扩展同步扩大复核范围 |
 
 测试方法与详细适用范围分别见[本机回归](validation/local.md)、[性能与容量](validation/performance.md)、[vSomeIP 双向互操作](validation/interop.md)及 [TC8 测试](validation/tc8.md)。
@@ -151,7 +151,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 3. **Linux/macOS 目标部署与 aarch64 受限环境**：安装部署、核心通信、资源占用及退出验收。
 
 ### 4.2 待扩大的验证范围
-1. **物理双机链路扩展**：继续覆盖多拓扑与车载 ECU；树莓派与 Fedora 的基础通信、E2E 和安全通信结果见[双机验证](validation/local.md#树莓派与-fedora-物理有线双机)。
+1. **物理双机链路扩展**：继续覆盖多拓扑与车载 ECU；Linux ARM64 与 x86_64 物理双机的基础通信、E2E 和安全通信结果见[双机验证](validation/local.md#物理有线双机验证)。
 2. **多网卡/VLAN/IPv6 实网**：验证真实多网卡与 VLAN 环境下的组播隔离、IP 变更与反复上下线。
 3. **高并发大 TP 与复杂竞态**：结合真实业务载荷评估同一来源多 Session 并行突发场景的处理需求，以及单线程事件循环在接近千兆入向大流量时的接收调度扩展；扩展安全订阅、多组退订与 Field 初值交错压力测试。
 4. **异常输入（Fuzz）**：扩大 PR-050 所列的网络并发场景，在已测六小时之外扩大内存趋势观察，加入持续碎片洪泛与加密异常并发；`fuzz/` 下 6 个 `cargo-fuzz` 目标已完成首轮 1,332 万次覆盖率引导搜索（零崩溃），后续可接入持续多小时语料积累。
@@ -168,8 +168,8 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 - Windows 后端尚未实现，QNX 仅完成部分 Unix 代码复用。
 - 接口不可用通知耗时目前已在本机受控注入与 Linux 虚拟接口上验证，不含物理网卡断链及操作系统底层上报耗时，实车 200 ms 指标尚未在目标硬件验收。
 - 本机日志保留份数受配置上限控制，超限会被覆盖；UDP 远程日志不保证送达。
-- Linux `SO_PRIORITY` 与 `TCP_USER_TIMEOUT` 在非 Linux 主机（如 macOS）上显式配置时按契约返回 `Unsupported`；`SO_PRIORITY` 已在 Linux x86_64（内核 7.2）与 Linux ARM64（内核 6.18）实机验证通过，`TCP_USER_TIMEOUT` 内核回读与 `someipxd` 接收套接字保活计时已在 Linux ARM64（Raspberry Pi 4B，内核 6.18）验证通过。
-- TLS/DTLS 双向认证（mTLS）、RFC 6347 无状态 DTLS Cookie 交换（`DTLSv1_listen`）、OpenSSL 3 `OSSL_STORE` 私钥 URI 加载以及证书/CRL 在线更新（`SIGHUP` 与 `someipxctl security reload`）均已实现，并在 Linux ARM64（Debian 13，OpenSSL 3.5 + `pkcs11-provider 1.0` + `SoftHSMv2 2.6.1`）完成实时 PKCS#11 双向 TLS/DTLS 握手与在线重载（`tests/integration/pkcs11_security.py --require-softhsm`）；物理硬件 HSM 仍待车载目标硬件验证。
+- Linux `SO_PRIORITY` 与 `TCP_USER_TIMEOUT` 在非 Linux 主机（如 macOS）上显式配置时按契约返回 `Unsupported`；`SO_PRIORITY` 已在 Linux x86_64（内核 7.2）与 Linux ARM64（内核 6.18）实机验证通过，`TCP_USER_TIMEOUT` 内核回读与 `someipxd` 接收套接字保活计时已在 Linux ARM64（内核 6.18）验证通过。
+- TLS/DTLS 双向认证（mTLS）、RFC 6347 无状态 DTLS Cookie 交换（`DTLSv1_listen`）、OpenSSL 3 `OSSL_STORE` 私钥 URI 加载以及证书/CRL 在线更新（`SIGHUP` 与 `someipxctl security reload`）均已实现，并在 Linux ARM64（OpenSSL 3.5 + `pkcs11-provider 1.0` + `SoftHSMv2 2.6.1`）完成实时 PKCS#11 双向 TLS/DTLS 握手与在线重载（`tests/integration/pkcs11_security.py --require-softhsm`）；物理硬件 HSM 仍待车载目标硬件验证。
 - 系统不设置单条业务消息的统一硬上限，实际可发送规模受限于当前可用的共享字节额度。
 - 当前代码生成器支持 `.sidl`、序列化 Profile 与可选例外覆盖，不支持直接导入 ARXML；不支持运行期配置动态更新与声明式独立进程 IAM 策略文件加载（当前提供进程内 `DaemonBuilder`、`Authorizer` 与 `authorize_direct` 接口）。
 

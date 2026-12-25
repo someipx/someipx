@@ -115,14 +115,18 @@ sh scripts/package.sh
 4. Linux 流程自动启动独立的 [macOS Release](../../.github/workflows/release-macos.yml)，不等待 Mac。只校验时两边都跳过发布，若派发时 `main` 已改变则停止 Mac 校验。正式发布时 Mac 使用原标签，核对提交和 Release ID 后补传归档和校验文件。仓库需允许向已发布的版本添加附件。
 5. 若派发失败，只重跑派发任务。Mac 构建或补传失败时，在 macOS Release 中重跑失败任务。已存在的同名文件摘要一致时跳过，不一致时停止。Linux 附件保持不变。
 
-#### 从 macOS 检查跨目标交付包
+#### 从开发机交叉编译与检查跨目标交付包
 <a id="从-macos-检查跨目标交付包"></a>
 
-通过 `cargo zigbuild` 与内置 OpenSSL 生成带 glibc 2.31 基线的跨目标交付包：
+面向资源受限的嵌入式 Linux 目标（如 ARM64 开发板或车规节点），**一律在开发机上通过 `cargo zigbuild` 交叉编译二进制、测试示例或交付包后再同步到目标机运行**，不在嵌入式 Linux 目标机上执行全仓 `cargo build` / `clippy` / `cargo-fuzz`（仅在需要动态链接目标机系统模块如 OpenSSL 3 `pkcs11-provider` 且缺少本地 sysroot 时，才在目标机执行最小单包构建）：
 
 ```sh
 sh scripts/package.sh --zigbuild --vendored-openssl --target aarch64-unknown-linux-gnu.2.31
 sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linux-gnu.2.31
+
+# 仅交叉编译测试二进制后拷贝到目标机执行（不打包）
+cargo zigbuild --locked --target aarch64-unknown-linux-gnu.2.31 --features someipx-daemon/vendored-openssl \
+  --no-run -p someipx-platform -p someipx-daemon
 ```
 
 已验证状态：
@@ -130,15 +134,15 @@ sh scripts/package.sh --zigbuild --vendored-openssl --target x86_64-unknown-linu
 - **macOS（arm64）**：动态库使用 `@rpath/libsomeipx_sdk_c.dylib`，已完成本机运行验证。
 - **Windows（`x86_64-pc-windows-gnu`）**：已完成工具链编译、C DLL/导入库链接和离线检查，未在 Windows 实机运行（本地 IPC 后端尚未实现）。QNX 尚无厂商 SDP，未构建。
 
-#### 树莓派与 Fedora 物理有线双机
-<a id="树莓派与-fedora-物理有线双机"></a>
+#### Linux ARM64 与 x86_64 物理有线双机
+<a id="物理有线双机验证"></a>
 
-物理双机测试使用两台千兆有线直连主机（MTU 1500），控制机仅通过 SSH 启停和收集数据，业务流量直接走物理网卡：
+物理双机测试使用两台千兆有线直连的 Linux 主机（MTU 1500），控制机仅通过 SSH 启停和收集数据，业务流量直接走物理网卡：
 
-| 角色 | 硬件与系统 | 业务接口示例 |
+| 角色 | 参考硬件与内核规格 | 业务接口示例 |
 | --- | --- | --- |
-| ARM64 主机 | Raspberry Pi 4B（四核 Cortex-A72，aarch64），Debian 13，内核 6.18 | `eth0`（千兆有线） |
-| x86_64 主机 | AMD Ryzen 5 5600H（x86_64），Fedora 45，内核 7.2 | `br0`（千兆有线） |
+| ARM64 节点 | 4 核 Cortex-A72（`aarch64`，3.7 GiB RAM），Linux 内核 6.18 | `eth0`（千兆有线） |
+| x86_64 节点 | 6 核 12 线程 x86_64（13 GiB RAM），Linux 内核 7.2 | `eth1`（千兆有线） |
 
 在两端部署交付包及交叉编译的测试示例（`network_acceptance`、`e2e_peer`、`performance-server`）后，执行全功能、C99、E2E 与 TLS/DTLS 双向验证（将命令中的 `<arm64-host>`、`<x86-host>` 及地址/接口替换为实际环境值）：
 
@@ -156,7 +160,7 @@ for topic in c e2e security; do
 done
 ```
 
-以上四类双向测试在物理双机上均已通过（涵盖 0–64 KiB UDP/TCP、FF、单播/组播 TP 事件、Field、Offer 过期与令牌恢复、C99 结构化通信、P04/P07/P07m/P08m/P44m E2E 注入与恢复，以及 TLS/DTLS 严格证书拒收）；树莓派无 `tcpdump` 时使用 `--no-capture`。性能与 6 小时持续通信见[性能与持续通信验证](performance.md#物理有线链路测量)。
+以上四类双向测试在物理双机上均已通过（涵盖 0–64 KiB UDP/TCP、FF、单播/组播 TP 事件、Field、Offer 过期与令牌恢复、C99 结构化通信、P04/P07/P07m/P08m/P44m E2E 注入与恢复，以及 TLS/DTLS 严格证书拒收）；目标节点未安装 `tcpdump` 时使用 `--no-capture`。性能与 6 小时持续通信见[性能与持续通信验证](performance.md#物理有线链路测量)。
 
 ### 2.4 标准数据类型与 E2E 跨语言验证
 <a id="标准数据类型的跨语言验证"></a>
@@ -183,6 +187,6 @@ cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_cal
 - 开发机已完成 Linux ARM64（IPC、Rust SDK 和 C SDK）交叉编译检查与 Windows GNU x86_64 C SDK DLL 交叉链接；Windows 目标机尚未实际运行。
 
 ## 3. 适用范围与已知限制
-- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18.60）与 Linux x86_64（Fedora 45，内核 7.2）通过 `someipx-platform` 原生单元测试（含 IPv4/IPv6 DSCP、Linux `SO_PRIORITY`、`IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`、`TCP_USER_TIMEOUT` 内核回读与无状态 DTLS Cookie 洪泛单测）、Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` 单测、`someipxd` 接收套接字 `ss -tio` 保活计时核验、SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` 实时 TLS/DTLS 双向握手与在线证书重载（`tests/integration/pkcs11_security.py --require-softhsm`）、`g++ 14` C++17 (`-fno-exceptions`) 与 C99 UBSAN 检查，以及双网络命名空间 802.1Q VLAN `tests/integration/multicast_isolation.py`。注：树莓派 `rpt-rpi-v8` 内核采用 39 位用户虚拟地址空间，Debian 13 `gcc 14` ASAN 默认 48 位映射无法启动，完整 C99/C++17 ASAN+UBSAN 已在 macOS ARM64 通过。
+- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（4 核 Cortex-A72，内核 6.18.60）与 Linux x86_64（内核 7.2）通过 `someipx-platform` 原生单元测试（含 IPv4/IPv6 DSCP、Linux `SO_PRIORITY`、`IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`、`TCP_USER_TIMEOUT` 内核回读与无状态 DTLS Cookie 洪泛单测）、Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` 单测、`someipxd` 接收套接字 `ss -tio` 保活计时核验、SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` 实时 TLS/DTLS 双向握手与在线证书重载（`tests/integration/pkcs11_security.py --require-softhsm`）、`g++ 14` C++17 (`-fno-exceptions`) 与 C99 UBSAN 检查，以及双网络命名空间 802.1Q VLAN `tests/integration/multicast_isolation.py`。注：受测嵌入式 ARM64 内核配置为 39 位用户虚拟地址空间（`CONFIG_ARM64_VA_BITS_39`），`gcc 14` ASAN 默认 48 位映射无法启动，完整 C99/C++17 ASAN+UBSAN 已在 macOS ARM64 通过。
 - SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
 - `fuzz/` 下全部 6 个 `cargo-fuzz` 目标（`wire_message`、`wire_sd`、`wire_tp`、`wire_e2e`、`ipc_frame`、`config_toml`）已在 Apple Silicon macOS（`rustc 1.103.0-nightly`、`cargo-fuzz 0.13.2`、LLVM ASAN）完成各 20 秒首轮覆盖率引导搜索（合计 1,332 万次执行，零崩溃/零恐慌/零内存错误）；持续多小时语料积累与 CI 定时运行仍待接入。
