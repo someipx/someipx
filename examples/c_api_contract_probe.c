@@ -14,8 +14,10 @@
 _Static_assert(sizeof(sx_result)==4,"sx_result ABI requires 32-bit enums");
 _Static_assert(sizeof(sx_return_code)==4,"sx_return_code ABI requires 32-bit enums");
 _Static_assert(sizeof(sx_response_kind)==4,"sx_response_kind ABI requires 32-bit enums");
+_Static_assert(sizeof(sx_event_route)==4,"sx_event_route ABI requires 32-bit enums");
+_Static_assert(sizeof(sx_unavailable_reason)==4,"sx_unavailable_reason ABI requires 32-bit enums");
 _Static_assert(sizeof(((sx_app_result*)0)->error)==sizeof(sx_result),"single result space");
-static atomic_int bad,ff_received,events,blocking_started,blocking_release;
+static atomic_int bad,ff_received,events,field_events,blocking_started,blocking_release;
 static atomic_int block_biz_now,biz_blocked_started,biz_blocked_release,publish_after_close_ran;
 static void pause_ms(void){struct timespec t={0,1000000};nanosleep(&t,NULL);}
 static void check(int ok,const char *why){if(!ok){fprintf(stderr,"C API contract failure: %s\n",why);exit(3);}}
@@ -51,14 +53,16 @@ static void *release_worker(void *ctx){
 }
 typedef struct {
  sx_app *app; sx_service_token *token;
- atomic_int ready,go,rc;
+ atomic_int ready,go,rc,ev_rc;
 } path_race;
 static void *path_worker(void *ctx){
  path_race *p=ctx;
  atomic_fetch_add(&p->ready,1);
  while(!atomic_load(&p->go)){}
  sx_method_path_status st={0};
+ sx_event_path_status ev_st={0};
  atomic_store(&p->rc,sx_app_method_path(p->app,p->token,1,&st));
+ atomic_store(&p->ev_rc,sx_app_event_path(p->app,p->token,32769,&ev_st));
  return NULL;
 }
 static void test_concurrent_token_release(sx_app *app,sx_service_match query){
@@ -89,7 +93,9 @@ static void test_concurrent_token_release(sx_app *app,sx_service_match query){
   pthread_join(t_rel,NULL);pthread_join(t_use,NULL);
   check(atomic_load(&rel.ok_count)==1,"release succeeded in release/use race");
   int32_t use_rc=atomic_load(&use.rc);
+  int32_t ev_rc=atomic_load(&use.ev_rc);
   check(use_rc==SX_OK||use_rc==SX_INVALID_ARGUMENT,"concurrent method_path safely observed live or removed token");
+  check(ev_rc==SX_OK||ev_rc==SX_INVALID_ARGUMENT,"concurrent event_path safely observed live or removed token");
  }
 }
 typedef struct {sx_deferred_response *response; uint8_t value; sx_response_kind kind;} delayed_reply;
@@ -142,6 +148,7 @@ static void result(void *u,const sx_app_result *r){
 }
 static void blocked_result(void *u,const sx_app_result *r){(void)u;(void)r;atomic_store(&blocking_started,1);for(int i=0;i<3000&&!atomic_load(&blocking_release);i++)pause_ms();if(!atomic_load(&blocking_release))atomic_store(&bad,1);}
 static void event(void *u,const sx_event_notification *e){(void)u;if(e->service.minor!=42||e->len!=1||e->data[0]!=8)atomic_store(&bad,1);atomic_fetch_add(&events,1);}
+static void field_event(void *u,const sx_event_notification *e){(void)u;if(e->service.minor!=42||e->event!=32770||e->len!=1)atomic_store(&bad,1);atomic_fetch_add(&field_events,1);}
 typedef struct { atomic_int available; _Atomic(sx_service_token*) token; } watch_state;
 static void availability(void *u,const sx_service_availability *notice){
  watch_state *state=u;
@@ -178,9 +185,20 @@ int main(int argc,char **argv){
  check(sx_app_watch_service(client,invalid,availability,&one,&rejected)==SX_INVALID_ARGUMENT&&rejected==0,"invalid matcher clears watch output");
  check(sx_app_offer_service(provider,service)==SX_OK,"offer");await_value(&one.available,1);await_value(&two.available,1);
  sx_service_token *t1=atomic_load(&one.token),*t2=atomic_load(&two.token);
+ sx_event_path_status ev_path={.route=99,.reason=99};
+ check(sx_app_event_path(client,t2,32769,NULL)==SX_INVALID_ARGUMENT,"event_path requires output");
+ check(sx_app_event_path(NULL,t2,32769,&ev_path)==SX_INVALID_ARGUMENT&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_APP_CLOSED,"event_path null app clears output");
+ check(sx_app_event_path(provider,t2,32769,&ev_path)==SX_INVALID_ARGUMENT&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_APP_CLOSED,"event_path rejects foreign token handle");
+ check(sx_app_event_path(client,t2,1,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_INVALID_EVENT,"event_path rejects non-event ID");
+ check(sx_app_event_path(client,t2,32769,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_NOT_SUBSCRIBED,"event_path reports not subscribed before subscribe");
  check(probe_subscribe(client,t2,32769,event,NULL,1000)==SX_OK,"submit then wait subscription");
+ check(sx_app_event_path(client,t2,32769,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_CENTRALIZED&&ev_path.reason==SX_UNAVAILABLE_NONE,"event_path starts centralized before provider event registration");
+ check(probe_subscribe(client,t2,32770,field_event,NULL,1000)==SX_OK,"subscribe Field notifier");
+ await_value(&field_events,1);
+ check(sx_app_event_path(client,t2,32770,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_CENTRALIZED&&ev_path.reason==SX_UNAVAILABLE_NONE,"Field notifier subscription reports centralized");
  check(sx_app_stop_watch_service(provider,first)==SX_STALE_HANDLE,"watch is app-owned");
  check(sx_app_stop_watch_service(client,first)==SX_OK,"stop one observer");
+ check(sx_app_event_path(client,t1,32769,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_TOKEN_RELEASED,"stopped observer token reports released in event_path");
  check(sx_app_stop_watch_service(client,first)==SX_STALE_HANDLE,"stopped watch handle rejected");
  result_state stale={.context=7,.code=SX_RETURN_OK,.value=21};uint64_t id=99;
  check(sx_app_call_with(client,t1,1,NULL,0,1000,7,result,&stale,&id)==SX_STALE_HANDLE&&id==0,"stopped token rejected without completion");
@@ -209,7 +227,14 @@ int main(int argc,char **argv){
  int unregister_result=SX_CONFLICT;for(int i=0;i<1000&&unregister_result==SX_CONFLICT;i++){unregister_result=sx_app_unregister_method_result_handler(client,t2,1);if(unregister_result==SX_CONFLICT)pause_ms();}
  check(unregister_result==SX_OK,"unregister optional stream after delivery");
  uint8_t sample=8;check(sx_app_publish_event(provider,service,32769,&sample,1,NULL,NULL)==SX_OK,"publish without completion");await_value(&events,1);
- check(sx_app_publish_field(provider,service,field,&sample,1,NULL,NULL)==SX_OK,"Field publish without completion");
+ for(int i=0;i<2000;i++){check(sx_app_event_path(client,t2,32769,&ev_path)==SX_OK,"poll direct event_path");if(ev_path.route==SX_ROUTE_DIRECT_ONLINE)break;pause_ms();}
+ check(ev_path.route==SX_ROUTE_DIRECT_ONLINE&&ev_path.reason==SX_UNAVAILABLE_NONE,"ordinary subscribed event upgrades to direct online");
+ check(sx_app_publish_event(provider,service,32769,&sample,1,NULL,NULL)==SX_OK,"publish over direct event path");await_value(&events,2);
+ check(sx_app_publish_field(provider,service,field,&sample,1,NULL,NULL)==SX_OK,"Field publish without completion");await_value(&field_events,2);
+ check(sx_app_event_path(client,t2,32770,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_CENTRALIZED&&ev_path.reason==SX_UNAVAILABLE_NONE,"Field notifier stays centralized alongside direct event");
+ check(sx_app_unsubscribe(client,t2,32769)==SX_OK,"unsubscribe direct event");
+ check(sx_app_event_path(client,t2,32769,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_NOT_SUBSCRIBED,"unsubscribed event immediately reports not subscribed");
+ check(sx_app_unsubscribe(client,t2,32770)==SX_OK,"unsubscribe Field notifier");
  sx_service_token *grant=NULL;check(sx_app_resolve_service(client,query,1000,&grant)==SX_OK,"resolve with version/domain match");
  check(sx_app_release_service(client,grant)==SX_OK,"release independent grant");
  check(sx_app_stop_watch_service(client,second)==SX_OK,"stop remaining observer");
@@ -224,6 +249,7 @@ int main(int argc,char **argv){
  check(sx_app_call(client,grant,1,NULL,0,1000,blocked_result,NULL,&id)==SX_OK,"accepted terminal callback");await_value(&blocking_started,1);
  check(sx_app_deinit(client)==SX_TIMEOUT,"deinit timeout retains object");
  connected=99;check(sx_app_is_connected(client,&connected)==SX_OK&&connected==0,"timed-out deinit object remains queryable");
+ check(sx_app_event_path(client,grant,32769,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_APP_CLOSED,"closed app reports app_closed in event_path");
  atomic_store(&blocking_release,1);check(sx_app_deinit(client)==SX_OK,"deinit retry drains callback");
  /* Per-app staging budget isolation + deinit when publish completion finishes after pools close. */
  sx_app *second_client=NULL;

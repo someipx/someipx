@@ -48,6 +48,21 @@ mod platform_tests {
             );
             assert_eq!(path.route, 3);
             assert_eq!(path.reason, 1);
+            let mut event_path = SxEventPathStatus {
+                route: 99,
+                reason: 99,
+            };
+            assert_eq!(
+                sx_app_event_path(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    32769,
+                    &mut event_path
+                ),
+                SX_UNSUPPORTED
+            );
+            assert_eq!(event_path.route, 3);
+            assert_eq!(event_path.reason, 1);
             let mut app = std::ptr::dangling_mut();
             assert_eq!(
                 sx_app_connect(

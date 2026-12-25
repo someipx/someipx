@@ -832,6 +832,90 @@ impl Application {
             },
         }
     }
+    pub fn event_path(&self, token: &ServiceToken, event: u16) -> EventPathStatus {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return EventPathStatus {
+                route: EventRoute::Unavailable,
+                reason: UnavailableReason::AppClosed,
+            };
+        }
+        if token.0.owner != self.inner.identity {
+            return EventPathStatus {
+                route: EventRoute::Unavailable,
+                reason: UnavailableReason::WrongTokenOwner,
+            };
+        }
+        if !token.0.alive.load(Ordering::Acquire) {
+            return EventPathStatus {
+                route: EventRoute::Unavailable,
+                reason: UnavailableReason::TokenReleased,
+            };
+        }
+        if validate_event_id(event).is_err() {
+            return EventPathStatus {
+                route: EventRoute::Unavailable,
+                reason: UnavailableReason::InvalidEvent,
+            };
+        }
+        match self.control_state() {
+            ControlState::Reconciling => EventPathStatus {
+                route: EventRoute::Unavailable,
+                reason: UnavailableReason::ControlReconciling,
+            },
+            ControlState::Offline => EventPathStatus {
+                route: EventRoute::Unavailable,
+                reason: UnavailableReason::ControlOffline,
+            },
+            ControlState::Online => {
+                let subscription = {
+                    let book = self.inner.book.lock();
+                    match book
+                        .event_subscriptions
+                        .get(&(token.0.local_id, event))
+                        .copied()
+                    {
+                        None => None,
+                        Some(0) => Some((0, SubscriptionState::PendingAck)),
+                        Some(handle) => {
+                            let state = book
+                                .subscriptions
+                                .get(&handle)
+                                .map(|(_, s)| *s)
+                                .unwrap_or(SubscriptionState::PendingAck);
+                            Some((handle, state))
+                        }
+                    }
+                };
+                match subscription {
+                    None => EventPathStatus {
+                        route: EventRoute::Unavailable,
+                        reason: UnavailableReason::NotSubscribed,
+                    },
+                    Some((sub_handle, SubscriptionState::Active)) if sub_handle != 0 => {
+                        if self
+                            .inner
+                            .direct
+                            .event_route_status(token.0.handle, sub_handle, event)
+                        {
+                            EventPathStatus {
+                                route: EventRoute::DirectOnline,
+                                reason: UnavailableReason::None,
+                            }
+                        } else {
+                            EventPathStatus {
+                                route: EventRoute::Centralized,
+                                reason: UnavailableReason::None,
+                            }
+                        }
+                    }
+                    Some(_) => EventPathStatus {
+                        route: EventRoute::Unavailable,
+                        reason: UnavailableReason::SubscriptionInactive,
+                    },
+                }
+            }
+        }
+    }
     pub fn set_data_loss_handler(
         &self,
         handler: impl Fn(u64) + Send + Sync + 'static,
@@ -1986,6 +2070,7 @@ impl Application {
         drop(book);
         self.inner.e2e.lock().release_subscription(handle);
         if handle != 0 {
+            self.inner.direct.revoke_subscription_grants(handle);
             cleanup_handle(&self.inner.client(), handle);
         }
     }
@@ -2638,12 +2723,26 @@ impl Inner {
                 }
                 Ok((handles, field_handles, offered))
             };
-            let Ok(Ok((handles, field_handles, offered))) =
-                tokio::time::timeout(inner.control_timeout, restore).await
-            else {
-                inner.abandon_reconnect(&new_client, "registration failed");
-                continue;
-            };
+            let (handles, field_handles, offered) =
+                match tokio::time::timeout(inner.control_timeout, restore).await {
+                    Ok(Ok(restored)) => restored,
+                    Ok(Err(error)) => {
+                        new_client.inner.warn(
+                            "sdk.session",
+                            format_args!("state=reconcile_failed error={:?}", error.code),
+                        );
+                        inner.abandon_reconnect(&new_client, "registration failed");
+                        continue;
+                    }
+                    Err(_) => {
+                        new_client.inner.warn(
+                            "sdk.session",
+                            format_args!("state=reconcile_failed error=Timeout"),
+                        );
+                        inner.abandon_reconnect(&new_client, "registration failed");
+                        continue;
+                    }
+                };
             let committed = {
                 let mut transition = inner.control_transition.lock();
                 let current = !inner.closed.load(Ordering::Acquire)

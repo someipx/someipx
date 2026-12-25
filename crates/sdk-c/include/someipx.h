@@ -86,16 +86,21 @@ int32_t sx_app_connect(const uint8_t *path,size_t path_len,const uint8_t *name,s
 int32_t sx_app_deinit(sx_app *);
 typedef enum { SX_CONTROL_OFFLINE=0, SX_CONTROL_RECONCILING=1, SX_CONTROL_ONLINE=2 } sx_control_state;
 typedef enum { SX_ROUTE_CENTRALIZED=0, SX_ROUTE_DIRECT_ONLINE=1, SX_ROUTE_UNAVAILABLE=3 } sx_method_route;
+typedef sx_method_route sx_event_route;
 typedef enum {
  SX_UNAVAILABLE_NONE=0, SX_UNAVAILABLE_APP_CLOSED=1, SX_UNAVAILABLE_WRONG_TOKEN_OWNER=2,
  SX_UNAVAILABLE_TOKEN_RELEASED=3, SX_UNAVAILABLE_INVALID_METHOD=4,
- SX_UNAVAILABLE_CONTROL_OFFLINE=5, SX_UNAVAILABLE_CONTROL_RECONCILING=6
+ SX_UNAVAILABLE_CONTROL_OFFLINE=5, SX_UNAVAILABLE_CONTROL_RECONCILING=6,
+ SX_UNAVAILABLE_INVALID_EVENT=7, SX_UNAVAILABLE_NOT_SUBSCRIBED=8,
+ SX_UNAVAILABLE_SUBSCRIPTION_INACTIVE=9
 } sx_unavailable_reason;
 typedef struct { sx_method_route route; sx_unavailable_reason reason; } sx_method_path_status;
+typedef struct { sx_event_route route; sx_unavailable_reason reason; } sx_event_path_status;
 /* Returns 1 only when the daemon control session is online. */
 int32_t sx_app_is_connected(sx_app *,int32_t *out_connected);
 int32_t sx_app_control_state(sx_app *,int32_t *out_state);
 int32_t sx_app_method_path(sx_app *,sx_service_token *,uint16_t method,sx_method_path_status *out_status);
+int32_t sx_app_event_path(sx_app *,sx_service_token *,uint16_t event,sx_event_path_status *out_status);
 int32_t sx_app_set_data_loss_handler(sx_app *,sx_data_loss_handler,void *user);
 int32_t sx_app_register_request_handler(sx_app *,sx_service_id,uint32_t method,sx_request_handler,void *user);
 int32_t sx_app_unregister_request_handler(sx_app *,sx_service_id,uint32_t method);

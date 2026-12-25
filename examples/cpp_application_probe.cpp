@@ -224,17 +224,57 @@ int main(int argc, char** argv) {
               someipx::ByteView(ff_received.data).as_string_view() == "ff-msg",
           "method 4 FF delivery");
 
-  // 5. Event subscribe + publish with RAII SubscriptionGuard.
+  // 5. Event subscribe + publish with RAII SubscriptionGuard and event_path transitions.
+  auto invalid_ev_path = retained_token.event_path(1);
+  require(invalid_ev_path.ok() &&
+              invalid_ev_path.value().route == SX_ROUTE_UNAVAILABLE &&
+              invalid_ev_path.value().reason == SX_UNAVAILABLE_INVALID_EVENT,
+          "event_path rejects reserved/method ID");
+  auto before_sub_path = retained_token.event_path(32769);
+  require(before_sub_path.ok() &&
+              before_sub_path.value().route == SX_ROUTE_UNAVAILABLE &&
+              before_sub_path.value().reason == SX_UNAVAILABLE_NOT_SUBSCRIBED,
+          "event_path before subscribe");
+
   SyncFlag ev_seen;
+  SyncFlag ev_direct_seen;
+  SyncFlag field_ev_seen;
+  std::atomic<int> ev_count{0};
   {
     auto sub_res = consumer.subscribe(
         retained_token, 32769,
-        [&ev_seen](const sx_event_notification& ev) {
-          ev_seen.signal(SX_OK, SX_RESPONSE, SX_RETURN_OK, ev.data, ev.len);
+        [&](const sx_event_notification& ev) {
+          const int seq = ev_count.fetch_add(1) + 1;
+          if (seq == 1) {
+            ev_seen.signal(SX_OK, SX_RESPONSE, SX_RETURN_OK, ev.data, ev.len);
+          } else {
+            ev_direct_seen.signal(SX_OK, SX_RESPONSE, SX_RETURN_OK, ev.data,
+                                  ev.len);
+          }
         });
     require(sub_res.ok(), "subscribe event 32769");
     someipx::SubscriptionGuard sub = std::move(sub_res).take();
     require(sub.wait_active(3000) == SX_OK, "subscribe wait_active");
+
+    auto centralized_path = retained_token.event_path(32769);
+    require(centralized_path.ok() &&
+                centralized_path.value().route == SX_ROUTE_CENTRALIZED &&
+                centralized_path.value().reason == SX_UNAVAILABLE_NONE,
+            "event_path centralized before first provider publish");
+
+    auto field_sub_res = consumer.subscribe(
+        retained_token, field.notifier,
+        [&field_ev_seen](const sx_event_notification& ev) {
+          field_ev_seen.signal(SX_OK, SX_RESPONSE, SX_RETURN_OK, ev.data,
+                               ev.len);
+        });
+    require(field_sub_res.ok(), "subscribe Field notifier 32770");
+    someipx::SubscriptionGuard field_sub = std::move(field_sub_res).take();
+    require(field_sub.wait_active(3000) == SX_OK,
+            "Field notifier wait_active");
+    require(field_ev_seen.wait_ms(3000) &&
+                someipx::ByteView(field_ev_seen.data).as_string_view() == "v1",
+            "Field notifier initial delivery");
 
     SyncFlag pub_done;
     require(provider.publish_event(svc, 32769,
@@ -247,7 +287,47 @@ int main(int argc, char** argv) {
     require(ev_seen.wait_ms(3000) &&
                 someipx::ByteView(ev_seen.data).as_string_view() == "ev-cpp",
             "event payload mismatch");
+
+    sx_event_path_status cur_path{};
+    for (int i = 0; i < 300; ++i) {
+      auto polled = retained_token.event_path(32769);
+      require(polled.ok(), "poll event_path");
+      cur_path = polled.value();
+      if (cur_path.route == SX_ROUTE_DIRECT_ONLINE) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    require(cur_path.route == SX_ROUTE_DIRECT_ONLINE &&
+                cur_path.reason == SX_UNAVAILABLE_NONE,
+            "ordinary subscribed event upgrades to direct online");
+
+    auto field_path = retained_token.event_path(field.notifier);
+    require(field_path.ok() &&
+                field_path.value().route == SX_ROUTE_CENTRALIZED &&
+                field_path.value().reason == SX_UNAVAILABLE_NONE,
+            "Field notifier remains centralized alongside direct event");
+
+    SyncFlag pub_direct_done;
+    require(provider.publish_event(
+                svc, 32769, someipx::ByteView::from_string("ev-cpp-direct"),
+                [&pub_direct_done](sx_result r) {
+                  pub_direct_done.signal(r);
+                }) == SX_OK,
+            "publish direct event");
+    require(pub_direct_done.wait_ms(3000) && pub_direct_done.err == SX_OK,
+            "direct publish ack");
+    require(ev_direct_seen.wait_ms(3000) &&
+                someipx::ByteView(ev_direct_seen.data).as_string_view() ==
+                    "ev-cpp-direct",
+            "direct event payload mismatch");
   }
+
+  auto after_unsub_path = retained_token.event_path(32769);
+  require(after_unsub_path.ok() &&
+              after_unsub_path.value().route == SX_ROUTE_UNAVAILABLE &&
+              after_unsub_path.value().reason == SX_UNAVAILABLE_NOT_SUBSCRIBED,
+          "event_path after RAII SubscriptionGuard unsubscribe");
 
   // 6. Field Getter + Setter + readback.
   SyncFlag field_get;
@@ -276,6 +356,10 @@ int main(int argc, char** argv) {
   require(watch.stop() == SX_OK, "watch stop");
   require(retained_token.drain(3000) == SX_OK, "token drain");
   require(retained_token.release() == SX_OK, "token release");
+  auto released_ev_path = retained_token.event_path(32769);
+  require(!released_ev_path.ok() &&
+              released_ev_path.status() == SX_ALREADY_RELEASED,
+          "released ServiceToken event_path returns SX_ALREADY_RELEASED");
   require(consumer.deinit() == SX_OK, "consumer deinit");
   require(provider.deinit() == SX_OK, "provider deinit");
 

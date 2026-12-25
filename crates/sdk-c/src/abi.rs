@@ -111,6 +111,13 @@ pub struct SxMethodPathStatus {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SxEventPathStatus {
+    pub route: u32,
+    pub reason: u32,
+}
+
+#[repr(C)]
 pub struct SxThreadStartInfo {
     pub role: u32,
     pub index: usize,

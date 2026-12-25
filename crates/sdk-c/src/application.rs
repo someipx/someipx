@@ -1047,6 +1047,38 @@ pub unsafe extern "C" fn sx_app_method_path(
 }
 
 /// # Safety
+/// Follow the ownership and buffer contracts in someipx.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sx_app_event_path(
+    p: *mut SxApp,
+    t: *mut SxServiceToken,
+    event: u16,
+    out: *mut SxEventPathStatus,
+) -> i32 {
+    ffi("sx_app_event_path", || {
+        if out.is_null() {
+            return Err(SX_INVALID_ARGUMENT);
+        }
+        unsafe {
+            *out = SxEventPathStatus {
+                route: someipx_sdk::EventRoute::Unavailable as u32,
+                reason: someipx_sdk::UnavailableReason::AppClosed as u32,
+            };
+        }
+        let a = unsafe { app(p) }?;
+        let entry = token(a, t)?;
+        let path = a.app.event_path(&entry.token, event);
+        unsafe {
+            *out = SxEventPathStatus {
+                route: path.route as u32,
+                reason: path.reason as u32,
+            };
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
 /// Handler/context remain live until successful app deinit; callback must not unwind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sx_app_set_data_loss_handler(

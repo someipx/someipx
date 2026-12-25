@@ -1120,3 +1120,7 @@ mod tests {
         assert_eq!(&buf[..n], b"READY=1\nSTATUS=abstract");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "internal_tests/lifecycle_closure_tests.rs"]
+mod lifecycle_closure_tests;

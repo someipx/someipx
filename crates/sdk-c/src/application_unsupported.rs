@@ -343,6 +343,27 @@ pub unsafe extern "C" fn sx_app_method_path(
 /// # Safety
 /// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
 #[cfg_attr(not(unix), unsafe(no_mangle))]
+pub unsafe extern "C" fn sx_app_event_path(
+    p: *mut SxApp,
+    t: *mut SxServiceToken,
+    event: u16,
+    out: *mut SxEventPathStatus,
+) -> i32 {
+    let _ = (p, t, event, out);
+    if !out.is_null() {
+        unsafe {
+            *out = SxEventPathStatus {
+                route: 3,
+                reason: 1,
+            }
+        };
+    }
+    SX_UNSUPPORTED
+}
+
+/// # Safety
+/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.
+#[cfg_attr(not(unix), unsafe(no_mangle))]
 pub unsafe extern "C" fn sx_app_set_data_loss_handler(
     p: *mut SxApp,
     handler: Option<DataLossHandler>,

@@ -367,6 +367,14 @@ pub enum MethodRoute {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+pub enum EventRoute {
+    Centralized = 0,
+    DirectOnline = 1,
+    Unavailable = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum UnavailableReason {
     None = 0,
     AppClosed = 1,
@@ -375,10 +383,19 @@ pub enum UnavailableReason {
     InvalidMethod = 4,
     ControlOffline = 5,
     ControlReconciling = 6,
+    InvalidEvent = 7,
+    NotSubscribed = 8,
+    SubscriptionInactive = 9,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethodPathStatus {
     pub route: MethodRoute,
+    pub reason: UnavailableReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventPathStatus {
+    pub route: EventRoute,
     pub reason: UnavailableReason,
 }

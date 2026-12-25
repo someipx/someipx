@@ -134,17 +134,34 @@ impl DirectManager {
                 conn: conn.clone(),
             },
         );
-        if role == DirectRole::Caller && subscription.is_none() {
-            let mut routes = self.routes.write();
-            for method in methods {
-                routes.insert(
-                    (token_handle, method),
-                    CallerRoute {
-                        conn: conn.clone(),
-                        key,
-                        generation,
-                    },
-                );
+        if role == DirectRole::Caller {
+            match subscription {
+                None => {
+                    let mut routes = self.routes.write();
+                    for method in methods {
+                        routes.insert(
+                            (token_handle, method),
+                            CallerRoute {
+                                conn: conn.clone(),
+                                key,
+                                generation,
+                            },
+                        );
+                    }
+                }
+                Some(sub_handle) => {
+                    let mut event_routes = self.event_routes.write();
+                    for event in methods {
+                        event_routes.insert(
+                            (token_handle, sub_handle, event),
+                            CallerRoute {
+                                conn: conn.clone(),
+                                key,
+                                generation,
+                            },
+                        );
+                    }
+                }
             }
         }
         drop(state);
@@ -180,6 +197,7 @@ impl DirectManager {
     ) {
         let mut removed = Vec::new();
         let mut route_keys = Vec::new();
+        let mut event_route_keys = Vec::new();
         let client = {
             let mut state = self.state.lock();
             let keys: Vec<(GrantKey, u64)> = state
@@ -190,14 +208,29 @@ impl DirectManager {
                 .collect();
             for (key, generation) in keys {
                 if let Some(grant) = state.grants.remove(&(key, generation)) {
-                    if grant.role == DirectRole::Caller && grant.subscription.is_none() {
-                        for &m in &grant.methods {
-                            route_keys.push((
-                                grant.token_handle,
-                                m,
-                                generation,
-                                grant.conn.clone(),
-                            ));
+                    if grant.role == DirectRole::Caller {
+                        match grant.subscription {
+                            None => {
+                                for &m in &grant.methods {
+                                    route_keys.push((
+                                        grant.token_handle,
+                                        m,
+                                        generation,
+                                        grant.conn.clone(),
+                                    ));
+                                }
+                            }
+                            Some(sub_handle) => {
+                                for &event in &grant.methods {
+                                    event_route_keys.push((
+                                        grant.token_handle,
+                                        sub_handle,
+                                        event,
+                                        generation,
+                                        grant.conn.clone(),
+                                    ));
+                                }
+                            }
                         }
                     }
                     removed.push((key, generation, grant.conn));
@@ -213,6 +246,17 @@ impl DirectManager {
                     .is_some_and(|r| r.generation == generation && Arc::ptr_eq(&r.conn, &conn))
                 {
                     routes.remove(&(handle, method));
+                }
+            }
+        }
+        if !event_route_keys.is_empty() {
+            let mut event_routes = self.event_routes.write();
+            for (handle, sub_handle, event, generation, conn) in event_route_keys {
+                if event_routes
+                    .get(&(handle, sub_handle, event))
+                    .is_some_and(|r| r.generation == generation && Arc::ptr_eq(&r.conn, &conn))
+                {
+                    event_routes.remove(&(handle, sub_handle, event));
                 }
             }
         }
@@ -246,13 +290,23 @@ impl DirectManager {
     ) {
         let mut aborts = Vec::new();
         let mut route_keys = Vec::new();
+        let mut event_route_keys = Vec::new();
         let client = {
             let mut state = self.state.lock();
             for (generation, key) in caller_keys.into_iter().chain(provider_keys) {
                 if let Some(grant) = state.grants.remove(&(key, generation)) {
-                    if grant.role == DirectRole::Caller && grant.subscription.is_none() {
-                        for m in grant.methods {
-                            route_keys.push((grant.token_handle, m));
+                    if grant.role == DirectRole::Caller {
+                        match grant.subscription {
+                            None => {
+                                for m in grant.methods {
+                                    route_keys.push((grant.token_handle, m));
+                                }
+                            }
+                            Some(sub_handle) => {
+                                for event in grant.methods {
+                                    event_route_keys.push((grant.token_handle, sub_handle, event));
+                                }
+                            }
                         }
                     }
                     aborts.push((key, generation));
@@ -265,6 +319,17 @@ impl DirectManager {
             for rk in route_keys {
                 if routes.get(&rk).is_some_and(|r| Arc::ptr_eq(&r.conn, conn)) {
                     routes.remove(&rk);
+                }
+            }
+        }
+        if !event_route_keys.is_empty() {
+            let mut event_routes = self.event_routes.write();
+            for ek in event_route_keys {
+                if event_routes
+                    .get(&ek)
+                    .is_some_and(|r| Arc::ptr_eq(&r.conn, conn))
+                {
+                    event_routes.remove(&ek);
                 }
             }
         }
@@ -300,6 +365,15 @@ impl DirectManager {
     pub(in crate::engine::application) fn revoke_token_grants(&self, handle: u64) {
         self.detach_matching(
             |_, _, g| g.role == DirectRole::Caller && g.token_handle == handle,
+            "local_detach",
+            err(ErrorCode::StaleHandle, "direct grant released"),
+            true,
+        );
+    }
+
+    pub(in crate::engine::application) fn revoke_subscription_grants(&self, subscription: u64) {
+        self.detach_matching(
+            |_, _, g| g.role == DirectRole::Caller && g.subscription == Some(subscription),
             "local_detach",
             err(ErrorCode::StaleHandle, "direct grant released"),
             true,

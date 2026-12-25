@@ -203,6 +203,19 @@ class ServiceToken {
     return Result<sx_method_path_status>::ok(status);
   }
 
+  Result<sx_event_path_status> event_path(uint16_t event) const noexcept {
+    if (!valid()) {
+      return Result<sx_event_path_status>::err(SX_ALREADY_RELEASED);
+    }
+    sx_event_path_status status{};
+    const auto rc =
+        static_cast<sx_result>(sx_app_event_path(app_, token_, event, &status));
+    if (rc != SX_OK) {
+      return Result<sx_event_path_status>::err(rc);
+    }
+    return Result<sx_event_path_status>::ok(status);
+  }
+
   sx_result release() noexcept {
     if (!valid()) {
       return SX_OK;

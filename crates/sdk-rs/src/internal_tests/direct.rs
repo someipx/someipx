@@ -1685,3 +1685,273 @@ fn rejected_incremental_grant_records_generation_on_shared_socket() {
     drop(app);
     let _ = server.join();
 }
+
+#[test]
+fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions() {
+    use super::super::{ServiceToken, Token};
+    use crate::engine::test_support::Peer;
+    use crate::engine::{Reply, ServerMessage};
+    use crate::{
+        Application, Config, ControlState, EventPathStatus, EventRoute, UnavailableReason,
+    };
+    use someipx_ipc::{ControlResourceRef, DirectPeerRef, Event, ServiceKey, SubscriptionState};
+
+    let spawn_mock_app = |tag: &str, session_id: u64| {
+        let listener_path = std::env::temp_dir().join(format!(
+            "someipx-evpath-{tag}-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&listener_path);
+        let listener = std::os::unix::net::UnixListener::bind(&listener_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = Peer::accept(
+                &listener,
+                Session {
+                    boot: 1,
+                    id: session_id,
+                    generation: 1,
+                },
+            );
+            while let Ok(req) = peer.read() {
+                let reply = match req.command {
+                    Command::RequireServiceTokens | Command::Release { .. } => Ok(Reply::Accepted),
+                    Command::SubscribeWithToken { .. } => Ok(Reply::Handle { handle: 500 }),
+                    _ => Ok(Reply::Accepted),
+                };
+                peer.write(&ServerMessage::Result {
+                    id: req.id,
+                    result: reply,
+                });
+            }
+        });
+        let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
+            .unwrap()
+            .with_control_timeout(Duration::from_millis(300))
+            .unwrap();
+        let app = Application::connect_blocking(&listener_path, tag, cfg).unwrap();
+        let _ = std::fs::remove_file(&listener_path);
+        (app, server)
+    };
+
+    let (app, server) = spawn_mock_app("evpath-a", 1);
+    let (other_app, other_server) = spawn_mock_app("evpath-b", 2);
+    let current = app.inner.client();
+    let session = current.session();
+    let svc = test_service();
+    let make_token = |owner: u64, local_id: u64, handle: u64| {
+        ServiceToken(Arc::new(Token {
+            callbacks: Arc::new(super::super::CallbackTracker::default()),
+            watched: false,
+            owner,
+            local_id,
+            session,
+            handle,
+            service: svc,
+            interface: svc,
+            alive: std::sync::atomic::AtomicBool::new(true),
+            daemon_released: std::sync::atomic::AtomicBool::new(false),
+        }))
+    };
+
+    let tok = make_token(app.inner.identity, 77, 42);
+    app.inner.book.lock().tokens.insert(77, tok.clone());
+    let foreign_tok = make_token(other_app.inner.identity, 88, 43);
+
+    // 1. Foreign token owner.
+    assert_eq!(
+        app.event_path(&foreign_tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::WrongTokenOwner,
+        }
+    );
+
+    // 2. Invalid/reserved event IDs.
+    for invalid in [0u16, 1, 32766, 32767, 32768, 65535] {
+        assert_eq!(
+            app.event_path(&tok, invalid),
+            EventPathStatus {
+                route: EventRoute::Unavailable,
+                reason: UnavailableReason::InvalidEvent,
+            },
+            "invalid event {invalid}"
+        );
+    }
+
+    // 3. Valid event ID before subscribe -> NotSubscribed.
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::NotSubscribed,
+        }
+    );
+
+    // 4. Subscribe -> handle created (500), initially PendingAck -> SubscriptionInactive.
+    let _sub = app.subscribe(&tok, 32769, |_| {}, |_| {}).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.inner.book.lock().event_subscriptions.get(&(77, 32769)) != Some(&500) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::SubscriptionInactive,
+        }
+    );
+
+    // 5. Transition subscription to Active -> Centralized.
+    app.inner.dispatch(
+        &current.inner,
+        Event::Subscription {
+            handle: 500,
+            state: SubscriptionState::Active,
+        },
+    );
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Centralized,
+            reason: UnavailableReason::None,
+        }
+    );
+
+    // 6. Attach caller direct event grant -> DirectOnline.
+    let provider_session = Session {
+        id: session.id + 10,
+        ..session
+    };
+    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let event_grant = DirectGrant {
+        channel: 91,
+        key: test_grant_key(91),
+        generation: 91,
+        role: DirectRole::Caller,
+        service: ServiceKey {
+            domain: "local".into(),
+            service_id: svc.service_id,
+            instance_id: svc.instance_id,
+            major: svc.major,
+        },
+        minor: 0,
+        methods: vec![32769],
+        fire_and_forget: vec![],
+        subscription: Some(500),
+        provider_resource: ControlResourceRef {
+            session: provider_session,
+            handle: 11,
+        },
+        token_resource: ControlResourceRef {
+            session,
+            handle: 42,
+        },
+        peer: DirectPeerRef {
+            session: provider_session,
+            application: "provider".into(),
+        },
+    };
+    {
+        let _enter = app.inner.pools.io.handle().unwrap().enter();
+        app.inner.dispatch(
+            &current.inner,
+            Event::DirectAttach {
+                grant: Box::new(event_grant),
+                endpoint: Some(Arc::new(socket.into())),
+            },
+        );
+    }
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::DirectOnline,
+            reason: UnavailableReason::None,
+        }
+    );
+
+    // 7. Control reconciling / offline states report distinct unavailable reasons.
+    app.inner
+        .control
+        .store(ControlState::Reconciling as u8, Ordering::Release);
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::ControlReconciling,
+        }
+    );
+    app.inner
+        .control
+        .store(ControlState::Offline as u8, Ordering::Release);
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::ControlOffline,
+        }
+    );
+    app.inner
+        .control
+        .store(ControlState::Online as u8, Ordering::Release);
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::DirectOnline,
+            reason: UnavailableReason::None,
+        }
+    );
+
+    // 8. Revoking direct event grant falls back cleanly to Centralized while Active.
+    app.inner.direct.handle_direct_revoke(
+        test_grant_key(91),
+        91,
+        err(ErrorCode::Cancelled, "direct policy revoked"),
+    );
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Centralized,
+            reason: UnavailableReason::None,
+        }
+    );
+
+    // 9. Unsubscribe immediately transitions back to NotSubscribed.
+    app.unsubscribe(&tok, 32769).unwrap();
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::NotSubscribed,
+        }
+    );
+
+    // 10. Released token -> TokenReleased; closed app -> AppClosed.
+    tok.0.alive.store(false, Ordering::Release);
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::TokenReleased,
+        }
+    );
+    app.shutdown_blocking().unwrap();
+    assert_eq!(
+        app.event_path(&tok, 32769),
+        EventPathStatus {
+            route: EventRoute::Unavailable,
+            reason: UnavailableReason::AppClosed,
+        }
+    );
+
+    other_app.shutdown_blocking().unwrap();
+    drop(peer);
+    let _ = server.join();
+    let _ = other_server.join();
+}

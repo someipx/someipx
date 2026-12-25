@@ -17,6 +17,8 @@ for name, args in re.findall(r'pub unsafe extern "C" fn (sx_\w+)\((.*?)\) -> i32
         init = 'if !out.is_null() { unsafe { *out = std::ptr::null_mut() }; }'
     elif re.search(r'out:\s*\*mut\s+SxMethodPathStatus', args):
         init = 'if !out.is_null() { unsafe { *out = SxMethodPathStatus { route: 3, reason: 1 } }; }'
+    elif re.search(r'out:\s*\*mut\s+SxEventPathStatus', args):
+        init = 'if !out.is_null() { unsafe { *out = SxEventPathStatus { route: 3, reason: 1 } }; }'
     elif re.search(r'out:\s*\*mut', args):
         init = 'if !out.is_null() { unsafe { *out = 0 }; }'
     parts.append('/// # Safety\n/// Arguments follow someipx.h; unavailable transport returns SX_UNSUPPORTED.\n'

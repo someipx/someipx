@@ -88,6 +88,7 @@ python3 scripts/run-integration.py \
     tests/integration/sd_policy.py \
     tests/integration/secure_events.py \
     tests/integration/lifecycle_health.py \
+    tests/integration/lifecycle_closure.py \
     tests/integration/certificate_matrix.py \
     tests/integration/cli_acceptance.py \
     tests/integration/platform_config_lock.py \

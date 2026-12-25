@@ -82,6 +82,25 @@ fn ffi_output_and_response_validation_does_not_dereference_null_handles() {
             SX_INVALID_ARGUMENT
         );
         assert_eq!(connected, 0);
+        let mut ev_path = SxEventPathStatus {
+            route: 99,
+            reason: 99,
+        };
+        assert_eq!(
+            sx_app_event_path(ptr::null_mut(), ptr::null_mut(), 32769, &mut ev_path),
+            SX_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            ev_path,
+            SxEventPathStatus {
+                route: 3,
+                reason: 1,
+            }
+        );
+        assert_eq!(
+            sx_app_event_path(ptr::null_mut(), ptr::null_mut(), 32769, ptr::null_mut()),
+            SX_INVALID_ARGUMENT
+        );
         let mut id = 99;
         assert_eq!(
             sx_app_call_with(

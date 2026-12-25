@@ -47,6 +47,15 @@ mod stub {
             false
         }
 
+        pub(in crate::engine::application) fn event_route_status(
+            &self,
+            _token_handle: u64,
+            _subscription_handle: u64,
+            _event: u16,
+        ) -> bool {
+            false
+        }
+
         pub(in crate::engine::application) fn handle_direct_revoke(
             &self,
             _key: GrantKey,
@@ -58,6 +67,12 @@ mod stub {
         pub(in crate::engine::application) fn on_control_disconnect(&self, _error: &Error) {}
 
         pub(in crate::engine::application) fn revoke_token_grants(&self, _handle: u64) {}
+
+        pub(in crate::engine::application) fn revoke_subscription_grants(
+            &self,
+            _subscription: u64,
+        ) {
+        }
 
         pub(in crate::engine::application) fn revoke_provider_methods(
             &self,
@@ -282,6 +297,7 @@ impl DirectState {
 #[cfg(unix)]
 pub(super) struct DirectManager {
     routes: RwLock<HashMap<(u64, u16), CallerRoute>>,
+    event_routes: RwLock<HashMap<(u64, u64, u16), CallerRoute>>,
     state: Mutex<DirectState>,
     rejections: Arc<RejectionTracker>,
     pub(super) pools: Arc<super::SdkPools>,
@@ -298,6 +314,7 @@ impl DirectManager {
     pub(super) fn new(app_name: String, session: Session, pools: Arc<super::SdkPools>) -> Self {
         Self {
             routes: RwLock::new(HashMap::new()),
+            event_routes: RwLock::new(HashMap::new()),
             state: Mutex::new(DirectState {
                 owner_app: app_name,
                 owner_boot: session.boot,
@@ -322,6 +339,16 @@ impl DirectManager {
     }
     pub(super) fn route_status(&self, token_handle: u64, method: u16) -> bool {
         self.routes.read().contains_key(&(token_handle, method))
+    }
+    pub(super) fn event_route_status(
+        &self,
+        token_handle: u64,
+        subscription_handle: u64,
+        event: u16,
+    ) -> bool {
+        self.event_routes
+            .read()
+            .contains_key(&(token_handle, subscription_handle, event))
     }
 }
 
