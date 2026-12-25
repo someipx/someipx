@@ -114,6 +114,7 @@ def run_live_softhsm(work, softhsm_util, module_path):
     env = {
         **os.environ,
         'SOFTHSM2_CONF': str(conf),
+        'PKCS11_PROVIDER_MODULE': module_path,
         'PKCS11_MODULE_PATH': module_path,
     }
     subprocess.run(

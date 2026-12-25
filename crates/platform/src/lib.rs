@@ -1168,7 +1168,23 @@ mod tests {
             SocketTuning::default().with_tcp_keepalive(with_timeout),
         );
         #[cfg(target_os = "linux")]
-        assert!(res.is_ok());
+        {
+            use std::os::fd::AsRawFd;
+            let listener = res.expect("Linux TCP_USER_TIMEOUT bind must succeed");
+            let mut value: libc::c_uint = 0;
+            let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    listener.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    std::ptr::addr_of_mut!(value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) failed");
+            assert_eq!(value, 5_000, "kernel TCP_USER_TIMEOUT mismatch");
+        }
         #[cfg(not(target_os = "linux"))]
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Unsupported);
     }

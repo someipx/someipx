@@ -52,9 +52,9 @@ SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runt
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
 
-# Coverage-guided fuzzing (requires nightly Rust and cargo-fuzz)
+# Coverage-guided fuzzing (requires nightly Rust and cargo-fuzz; run from repository root)
 # Targets: wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml
-(cd fuzz && cargo +nightly fuzz run wire_message -- -max_total_time=60)
+cargo +nightly fuzz run wire_message -- -max_total_time=60
 ```
 
 The ETS session wrap fixture sends its initial Offer after the receiver drains stale multicast traffic. The local direct event test waits for both subscriptions to become `Active` before checking the first publication.
@@ -183,6 +183,6 @@ Verifies the daemon delivers interface-loss callbacks within milliseconds even w
 - Cross-compilation verified on host for Linux ARM64 (IPC, Rust SDK, C SDK) and Windows GNU `x86_64` C SDK DLL; Windows host execution remains pending.
 
 ## 3. Scope and Known Limitations
-- Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Both Linux ARM64 (Raspberry Pi 4B, Debian 13, Kernel 6.18) and Linux `x86_64` (Fedora 45, Kernel 7.2) passed all 17 `someipx-platform` unit tests (including IPv4/IPv6 DSCP and Linux `SO_PRIORITY` kernel socket marking) plus live `SIGHUP` TLS certificate rotation on `someipxd`; `tests/integration/multicast_isolation.py` passed on both Linux ARM64 (Kernel 6.18) and Linux `x86_64` (Kernel 6.6) using dual network namespaces + `veth` + 802.1Q `vlan10`/`vlan20` (zero cross-interface multicast bleed on shared IPv4/IPv6 groups/ports and zero cross-NIC unicast bleed).
+- Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Linux ARM64 (Raspberry Pi 4B, Debian 13, Kernel 6.18.60) and Linux `x86_64` (Fedora 45, Kernel 7.2) passed `someipx-platform` native unit tests (covering IPv4/IPv6 DSCP, Linux `SO_PRIORITY`, `IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`, kernel `TCP_USER_TIMEOUT` readback, and stateless DTLS cookie flood defense), Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` unit tests, live `someipxd` accepted-socket keepalive timers (`ss -tio`), live SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` mTLS (TLS + DTLS) and online certificate reload (`tests/integration/pkcs11_security.py --require-softhsm`), `g++ 14` C++17 (`-fno-exceptions`) & C99 UBSAN checks, and dual-namespace 802.1Q VLAN `tests/integration/multicast_isolation.py`. Note: the Raspberry Pi `rpt-rpi-v8` kernel uses a 39-bit user VA space where Debian 13 `gcc 14` ASAN's 48-bit mapping aborts at startup; full C99/C++17 ASAN+UBSAN passed on macOS ARM64.
 - For SD unicast Session ID wrap validation see [TC8 Validation](tc8.md#22-standalone-sd-session-id-wrap-check).
-- Six coverage-guided `cargo-fuzz` targets (`wire_message`, `wire_sd`, `wire_tp`, `wire_e2e`, `ipc_frame`, `config_toml`) are integrated under `fuzz/`; sustained nightly fuzzing runs remain pending in a `cargo-fuzz`-equipped environment.
+- All six coverage-guided `cargo-fuzz` targets (`wire_message`, `wire_sd`, `wire_tp`, `wire_e2e`, `ipc_frame`, `config_toml`) completed an initial 20 s/target campaign on Apple Silicon macOS (`rustc 1.103.0-nightly`, `cargo-fuzz 0.13.2`, LLVM ASAN) totaling 13.32M executions with zero crashes, panics, or sanitizer findings; sustained multi-hour / scheduled CI campaigns remain open.

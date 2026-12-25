@@ -1092,4 +1092,31 @@ mod tests {
         std::fs::remove_file(&notify_path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_abstract_notify_socket_delivers_sd_notify_state() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let abstract_name = format!(
+            "someipx-sd-notify-test-{}-{}",
+            std::process::id(),
+            generate_boot_id().unwrap() & 0xffff_ffff
+        );
+        let addr = SocketAddr::from_abstract_name(&abstract_name).unwrap();
+        let rx = UnixDatagram::bind_addr(&addr).unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let notify_target = format!("@{abstract_name}");
+        assert!(
+            send_sd_notify(
+                std::ffi::OsStr::new(&notify_target),
+                "READY=1\nSTATUS=abstract"
+            )
+            .unwrap()
+        );
+        let mut buf = [0u8; 128];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1\nSTATUS=abstract");
+    }
 }

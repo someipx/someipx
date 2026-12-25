@@ -52,9 +52,9 @@ SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runt
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
 
-# 覆盖率引导模糊测试（需安装 nightly 工具链与 cargo-fuzz）
+# 覆盖率引导模糊测试（需安装 nightly 工具链与 cargo-fuzz，从仓库根目录运行）
 # 可选目标：wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml
-(cd fuzz && cargo +nightly fuzz run wire_message -- -max_total_time=60)
+cargo +nightly fuzz run wire_message -- -max_total_time=60
 ```
 
 ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 Offer。本机直连事件测试等待两条订阅均进入 `Active` 后再核对首次发布，避免把订阅建立期间的报文当成已生效后的通知。
@@ -183,6 +183,6 @@ cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_cal
 - 开发机已完成 Linux ARM64（IPC、Rust SDK 和 C SDK）交叉编译检查与 Windows GNU x86_64 C SDK DLL 交叉链接；Windows 目标机尚未实际运行。
 
 ## 3. 适用范围与已知限制
-- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18）与 Linux x86_64（Fedora 45，内核 7.2）通过 `someipx-platform` 全部 17 项原生单元测试（含 IPv4/IPv6 DSCP 与 Linux `SO_PRIORITY` 内核套接字优先级核验）及 `someipxd` 在线 `SIGHUP` 安全证书重载；并在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过 `tests/integration/multicast_isolation.py`（双网络命名空间 + 独立 `veth` + 802.1Q `vlan10`/`vlan20`，验证 IPv4/IPv6 共享组播组与端口下的 SD 与业务组播零串收，以及跨网卡单播不会串到错误接口）。
+- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（Raspberry Pi 4B，Debian 13，内核 6.18.60）与 Linux x86_64（Fedora 45，内核 7.2）通过 `someipx-platform` 原生单元测试（含 IPv4/IPv6 DSCP、Linux `SO_PRIORITY`、`IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`、`TCP_USER_TIMEOUT` 内核回读与无状态 DTLS Cookie 洪泛单测）、Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` 单测、`someipxd` 接收套接字 `ss -tio` 保活计时核验、SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` 实时 TLS/DTLS 双向握手与在线证书重载（`tests/integration/pkcs11_security.py --require-softhsm`）、`g++ 14` C++17 (`-fno-exceptions`) 与 C99 UBSAN 检查，以及双网络命名空间 802.1Q VLAN `tests/integration/multicast_isolation.py`。注：树莓派 `rpt-rpi-v8` 内核采用 39 位用户虚拟地址空间，Debian 13 `gcc 14` ASAN 默认 48 位映射无法启动，完整 C99/C++17 ASAN+UBSAN 已在 macOS ARM64 通过。
 - SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
-- 已在 `fuzz/` 提供 6 个覆盖率引导模糊测试目标（`wire_message`、`wire_sd`、`wire_tp`、`wire_e2e`、`ipc_frame`、`config_toml`），尚待在具备 `cargo-fuzz` 与 nightly 工具链的环境中开展持续长时搜索。
+- `fuzz/` 下全部 6 个 `cargo-fuzz` 目标（`wire_message`、`wire_sd`、`wire_tp`、`wire_e2e`、`ipc_frame`、`config_toml`）已在 Apple Silicon macOS（`rustc 1.103.0-nightly`、`cargo-fuzz 0.13.2`、LLVM ASAN）完成各 20 秒首轮覆盖率引导搜索（合计 1,332 万次执行，零崩溃/零恐慌/零内存错误）；持续多小时语料积累与 CI 定时运行仍待接入。
