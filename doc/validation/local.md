@@ -26,8 +26,8 @@ sh scripts/test.sh
 2. **测试工具自测**：TC8 Server、ETS、互操作、性能、打包与双机运行器的 Python 单元测试。
 3. **Workspace 单元与 ETS 测试**：`cargo test --workspace --locked`、`tests/tc8/ets/run_ets.py` 与 `network_acceptance`。
 4. **Release 构建**：`cargo build --workspace --release --locked`。
-5. **本地端到端与安全集成测试**：遍历 `tests/integration/` 全部 44 个脚本，以及 `loopback_business.py`、`async_load.py` 和 `crates/platform/tests/verify_secure_daemon.py`。
-6. **C/C++ SDK 与文档校验**：`sh scripts/test-c-application.sh`（覆盖 C99 与 `-std=c++17 -fno-exceptions` 验证）与 `python3 scripts/check-docs.py`。
+5. **本地端到端与安全集成测试**：遍历 `tests/integration/` 下注册的全部 51 个脚本（含 `lifecycle_closure.py`、`ipv6_secure_e2e_interop.py`、`adversarial_flood.py`、`loopback_business.py` 和 `async_load.py`）以及 `crates/platform/tests/verify_secure_daemon.py`。
+6. **C/C++ SDK 与文档校验**：`sh scripts/test-c-application.sh`（覆盖 C99、`-std=c++17 -fno-exceptions` 应用 API 与 `-std=c++17 -fno-exceptions -fno-rtti` 类型编解码跨语言互通）与 `python3 scripts/check-docs.py`。
 
 ### 运行环境与前提
 - **支持平台**：macOS（arm64）与 Linux（x86_64 / aarch64）；Windows 与 QNX 尚未纳入本机完整回归。
@@ -41,20 +41,24 @@ sh scripts/test.sh
 ### 2.1 协议与核心运行时单元测试
 - **`crates/wire`**：SOME/IP 与 SD 编解码、标准类型序列化、E2E 12 种 Profile 标准测试向量与损坏恢复、TP 分片与乱序重组。
 - **`crates/ipc` & `crates/config`**：控制/数据双通道隔离、多槽大帧复用与字节上限、严格 TOML 合并冲突拒绝与端口预留。
-- **`crates/transport`、`crates/runtime` & `crates/daemon`**：按域状态分片（`multi_shard_tests`）、会话清理、服务整体就绪、半周期广播、订阅对端容量保护、迟到响应隔离与请求唯一结果。
-- **`crates/sdk-rs` & `crates/sdk-c`**：异步/阻塞 API、C99 ABI 导出与头文件一致性、回调通道隔离及退出清理。
+- **`crates/transport`、`crates/runtime` & `crates/daemon`**：按域状态分片（`multi_shard_tests`）、虚拟单调时钟有状态状态机不变量仿真（`crates/runtime/tests/stateful_simulation.rs` 覆盖 4 分片 `Runtime` 协同提供、直连授权/撤销、跨分片调用与 `ShardedQuota` 精确字节守恒；`crates/transport/tests/sd_stateful_simulation.rs` 覆盖 SOME/IP-SD 三阶段时序、`Session ID` `1..=65535 -> 1` 回绕与重启恢复及 1024 逻辑对端容量上限保护）、嵌入式 `DaemonBuilder` 生命周期与 `Authorizer` 权限收紧测试（`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs`）、会话清理、迟到响应隔离与请求唯一结果。
+- **`crates/sdk-rs` & `crates/sdk-c`**：异步/阻塞 API、对称的方法与已订阅事件路径查询（`method_path` / `event_path`、`sx_app_method_path` / `sx_app_event_path`、`ServiceToken::event_path`）、C99 ABI 40 个导出符号与头文件一致性、回调通道隔离及退出清理。
 
-离线解码器与 12 种 E2E Profile 变异测试（默认各 8,192 轮，可通过环境变量加压），以及基于 `cargo-fuzz`（libFuzzer）的 6 个覆盖率引导模糊测试目标（位于独立 `fuzz/` 工程，不污染根工作区 `Cargo.lock`）：
+离线解码器与 12 种 E2E Profile 变异测试（默认各 8,192 轮，可通过环境变量加压）、虚拟单调时钟有状态协议仿真（支持 `SOMEIPX_SIM_SEEDS` / `SOMEIPX_SIM_STEPS` 扩展规模），以及基于 `cargo-fuzz`（libFuzzer）的 8 个覆盖率引导模糊测试目标（位于独立 `fuzz/` 工程，不污染根工作区 `Cargo.lock`）：
 
 ```sh
 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
+cargo test --locked -p someipx-runtime --test stateful_simulation -p someipx-transport --test sd_stateful_simulation
+SOMEIPX_SIM_SEEDS=300 SOMEIPX_SIM_STEPS=500 cargo test --release --locked -p someipx-runtime --test stateful_simulation -p someipx-transport --test sd_stateful_simulation
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
 
 # 覆盖率引导模糊测试（需安装 nightly 工具链与 cargo-fuzz，从仓库根目录运行）
-# 可选目标：wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml
+# 可选目标：wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml | runtime_stateful | sd_stateful
 cargo +nightly fuzz run wire_message -- -max_total_time=60
+cargo +nightly fuzz run runtime_stateful -- -max_len=256 -runs=12000
+cargo +nightly fuzz run sd_stateful -- -max_len=256 -runs=25000
 ```
 
 ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 Offer。本机直连事件测试等待两条订阅均进入 `Active` 后再核对首次发布，避免把订阅建立期间的报文当成已生效后的通知。
@@ -66,7 +70,8 @@ ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 O
 - **服务发现与订阅**（`discovery_minor.py`、`sd_subscription.py`、`static_events.py`）：版本筛选、TTL 转换、丢 ACK 重试与迟到恢复、共享事件组退订与容量隔离。
 - **TP 重组超时**（`tp_timeout.py`）：验证不同超时配置（80 / 800 / 2400 ms）下的回收与正常重组。
 - **并发与容量边界**（`application_races.py`、`multi_domain_concurrency.py`、`full_sessions.py`、`loopback_business.py`）：多网络域并发集中 RR/事件与单应用跨双域取消/断开及单域暂停隔离、128 在途上限、128 满会话下诊断 CLI 仍可用、多应用并发交错与退出资源归零。异常输入并发见[性能与混合负载验证](performance.md#网络异常输入与正常业务并发)。
-- **安全与故障注入**（`certificate_matrix.py`、`slow_handshake.py`、`sd_secure_conditions.py`、`security_production.py`、`pkcs11_security.py`、`input_defense.py`、`log_storage_failure.py`）：TLS/DTLS 证书校验（过期、吊销、非信任 CA、主体不符）、无状态 DTLS Cookie 交换与慢握手取消、在线证书重载、PKCS#11 配置校验（在已安装 SoftHSMv2 与 OpenSSL 3 `pkcs11` Provider 的主机上自动拉起临时 SoftHSMv2 令牌执行实时 TLS/DTLS 双向握手与重载，加 `--require-softhsm` 强制要求实跑）及日志存储满隔离。
+- **生命周期、直连混合扇出与恢复闭环**（`lifecycle_health.py`、`lifecycle_closure.py`）：守护进程被强制终止（`SIGKILL`）并重启后多提供端并发抢占同一 Method 的唯一获胜仲裁与重启前延迟回复隔离；单提供端同时向本机 `socketpair` 直连、本机集中与远端 SOME/IP-SD UDP/TCP 订阅者发布 E2E `P04` 与多段 UDP TP 事件及跨进程并发撤权；重启后收紧 `Authorizer` / `authorize_direct` 的失败关闭对账、双端不同顺序恢复、单线程回调池阻塞期间域暂停/恢复交错及退出后 `someipxctl status` 资源归零。
+- **安全、对抗洪泛与独立对端 IPv6+TLS/DTLS+E2E 互通**（`certificate_matrix.py`、`slow_handshake.py`、`sd_secure_conditions.py`、`security_production.py`、`pkcs11_security.py`、`input_defense.py`、`adversarial_flood.py`、`ipv6_secure_e2e_interop.py`、`log_storage_failure.py`）：TLS/DTLS 证书校验（过期、吊销、非信任 CA、主体不符）、无状态 DTLS Cookie 交换与慢握手取消、在线证书重载、PKCS#11 配置校验（在已安装 SoftHSMv2 与 OpenSSL 3 `pkcs11` Provider 的主机上自动执行实时 TLS/DTLS 双向握手与重载，加 `--require-softhsm` 强制要求实跑）、高密度乱序/重叠/超大偏移 UDP TP 分片洪泛 + 无 Cookie/伪造 Cookie DTLS 与慢握手风暴 + 畸形 SD/SOME/IP 报文同正常 UDP/TCP/TLS/DTLS 四模式流量并发（`adversarial_flood.py`）、零 `someipx` 代码依赖的独立 Python + OpenSSL 对端在 IPv6 `[::1]` TLS/DTLS 上结合 E2E `P04`（含 8 字节 SOME/IP 报文头前缀保护）及 `P04m`/`P07m` 与 Rust/C99 应用双向互通和篡改恢复（`ipv6_secure_e2e_interop.py`），以及日志存储满隔离。
 
 #### 业务套接字缓冲区
 <a id="业务套接字缓冲区"></a>
@@ -85,8 +90,8 @@ python3 crates/platform/tests/verify_secure_daemon.py
 <a id="23-c-sdk-与发布交付包验证"></a>
 
 - **C / C++17 SDK 回归与内存消毒门禁**：
-  - `sh scripts/test-c-application.sh` 核对全部 39 个导出符号与公开头文件一致，编译并运行 C99 示例（`c_discovery_probe.c`、`c_application_probe.c`、`c_api_contract_probe.c`、`c_typed_codec_probe.c`、`c_e2e_probe.c`）及 `-std=c++17 -fno-exceptions` 下的 `examples/cpp_application_probe.cpp`；
-  - `sh scripts/test-c-sanitizers.sh` 使用 `-fsanitize=address,undefined -fno-omit-frame-pointer` 对上述全部 C99 与 C++17 验证程序针对真实运行的 `someipxd` 执行 AddressSanitizer 与 UndefinedBehaviorSanitizer 检查。
+  - `sh scripts/test-c-application.sh` 核对全部 40 个导出符号与公开头文件一致（`python3 scripts/check-c-exports.py`），编译并运行 C99 示例（`c_discovery_probe.c`、`c_application_probe.c`、`c_api_contract_probe.c`、`c_typed_codec_probe.c`、`c_e2e_probe.c`）、`-std=c++17 -fno-exceptions` 下的 `examples/cpp_application_probe.cpp`，以及 `-std=c++17 -fno-exceptions -fno-rtti` 下的 `examples/cpp_typed_codec_probe.cpp`（含 C99 提供端与 C++17 消费端跨语言实时互通）；
+  - `sh scripts/test-c-sanitizers.sh` 使用 `-fsanitize=address,undefined -fno-omit-frame-pointer` 对上述全部 7 个 C99 与 C++17 验证程序（含 `c_embed_hooks_probe.c` 与 `cpp_typed_codec_probe.cpp`）针对真实运行的 `someipxd` 执行 AddressSanitizer 与 UndefinedBehaviorSanitizer 检查。
 - **交付包构建与离线自测**：
 
 ```sh
@@ -165,17 +170,18 @@ done
 ### 2.4 标准数据类型与 E2E 跨语言验证
 <a id="标准数据类型的跨语言验证"></a>
 
-- `cargo test --locked -p someipx-wire -p someipx-codegen`：验证 `.sidl` / `profiles.toml` 代码生成、Rust/C99 字节布局及 12 种 E2E Profile 标准测试向量与损坏恢复。
-- `python3 tests/integration/e2e.py`：双守护进程跨 UDP 与同机 E2E 端到端校验（覆盖 Rust 与 C99 提供端）。
+- `cargo test --locked -p someipx-wire -p someipx-codegen`：验证 `.sidl` / `profiles.toml` / `override.toml` 代码生成（Rust、C99 与 `--cpp-header` 零依赖 C++17 RAII）、黄金参考向量与 12 种 E2E Profile 标准测试向量与损坏恢复，并运行 `crates/codegen/tests/differential_fuzz.rs` 三语言（Rust 2024、C11 ASAN+UBSAN、C++17 `-fno-exceptions -fno-rtti` ASAN+UBSAN + 堆分配泄漏计数）有效与畸形字节流差分属性测试（可通过 `SOMEIPX_CODEGEN_DIFF_SEEDS=30 SOMEIPX_CODEGEN_DIFF_CASES=24` 扩展压力规模）。
+- `python3 tests/integration/e2e.py` 与 `python3 tests/integration/ipv6_secure_e2e_interop.py`：双守护进程跨 UDP 与同机 E2E 端到端校验，以及独立 Python/OpenSSL 对端跨 IPv6 `[::1]` TLS/DTLS + E2E（`P04`/`P04m`/`P07m`）与 Rust/C99 应用双向互通校验。
 - `python3 tests/tc8/ets/run_ets.py`：Rust 与 C99 跨语言标准类型与 E2E ETS 逐项校验（见 [TC8 测试文档](tc8.md#在本机运行-516-ets)）。
 
 ### 2.5 接口不可用通知延迟检查
 
 ```sh
 cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_callback -- --nocapture
+cargo test --locked -p someipx-daemon --lib interface_down_up_interleaved_with_saturated_single_worker_pools -- --nocapture
 ```
 
-验证守护进程在订阅回调繁忙时仍可在毫秒级内将接口下线通知应用回调（不含物理网卡断链及操作系统上报耗时）。
+验证守护进程在单线程业务与订阅回调池同时满载阻塞、且多次物理/虚拟接口上下线与控制断连交错时，仍可在毫秒级内将状态变更通知应用回调且零死锁（不含物理网卡断链及操作系统上报耗时）。
 
 ---
 
@@ -189,4 +195,4 @@ cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_cal
 ## 3. 适用范围与已知限制
 - 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（4 核 Cortex-A72，内核 6.18.60）与 Linux x86_64（内核 7.2）通过 `someipx-platform` 原生单元测试（含 IPv4/IPv6 DSCP、Linux `SO_PRIORITY`、`IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`、`TCP_USER_TIMEOUT` 内核回读与无状态 DTLS Cookie 洪泛单测）、Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` 单测、`someipxd` 接收套接字 `ss -tio` 保活计时核验、SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` 实时 TLS/DTLS 双向握手与在线证书重载（`tests/integration/pkcs11_security.py --require-softhsm`）、`g++ 14` C++17 (`-fno-exceptions`) 与 C99 UBSAN 检查，以及双网络命名空间 802.1Q VLAN `tests/integration/multicast_isolation.py`。注：受测嵌入式 ARM64 内核配置为 39 位用户虚拟地址空间（`CONFIG_ARM64_VA_BITS_39`），`gcc 14` ASAN 默认 48 位映射无法启动，完整 C99/C++17 ASAN+UBSAN 已在 macOS ARM64 通过。
 - SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
-- `fuzz/` 下全部 6 个 `cargo-fuzz` 目标（`wire_message`、`wire_sd`、`wire_tp`、`wire_e2e`、`ipc_frame`、`config_toml`）已在 Apple Silicon macOS（`rustc 1.103.0-nightly`、`cargo-fuzz 0.13.2`、LLVM ASAN）完成各 20 秒首轮覆盖率引导搜索（合计 1,332 万次执行，零崩溃/零恐慌/零内存错误）；持续多小时语料积累与 CI 定时运行仍待接入。
+- `fuzz/` 下全部 8 个 `cargo-fuzz` 目标（`wire_message`、`wire_sd`、`wire_tp`、`wire_e2e`、`ipc_frame`、`config_toml` 及虚拟时钟有状态目标 `runtime_stateful`、`sd_stateful`）均已在 Apple Silicon macOS（nightly `cargo-fuzz` + LLVM ASAN）完成覆盖率引导搜索（零崩溃/零恐慌/零内存错误，有状态目标每步与排空后均校验分片配额与协议不变量）；持续多小时语料积累与 CI 定时运行仍待接入。

@@ -123,7 +123,7 @@ cc -std=c99 -pthread -I"$SDK_DIR/include" my_app.c \
 
 源文件可采用 [C 完整示例](api.md#c-完整示例)。包内部分 C 验证程序使用 C11 原子操作，编译那些程序时应改用 `-std=c11`。动态库为 macOS 的 `libsomeipx_sdk_c.dylib` 或 Linux 的 `libsomeipx_sdk_c.so`；静态链接时直接指定 `lib/libsomeipx_sdk_c.a`，还需按目标系统补充它依赖的系统库。
 
-在 C++17 工程中可直接包含 `include/someipx.hpp`（仅封装 C99 ABI，无需额外运行库，且完整支持 `-fno-exceptions` 车规编译选项）：
+在 C++17 工程中可直接包含 `include/someipx.hpp`（仅封装 C99 ABI，无需额外运行库，完整支持 `-fno-exceptions` 车规编译选项），也可同时包含由 `bin/someipx-gen --cpp-header` 生成的零外部依赖 C++17 RAII 数据类型编解码头文件（如 `examples/idl/generated/vehicle.hpp`，额外兼容 `-fno-rtti`，完整示例见 `examples/cpp_typed_codec_probe.cpp`）：
 
 ```sh
 SDK_DIR="$(pwd)"

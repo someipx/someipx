@@ -42,7 +42,12 @@ macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。�
 
 直连的单向发送和事件发布成功表示 SDK 已接收发送任务，不保证对端已经执行回调。当某个本机直连订阅者的发送队列或字节上限耗尽时，发布端会收到资源不足错误（`ResourceExhausted`），**SDK 不会改走守护进程向该直连订阅者补发同一条事件**（其他本机直连订阅者及非直连或远端订阅者仍按原路径正常投递）。因此一次发布可能已有部分订阅者收到通知，应用应避免盲目重发。
 
-用 `someipxctl --socket /tmp/someipxd.sock status` 查看 `direct.active_grants`（守护进程已签发且尚未撤销的直连授权数）和 `direct.centralized_calls_forwarded`（经守护进程集中转发的调用计数）。用 `sx_app_method_path` 查看具体方法的当前路径。
+用 `someipxctl --socket /tmp/someipxd.sock status` 查看 `direct.active_grants`（守护进程已签发且尚未撤销的直连授权数）和 `direct.centralized_calls_forwarded`（经守护进程集中转发的调用计数）。应用侧可通过对称的路由状态接口查看具体方法或已订阅事件当前生效的数据路径：
+- **Rust**：`Application::method_path(&token, method)` 与 `Application::event_path(&token, event)`（返回 `Centralized`、`DirectOnline` 或附带 `UnavailableReason` 的 `Unavailable`）；
+- **C99**：`sx_app_method_path`（`sx_method_path_status`）与 `sx_app_event_path`（`sx_event_path_status`、`sx_event_route`）；
+- **C++17（`include/someipx.hpp`）**：`ServiceToken::method_path(method)` 与 `ServiceToken::event_path(event)`。
+
+未订阅或退订后的普通事件会立即卸下本地直连授权并返回 `Unavailable`（原因 `NotSubscribed`），尚未激活时返回 `SubscriptionInactive`；Field Notifier、协作服务与远端订阅保持返回 `Centralized`。
 
 控制连接断开时，SDK 关闭直连并结束未完成的调用。恢复连接后，请重新发现服务并取得新令牌。对可能已执行的请求，应先核实业务结果再决定是否重试。
 
@@ -167,7 +172,7 @@ daemon 与 Rust/C 应用均输出单行文本日志，例如：
 一次调用会经过客户端应用、守护进程和提供端应用等多个线程，因此排查时应**先按编号追踪调用链路，再对照线程号**，不要仅凭同一毫秒内的线程日志猜测。
 
 1. **在客户端日志定位失败操作**：在客户端应用日志中搜索 `sdk.call`，记下 `boot`（守护进程启动编号）、`session`（客户端会话编号）与 `operation`（操作编号）。若记录包含 `stage=local_admission`，说明请求在本地 SDK 内即被拒绝，直接查看同一行的错误原因即可。
-2. **确认调用走的是集中通道还是本机直连**：下面第 3～5 步适用于经 `someipxd` 集中转发的调用（远端调用、Field、协作服务或尚未建立直连的本机调用）。如果该方法走的是**本机直连**（可通过 `someipxctl status` 的 `direct` 字段或 `method_path` / `sx_app_method_path` 确认），请求不经过守护进程，因此守护进程日志中不会出现该次调用的 `runtime.failure` 记录，`someipxctl trace` 也不会采样该调用，提供端也不会产生守护进程发起的 `sdk.callback` 状态探测记录；此时请直接对比调用端与提供端应用日志中的 `sdk.direct` 和 `sdk.call` 条目，用 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端 `trace_id`）串联排查。
+2. **确认调用走的是集中通道还是本机直连**：下面第 3～5 步适用于经 `someipxd` 集中转发的调用（远端调用、Field、协作服务或尚未建立直连的本机调用）。如果该方法或事件走的是**本机直连**（可通过 `someipxctl status` 的 `direct` 字段，或调用 `method_path` / `event_path`、C99 `sx_app_method_path` / `sx_app_event_path` 确认），数据不经过守护进程，因此守护进程日志中不会出现该次调用的 `runtime.failure` 记录，`someipxctl trace` 也不会采样该调用，提供端也不会产生守护进程发起的 `sdk.callback` 状态探测记录；此时请直接对比调用端与提供端应用日志中的 `sdk.direct` 和 `sdk.call` 条目，用 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端 `trace_id`）串联排查。
 3. **在守护进程日志核对最后确认的步骤（集中路径）**：在守护进程日志的 `runtime.failure` 记录中，按相同的 `boot`、`app`（客户端会话）和 `operation` 匹配条目，查看 `trace_id`（追踪编号）与 `last_confirmed`（最后确认经过的步骤，例如 `transport_write_complete` 仅表示本机已完成网络写入，不能据此认定对端已经收到）。
 4. **区分“未注册方法”与“服务未就绪”（集中路径）**：若失败原因为 `no_handler`，先查看 `registered_session` 与 `registered_providing` 字段——有记录但 `registered_providing=false` 表示已有应用注册了该方法，但服务尚未满足整体就绪条件；若无此类字段则说明当时没有匹配的处理函数，可进一步按 `svc`、`inst`、`method` 与 `boot` 在 `runtime.registration` 日志中查看 `registered`、`released` 或 `session_ended` 记录。
 5. **已交付本机提供端却超时，检查提供端日志（集中路径）**：按 `boot`、提供端会话和 `trace_id` 在提供端应用日志中查找 `sdk.callback`：

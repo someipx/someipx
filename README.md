@@ -14,7 +14,7 @@ The current release is `v0.2.0`. Core functionality, interoperability, TC8 confo
 
 - **First time trying someipx?** Follow the [Quick Start Guide](doc/en/user/quickstart.md) to run the daemon, consumer, and provider locally in minutes and observe service discovery and method calls.
 - **Integrating the SDK into an existing project?** See [Build & Installation](doc/en/user/README.md#build-and-installation).
-- **Writing application code?** Read the [Application API Reference (Rust & C)](doc/en/user/api.md) or [generate Rust and C99 codecs from a single `.sidl` schema](doc/en/user/api.md#generating-rust-and-c99-codecs-from-one-sidl-schema).
+- **Writing application code?** Read the [Application API Reference (Rust & C)](doc/en/user/api.md) or [generate Rust, C99, and C++17 codecs from a single `.sidl` schema](doc/en/user/api.md#generating-rust-c99-and-cpp17-codecs-from-one-sidl-schema).
 - **Configuring domains, endpoints, and security?** See the [Configuration Reference](doc/en/user/configuration.md) and validate effective settings offline with [`someipxctl config check`](doc/en/user/cli.md#offline-configuration-validation-before-deployment).
 - **Local direct transport for methods and events?** See [Local Direct Transport for Methods and Events](doc/en/user/runtime.md#local-direct-transport-for-methods-and-events).
 - **Troubleshooting failures or timeouts?** See [Symptom-Based Troubleshooting](doc/en/user/runtime.md#troubleshooting-by-symptom) and the [CLI Diagnostics Reference](doc/en/user/cli.md).
@@ -28,7 +28,7 @@ The current release is `v0.2.0`. Core functionality, interoperability, TC8 confo
 - **Rich Communication Patterns**:
   - **Methods**: Request-Response (RR) and Fire-and-Forget (FF) calls with timeouts, cancellation, and late-reply isolation.
   - **Fields**: Any combination of Getter, Setter, and Notifier with server-side current-value caching and initial-value synchronization for new subscribers.
-- **Typed Serialization & Code Generation**: `someipx-gen` ([codegen source](crates/codegen/)) reads language-neutral `.sidl` schemas and shared `profiles.toml` wire rules to generate standalone Rust and C99 codecs for cross-language messaging.
+- **Typed Serialization & Code Generation**: `someipx-gen` ([codegen source](crates/codegen/)) reads language-neutral `.sidl` schemas and shared `profiles.toml` wire rules to generate standalone Rust, C99, and zero-dependency header-only C++17 RAII (`--cpp-header`, `-std=c++17 -fno-exceptions -fno-rtti` safe) data-type codecs for cross-language messaging.
 - **End-to-End Protection (E2E)**: Configurable per method, event, or field ([E2E configuration](doc/en/user/configuration.md#enabling-end-to-end-protection-for-members)). Both Rust and C99 applications receive the business payload, per-frame check status, and optional continuous reception state-machine status.
 - **High-Performance Transport Stack**:
   - UDP and TCP over unicast and multicast with configurable domain-level TCP keepalive / Linux `TCP_USER_TIMEOUT`, multicast hop limit (`multicast_ttl`), and Ethernet QoS (DSCP + Linux `SO_PRIORITY`);
@@ -105,7 +105,7 @@ The following maintainer and validation documents are maintained in the source r
 ```
 crates/
   wire/           OS-independent SOME/IP & SOME/IP-SD wire codec, primitive codecs, and TP reassembly
-  codegen/        .sidl schema & profiles.toml parser and Rust/C99 serializer code generator (someipx-gen)
+  codegen/        .sidl schema & profiles.toml parser and Rust/C99/C++17 serializer code generator (someipx-gen)
   ipc/            High-performance binary IPC between the daemon and local applications
   config/         Strict TOML configuration parser, multi-file merger, and integrity validator
   platform/       OS abstraction layer, domain-bound sockets, and async TLS/DTLS backend
@@ -116,7 +116,7 @@ crates/
   sdk-c/          C99 header, header-only C++17 RAII wrapper (someipx.hpp), and library bindings
   observability/  Async rotating file logging and runtime metrics
 examples/         C/C++ validation examples, reference TOML configs, and sample .sidl schemas
-fuzz/             Coverage-guided cargo-fuzz targets for wire, SD, TP, E2E, IPC, and config parsers
+fuzz/             Coverage-guided cargo-fuzz targets for wire, SD, TP, E2E, IPC, config, and stateful runtime/SD simulations
 tests/            End-to-end integration, interoperability, packaging, and TC8 conformance tests
 scripts/          Build, packaging, lint, and regression scripts
 doc/              Bilingual user manual, architecture & standards docs, diagrams, and validation reports

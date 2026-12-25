@@ -263,6 +263,17 @@ sub.wait_active(Duration::from_secs(2)).await?;
 app.unsubscribe(&token, event_id)?;
 ```
 
+#### 查询方法与已订阅事件的数据路径（`method_path` / `event_path`）
+```rust
+let method_status = app.method_path(&token, method_id);
+let event_status = app.event_path(&token, event_id);
+// route 为 Centralized、DirectOnline 或 Unavailable；
+// Unavailable 时 reason 细分 InvalidMethod / InvalidEvent / NotSubscribed /
+// SubscriptionInactive / ControlOffline / ControlReconciling / TokenReleased 等原因。
+```
+
+普通本机单一提供端的方法与已激活订阅事件在完成 `socketpair` 挂接后返回 `DirectOnline`；Field Notifier、协作服务与远端服务返回 `Centralized`；调用 `unsubscribe` 后本地直连事件授权立即卸下，`event_path` 返回 `Unavailable`（`UnavailableReason::NotSubscribed`）。
+
 ---
 
 ## C API
@@ -371,6 +382,7 @@ int main(int argc, char **argv) {
 2. **安全的正常关闭（`sx_app_deinit`）**：调用 `sx_app_deinit(app)` 会等待所有正在执行和尚未完成的回调结束后再释放内存，截止时间取自配置中的 `sdk.control_timeout_ms`。如果关闭期间回调线程池已经停止，后续才到达的完成通知会直接丢弃、不会在关闭后触发回调函数，也不会让 `sx_app_deinit` 无限期等待。如果因业务回调尚未返回导致超时并返回 `SX_TIMEOUT`，`app` 仍保持有效，允许解除外部阻塞后重试清理，不会造成内存访问错误。
 3. **禁止递归重入（`SX_CALLBACK_FORBIDDEN`）**：在任何 SDK 回调函数的执行栈中，禁止调用诸如 `sx_app_deinit`、`sx_app_resolve_service`、`sx_app_subscribe_wait_active` 等同步等待接口，以避免线程死锁。
 4. **按应用实例隔离的输入暂存上限**：调用请求、回复、延迟回复、事件发布或字段更新等 C 接口时，SDK 会先把调用方传入的字节缓冲区拷贝到内部暂存区，再返回给调用方。每个 `sx_app` 实例独立拥有 8 MiB 输入暂存上限，同一进程内的多个 `sx_app` 实例互不挤占；单个应用实例在途数据超过该上限时返回 `SX_RESOURCE_EXHAUSTED`，待数据发送完成或释放后自动归还可用空间。
+5. **查询方法与已订阅事件路径（`sx_app_method_path` / `sx_app_event_path`）**：传入有效 `sx_app *`、`sx_service_token *` 与方法/事件 ID，分别通过 `sx_method_path_status` 与 `sx_event_path_status`（`sx_event_route`）读取当前路径（`SX_ROUTE_CENTRALIZED`、`SX_ROUTE_DIRECT_ONLINE` 或 `SX_ROUTE_UNAVAILABLE`）及不可用原因（包括 `SX_UNAVAILABLE_INVALID_EVENT`、`SX_UNAVAILABLE_NOT_SUBSCRIBED`、`SX_UNAVAILABLE_SUBSCRIPTION_INACTIVE` 等）；该查询无阻塞，可在回调内外安全调用。
 
 ### 嵌入式钩子接口（Rust 与 C）
 
@@ -384,23 +396,29 @@ int main(int argc, char **argv) {
 面向车规 C++17 应用提供零外部依赖的单头文件封装 `include/someipx.hpp`，直接包装 C99 ABI 且完整支持 `-fno-exceptions`（通过 `someipx::Result<T>` 返回 `int32_t` 状态码，不抛出异常）：
 - **确定性资源回收**：`someipx::Application`、`ServiceToken`（支持显式 `retain()` 跨线程持有）、`WatchGuard`、`SubscriptionGuard` 与 `DeferredResponse` 均遵循仅移动（move-only）RAII 语义，析构时自动退订、停止监听、释放令牌或安全关闭会话；
 - **回调安全托管**：通过堆稳定回调上下文统一管理持久与一次性 `std::function` 回调，在 `Application::deinit()` 成功排空回调池后释放未执行的一次性上下文，确保回调不访问悬空内存；
-- **完整通信能力**：覆盖同步/异步 RR、FF、延迟回复、`SX_ERROR` 扩展错误、事件发布/订阅、Field 读写通知及 `someipx::hooks` 日志与线程启动钩子。端到端用法见随包示例 `examples/cpp_application_probe.cpp`，编译命令见[在 C/C++ 工程中接入](README.md#在-cc-工程中接入)。
+- **完整通信能力**：覆盖同步/异步 RR、FF、延迟回复、`SX_ERROR` 扩展错误、事件发布/订阅、Field 读写通知、`ServiceToken::method_path(uint16_t)` / `ServiceToken::event_path(uint16_t)` 对称路径查询及 `someipx::hooks` 日志与线程启动钩子。端到端用法见随包示例 `examples/cpp_application_probe.cpp`，编译命令见[在 C/C++ 工程中接入](README.md#在-cc-工程中接入)。
 
-## 用同一份 `.sidl` 定义生成 Rust 与 C99 编解码器
+## 用同一份 `.sidl` 定义生成 Rust、C99 与 C++17 编解码器
+<a id="用同一份-sidl-定义生成-rust-与-c99-编解码器"></a>
+<a id="用同一份-sidl-定义生成-rustc99-与-c17-编解码器"></a>
 
-如果提供端用 Rust、消费端用 C，两端应共用同一份[类型定义](../../examples/idl/vehicle.sidl)，并绑定到同一套[序列化配置](../../examples/idl/profiles.toml)（极少数特殊字段或位域规则另由[例外覆盖](../../examples/idl/vehicle.override.toml)补充）。`.sidl` 描述字段顺序、类型、`optional` 与 TLV 字段编号；`profiles.toml` 描述字节序、对齐、字符串编码和长度字段宽度，与 daemon 的网络配置相互独立。
+如果提供端与消费端分别采用 Rust、C99 或 C++17，各方应共用同一份[类型定义](../../examples/idl/vehicle.sidl)，并绑定到同一套[序列化配置](../../examples/idl/profiles.toml)（极少数特殊字段或位域规则另由[例外覆盖](../../examples/idl/vehicle.override.toml)补充）。`.sidl` 描述字段顺序、类型、`optional` 与 TLV 字段编号；`profiles.toml` 描述字节序、对齐、字符串编码和长度字段宽度，与 daemon 的网络配置相互独立。生成器遵循纯数据类型序列化边界，只生成数据结构与字节流编解码函数，不生成类似 `ara::com` Proxy/Skeleton 的方法调用桩代码。
 
-在 SDK 包根目录执行下列命令，使用随包的预编译生成器。常规项目只需传入 `--schema` 和 `--profiles`/`--profile`；如果同一 C 程序需要同时接入绑定了不同 Profile 的多份服务，可用 `--c-prefix` 为生成的 C 符号增加前缀。
+在 SDK 包根目录执行下列命令，使用随包的预编译生成器。常规项目只需传入 `--schema` 和 `--profiles`/`--profile`；如果同一 C 程序需要同时接入绑定了不同 Profile 的多份服务，可用 `--c-prefix` 为生成的 C 符号增加前缀；C++17 单头文件输出可通过 `--cpp-namespace <ns>` 指定命名空间（支持 `a::b` 嵌套命名空间或空字符串全局空间，省略时按输出文件名自动推导小写标识符，如 `vehicle.hpp` 对应 `namespace vehicle`）。
 
 ```sh
 bin/someipx-gen \
   --schema examples/idl/vehicle.sidl \
   --profiles examples/idl/profiles.toml --profile config2 \
   --override examples/idl/vehicle.override.toml \
-  --rust generated/vehicle.rs --c-header generated/vehicle.h --c-source generated/vehicle.c
+  --rust generated/vehicle.rs --c-header generated/vehicle.h --c-source generated/vehicle.c \
+  --cpp-header generated/vehicle.hpp
 ```
 
-只需要 Rust 时可省略两个 C 输出参数。Rust 应用依赖 `someipx-wire` 并引入生成的模块；例如，发送前调用 `status.encode()?` 得到业务载荷，收到回复后调用 `VehicleStatus::decode(&payload)?`。C 应用编译并链接生成的 `.c`，包含对应头文件。调用 `vehicle_status_decode` 前传入新的输出变量；成功后用 `vehicle_status_free` 释放其中的字符串和数组。完整的收发例子见 [C 应用](../../examples/c_typed_codec_probe.c)。
+按目标工程语言只保留所需输出参数即可：
+- **Rust**：依赖 `someipx-wire` 并引入生成的模块；发送前调用 `status.encode()?` 得到业务载荷，收到回复后调用 `VehicleStatus::decode(&payload)?`。
+- **C99**：编译并链接生成的 `.c` 并包含对应 `.h`。调用 `vehicle_status_decode` 前传入新的输出变量；成功后用 `vehicle_status_free` 释放其中的动态字符串和数组，完整收发例子见 [C 应用](../../examples/c_typed_codec_probe.c)。
+- **C++17（`--cpp-header`）**：生成零外部依赖的单头文件 RAII 编解码器（仅依赖标准 C++17 头文件，完整兼容 `-std=c++17 -fno-exceptions -fno-rtti`）。字段使用 `std::vector`、`std::string`（附 UTF-8/UTF-16 转换辅助函数）、`std::optional`、`std::array` 与按序号访问的 `std::variant` 自动管理内存，无需手动调用释放函数；编码提供返回 `someipx::codec::EncodeVecResult` 的 `encode()` 与写入定长缓冲区的 `encode_into(buf, cap)`（传 `nullptr, 0` 可预估编码字节数），解码提供不抛异常的 `Type::decode(buf, len)`（返回 `someipx::codec::DecodeResult<Type>` 与 `CodecError`）。结合 `include/someipx.hpp` 的端到端跨语言通信示例见 [C++17 应用](../../examples/cpp_typed_codec_probe.cpp)。
 
 - 标量按 Profile 的 `byte_order = "big"` 或 `"little"` 编码，默认大端。长度、TLV 标签和联合体选择值始终用网络字节序；长度统计字节数，不是元素个数。默认 `struct_length_field_bytes = 0`、`fixed_array_length_field_bytes = 0`，字符串、动态数组和联合体默认使用四字节前缀。无长度前缀的联合体只接受等长、定长的备选类型。
 - 仅在少数例外需要覆写时使用 `--override`：例如通过 `min_elements`、`max_elements` 限制动态数组元素数，或在变长字符串/数组后设置 `alignment_bytes`（1、2、4、8、16 或 32）。偏移从 SOME/IP 报文起点计算，最后一个成员后不追加填充。

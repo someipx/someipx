@@ -263,6 +263,17 @@ sub.wait_active(Duration::from_secs(2)).await?;
 app.unsubscribe(&token, event_id)?;
 ```
 
+#### Inspecting Active Method and Event Routes (`method_path` / `event_path`)
+```rust
+let method_status = app.method_path(&token, method_id);
+let event_status = app.event_path(&token, event_id);
+// `route` is Centralized, DirectOnline, or Unavailable;
+// when Unavailable, `reason` distinguishes InvalidMethod, InvalidEvent, NotSubscribed,
+// SubscriptionInactive, ControlOffline, ControlReconciling, TokenReleased, etc.
+```
+
+For single-provider local services, ordinary methods and active event subscriptions report `DirectOnline` once their `socketpair` grant is attached; Field notifiers, collaborative services, and remote services report `Centralized`. Calling `unsubscribe` detaches local direct event grants immediately so `event_path` reports `Unavailable` (`UnavailableReason::NotSubscribed`).
+
 ---
 
 ## C API
@@ -372,6 +383,7 @@ int main(int argc, char **argv) {
 2. **Safe shutdown (`sx_app_deinit`)**: `sx_app_deinit(app)` waits for all running and pending callbacks to drain up to `sdk.control_timeout_ms`. Once callback pools have stopped during shutdown, late completion notices are dropped without invoking C callbacks and without hanging `sx_app_deinit`. If a stuck business callback causes `SX_TIMEOUT`, `app` remains valid so you can unblock the callback and retry cleanup safely.
 3. **No blocking re-entry (`SX_CALLBACK_FORBIDDEN`)**: Inside any SDK callback call stack, blocking APIs such as `sx_app_deinit`, `sx_app_resolve_service`, and `sx_app_subscribe_wait_active` are forbidden and return `SX_CALLBACK_FORBIDDEN` to prevent deadlocks.
 4. **Per-instance input staging budget**: Submitting requests, replies, deferred replies, events, or field updates copies caller bytes into an internal staging buffer before returning. Each `sx_app` instance owns an isolated 8 MiB budget so multiple instances in one process never starve one another; exceeding the budget returns `SX_RESOURCE_EXHAUSTED` until in-flight buffers drain.
+5. **Inspecting method and subscribed-event routes (`sx_app_method_path` / `sx_app_event_path`)**: Pass a live `sx_app *`, `sx_service_token *`, and method/event ID to populate `sx_method_path_status` or `sx_event_path_status` (`sx_event_route`), reporting `SX_ROUTE_CENTRALIZED`, `SX_ROUTE_DIRECT_ONLINE`, or `SX_ROUTE_UNAVAILABLE` alongside `sx_unavailable_reason` (including `SX_UNAVAILABLE_INVALID_EVENT`, `SX_UNAVAILABLE_NOT_SUBSCRIBED`, and `SX_UNAVAILABLE_SUBSCRIPTION_INACTIVE`). Both queries are non-blocking and callback-safe.
 
 ### Embedding Hooks (Rust and C)
 
@@ -385,24 +397,29 @@ Upper frameworks (such as AUTOSAR AP `ara::exec` / `ara::log`) can register proc
 `include/someipx.hpp` provides a zero-dependency header-only C++17 wrapper over the C99 ABI designed for automotive `-fno-exceptions` builds (returning `int32_t` status codes via `someipx::Result<T>` without throwing):
 - **Deterministic RAII ownership**: `someipx::Application`, `ServiceToken` (with explicit `retain()` for cross-thread sharing), `WatchGuard`, `SubscriptionGuard`, and `DeferredResponse` are move-only guards that automatically unsubscribe, stop watching, release tokens, or drain/close cleanly on destruction;
 - **Safe callback lifetime**: Heap-stable callback contexts manage both persistent and one-shot `std::function` handlers, reclaiming unexecuted one-shot contexts only after `Application::deinit()` drains all SDK callback pools;
-- **Full feature parity**: Supports sync/deferred RR, FF, `SX_ERROR` extended errors, event pub/sub, Field getter/setter/notifier, and `someipx::hooks` for logging and thread-start hooks. See `examples/cpp_application_probe.cpp` and [C/C++ integration](README.md#integrating-into-a-cc-project).
+- **Full feature parity**: Supports sync/deferred RR, FF, `SX_ERROR` extended errors, event pub/sub, Field getter/setter/notifier, symmetric `ServiceToken::method_path(uint16_t)` / `ServiceToken::event_path(uint16_t)` route inspection, and `someipx::hooks` for logging and thread-start hooks. See `examples/cpp_application_probe.cpp` and [C/C++ integration](README.md#integrating-into-a-cc-project).
 
-## Generating Rust and C99 Codecs from One `.sidl` Schema
+## Generating Rust, C99, and C++17 Codecs from One `.sidl` Schema
 <a id="generating-rust-and-c99-codecs-from-one-sidl-schema"></a>
+<a id="generating-rust-c99-and-cpp17-codecs-from-one-sidl-schema"></a>
 
-When a Rust provider communicates with a C consumer, share a single [schema file](../../../examples/idl/vehicle.sidl) and bind it to the same [serialization profile](../../../examples/idl/profiles.toml) (with optional [exception overrides](../../../examples/idl/vehicle.override.toml) for rare field bounds or bitfields). `.sidl` defines field order, types, `optional` flags, and TLV tags; `profiles.toml` defines endianness, alignment, string encoding, and length-field widths independently of daemon network config.
+When Rust, C99, and C++17 applications communicate, share a single [schema file](../../../examples/idl/vehicle.sidl) and bind it to the same [serialization profile](../../../examples/idl/profiles.toml) (with optional [exception overrides](../../../examples/idl/vehicle.override.toml) for rare field bounds or bitfields). `.sidl` defines field order, types, `optional` flags, and TLV tags; `profiles.toml` defines endianness, alignment, string encoding, and length-field widths independently of daemon network config. `someipx-gen` emits pure data structures and wire serializers/deserializers only—never `ara::com`-style Proxy/Skeleton service stubs.
 
-Run the prebuilt generator from the SDK package root. Most projects only pass `--schema`, `--profiles`, and `--profile`; if one C binary integrates multiple services with different profiles, pass `--c-prefix` to namespace generated C symbols:
+Run the prebuilt generator from the SDK package root. Most projects only pass `--schema`, `--profiles`, and `--profile`; if one C binary integrates multiple services with different profiles, pass `--c-prefix` to namespace generated C symbols; for C++17 headers, pass `--cpp-namespace <ns>` (`a::b` nested namespaces or `""` for the global namespace; defaults to a sanitized lowercase identifier derived from the output filename stem, such as `vehicle` for `vehicle.hpp`):
 
 ```sh
 bin/someipx-gen \
   --schema examples/idl/vehicle.sidl \
   --profiles examples/idl/profiles.toml --profile config2 \
   --override examples/idl/vehicle.override.toml \
-  --rust generated/vehicle.rs --c-header generated/vehicle.h --c-source generated/vehicle.c
+  --rust generated/vehicle.rs --c-header generated/vehicle.h --c-source generated/vehicle.c \
+  --cpp-header generated/vehicle.hpp
 ```
 
-Omit the two C flags if you only need Rust. Rust code depends on `someipx-wire` and calls `status.encode()?` / `VehicleStatus::decode(&payload)?`. C code compiles and links the generated `.c`, includes the header, passes a fresh output struct to `vehicle_status_decode`, and releases dynamic strings/arrays with `vehicle_status_free` on success. See the [complete C typed codec probe](../../../examples/c_typed_codec_probe.c).
+Pass only the output flags needed by your target project:
+- **Rust**: Depend on `someipx-wire` and call `status.encode()?` / `VehicleStatus::decode(&payload)?`.
+- **C99**: Compile and link the generated `.c`, include the `.h`, pass a fresh output struct to `vehicle_status_decode`, and release dynamic strings/arrays with `vehicle_status_free` on success (see the [complete C typed codec example](../../../examples/c_typed_codec_probe.c)).
+- **C++17 (`--cpp-header`)**: Emits a zero-dependency header-only RAII codec using standard C++17 headers only, compatible with `-std=c++17 -fno-exceptions -fno-rtti`. Fields use RAII containers (`std::vector`, `std::string` with UTF-8/UTF-16 helpers, `std::optional`, `std::array`, and index-addressed `std::variant`) with no manual free calls, exposing non-throwing `encode()` (`someipx::codec::EncodeVecResult`), fixed-buffer `encode_into(buf, cap)` (`EncodeResult`, supporting dry-run sizing with `nullptr, 0`), and `Type::decode(buf, len)` (`DecodeResult<Type>` / `CodecError`). See the [complete C++17 typed codec example](../../../examples/cpp_typed_codec_probe.cpp) pairing `include/someipx.hpp` with generated C++17 types.
 
 - Scalars follow the profile's `byte_order` (`"big"` or `"little"`, default big-endian). Length prefixes, TLV tags, and union selectors are always big-endian (network byte order); lengths count bytes, not elements. By default `struct_length_field_bytes = 0` and `fixed_array_length_field_bytes = 0`, while strings, dynamic arrays, and unions default to 4-byte length prefixes. Lengthless unions accept only fixed-size, equal-length variants.
 - Use `--override` only for exceptions such as `min_elements`/`max_elements` on dynamic arrays or `alignment_bytes` (`1`, `2`, `4`, `8`, `16`, or `32`) after variable-length strings/arrays. Alignment offsets are measured from the start of the SOME/IP payload, with no trailing padding after the final member.

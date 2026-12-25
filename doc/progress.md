@@ -11,7 +11,7 @@
 - 守护进程（`someipxd`）稳定运行并提供本地 IPC；
 - Rust 与 C 应用可独立接入，完成服务发现（SOME/IP-SD）、事件订阅、方法调用（RR/FF）、Field 读写通知；
 - 支持 UDP、TCP、透明 TP 分片重组以及 TLS/DTLS 安全通道；
-- 已提供 `.sidl` 与 `profiles.toml` 代码生成器（`someipx-gen`），支持 Rust 与 C99 跨语言标准类型序列化；
+- 已提供 `.sidl` 与 `profiles.toml` 代码生成器（`someipx-gen`），支持 Rust、C99 与零外部依赖 C++17 RAII（`--cpp-header`，兼容 `-std=c++17 -fno-exceptions -fno-rtti`）跨语言标准类型序列化；
 - 已在本机回环与跨虚拟机环境完成回归、vSomeIP 3.8.0 双向互操作、TC8 §5.1.5 Server 及 §5.1.6 ETS 核心验证；另完成 Linux ARM64 与 x86_64 物理双机六小时双向混合通信、异常输入与重启恢复。
 
 主 CI 与 macOS 回归已分开。[手动发布](validation/local.md#在-github-actions-发布-sdk)先交付 Linux x86-64 和 ARM64 包，macOS ARM64 包通过验证后补传到同一版本。
@@ -20,10 +20,10 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 ### 1.1 当前已知限制与未完成事项
 
-**本机直连与守护进程重启。** 已在 macOS 验证普通本机请求响应的在线授权、集中回退、控制连接断开时的撤销和重新授权，并在 Linux x86_64 与 ARM64 完成[本机跨进程调用基线](validation/performance.md#1-本机跨进程调用基线)。Linux 重启恢复验证以及恢复时的并发注册、权限收紧和部分服务恢复仍需补测。
+**本机直连与守护进程重启。** 已在本机回归中完整验证方法与已订阅事件的对称直连路径查询（`method_path` / `event_path`）、在线授权、集中回退、控制连接断开撤销与重连重授、守护进程重启时多提供端并发抢占同一 Method 的独占仲裁与跨代延迟回复隔离、单提供端同时向本机直连/本机集中/远端 UDP 与 TCP 订阅者混合扇出（含 E2E `P04` 与 UDP SOME/IP-TP）及跨进程并发撤权，以及重启后 `Authorizer` / `authorize_direct` 权限收紧与双端不同顺序恢复（`tests/integration/lifecycle_closure.py`），并在 Linux x86_64 与 ARM64 完成[本机跨进程调用基线](validation/performance.md#1-本机跨进程调用基线)。目标车载 ECU 上的生命周期终验仍属第二阶段。
 
 1. **跨平台部署**：目前主要在 macOS 与 Linux（x86_64/aarch64）完成验证；Windows 与 QNX 平台支持及真实嵌入式部署验收排期在第二阶段。
-2. **标准数据类型与 E2E**：受保护的回显和事件已在 Rust 与 C99 提供端验证；ETS 的单播 Session ID 已在本机通过完整网络回绕，真实 ECU 验收尚未开展（PR-064）。
+2. **标准数据类型与 E2E**：`someipx-gen` 的 Rust / C99 / C++17 RAII 编解码器已通过三语言有效与畸形字节流差分属性测试（`crates/codegen/tests/differential_fuzz.rs`）及 ASAN+UBSAN 守护进程跨语言互通（`examples/cpp_typed_codec_probe.cpp`）；独立 Python/OpenSSL 对端已完成 IPv6 `[::1]` TLS/DTLS + E2E（`P04`/`P04m`/`P07m`）双向方法与事件互通、非法证书拒收与篡改恢复（`tests/integration/ipv6_secure_e2e_interop.py`）；ETS 单播 Session ID 已在本机完成完整网络回绕，商用 CP/AP 对端与真实 ECU 验收尚未开展（PR-063、PR-064）。
 3. **长期性能与实网压力测试**：Linux ARM64 本机直连 6 档与[跨机网络基线](validation/performance.md#2-跨机网络基线)均已满足当前 Q01 参考基线（本机小包 P50 为 78～87 µs、吞吐 11,000+ 次/秒，64 KiB 吞吐 4,600+ 次/秒，提供端常驻内存约 15～16 MiB），但尚未在目标 ECU 完成 Q01 终验。物理有线链路已完成六小时持续运行测试与 16 订阅端 64 KiB 事件分档测试（50 Hz 双向零丢包，ARM64 节点 100 Hz 发送零丢包、16 实例 SDK 接收受单核限制为 4690/4800），大 UDP 突发在五元组预热与足够接收缓冲下双方向并发 4 / 16 / 32 均零丢包通过。8 小时以上稳定性测试及目标 ECU 的 Q01～Q03 指标仍待完成。
 
 ## 2. 状态定义
@@ -38,7 +38,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 ## 3. 需求状态总览
 
-64 项需求中，已实现 52 项，部分实现 12 项，未实现 0 项。各项的已测范围和剩余工作见下表。
+64 项需求中，已实现 56 项，部分实现 8 项，未实现 0 项。各项的已测范围和剩余工作见下表。
 
 ### 3.1 运行环境、接入与配置
 
@@ -53,9 +53,9 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-007 运行中接入 | 已实现 | 运行期并发接入与配置冲突拒绝不影响已有应用通信已测 | 并发接入与端口预留失败交错 |
 | PR-008 应用间协作 | 已实现 | 多应用协同提供同一服务，整体就绪（All-or-Nothing）与退出退化已测 | 实网多节点协同场景 |
 | PR-009 服务操作所有权 | 已实现 | 提供、使用、订阅及注册归属明确；重复申请/释放与失败隔离已测 | 更多部分失败场景 |
-| PR-010 Method 独占注册 | 部分实现 | 守护进程在当前会话内检查处理权 | 验证重启时多个提供者竞争注册 |
-| PR-011 应用退出、控制中断与本机直连 | 部分实现 | macOS 已验证授权直连、集中回退、控制连接断开时的撤销、独立单向发送及直连与集中订阅同时投递。Linux ARM64 已测单客户端直连和集中请求 | Linux 断控与重启恢复、真实远端与本机直连同时发送、跨进程并发撤权 |
-| PR-012 启动与停止 | 部分实现 | macOS 已验证并发关闭、等待超时后继续通知线程退出、关闭时排空已接收的串行回调、C/C++17 SDK 回调关闭与并发释放令牌防护、嵌入式 `DaemonBuilder` 与 `NOTIFY_SOCKET`（`sd_notify` `READY=1`/`STOPPING=1`），以及守护进程重启后恢复方法、Field（含最新缓存值与 Getter/Setter/Notifier）、服务提供和本机直连 | 验证权限收紧、注册冲突及两端不同顺序恢复 |
+| PR-010 Method 独占注册 | 已实现 | 守护进程在当前会话及跨重启重连时均强制校验 Method 独占处理权；`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs` 与 `tests/integration/lifecycle_closure.py` 已验证守护进程被强制终止（`SIGKILL`）并重启后多提供端并发竞争同一 `(domain, service_id, instance_id, major, method_id)` 的唯一获胜仲裁、落败端确定性返回 `Conflict` / `Offline` 且不污染其余已注册能力、旧代令牌/直连授权失效及重启前延迟回复与新调用严格隔离 | 复杂实网多节点拓扑测试 |
+| PR-011 应用退出、控制中断与本机直连 | 已实现 | 已验证授权直连、集中回退、控制断开撤销、独立单向发送、单提供端同时向本机 `socketpair` 直连订阅者、本机集中订阅者与远端 SOME/IP-SD 动态发现的 UDP/TCP 网络订阅者混合发布（覆盖 E2E `P04` 与多段 UDP SOME/IP-TP 精确一次投递）、跨进程并发 `unsubscribe` / `revoke_direct_grants` / 强制终止（`SIGKILL`）与守护进程重启恢复及退出后 `someipxctl status` 全部资源归零（`tests/integration/lifecycle_closure.py`）；Linux x86_64 与 ARM64 已完成本机直连与集中路径基准测量 | Windows/QNX 直连后端与目标 ECU 验收 |
+| PR-012 启动与停止 | 已实现 | 已验证并发关闭、等待超时后继续通知线程退出、关闭排空串行回调、C/C++17 SDK 回调关闭与并发释放令牌防护、嵌入式 `DaemonBuilder` 与 `NOTIFY_SOCKET`（`sd_notify` `READY=1`/`STOPPING=1`）、守护进程重启收紧 `Authorizer`（含 `authorize_direct`、`Provide`、`RegisterMethod`）时的 SDK 失败关闭对账、提供端先恢复/消费端先恢复/双端并发恢复/仅守护进程重启（保留 Field 最新缓存值与 Getter/Setter/Notifier）、离线退出后全新进程接入及运行期配置冲突拒绝（`tests/integration/lifecycle_closure.py`） | 目标 ECU 部署生命周期验收 |
 
 ### 3.2 服务发现、事件与订阅
 
@@ -110,20 +110,20 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-045 重组超时 | 已实现 | 域级可配置超时回收及交付阻塞期间继续回收已测；物理双机六小时负载覆盖缺片超时及同源恢复 | 二期目标平台 |
 | PR-046 容量与资源 | 已实现 | 已验证载荷切片持有期间禁止复用、截断读取释放空间、满表对端隔离、C SDK 按应用实例隔离 8 MiB 输入暂存上限及四目标回环交付 | 多对端混合负载对标 |
 | PR-047 第一阶段字节流 | 已实现 | 字节流 IPC/API 及四类通信场景全部验证通过 | 更多传输组合覆盖 |
-| PR-048 协议校验与互通 | 已实现 | 独立对端与离线测试覆盖 SD 选项边界、TP 重叠重组、嵌套载荷、位域和 12 种 E2E Profile 的确定性变异与恢复；`fuzz/` 下全部 6 个 `cargo-fuzz` 目标已通过覆盖率引导 + LLVM ASAN 实跑（合计 1,332 万次执行零崩溃） | 持续多小时/CI 覆盖率语料探索 |
+| PR-048 协议校验与互通 | 已实现 | 独立对端与离线测试覆盖 SD 选项边界、TP 重叠重组、嵌套载荷、位域和 12 种 E2E Profile 的确定性变异与恢复；`crates/runtime/tests/stateful_simulation.rs` 与 `crates/transport/tests/sd_stateful_simulation.rs` 完成虚拟单调时钟下的多分片 `Runtime` 与 SOME/IP-SD 状态机不变量仿真；`fuzz/` 下全部 8 个 `cargo-fuzz` 目标（含新增有状态目标 `runtime_stateful` 与 `sd_stateful`）均已通过覆盖率引导 + LLVM ASAN 实跑零崩溃 | 持续多小时/CI 覆盖率语料探索 |
 
 ### 3.6 扩展、安全与诊断
 
 | 需求 | 状态 | 现状与已测范围 | 还缺什么 |
 | --- | --- | --- | --- |
 | PR-049 外部 IAM 接入 | 已实现 | 不可伪造的操作上下文传递与策略扩展契约已通过替代组件验证 | 车端正式 IAM（不属一期范围） |
-| PR-050 异常输入防护 | 已实现 | 固定种子变异、12 种 E2E Profile 变异测试、6 目标 `cargo-fuzz` + LLVM ASAN（1,332 万次零崩溃）、随机种子 `FastBuildHasher` 防碰撞、满表回收、300 秒非法 IPC 混合压力测试及 C/C++ ASAN/UBSAN 检查已通过；本机短时压力测试与[物理双机六小时异常并发](validation/performance.md#六小时物理双机实测)正常业务均正确，退出资源归零 | 持续多小时 `cargo-fuzz` 语料探索、持续碎片洪泛及 TLS/DTLS 异常流量与业务并发 |
+| PR-050 异常输入防护 | 已实现 | 固定种子变异、12 种 E2E Profile 变异测试、8 目标 `cargo-fuzz` + LLVM ASAN（含有状态 `runtime_stateful` 与 `sd_stateful` 零崩溃）、随机种子 `FastBuildHasher` 防碰撞、满表回收、300 秒非法 IPC 混合压力测试、7 个 C99/C++17 验证程序 ASAN+UBSAN 检查及 `tests/integration/adversarial_flood.py`（高密度乱序/重叠/超大偏移 UDP TP 分片洪泛、无 Cookie/伪造 Cookie DTLS 洪泛、慢速半开 TLS/DTLS 握手风暴及畸形 SD/SOME/IP 报文与正常 UDP/TCP/TLS/DTLS RR/FF/Event/Field 并发，重组内存与 RSS 有界且停机后 `someipxctl status` 资源归零）均已通过；[物理双机六小时异常并发](validation/performance.md#六小时物理双机实测)正常业务均正确，退出资源归零 | 持续多小时 `cargo-fuzz` 语料探索与目标 ECU 压力验收 |
 | PR-051 TLS 与 DTLS | 已实现 | TLS/DTLS 证书与 mTLS 校验、RFC 6347 无状态 DTLS Cookie 交换（含伪造源地址洪泛单测）、慢握手取消、弱加密套件排除、在线证书更新，以及 Linux ARM64 上 SoftHSMv2 + OpenSSL 3.5 `pkcs11-provider` 实时 TLS/DTLS 双向握手与重载已通过；[物理双机](validation/local.md#物理有线双机验证)已完成双向通信及过期、非信任、名称不符证书拒收 | 物理硬件 HSM、二期目标平台与第三方加密互通 |
 | PR-052 诊断数据保护 | 已实现 | 状态导出脱敏、内存事件记录器不保存载荷与密钥、日志不输出载荷/密钥及写入失败不影响主业务已测 | 真实文件系统满盘恢复复测 |
 | PR-053 日志与问题定位 | 部分实现 | 已验证统一可插拔日志管线（默认 `stderr`、显式轮转文件、Rust/C 外部回调、双时间戳、十六进制协议 ID、可配置无锁令牌桶限流与运行期动态调级）、零磁盘 I/O 内存事件记录器（`someipxctl events`）及集中调用关联 | 目标 ECU 实测与日志存储压力验收 |
 | PR-054 状态与诊断 | 已实现 | `status`、`events` 与 `trace` 只读诊断在 128 满会话时仍可用，退出资源归零已测 | 目标平台并发验收 |
 | PR-055 运行指标 | 已实现 | 调用结果、无法投递、恢复次数与分片错误按进程累计已测 | 目标负载容量与长时间运行开销 |
-| PR-056 运行状态与就绪 | 部分实现 | 集中路径连接状态、局部降级及日志与回调阻塞隔离已测 | 尚无独立的公开直连就绪状态；应用日志可区分控制失联和直连结果。仍需验证物理上下线和回调拥塞交错 |
+| PR-056 运行状态与就绪 | 已实现 | 集中控制连接状态（`control_state`）、对称的每方法与每已订阅事件数据路径状态查询（Rust `Application::method_path` / `Application::event_path`、C99 `sx_app_method_path` / `sx_app_event_path`、C++17 `ServiceToken::method_path` / `ServiceToken::event_path`，区分 `Centralized`、`DirectOnline` 与带 `UnavailableReason` 的 `Unavailable`）、局部降级、日志与回调阻塞隔离，以及单线程业务/订阅回调池满载阻塞期间物理/虚拟网卡反复上下线与域暂停/恢复交错（`crates/daemon/src/host_latency_test.rs`、`tests/integration/lifecycle_closure.py`）均已验证毫秒级状态通知且零死锁 | 目标 ECU 物理链路验收 |
 
 ### 3.7 质量目标与验收
 
@@ -135,8 +135,8 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-060 混合负载测量 | 部分实现 | 完成 300 秒本机混合压力测试、8 路大 TP 与 4 目标事件并发；物理双机六小时双向小/大 UDP/TCP、FF、事件、Field 与异常输入并发通过 | 目标硬件部署验收 |
 | PR-061 长期稳定性 | 部分实现 | 完成[物理双机六小时持续运行测试](validation/performance.md#六小时物理双机实测)，双向 78 轮应用恢复、正向 19 轮守护进程重启；常驻进程 RSS 后半程趋平，退出资源归零 | 8 小时以上及多日稳定性测试、单应用进程全程持续运行与目标 ECU 的 Q03 数值 |
 | PR-062 网络不可用处理 | 已实现 | 受控注入与 Linux 虚拟接口下线均在毫秒级通知应用，不受订阅回调繁忙阻塞 | 真实物理网卡及 ECU 200 ms 验收；本轮为避免断网未执行物理断链 |
-| PR-063 独立互操作与 TC8 | 部分实现 | vSomeIP 3.8.0（含两项修复补丁）双向业务与崩溃恢复通过；TC8 §5.1.5 Server（93 项）与 §5.1.6 ETS（含受保护回显和事件，结果见验证文档）已通过（见 [TC8 验证](validation/tc8.md)） | 第三方加密、IPv6 与 E2E 互通，以及真实 ECU 验收 |
-| PR-064 标准类型序列化 | 部分实现 | `someipx-gen` 生成 Rust/C99 编解码通过字节布局、C 内存释放及 ETS 主要类型验证；12 种 E2E Profile 的标准测试向量、双守护进程保护通信及两个 E2E ETS 用例通过；普通和方法专用 Profile 均由应用侧 SDK 执行；[Linux ARM64 与 x86_64 物理双机](validation/local.md#物理有线双机验证)双向保护通信、损坏检查与恢复通过 | CP/AP 对端 E2E 互通及真实 ECU 验收（覆盖范围见[标准遵循](standards.md#4-e2e-保护范围)） |
+| PR-063 独立互操作与 TC8 | 部分实现 | vSomeIP 3.8.0（含两项修复补丁）双向业务与崩溃恢复通过；TC8 §5.1.5 Server（93 项）与 §5.1.6 ETS（含受保护回显和事件，结果见 [TC8 验证](validation/tc8.md)）已通过；`tests/integration/ipv6_secure_e2e_interop.py` 使用零 `someipx` 代码依赖的独立 Python + OpenSSL 对端在 IPv6 `[::1]` TLS 与 DTLS 上结合标准 E2E Profile `P04`（含 8 字节 SOME/IP 上半部报文头前缀保护）及方法专用 `P04m`/`P07m`，完成与 Rust 及 C99 应用的双向 RR/Event（含 IPv6 DTLS 多段 SOME/IP-TP）互通、非信任 CA/SAN 不符证书严格拒收及载荷/报文头篡改与序号跳变恢复验证 | 商用 AUTOSAR CP/AP 协议栈对端互通与真实车载 ECU 验收 |
+| PR-064 标准类型序列化 | 部分实现 | `someipx-gen` 生成 Rust、C99 与零依赖 C++17 RAII（`--cpp-header`，兼容 `-std=c++17 -fno-exceptions -fno-rtti`）编解码器，已通过字节布局、C/C++ 内存泄漏计数、ETS 主要类型、`examples/cpp_typed_codec_probe.cpp` 在 ASAN+UBSAN 下的守护进程跨语言（Rust/C99/C++17）实时互通，以及 `crates/codegen/tests/differential_fuzz.rs` 的 `Rust == C99 == C++17` 有效与畸形字节流三方差分属性测试；12 种 E2E Profile 的标准测试向量、双守护进程保护通信、两个 E2E ETS 用例及 [Linux ARM64 与 x86_64 物理双机](validation/local.md#物理有线双机验证)双向保护通信、损坏检查与恢复均通过 | CP/AP 对端互通及真实车载 ECU 验收（覆盖范围见[标准遵循](standards.md#4-e2e-保护范围)） |
 | PR-065 标准可追溯性 | 已实现 | 代码注释标注条款编号，`standards.md` 记录复核范围与已知偏差 | 随后续扩展同步扩大复核范围 |
 
 测试方法与详细适用范围分别见[本机回归](validation/local.md)、[性能与容量](validation/performance.md)、[vSomeIP 双向互操作](validation/interop.md)及 [TC8 测试](validation/tc8.md)。
@@ -154,7 +154,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 1. **物理双机链路扩展**：继续覆盖多拓扑与车载 ECU；Linux ARM64 与 x86_64 物理双机的基础通信、E2E 和安全通信结果见[双机验证](validation/local.md#物理有线双机验证)。
 2. **多网卡/VLAN/IPv6 实网**：验证真实多网卡与 VLAN 环境下的组播隔离、IP 变更与反复上下线。
 3. **高并发大 TP 与复杂竞态**：结合真实业务载荷评估同一来源多 Session 并行突发场景的处理需求，以及单线程事件循环在接近千兆入向大流量时的接收调度扩展；扩展安全订阅、多组退订与 Field 初值交错压力测试。
-4. **异常输入（Fuzz）**：扩大 PR-050 所列的网络并发场景，在已测六小时之外扩大内存趋势观察，加入持续碎片洪泛与加密异常并发；`fuzz/` 下 6 个 `cargo-fuzz` 目标已完成首轮 1,332 万次覆盖率引导搜索（零崩溃），后续可接入持续多小时语料积累。
+4. **异常输入（Fuzz）**：`tests/integration/adversarial_flood.py` 已覆盖高密度 UDP TP 分片洪泛、TLS/DTLS 慢握手与伪造 Cookie 风暴及畸形 SD/SOME/IP 报文同正常四传输流量并发；`fuzz/` 下全部 8 个 `cargo-fuzz` 目标（含虚拟时钟有状态目标 `runtime_stateful` 与 `sd_stateful`）已完成覆盖率引导 + ASAN 搜索（零崩溃），后续可接入持续多小时语料积累与物理网卡多小时异常流量观察。
 5. **E2E 与真实 ECU 验收**：在 CP/AP 对端核对保护范围和报文字节，在真实目标 ECU 与第三方对端上完成性能（Q01～Q03）与一致性终验。
 
 ### 4.3 待确认的外部条件

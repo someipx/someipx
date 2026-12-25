@@ -26,8 +26,8 @@ The script runs these stages in order (aborting on the first failure):
 2. **Test Harness Self-Tests**: Python unit tests for the TC8 Server, ETS, interoperability, performance, packaging, and dual-host runners.
 3. **Workspace Unit & ETS Tests**: `cargo test --workspace --locked`, `tests/tc8/ets/run_ets.py`, and `network_acceptance`.
 4. **Release Build**: `cargo build --workspace --release --locked`.
-5. **Local End-to-End & Security Integration Tests**: All 44 scripts under `tests/integration/`, plus `loopback_business.py`, `async_load.py`, and `crates/platform/tests/verify_secure_daemon.py`.
-6. **C / C++17 SDK & Documentation Checks**: `sh scripts/test-c-application.sh` (covering C99 and `-std=c++17 -fno-exceptions`) and `python3 scripts/check-docs.py`.
+5. **Local End-to-End & Security Integration Tests**: All 51 registered scripts under `tests/integration/` (including `lifecycle_closure.py`, `ipv6_secure_e2e_interop.py`, `adversarial_flood.py`, `loopback_business.py`, and `async_load.py`) plus `crates/platform/tests/verify_secure_daemon.py`.
+6. **C / C++17 SDK & Documentation Checks**: `sh scripts/test-c-application.sh` (covering C99, `-std=c++17 -fno-exceptions` application APIs, and `-std=c++17 -fno-exceptions -fno-rtti` cross-language typed codecs) and `python3 scripts/check-docs.py`.
 
 ### Environment and Prerequisites
 - **Supported Platforms**: macOS (`arm64`) and Linux (`x86_64` / `aarch64`); Windows and QNX are not yet part of the full local regression suite.
@@ -41,20 +41,24 @@ The script runs these stages in order (aborting on the first failure):
 ### 2.1 Protocol and Core Runtime Unit Tests
 - **`crates/wire`**: SOME/IP and SD codecs, primitive/typed serialization, standard test vectors and corruption recovery for all 12 E2E profiles, and TP segmentation/out-of-order reassembly.
 - **`crates/ipc` & `crates/config`**: Control/data lane isolation, multi-slot large-frame buffer reuse and byte budgets, strict TOML conflict rejection, and atomic port reservation.
-- **`crates/transport`, `crates/runtime` & `crates/daemon`**: Domain-sharded runtime concurrency (`multi_shard_tests`), session cleanup, all-or-nothing readiness, half-cycle multicast replies, SD peer capacity protection, late-reply isolation, and single-outcome method call semantics.
-- **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, C99 ABI symbol/header parity, callback lane isolation, and clean shutdown.
+- **`crates/transport`, `crates/runtime` & `crates/daemon`**: Domain-sharded runtime concurrency (`multi_shard_tests`), deterministic virtual-clock stateful simulations (`crates/runtime/tests/stateful_simulation.rs` verifying 4-shard `Runtime` collaborative providing, direct grants/revocations, cross-shard calls, and exact `ShardedQuota` byte conservation; `crates/transport/tests/sd_stateful_simulation.rs` verifying SOME/IP-SD phases, `1..=65535 -> 1` Session ID wraparound vs. reboot recovery, and 1,024-peer capacity protection), embedded `DaemonBuilder` lifecycle & `Authorizer` policy-tightening tests (`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs`), session cleanup, late-reply isolation, and single-outcome method call semantics.
+- **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, symmetric method and subscribed-event route inspection (`method_path` / `event_path`, `sx_app_method_path` / `sx_app_event_path`, `ServiceToken::event_path`), 40-symbol C99 ABI/header parity, callback lane isolation, and clean shutdown.
 
-Offline decoder and 12-profile E2E mutation tests (8,192 rounds each by default; stress-testable via env var), plus 6 coverage-guided `cargo-fuzz` (libFuzzer) targets in the isolated `fuzz/` package (excluded from root workspace `Cargo.lock`):
+Offline decoder and 12-profile E2E mutation tests (8,192 rounds each by default; stress-testable via env var), virtual-clock stateful protocol simulations (scalable via `SOMEIPX_SIM_SEEDS` / `SOMEIPX_SIM_STEPS`), plus 8 coverage-guided `cargo-fuzz` (libFuzzer) targets in the isolated `fuzz/` package (excluded from root workspace `Cargo.lock`):
 
 ```sh
 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
+cargo test --locked -p someipx-runtime --test stateful_simulation -p someipx-transport --test sd_stateful_simulation
+SOMEIPX_SIM_SEEDS=300 SOMEIPX_SIM_STEPS=500 cargo test --release --locked -p someipx-runtime --test stateful_simulation -p someipx-transport --test sd_stateful_simulation
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
 
 # Coverage-guided fuzzing (requires nightly Rust and cargo-fuzz; run from repository root)
-# Targets: wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml
+# Targets: wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml | runtime_stateful | sd_stateful
 cargo +nightly fuzz run wire_message -- -max_total_time=60
+cargo +nightly fuzz run runtime_stateful -- -max_len=256 -runs=12000
+cargo +nightly fuzz run sd_stateful -- -max_len=256 -runs=25000
 ```
 
 The ETS session wrap fixture sends its initial Offer after the receiver drains stale multicast traffic. The local direct event test waits for both subscriptions to become `Active` before checking the first publication.
@@ -66,7 +70,8 @@ Key integration scenarios covered by `scripts/test.sh`:
 - **Discovery & Subscriptions** (`discovery_minor.py`, `sd_subscription.py`, `static_events.py`): Version filtering, TTL transitions, dropped-ACK retries and late recovery, shared Eventgroup teardown, and capacity isolation.
 - **TP Reassembly Timeouts** (`tp_timeout.py`): Cleanup and normal reassembly across `80 / 800 / 2400 ms` timeout settings.
 - **Concurrency & Capacity Ceilings** (`application_races.py`, `multi_domain_concurrency.py`, `full_sessions.py`, `loopback_business.py`): Multi-domain concurrent centralized RR/events, cross-domain single-app cancel/disconnect and per-domain pause isolation, 128 in-flight call ceiling, diagnostic CLI availability at 128 full sessions, multi-app races, and zero resource leak on exit. For malformed-input concurrency see [Performance & Mixed-Load Validation](performance.md#malformed-input-with-live-traffic).
-- **Security & Fault Injection** (`certificate_matrix.py`, `slow_handshake.py`, `sd_secure_conditions.py`, `security_production.py`, `pkcs11_security.py`, `input_defense.py`, `log_storage_failure.py`): TLS/DTLS certificate validation (expired, revoked, untrusted CA, wrong subject), stateless DTLS cookie exchange and slow-handshake cancellation, online certificate reload, PKCS#11 config validation (plus automated live SoftHSMv2 + OpenSSL 3 `pkcs11` provider mTLS handshake and reload whenever SoftHSMv2 is installed; pass `--require-softhsm` to fail when absent), and full-disk log isolation.
+- **Lifecycle Closure & Hybrid Direct Fan-Out** (`lifecycle_health.py`, `lifecycle_closure.py`): Multi-provider exclusive Method ownership races and late deferred-reply isolation across `SIGKILL` daemon restarts; single-provider simultaneous E2E `P04` and multi-segment UDP TP event fan-out across local `socketpair` direct, local centralized, and remote SOME/IP-SD UDP/TCP subscribers with concurrent cross-process revocation; fail-closed SDK reconciliation on `Authorizer` / `authorize_direct` policy tightening, varied recovery orders, domain pause/resume under saturated single-worker callbacks, and post-exit `someipxctl status` return to zero.
+- **Security, Adversarial Floods & Independent-Peer IPv6+TLS/DTLS+E2E Interop** (`certificate_matrix.py`, `slow_handshake.py`, `sd_secure_conditions.py`, `security_production.py`, `pkcs11_security.py`, `input_defense.py`, `adversarial_flood.py`, `ipv6_secure_e2e_interop.py`, `log_storage_failure.py`): TLS/DTLS certificate validation (expired, revoked, untrusted CA, wrong subject), stateless DTLS cookie exchange and slow-handshake cancellation, online certificate reload, PKCS#11 config validation (plus automated live SoftHSMv2 + OpenSSL 3 `pkcs11` provider mTLS handshake and reload whenever SoftHSMv2 is installed; pass `--require-softhsm` to fail when absent), concurrent high-density UDP TP fragment floods + cookie-less/forged-cookie DTLS & slow TLS/DTLS handshake storms + malformed SD/SOME/IP datagrams alongside live UDP/TCP/TLS/DTLS traffic (`adversarial_flood.py`), zero-`someipx`-dependency Python + OpenSSL peer over IPv6 `[::1]` TLS/DTLS with E2E `P04` (including 8-byte SOME/IP header prefix protection) and `P04m`/`P07m` interoperating bidirectionally with Rust and C99 applications (`ipv6_secure_e2e_interop.py`), and full-disk log isolation.
 
 #### Business Socket Buffers
 <a id="business-socket-buffers"></a>
@@ -85,8 +90,8 @@ python3 crates/platform/tests/verify_secure_daemon.py
 <a id="23-c-sdk-and-package-validation"></a>
 
 - **C / C++17 SDK Regression and Sanitizer Gate**:
-  - `sh scripts/test-c-application.sh` verifies all 39 exported symbols against `someipx.h` and builds/runs C99 probes (`c_discovery_probe.c`, `c_application_probe.c`, `c_api_contract_probe.c`, `c_typed_codec_probe.c`, `c_e2e_probe.c`) plus `examples/cpp_application_probe.cpp` under `-std=c++17 -fno-exceptions`;
-  - `sh scripts/test-c-sanitizers.sh` compiles and runs all 6 C99 and C++17 probes with `-fsanitize=address,undefined -fno-omit-frame-pointer` against a live `someipxd`.
+  - `sh scripts/test-c-application.sh` verifies all 40 exported symbols against `someipx.h` (`python3 scripts/check-c-exports.py`) and builds/runs C99 probes (`c_discovery_probe.c`, `c_application_probe.c`, `c_api_contract_probe.c`, `c_typed_codec_probe.c`, `c_e2e_probe.c`), `examples/cpp_application_probe.cpp` under `-std=c++17 -fno-exceptions`, and `examples/cpp_typed_codec_probe.cpp` under `-std=c++17 -fno-exceptions -fno-rtti` (including cross-language `C99 provider <-> C++17 consumer` live daemon roundtrips);
+  - `sh scripts/test-c-sanitizers.sh` compiles and runs all 7 C99 and C++17 validation probes (including `c_embed_hooks_probe.c` and `cpp_typed_codec_probe.cpp`) with `-fsanitize=address,undefined -fno-omit-frame-pointer` against a live `someipxd`.
 - **Package Build & Offline Self-Test**:
 
 ```sh
@@ -165,17 +170,18 @@ All four bidirectional suites passed on the physical hosts (covering 0–64 KiB 
 ### 2.4 Standard Data Types and Cross-Language E2E Validation
 <a id="standard-types-cross-language-validation"></a>
 
-- `cargo test --locked -p someipx-wire -p someipx-codegen`: Verifies `.sidl` / `profiles.toml` codegen, Rust/C99 wire layout, and all 12 E2E profiles.
-- `python3 tests/integration/e2e.py`: Dual-daemon UDP and same-host E2E validation covering Rust and C99 providers.
+- `cargo test --locked -p someipx-wire -p someipx-codegen`: Verifies `.sidl` / `profiles.toml` / `override.toml` codegen (Rust, C99, and `--cpp-header` zero-dependency C++17 RAII), golden reference vectors, all 12 E2E profiles, and `crates/codegen/tests/differential_fuzz.rs` 3-way (`Rust 2024 == C11 == C++17 -fno-exceptions -fno-rtti` under ASAN+UBSAN with C/C++ heap leak counters) valid + malformed wire byte-stream differential property testing (scalable via `SOMEIPX_CODEGEN_DIFF_SEEDS=30 SOMEIPX_CODEGEN_DIFF_CASES=24`).
+- `python3 tests/integration/e2e.py` and `python3 tests/integration/ipv6_secure_e2e_interop.py`: Dual-daemon UDP and same-host E2E validation plus independent Python/OpenSSL peer IPv6 `[::1]` TLS/DTLS + E2E (`P04`/`P04m`/`P07m`) bidirectional interop across Rust and C99 applications.
 - `python3 tests/tc8/ets/run_ets.py`: Per-case Rust and C99 ETS checks for standard types and E2E (see [TC8 Validation](tc8.md#running-516-ets-locally)).
 
 ### 2.5 Interface-Loss Notification Latency Check
 
 ```sh
 cargo test --locked -p someipx-daemon --lib controlled_interface_loss_to_sdk_callback -- --nocapture
+cargo test --locked -p someipx-daemon --lib interface_down_up_interleaved_with_saturated_single_worker_pools -- --nocapture
 ```
 
-Verifies the daemon delivers interface-loss callbacks within milliseconds even while subscription callbacks are saturated (excluding physical link-down and OS reporting time).
+Verifies the daemon delivers interface-loss and control-state callbacks within milliseconds with zero deadlock even when single-worker business and subscription callback pools are saturated across repeated link down/up transitions (excluding physical link-down and OS reporting time).
 
 ---
 
@@ -189,4 +195,4 @@ Verifies the daemon delivers interface-loss callbacks within milliseconds even w
 ## 3. Scope and Known Limitations
 - Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Linux ARM64 (4-core Cortex-A72, Kernel 6.18.60) and Linux `x86_64` (Kernel 7.2) passed `someipx-platform` native unit tests (covering IPv4/IPv6 DSCP, Linux `SO_PRIORITY`, `IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`, kernel `TCP_USER_TIMEOUT` readback, and stateless DTLS cookie flood defense), Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` unit tests, live `someipxd` accepted-socket keepalive timers (`ss -tio`), live SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` mTLS (TLS + DTLS) and online certificate reload (`tests/integration/pkcs11_security.py --require-softhsm`), `g++ 14` C++17 (`-fno-exceptions`) & C99 UBSAN checks, and dual-namespace 802.1Q VLAN `tests/integration/multicast_isolation.py`. Note: the tested embedded ARM64 kernel uses a 39-bit user VA space (`CONFIG_ARM64_VA_BITS_39`) where `gcc 14` ASAN's 48-bit mapping aborts at startup; full C99/C++17 ASAN+UBSAN passed on macOS ARM64.
 - For SD unicast Session ID wrap validation see [TC8 Validation](tc8.md#22-standalone-sd-session-id-wrap-check).
-- All six coverage-guided `cargo-fuzz` targets (`wire_message`, `wire_sd`, `wire_tp`, `wire_e2e`, `ipc_frame`, `config_toml`) completed an initial 20 s/target campaign on Apple Silicon macOS (`rustc 1.103.0-nightly`, `cargo-fuzz 0.13.2`, LLVM ASAN) totaling 13.32M executions with zero crashes, panics, or sanitizer findings; sustained multi-hour / scheduled CI campaigns remain open.
+- All eight coverage-guided `cargo-fuzz` targets (`wire_message`, `wire_sd`, `wire_tp`, `wire_e2e`, `ipc_frame`, `config_toml`, and virtual-clock stateful `runtime_stateful`, `sd_stateful`) completed coverage-guided campaigns on Apple Silicon macOS (nightly `cargo-fuzz` + LLVM ASAN) with zero crashes, panics, or sanitizer findings (verifying per-step and post-drain quota and protocol invariants on the stateful targets); sustained multi-hour / scheduled CI campaigns remain open.

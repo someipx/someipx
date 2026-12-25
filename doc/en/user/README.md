@@ -126,7 +126,7 @@ cc -std=c99 -pthread -I"$SDK_DIR/include" my_app.c \
 
 You can start from the [complete C example](api.md#complete-c-example). Some bundled C test harnesses use C11 atomics and require `-std=c11`. The shared library is `libsomeipx_sdk_c.dylib` on macOS or `libsomeipx_sdk_c.so` on Linux; for static linking, pass `lib/libsomeipx_sdk_c.a` along with any platform system libraries it requires.
 
-In C++17 projects, include `include/someipx.hpp` directly (header-only RAII over the C99 ABI, zero external dependencies, compatible with `-fno-exceptions`):
+In C++17 projects, include `include/someipx.hpp` directly (header-only RAII over the C99 ABI, zero external dependencies, compatible with `-fno-exceptions`), and optionally pair it with zero-dependency C++17 RAII data-type headers emitted by `bin/someipx-gen --cpp-header` (such as `examples/idl/generated/vehicle.hpp`, additionally compatible with `-fno-rtti`; see `examples/cpp_typed_codec_probe.cpp`):
 
 ```sh
 SDK_DIR="$(pwd)"
