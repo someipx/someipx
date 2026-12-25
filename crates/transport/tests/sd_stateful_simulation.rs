@@ -301,7 +301,8 @@ fn offer_phases_ignore_find_in_initial_wait_and_enforce_main_phase_half_cycle_ru
 
         // 3. Main Phase half-cycle rule (`PRS_SOMEIPSD_00423`):
         //    At `elapsed = cyclic_ms / 2 - 1` (`2 * elapsed < cyclic_ms`), a unicast Find
-        //    MUST receive a UNICAST Offer to `finder_a` (and reset the cyclic timer!).
+        //    MUST receive a UNICAST Offer to `finder_a` without resetting the multicast
+        //    cyclic timer anchored at `main_entered_at`.
         engine.advance_clock(cyclic_ms / 2 - 1).unwrap();
         engine
             .inject_datagram(Datagram {
@@ -318,9 +319,11 @@ fn offer_phases_ignore_find_in_initial_wait_and_enforce_main_phase_half_cycle_ru
             "Find strictly before half-cycle in Main Phase (entered at {main_entered_at}) must reply via unicast"
         );
 
-        // `last_sent` was reset to current clock by the FindResponse (`PRS_SOMEIPSD_00434`).
-        // Now advance `cyclic_ms / 2` (`2 * elapsed == cyclic_ms >= cyclic_ms`): a unicast Find
-        // from `finder_b` MUST receive a MULTICAST Offer to `multicast`!
+        // `last_sent` was refreshed by the unicast Find reply while the scheduled
+        // multicast cyclic Offer deadline remained at `main_entered_at + cyclic_ms`.
+        // Advance `cyclic_ms / 2` (reaching `main_entered_at + cyclic_ms - 1`, 1 ms
+        // before the scheduled cyclic Offer and `cyclic_ms / 2` after `last_sent`):
+        // a unicast Find from `finder_b` MUST receive a MULTICAST Offer to `multicast`!
         engine.advance_clock(cyclic_ms / 2).unwrap();
         engine
             .inject_datagram(Datagram {

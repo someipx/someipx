@@ -500,6 +500,7 @@ pub struct DiscoveryEngine {
     subscription_response_range: (u64, u64),
     allowed_subscriber_addresses: BTreeSet<IpAddr>,
     reply_to_find_without_unicast_flag: bool,
+    has_more_inbound: bool,
     delayed: VecDeque<(u64, Delayed)>,
     #[cfg(test)]
     send_failures: VecDeque<io::ErrorKind>,
@@ -569,6 +570,7 @@ impl DiscoveryEngine {
             subscription_response_range: (0, 0),
             allowed_subscriber_addresses: BTreeSet::new(),
             reply_to_find_without_unicast_flag: true,
+            has_more_inbound: false,
             delayed: VecDeque::new(),
             #[cfg(test)]
             send_failures: VecDeque::new(),
@@ -630,6 +632,7 @@ impl DiscoveryEngine {
             subscription_response_range: (0, 0),
             allowed_subscriber_addresses: BTreeSet::new(),
             reply_to_find_without_unicast_flag: true,
+            has_more_inbound: false,
             delayed: VecDeque::new(),
             #[cfg(test)]
             send_failures: VecDeque::new(),
@@ -780,7 +783,11 @@ impl DiscoveryEngine {
                 .is_some_and(|offer| offer.schedule.multicast_find_response(self.now()));
         self.send_offer(
             key,
-            OfferTrigger::FindResponse,
+            if multicast {
+                OfferTrigger::MulticastFindResponse
+            } else {
+                OfferTrigger::UnicastFindResponse
+            },
             if multicast { self.target } else { peer },
         )
     }
@@ -1201,7 +1208,7 @@ impl DiscoveryEngine {
     fn timer_sent(&mut self, timer: SentTimer, now: u64) {
         match timer {
             SentTimer::Offer(key, trigger) => {
-                if trigger == OfferTrigger::FindResponse {
+                if trigger == OfferTrigger::MulticastFindResponse {
                     self.cancel_scheduled_offer(key);
                 }
                 if let Some(offer) = self.offered.get_mut(&key) {
@@ -1319,7 +1326,7 @@ impl DiscoveryEngine {
                     .timers
                     .iter()
                     .filter_map(|(_, timer)| {
-                        if let SentTimer::Offer(key, OfferTrigger::FindResponse) = timer {
+                        if let SentTimer::Offer(key, OfferTrigger::MulticastFindResponse) = timer {
                             Some(*key)
                         } else {
                             None
@@ -2288,6 +2295,7 @@ impl DiscoveryEngine {
         }
         self.flush_outbound()?;
         let mut first_error = self.tick().err();
+        let mut exhausted = false;
         for _ in 0..32 {
             // Never read an input datagram without reserving its entire
             // worst-case reply space. Backoff of one peer does not stop others.
@@ -2300,10 +2308,14 @@ impl DiscoveryEngine {
                         first_error.get_or_insert(error);
                     }
                 }
-                Err(Error::Timeout) => break,
+                Err(Error::Timeout) => {
+                    exhausted = true;
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
+        self.has_more_inbound = !exhausted && !self.status().receive_paused;
         let result = self.flush_outbound();
         first_error.map_or(result, Err)
     }
@@ -2400,6 +2412,10 @@ impl DiscoveryEngine {
         Duration::from_millis(deadline.saturating_sub(self.now()))
     }
     pub async fn wait_ready(&self, maximum: Duration) -> Result<(), Error> {
+        if self.has_more_inbound && !self.status().receive_paused {
+            tokio::task::yield_now().await;
+            return Ok(());
+        }
         // When all queued targets are backing off, stale send timers must
         // not busy-loop. Other peers remain readable if reply space permits.
         let send_ready = self.next_send_index().is_some();

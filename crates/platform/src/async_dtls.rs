@@ -161,6 +161,7 @@ impl CookieSecret {
             return false;
         }
         let Ok(mac) = self.compute_mac(cookie_epoch, peer) else {
+            let _ = ErrorStack::get();
             return false;
         };
         memcmp::eq(&cookie[8..COOKIE_LEN], &mac[..COOKIE_LEN - 8])
@@ -273,6 +274,7 @@ impl Listener {
                     continue;
                 }
                 let code = unsafe { ffi::SSL_get_error(self.ssl.as_ptr(), rc) };
+                unsafe { ffi::ERR_clear_error() };
                 if code == ffi::SSL_ERROR_WANT_READ || read_retry {
                     guard.clear_ready();
                     break;
@@ -284,7 +286,6 @@ impl Listener {
                 }
                 // Reset the reusable listen SSL after a fatal/decode error so one
                 // malformed peer packet can never poison subsequent handshakes.
-                let _ = ErrorStack::get();
                 self.ssl = Self::make_listen_ssl(&self.context, self.socket.as_raw_fd())?;
                 break;
             }
@@ -450,6 +451,9 @@ impl Session {
             if code != ffi::SSL_ERROR_WANT_READ && code != ffi::SSL_ERROR_WANT_WRITE {
                 return Err(error(format!("DTLS failure {code}: {}", ErrorStack::get())));
             }
+            unsafe {
+                ffi::ERR_clear_error();
+            }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -474,6 +478,7 @@ impl Session {
                     if Instant::now()>=deadline{return Err(io::Error::new(io::ErrorKind::TimedOut,"DTLS operation deadline"));}
                     let ssl=self.inner.ssl.borrow_mut();
                     if unsafe{ffi::SSL_ctrl(ssl.as_ptr(),74,0,std::ptr::null_mut())}<0{return Err(error(ErrorStack::get()));}
+                    unsafe { ffi::ERR_clear_error() };
                 }
             }
         }
@@ -548,7 +553,16 @@ impl Session {
 impl Drop for Inner {
     fn drop(&mut self) {
         unsafe {
-            ffi::SSL_shutdown(self.ssl.get_mut().as_ptr());
+            let ptr = self.ssl.get_mut().as_ptr();
+            // Never call `SSL_shutdown` on an unfinished handshake: OpenSSL
+            // rejects it with `SSL_R_SHUTDOWN_WHILE_IN_INIT` on the thread-local
+            // error queue, which would poison subsequent `SSL_get_error` calls
+            // on other TLS/DTLS streams sharing this reactor thread.
+            if ffi::SSL_is_init_finished(ptr) != 0 {
+                ffi::ERR_clear_error();
+                ffi::SSL_shutdown(ptr);
+            }
+            ffi::ERR_clear_error();
         }
     }
 }
@@ -699,6 +713,11 @@ mod tests {
                 )
                 .await;
                 assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+                assert_eq!(
+                    unsafe { ffi::ERR_get_error() },
+                    0,
+                    "aborted DTLS handshake left stale error on thread-local OpenSSL queue"
+                );
                 timer.await.unwrap();
             })
             .await;

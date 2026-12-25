@@ -563,7 +563,8 @@ pub struct OfferTiming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferTrigger {
     Scheduled,
-    FindResponse,
+    MulticastFindResponse,
+    UnicastFindResponse,
 }
 /// Pure server timing. Queue admission reserves a due Offer; only an actual
 /// send advances its phase or resets the response/cyclic timer.
@@ -631,17 +632,28 @@ impl OfferScheduler {
         if self.next.is_none() {
             return;
         }
-        // PRS_SOMEIPSD_00434: responding to Find resets the current phase's
-        // timer, without consuming a scheduled repetition. The initial wait
-        // never accepts Find, even when its first Offer is queued but unsent.
-        if trigger == OfferTrigger::FindResponse && self.in_initial_wait() {
+        // PRS_SOMEIPSD_00434: responding to Find via multicast resets the
+        // current phase's timer without consuming a scheduled repetition. A
+        // unicast Find reply (`PRS_SOMEIPSD_00423`) refreshes `last_sent` for
+        // subsequent half-cycle checks without postponing or cancelling the
+        // scheduled multicast Offer relied upon by other peers on the link.
+        // Initial Wait never accepts Find, even when its first Offer is queued.
+        if matches!(
+            trigger,
+            OfferTrigger::MulticastFindResponse | OfferTrigger::UnicastFindResponse
+        ) && self.in_initial_wait()
+        {
+            return;
+        }
+        if trigger == OfferTrigger::UnicastFindResponse {
+            self.last_sent = Some(now);
             return;
         }
         self.queued = false;
         self.last_sent = Some(now);
         let delay = if self.main {
             Some(self.timing.cyclic_ms)
-        } else if trigger == OfferTrigger::FindResponse {
+        } else if trigger == OfferTrigger::MulticastFindResponse {
             self.timing
                 .repetition_base_ms
                 .checked_mul(1u64 << self.sent.saturating_sub(1))
@@ -680,9 +692,18 @@ mod tests {
         assert!(scheduler.multicast_find_response(600));
         scheduler.queued();
         assert!(scheduler.multicast_find_response(700)); // queue is not a send
-        scheduler.sent(710, OfferTrigger::FindResponse);
+        scheduler.sent(710, OfferTrigger::MulticastFindResponse);
         assert!(!scheduler.multicast_find_response(1209));
         assert!(scheduler.multicast_find_response(1210));
+        assert_eq!(scheduler.deadline(), Some(1710));
+        scheduler.sent(1300, OfferTrigger::UnicastFindResponse);
+        assert_eq!(
+            scheduler.deadline(),
+            Some(1710),
+            "unicast Find reply must preserve scheduled multicast deadline"
+        );
+        assert!(!scheduler.multicast_find_response(1799));
+        assert!(scheduler.multicast_find_response(1800));
         scheduler.stop();
         assert!(!scheduler.multicast_find_response(2000));
         scheduler.start(2000);
@@ -821,7 +842,7 @@ mod tests {
         .unwrap();
         scheduler.start(0);
         scheduler.queued();
-        scheduler.sent(50, OfferTrigger::FindResponse);
+        scheduler.sent(50, OfferTrigger::MulticastFindResponse);
         assert!(scheduler.in_initial_wait());
         assert_eq!(scheduler.deadline(), None);
         scheduler.send_failed(60);
@@ -829,19 +850,21 @@ mod tests {
         scheduler.queued();
         scheduler.sent(100, OfferTrigger::Scheduled);
         assert_eq!(scheduler.deadline(), Some(120));
-        scheduler.sent(110, OfferTrigger::FindResponse);
+        scheduler.sent(110, OfferTrigger::MulticastFindResponse);
         assert_eq!(scheduler.deadline(), Some(130));
-        scheduler.sent(125, OfferTrigger::FindResponse);
+        scheduler.sent(125, OfferTrigger::MulticastFindResponse);
         assert_eq!(scheduler.deadline(), Some(145));
         scheduler.sent(145, OfferTrigger::Scheduled);
         assert_eq!(scheduler.deadline(), Some(185));
-        scheduler.sent(160, OfferTrigger::FindResponse);
+        scheduler.sent(160, OfferTrigger::MulticastFindResponse);
         assert_eq!(scheduler.deadline(), Some(200));
         scheduler.sent(200, OfferTrigger::Scheduled);
         assert_eq!(scheduler.deadline(), Some(300));
         scheduler.queued();
         assert_eq!(scheduler.deadline(), None);
-        scheduler.sent(350, OfferTrigger::FindResponse);
+        scheduler.sent(250, OfferTrigger::UnicastFindResponse);
+        assert_eq!(scheduler.deadline(), None);
+        scheduler.sent(350, OfferTrigger::MulticastFindResponse);
         assert_eq!(scheduler.deadline(), Some(450));
         scheduler.stop();
         scheduler.sent(500, OfferTrigger::Scheduled);

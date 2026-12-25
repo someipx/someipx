@@ -82,10 +82,30 @@ def detect_openssl():
     return env_cli or 'openssl'
 
 
+def v6_sockaddr(address, port):
+    return (address, port, 0, IF_INDEX if address.startswith('fe80:') else 0)
+
+
+def bind_v6_socket(kind, address=PEER_V6, port=0, multicast=False):
+    sock = socket.socket(socket.AF_INET6, kind)
+    try:
+        if platform.system() == 'Darwin':
+            # Match crates/platform bind_macos_interface (IPV6_BOUND_IF = 125):
+            # source-address binding and sockaddr scope alone do not constrain
+            # XNU scoped routing on headless macOS runners.
+            sock.setsockopt(socket.IPPROTO_IPV6, 125, IF_INDEX)
+        sock.bind(v6_sockaddr(address, port))
+        if multicast:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, IF_INDEX)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, 1)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 def reserve_v6_port(kind, address):
-    scope = IF_INDEX if address.startswith('fe80:') else 0
-    with socket.socket(socket.AF_INET6, kind) as sock:
-        sock.bind((address, 0, 0, scope))
+    with bind_v6_socket(kind, address, 0) as sock:
         return sock.getsockname()[1]
 
 
@@ -93,10 +113,6 @@ def reserve_v4_port(kind):
     with socket.socket(socket.AF_INET, kind) as sock:
         sock.bind(('127.0.0.1', 0))
         return sock.getsockname()[1]
-
-
-def v6_sockaddr(address, port):
-    return (address, port, 0, IF_INDEX if address.startswith('fe80:') else 0)
 
 
 def make_payload(tag: bytes, seq: int, total_size: int) -> bytes:
@@ -774,13 +790,15 @@ def run(duration: float, out_dir: Path = None):
             def flood_tp_fragments():
                 """Inject incomplete, overlapping, out-of-order, duplicate, and oversized-offset
                 SOME/IP-TP fragments across hundreds of (client_id, session_id, method/event) keys."""
-                v6_socks = [socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) for _ in range(6)]
-                v4_socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(4)]
+                v6_socks = []
+                v4_socks = []
                 try:
-                    for s in v6_socks:
-                        s.bind(v6_sockaddr(PEER_V6, 0))
-                    for s in v4_socks:
+                    for _ in range(6):
+                        v6_socks.append(bind_v6_socket(socket.SOCK_DGRAM))
+                    for _ in range(4):
+                        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                         s.bind(('127.0.0.1', 0))
+                        v4_socks.append(s)
                     target_v6_method = v6_sockaddr(TARGET_V6, ports['plain_udp_v6'])
                     target_v4_method = ('127.0.0.1', ports['plain_udp_v4'])
                     target_v4_event = ('127.0.0.1', ports['target_event_v4'])
@@ -851,12 +869,12 @@ def run(duration: float, out_dir: Path = None):
                 half-open TLS & post-cookie DTLS handshakes."""
                 dtls_target = v6_sockaddr(TARGET_V6, ports['sec_dtls_v6'])
                 tls_target = v6_sockaddr(TARGET_V6, ports['sec_tls_v6'])
-                spoof_socks = [socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) for _ in range(12)]
+                spoof_socks = []
                 held_tls = []
                 held_dtls = []
                 try:
-                    for s in spoof_socks:
-                        s.bind(v6_sockaddr(PEER_V6, 0))
+                    for _ in range(12):
+                        spoof_socks.append(bind_v6_socket(socket.SOCK_DGRAM))
                     round_no = 0
                     while not stop_flood.is_set():
                         round_no += 1
@@ -879,9 +897,8 @@ def run(duration: float, out_dir: Path = None):
                                     old.close()
                                 del held_tls[:4]
                             for mode in ('idle', 'partial'):
-                                ts = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                                ts = bind_v6_socket(socket.SOCK_STREAM)
                                 ts.settimeout(1.5)
-                                ts.bind(v6_sockaddr(PEER_V6, 0))
                                 try:
                                     ts.connect(tls_target)
                                     if mode == 'partial':
@@ -896,9 +913,8 @@ def run(duration: float, out_dir: Path = None):
                                 for old in held_dtls[:3]:
                                     old.close()
                                 del held_dtls[:3]
-                            ds = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                            ds = bind_v6_socket(socket.SOCK_DGRAM)
                             ds.settimeout(0.15)
-                            ds.bind(v6_sockaddr(PEER_V6, 0))
                             rnd = hashlib.sha256(f'postcookie-{round_no}'.encode()).digest()
                             ds.sendto(dtls_client_hello(rnd, cookie=b'', seq=0), dtls_target)
                             try:
@@ -926,11 +942,9 @@ def run(duration: float, out_dir: Path = None):
 
             def flood_malformed_sd():
                 """Inject malformed SOME/IP-SD packets into both IPv6 and IPv4 SD endpoints."""
-                s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                s6 = bind_v6_socket(socket.SOCK_DGRAM, multicast=True)
                 s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
-                    s6.bind(v6_sockaddr(PEER_V6, 0))
-                    s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, IF_INDEX)
                     s4.bind(('127.0.0.1', 0))
                     sd6_unicast = v6_sockaddr(TARGET_V6, ports['sd_v6'])
                     sd6_mcast = (SD_GROUP_V6, ports['sd_v6'], 0, IF_INDEX)
@@ -995,10 +1009,9 @@ def run(duration: float, out_dir: Path = None):
             def flood_malformed_someip():
                 """Inject malformed SOME/IP datagrams (including multi-message UDP datagrams
                 mixing valid framing alongside corrupt frames) and malformed TCP frames."""
-                s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                s6 = bind_v6_socket(socket.SOCK_DGRAM)
                 s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
-                    s6.bind(v6_sockaddr(PEER_V6, 0))
                     s4.bind(('127.0.0.1', 0))
                     u6_dst = v6_sockaddr(TARGET_V6, ports['plain_udp_v6'])
                     u4_dst = ('127.0.0.1', ports['plain_udp_v4'])

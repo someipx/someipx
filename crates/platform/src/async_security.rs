@@ -164,6 +164,7 @@ impl Drop for ContextReset {
         // SAFETY: `self.0` points to `AsyncBio.context` for the duration of `with_stream_context`.
         unsafe {
             *self.0 = 0;
+            openssl_sys::ERR_clear_error();
         }
     }
 }
@@ -173,6 +174,13 @@ fn with_stream_context<R>(
     cx: &mut Context<'_>,
     f: impl FnOnce(&mut ssl::SslStream<AsyncBio>) -> R,
 ) -> (R, bool, bool) {
+    // OpenSSL's `SSL_get_error(3)` inspects the current OS thread's error queue
+    // before checking BIO retry flags; clear any stale error left by unrelated
+    // crypto/DTLS calls on the same reactor thread so `WouldBlock` never turns
+    // into a bogus `SSL_ERROR_SSL`.
+    unsafe {
+        openssl_sys::ERR_clear_error();
+    }
     {
         let bio = ssl.get_mut();
         bio.polled_read = false;
@@ -236,6 +244,7 @@ impl AsyncRead for TlsStream {
     ) -> Poll<io::Result<()>> {
         with_stream_context(&mut self.0, cx, |s| {
             loop {
+                unsafe { openssl_sys::ERR_clear_error() };
                 // SAFETY: `ssl_read_uninit` does not de-initialize `buf` and initializes `0..n`.
                 match s.ssl_read_uninit(unsafe { buf.unfilled_mut() }) {
                     Ok(n) => {
@@ -274,6 +283,7 @@ impl AsyncWrite for TlsStream {
         }
         with_stream_context(&mut self.0, cx, |s| {
             loop {
+                unsafe { openssl_sys::ERR_clear_error() };
                 match s.ssl_write(buf) {
                     Ok(n) => return Poll::Ready(Ok(n)),
                     Err(ref e) if e.code() == ErrorCode::WANT_READ && e.io_error().is_none() => {}
@@ -404,6 +414,7 @@ impl<G> AsyncRead for TlsReadHalf<G> {
         }
         let result = with_stream_context(&mut state.ssl, cx, |s| {
             loop {
+                unsafe { openssl_sys::ERR_clear_error() };
                 // SAFETY: `ssl_read_uninit` does not de-initialize `buf` and initializes `0..n`.
                 match s.ssl_read_uninit(unsafe { buf.unfilled_mut() }) {
                     Ok(n) => {
@@ -487,6 +498,7 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
             let chunk = &buf[..buf.len().min(MAX_TLS_PLAIN_CHUNK)];
             let (outcome, polled_read, _) = with_stream_context(&mut state.ssl, cx, |s| {
                 loop {
+                    unsafe { openssl_sys::ERR_clear_error() };
                     match s.ssl_write(chunk) {
                         Ok(n) => return Poll::Ready(Ok(n)),
                         Err(ref e)
@@ -686,6 +698,7 @@ mod tests {
         security::tls_acceptor,
         security_material::{IdentityMaterial, TrustMaterial},
     };
+    use foreign_types::ForeignType;
     use openssl::{
         asn1::Asn1Time,
         hash::MessageDigest,
@@ -771,6 +784,28 @@ mod tests {
 
                 let (mut c_rd, mut c_wr) = split_tls(c_tls, ());
                 let (mut s_rd, mut s_wr) = split_tls(s_tls, ());
+
+                // Poison the current thread's OpenSSL error queue (simulating an
+                // aborted handshake `SSL_shutdown` on another socket sharing the
+                // reactor thread) and verify an idle `TlsReadHalf::poll_read`
+                // still yields `Poll::Pending` rather than `SSL_ERROR_SSL`.
+                unsafe extern "C" {
+                    fn ERR_peek_error() -> libc::c_ulong;
+                }
+                let unstarted = Ssl::new(&client_ctx).unwrap();
+                unsafe {
+                    let rc = openssl_sys::SSL_shutdown(unstarted.as_ptr());
+                    assert!(rc < 0);
+                    assert_ne!(ERR_peek_error(), 0);
+                }
+                future::poll_fn(|cx| {
+                    let mut probe = [0u8; 16];
+                    let mut rb = ReadBuf::new(&mut probe);
+                    assert!(Pin::new(&mut s_rd).poll_read(cx, &mut rb).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(unsafe { openssl_sys::ERR_get_error() }, 0);
 
                 let rounds = 96usize;
                 let frame_len = 8192usize;

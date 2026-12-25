@@ -698,11 +698,17 @@ fn find_response_send_resets_timer_and_removes_stale_queued_periodic_offer() {
         peer.recv_from(&mut bytes).is_err(),
         "superseded multicast periodic Offer was not sent"
     );
+    let expected_deadline = engine.offered[&key()].schedule.deadline();
     engine
         .receive(find(), peer.local_addr().unwrap(), 2, false)
         .unwrap();
     engine.origin -= Duration::from_millis(100);
-    flush_and_check_cyclic_offer_deadline(&mut engine);
+    engine.flush_outbound().unwrap();
+    assert_eq!(
+        engine.offered[&key()].schedule.deadline(),
+        expected_deadline,
+        "unicast Find response before half-cycle must not reset multicast cyclic timer"
+    );
 }
 #[test]
 fn queue_exhaustion_keeps_due_offer_and_delayed_response_for_retry() {
@@ -2870,7 +2876,7 @@ fn cancelling_the_last_offer_entry_preserves_reserved_subscription_cleanup() {
     ));
     engine.nonblocking = true;
     engine
-        .send_offer(key(), OfferTrigger::FindResponse, address)
+        .send_offer(key(), OfferTrigger::UnicastFindResponse, address)
         .unwrap();
     engine.provided.values().next().unwrap().validity.fail();
     engine
