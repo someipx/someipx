@@ -584,6 +584,7 @@ def run(duration: float, out_dir: Path = None):
                 except Exception as exc:
                     failures.append(f'provider_loop: {exc!r}')
 
+            prov_stream.settimeout(0.2)
             prov_thread = threading.Thread(target=provider_loop, daemon=True)
             prov_thread.start()
 
@@ -1158,10 +1159,12 @@ def run(duration: float, out_dir: Path = None):
             assert conn_metrics['handshake_failures'] > 0, conn_metrics
 
             # 7. Cleanly shut down the healthy provider application on target_daemon and assert
-            # complete resource return to zero via someipxctl status.
+            # complete resource return to zero via someipxctl status. Join provider_loop before
+            # closing IPC descriptors so Linux select(2) never holds fget references past close().
             prov_stop.set()
-            close_app(prov_stream)
             prov_thread.join(timeout=3.0)
+            assert not prov_thread.is_alive(), 'provider thread did not terminate'
+            close_app(prov_stream)
 
             zero_deadline = time.monotonic() + 5.0
             while True:
@@ -1243,14 +1246,14 @@ def run(duration: float, out_dir: Path = None):
             for th in locals().get('healthy_threads', ()):
                 if th.is_alive():
                     th.join(timeout=2.0)
+            prov_th = locals().get('prov_thread')
+            if prov_th is not None and prov_th.is_alive():
+                prov_th.join(timeout=2.0)
             for stream in app_streams:
                 try:
                     close_app(stream)
                 except OSError:
                     pass
-            prov_th = locals().get('prov_thread')
-            if prov_th is not None and prov_th.is_alive():
-                prov_th.join(timeout=2.0)
 
 
 def main():
