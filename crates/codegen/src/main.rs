@@ -1,9 +1,11 @@
-use someipx_codegen::{generate_c_code, generate_rust_code, load_schema_from_files};
+use someipx_codegen::{
+    generate_c_code, generate_cpp_code, generate_rust_code, load_schema_from_files,
+};
 use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "Usage: someipx-gen --schema <schema.sidl> [--profiles <profiles.toml>] [--profile <name>] [--override <override.toml>] [--c-prefix <prefix>] [--rust <out.rs>] [--c-header <out.h>] [--c-source <out.c>]"
+        "Usage: someipx-gen --schema <schema.sidl> [--profiles <profiles.toml>] [--profile <name>] [--override <override.toml>] [--c-prefix <prefix>] [--cpp-namespace <ns>] [--rust <out.rs>] [--c-header <out.h>] [--c-source <out.c>] [--cpp-header <out.hpp>]"
     );
     std::process::exit(2);
 }
@@ -17,6 +19,37 @@ fn is_valid_c_prefix(prefix: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn is_valid_cpp_namespace(ns: &str) -> bool {
+    if ns.is_empty() {
+        return true;
+    }
+    ns.split("::").all(is_valid_c_prefix)
+}
+
+fn default_cpp_namespace_from_path(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("generated_codec");
+    let mut out = String::with_capacity(stem.len() + 1);
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("generated_codec");
+    } else if out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, '_');
+    }
+    if someipx_codegen::cpp_gen::is_cpp_keyword(&out) {
+        out.push('_');
+    }
+    out
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut schema_path: Option<PathBuf> = None;
@@ -24,9 +57,11 @@ fn main() {
     let mut profile_name: Option<String> = None;
     let mut override_path: Option<PathBuf> = None;
     let mut c_prefix = String::new();
+    let mut cpp_namespace: Option<String> = None;
     let mut rust_out: Option<PathBuf> = None;
     let mut c_header_out: Option<PathBuf> = None;
     let mut c_source_out: Option<PathBuf> = None;
+    let mut cpp_header_out: Option<PathBuf> = None;
 
     while let Some(flag) = args.next() {
         let Some(val) = args.next() else {
@@ -44,9 +79,19 @@ fn main() {
                 }
                 c_prefix = val;
             }
+            "--cpp-namespace" => {
+                if !is_valid_cpp_namespace(&val) {
+                    eprintln!(
+                        "invalid --cpp-namespace `{val}` (expected empty or `::`-separated C++ identifiers)"
+                    );
+                    std::process::exit(2);
+                }
+                cpp_namespace = Some(val);
+            }
             "--rust" => rust_out = Some(PathBuf::from(val)),
             "--c-header" => c_header_out = Some(PathBuf::from(val)),
             "--c-source" => c_source_out = Some(PathBuf::from(val)),
+            "--cpp-header" => cpp_header_out = Some(PathBuf::from(val)),
             _ => usage(),
         }
     }
@@ -54,8 +99,14 @@ fn main() {
     let Some(schema_path) = schema_path else {
         usage();
     };
-    if rust_out.is_none() && c_header_out.is_none() && c_source_out.is_none() {
-        eprintln!("at least one output (--rust, --c-header, or --c-source) must be specified");
+    if rust_out.is_none()
+        && c_header_out.is_none()
+        && c_source_out.is_none()
+        && cpp_header_out.is_none()
+    {
+        eprintln!(
+            "at least one output (--rust, --c-header, --c-source, or --cpp-header) must be specified"
+        );
         std::process::exit(2);
     }
 
@@ -90,6 +141,17 @@ fn main() {
         if let Some(path) = c_source_out {
             write_output(&path, &source);
         }
+    }
+
+    if let Some(path) = cpp_header_out {
+        let header_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("generated_codec.hpp");
+        let ns = cpp_namespace.unwrap_or_else(|| default_cpp_namespace_from_path(&path));
+        let ns_guard = ns.replace("::", "_");
+        let guard = header_guard_from_name(&ns_guard, header_name);
+        write_output(&path, &generate_cpp_code(&schema, &guard, &ns));
     }
 }
 

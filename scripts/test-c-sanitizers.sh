@@ -29,6 +29,7 @@ ${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/incl
 ${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_typed_codec_probe.c examples/idl/generated/vehicle.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/typed-codec-probe"
 ${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_embed_hooks_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/embed-hooks-probe"
 ${CXX:-c++} -std=c++17 -fno-exceptions $SAN_FLAGS -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include examples/cpp_application_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-probe"
+${CXX:-c++} -std=c++17 -fno-exceptions -fno-rtti $SAN_FLAGS -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include -Iexamples examples/cpp_typed_codec_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-typed-codec-probe"
 
 python3 - "$work/config.toml" "$work/discovery.toml" "$work/contract.toml" "$work/probe-config.toml" "$work/min-workers.toml" <<'PY'
 import pathlib, platform, re, socket, sys
@@ -71,7 +72,7 @@ while [ ! -S "$work/socket" ]; do
   sleep 0.05
 done
 
-python3 - "$work/discovery-probe" "$work/probe" "$work/socket" "$work/config.toml" "$work/discovery.toml" "$work/contract-probe" "$work/contract.toml" "$work/typed-codec-probe" "$work/probe-config.toml" "$work/embed-hooks-probe" "$work/min-workers.toml" "$work/cpp-probe" <<'PY'
+python3 - "$work/discovery-probe" "$work/probe" "$work/socket" "$work/config.toml" "$work/discovery.toml" "$work/contract-probe" "$work/contract.toml" "$work/typed-codec-probe" "$work/probe-config.toml" "$work/embed-hooks-probe" "$work/min-workers.toml" "$work/cpp-probe" "$work/cpp-typed-codec-probe" <<'PY'
 import pathlib, socket, subprocess, sys
 from ipc import send as ipc_send, recv as ipc_recv
 
@@ -103,5 +104,15 @@ subprocess.run([sys.argv[8], sys.argv[3], sys.argv[4], 'both'], check=True, time
 subprocess.run([sys.argv[10], 'threads', sys.argv[3], sys.argv[11]], check=True, timeout=30)
 subprocess.run([sys.argv[10], 'log', sys.argv[3], sys.argv[11]], check=True, timeout=30)
 subprocess.run([sys.argv[12], sys.argv[3], sys.argv[4]], check=True, timeout=30)
-print('PASS C/C++17 ASAN+UBSAN: all six C99 and C++17 ABI validation probes exited cleanly with zero sanitizer findings')
+subprocess.run([sys.argv[13], sys.argv[3], sys.argv[4], 'both'], check=True, timeout=30)
+c_prov = subprocess.Popen([sys.argv[8], sys.argv[3], sys.argv[4], 'provider'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+try:
+    assert c_prov.stdout.readline().strip() == 'READY'
+    subprocess.run([sys.argv[13], sys.argv[3], sys.argv[4], 'consumer'], check=True, timeout=30)
+    assert c_prov.wait(timeout=30) == 0, c_prov.stderr.read()
+finally:
+    if c_prov.poll() is None:
+        c_prov.kill()
+        c_prov.wait()
+print('PASS C/C++17 ASAN+UBSAN: all seven C99 and C++17 ABI and typed codec validation probes exited cleanly with zero sanitizer findings')
 PY

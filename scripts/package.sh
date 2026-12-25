@@ -149,8 +149,8 @@ def copy_sources(source, destination, patterns):
 for crate in ('config', 'ipc', 'wire', 'observability', 'sdk-rs', 'codegen'):
     copy_sources(f'crates/{crate}/src', out / f'rust/crates/{crate}/src', ('**/*.rs',))
 copy_sources('crates/codegen/tests', out / 'rust/crates/codegen/tests',
-             ('*.rs', '*.py', '*.c', 'codec_vectors.json'))
-copy_sources('examples', out / 'examples', ('**/*.c', '**/*.cpp', '**/*.h', '**/*.rs', '**/*.toml', '**/*.sidl'))
+             ('*.rs', '*.py', '*.c', '*.cpp', '*.hpp', 'codec_vectors.json'))
+copy_sources('examples', out / 'examples', ('**/*.c', '**/*.cpp', '**/*.h', '**/*.hpp', '**/*.rs', '**/*.toml', '**/*.sidl'))
 copy_sources('doc', out / 'doc', ('design.md', 'standards.md'))
 copy_sources('doc/en', out / 'doc/en', ('design.md', 'standards.md'))
 for folder, patterns in (

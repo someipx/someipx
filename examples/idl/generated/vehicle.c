@@ -362,7 +362,7 @@ SX_CODEC_HELPER sx_codec_result sx_r_str_body(sx_rbuf *r, size_t byte_len, sx_st
             while (content_len > 0U && raw[content_len - 1U] == 0U) --content_len;
         }
         size_t i = 0;
-        while (i < content_len) { uint32_t cp = 0; rc = sx_utf8_next(raw, content_len, &i, &cp); if (rc != SX_CODEC_OK) return rc; }
+        while (i < content_len) { uint32_t cp = 0; rc = sx_utf8_next(raw, content_len, &i, &cp); if (rc != SX_CODEC_OK) return rc; if (cp == 0U) return SX_CODEC_INVALID_UTF8; }
         char *buf = (char *)malloc(content_len + 1U);
         if (buf == NULL) return SX_CODEC_OUT_OF_MEMORY;
         if (content_len > 0U) memcpy(buf, raw, content_len);
@@ -391,6 +391,7 @@ SX_CODEC_HELPER sx_codec_result sx_r_str_body(sx_rbuf *r, size_t byte_len, sx_st
     size_t out_pos = 0;
     for (size_t i = 0; i < content_units; ++i) {
         uint16_t u1 = sx_get_u16(raw + i * 2U, le);
+        if (u1 == 0U) { free(buf); return SX_CODEC_INVALID_UTF16; }
         uint32_t cp = 0;
         if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
             if (i + 1U >= content_units) { free(buf); return SX_CODEC_INVALID_UTF16; }
@@ -546,7 +547,7 @@ static sx_codec_result sx_encode_inner_vehicle_status(sx_wbuf *w, const VehicleS
     return sx_encode_body_vehicle_status(w, value);
 }
 static sx_codec_result sx_encode_body_vehicle_status(sx_wbuf *w, const VehicleStatus *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_f32(w, (*(&value->speed_kph)), false); if (rc != SX_CODEC_OK) return rc;
     rc = sx_encode_inner_gear_position(w, (&value->gear)); if (rc != SX_CODEC_OK) return rc;
     for (size_t i_2 = 0; i_2 < 17U; ++i_2) {
@@ -567,7 +568,7 @@ static sx_codec_result sx_decode_inner_vehicle_status(sx_rbuf *r, VehicleStatus 
     return sx_decode_body_vehicle_status(r, out_value);
 }
 static sx_codec_result sx_decode_body_vehicle_status(sx_rbuf *cur, VehicleStatus *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_f32(cur, false, &(*(&out_value->speed_kph))); if (rc != SX_CODEC_OK) return rc;
     rc = sx_decode_inner_gear_position(cur, (&out_value->gear)); if (rc != SX_CODEC_OK) return rc;
     for (size_t i_2 = 0; i_2 < 17U; ++i_2) {
@@ -642,7 +643,7 @@ static sx_codec_result sx_encode_inner_diagnostic_meta(sx_wbuf *w, const Diagnos
     return sx_w_patch_len(w, off, 4, false, w->pos - off - 4 - 0);
 }
 static sx_codec_result sx_encode_body_diagnostic_meta(sx_wbuf *w, const DiagnosticMeta *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u16(w, 4097U, false); if (rc != SX_CODEC_OK) return rc;
     rc = sx_w_u16(w, (*(&value->error_code)), false); if (rc != SX_CODEC_OK) return rc;
     if (value->has_ecu_name) {
@@ -658,7 +659,7 @@ static sx_codec_result sx_decode_inner_diagnostic_meta(sx_rbuf *r, DiagnosticMet
     sx_rbuf sub = {r->buf + r->pos, len, 0, r->offset + r->pos}; r->pos += len; return sx_decode_body_diagnostic_meta(&sub, out_value);
 }
 static sx_codec_result sx_decode_body_diagnostic_meta(sx_rbuf *cur, DiagnosticMeta *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     bool seen_error_code = false;
     bool seen_ecu_name = false;
     while (cur->pos < cur->len) {
@@ -739,7 +740,7 @@ static sx_codec_result sx_encode_inner_sensor_payload(sx_wbuf *w, const SensorPa
     return sx_w_patch_len(w, off, 4, false, w->pos - off - 4 - 2);
 }
 static sx_codec_result sx_encode_body_sensor_payload(sx_wbuf *w, const SensorPayload *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     switch (value->tag) {
     case SENSOR_PAYLOAD_TEMPERATURE: {
         rc = sx_w_len_field(w, 2, false, (size_t)1); if (rc != SX_CODEC_OK) return rc;
@@ -769,7 +770,7 @@ static sx_codec_result sx_decode_inner_sensor_payload(sx_rbuf *r, SensorPayload 
     sx_rbuf sub = {r->buf + r->pos, len, 0, r->offset + r->pos}; r->pos += len; return sx_decode_body_sensor_payload(&sub, out_value);
 }
 static sx_codec_result sx_decode_body_sensor_payload(sx_rbuf *cur, SensorPayload *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     size_t sel = 0;
     rc = sx_r_len_field(cur, 2, false, &sel); if (rc != SX_CODEC_OK) return rc;
     switch (sel) {
@@ -854,7 +855,7 @@ static sx_codec_result sx_encode_inner_drive_flags(sx_wbuf *w, const DriveFlags 
     return sx_encode_body_drive_flags(w, value);
 }
 static sx_codec_result sx_encode_body_drive_flags(sx_wbuf *w, const DriveFlags *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     uint64_t bits = 0;
     bits |= (uint64_t)value->enabled << 0;
     if (value->mode > UINT64_C(7)) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -868,7 +869,7 @@ static sx_codec_result sx_decode_inner_drive_flags(sx_rbuf *r, DriveFlags *out_v
     return sx_decode_body_drive_flags(r, out_value);
 }
 static sx_codec_result sx_decode_body_drive_flags(sx_rbuf *cur, DriveFlags *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     uint16_t bits = 0;
     rc = sx_r_u16(cur, true, &bits); if (rc != SX_CODEC_OK) return rc;
     out_value->enabled = (bits >> 0) & UINT64_C(1);
@@ -920,7 +921,7 @@ static sx_codec_result sx_encode_inner_sensor_batch(sx_wbuf *w, const SensorBatc
     return sx_w_patch_len(w, off, 2, false, w->pos - off - 2 - 0);
 }
 static sx_codec_result sx_encode_body_sensor_batch(sx_wbuf *w, const SensorBatch *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_encode_inner_drive_flags(w, (&value->flags)); if (rc != SX_CODEC_OK) return rc;
     if ((&value->samples)->len < 1U) return SX_CODEC_BOUNDS_EXCEEDED;
     if ((&value->samples)->len > 3U) return SX_CODEC_BOUNDS_EXCEEDED;
@@ -955,7 +956,7 @@ static sx_codec_result sx_decode_inner_sensor_batch(sx_rbuf *r, SensorBatch *out
     sx_rbuf sub = {r->buf + r->pos, len, 0, r->offset + r->pos}; r->pos += len; return sx_decode_body_sensor_batch(&sub, out_value);
 }
 static sx_codec_result sx_decode_body_sensor_batch(sx_rbuf *cur, SensorBatch *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_decode_inner_drive_flags(cur, (&out_value->flags)); if (rc != SX_CODEC_OK) return rc;
     { size_t vlen_1 = 0; rc = sx_r_len_field(cur, 1, false, &vlen_1); if (rc != SX_CODEC_OK) return rc;
       if (vlen_1 > cur->len - cur->pos) return SX_CODEC_TRUNCATED;
@@ -1072,7 +1073,7 @@ static sx_codec_result sx_encode_inner_fixed_text(sx_wbuf *w, const FixedText *v
     return sx_encode_body_fixed_text(w, value);
 }
 static sx_codec_result sx_encode_body_fixed_text(sx_wbuf *w, const FixedText *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_fixed_str(w, *(&value->text), 10U, SX_ENC_UTF16BE, true, true); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1081,7 +1082,7 @@ static sx_codec_result sx_decode_inner_fixed_text(sx_rbuf *r, FixedText *out_val
     return sx_decode_body_fixed_text(r, out_value);
 }
 static sx_codec_result sx_decode_body_fixed_text(sx_rbuf *cur, FixedText *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     rc = sx_r_fixed_str(cur, 10U, SX_ENC_UTF16BE, true, true, (&out_value->text)); if (rc != SX_CODEC_OK) return rc;
     return SX_CODEC_OK;
 }
@@ -1130,7 +1131,7 @@ static sx_codec_result sx_encode_inner_tagged_reading(sx_wbuf *w, const TaggedRe
     return sx_w_patch_len(w, off, 4, false, w->pos - off - 4 - 0);
 }
 static sx_codec_result sx_encode_body_tagged_reading(sx_wbuf *w, const TaggedReading *value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)w; (void)value; (void)rc;
     rc = sx_w_u16(w, 28675U, false); if (rc != SX_CODEC_OK) return rc;
     { size_t tp_0 = 0; rc = sx_w_reserve(w, 4, &tp_0); if (rc != SX_CODEC_OK) return rc; size_t tb_0 = w->pos;
       rc = sx_encode_body_sensor_payload(w, (&value->payload)); if (rc != SX_CODEC_OK) return rc;
@@ -1150,7 +1151,7 @@ static sx_codec_result sx_decode_inner_tagged_reading(sx_rbuf *r, TaggedReading 
     sx_rbuf sub = {r->buf + r->pos, len, 0, r->offset + r->pos}; r->pos += len; return sx_decode_body_tagged_reading(&sub, out_value);
 }
 static sx_codec_result sx_decode_body_tagged_reading(sx_rbuf *cur, TaggedReading *out_value) {
-    sx_codec_result rc = SX_CODEC_OK;
+    sx_codec_result rc = SX_CODEC_OK; (void)cur; (void)out_value; (void)rc;
     bool seen_payload = false;
     bool seen_metadata = false;
     while (cur->pos < cur->len) {

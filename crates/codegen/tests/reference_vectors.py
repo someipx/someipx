@@ -118,6 +118,44 @@ static void count_free(void *p) { if (p) --live_allocations; free(p); }
         subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-pedantic', '-Wall', '-Wextra', '-Werror',
                         '-I', directory, tmp / 'vectors.c', '-o', tmp / 'vectors'], check=True)
         subprocess.run([tmp / 'vectors'], check=True)
+
+        # Also validate the header-only C++17 RAII codec under -fno-exceptions -fno-rtti
+        # with global operator new/delete tracking to verify zero leaks on both success and failure.
+        cpp_src = [
+            '#include <cassert>',
+            '#include <cstdlib>',
+            '#include <cstring>',
+            '#include <new>',
+            'static size_t live_cpp_allocations = 0;',
+            'void* operator new(std::size_t n) { if (n == 0) n = 1; void* p = std::malloc(n); if (!p) std::abort(); ++live_cpp_allocations; return p; }',
+            'void* operator new[](std::size_t n) { return ::operator new(n); }',
+            'void operator delete(void* p) noexcept { if (p) { --live_cpp_allocations; std::free(p); } }',
+            'void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }',
+            'void operator delete[](void* p) noexcept { ::operator delete(p); }',
+            'void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }',
+            f'#include "{schema}.hpp"',
+            'int main() {',
+        ]
+        for name, raw, expected in cases:
+            cpp_src.append(f'{{ const uint8_t raw[] = {c_literal(raw)};')
+            cpp_src.append(f'  auto dec = {schema}::decode<{schema}::{name}>(raw, {len(raw)}U);')
+            if expected is None:
+                cpp_src.append('  assert(!dec.ok());')
+            else:
+                cpp_src.append(f'  assert(dec.ok() && dec.bytes_consumed() == {len(raw)}U);')
+                cpp_src.append(f'  auto enc = {schema}::encode(*dec);')
+                cpp_src.append('  assert(enc.ok());')
+                cpp_src.append(f'  const uint8_t expected[] = {c_literal(expected)};')
+                cpp_src.append(f'  assert(enc.size() == {len(expected)}U && ({len(expected)}U == 0U || std::memcmp(enc.data(), expected, {len(expected)}U) == 0));')
+                if name == 'DriveFlags' and raw == bytes.fromhex('29a5'):
+                    cpp_src.append('  assert(dec->enabled && dec->mode == 5U && dec->counter == 0xa5U);')
+            cpp_src.append('} assert(live_cpp_allocations == 0U);')
+        cpp_src.append('return 0; }')
+        (tmp / 'vectors.cpp').write_text('\n'.join(cpp_src) + '\n')
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-fno-exceptions', '-fno-rtti',
+                        '-Wall', '-Wextra', '-Werror', '-Wpedantic',
+                        '-I', directory, tmp / 'vectors.cpp', '-o', tmp / 'vectors_cpp'], check=True)
+        subprocess.run([tmp / 'vectors_cpp'], check=True)
     for name, raw, expected in cases:
         print(name, raw.hex() or '-', expected.hex() if expected is not None else '-')
 

@@ -1,7 +1,8 @@
 #![cfg(unix)]
 
 use someipx_codegen::{
-    CodegenError, generate_c_code, generate_rust_code, load_schema_from_str, parse_profiles_str,
+    CodegenError, generate_c_code, generate_cpp_code, generate_rust_code, load_schema_from_str,
+    parse_profiles_str,
 };
 use someipx_sdk::{
     Application, Config, FieldAccessors, Instance, MethodResponse, MethodResult, MinorMatch,
@@ -357,7 +358,21 @@ fn generated_files_match_schema() {
             &format!("SOMEIPX_GEN_{}_H", name.to_uppercase()),
             "",
         );
-        for (ext, content) in [("rs", generate_rust_code(&schema)), ("h", h), ("c", c)] {
+        let hpp = generate_cpp_code(
+            &schema,
+            &format!(
+                "SOMEIPX_GEN_{}_{}_HPP",
+                name.to_uppercase(),
+                name.to_uppercase()
+            ),
+            name,
+        );
+        for (ext, content) in [
+            ("rs", generate_rust_code(&schema)),
+            ("h", h),
+            ("c", c),
+            ("hpp", hpp),
+        ] {
             assert_eq!(
                 content,
                 std::fs::read_to_string(base.join(format!("generated/{name}.{ext}"))).unwrap(),
@@ -1295,6 +1310,412 @@ int main(void) {
         "C multi-profile run failed:\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
+
+    // Also verify two distinct C++17 headers generated from the same .sidl with different
+    // profiles/namespaces coexist cleanly in one -fno-exceptions -fno-rtti translation unit.
+    let hpp1 = generate_cpp_code(&s1, "GEN_SVC_A_HPP", "cfg1");
+    let hpp2 = generate_cpp_code(&s2, "GEN_SVC_B_HPP", "cfg2");
+    std::fs::write(dir.join("svc_a.hpp"), hpp1).unwrap();
+    std::fs::write(dir.join("svc_b.hpp"), hpp2).unwrap();
+    std::fs::write(
+        dir.join("main.cpp"),
+        r#"
+#include <cassert>
+#include "svc_a.hpp"
+#include "svc_b.hpp"
+
+int main() {
+    cfg1::Frame f1{0x1234U, cfg1::Mode::Safe, {10U, 20U, 30U, 40U}, "ok"};
+    cfg2::Frame f2{0x1234U, cfg2::Mode::Safe, {10U, 20U, 30U, 40U}, "ok"};
+
+    auto e1 = f1.encode();
+    auto e2 = f2.encode();
+    assert(e1.ok() && e1.size() == 23U);
+    assert(e2.ok() && e2.size() == 11U);
+    assert(e1.bytes()[4] == 0x12U && e1.bytes()[5] == 0x34U);
+    assert(e2.bytes()[0] == 0x34U && e2.bytes()[1] == 0x12U);
+
+    auto d1 = cfg1::Frame::decode(e1.bytes());
+    auto d2 = cfg2::Frame::decode(e2.bytes());
+    assert(d1.ok() && *d1 == f1);
+    assert(d2.ok() && *d2 == f2);
+
+    cfg1::Meta m1{0x55U, std::string("tlv")};
+    cfg2::Meta m2{0x55U, std::nullopt};
+    auto me1 = m1.encode();
+    auto me2 = m2.encode();
+    assert(me1.ok() && me2.ok());
+    auto md1 = cfg1::Meta::decode(me1.bytes());
+    auto md2 = cfg2::Meta::decode(me2.bytes());
+    assert(md1.ok() && *md1 == m1);
+    assert(md2.ok() && *md2 == m2);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".to_string());
+    let cpp_exe = dir.join("multi_profile_cpp_test");
+    let cpp_compile = Command::new(&cxx)
+        .args([
+            "-std=c++17",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            dir.join("main.cpp").to_str().unwrap(),
+            "-I",
+            dir.to_str().unwrap(),
+            "-o",
+            cpp_exe.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile multi-profile C++17 test");
+    assert!(
+        cpp_compile.status.success(),
+        "C++17 multi-profile compile failed:\n{}",
+        String::from_utf8_lossy(&cpp_compile.stderr)
+    );
+    let cpp_run = Command::new(&cpp_exe)
+        .output()
+        .expect("run multi-profile C++17 test");
+    assert!(
+        cpp_run.status.success(),
+        "C++17 multi-profile run failed:\n{}",
+        String::from_utf8_lossy(&cpp_run.stderr)
+    );
+}
+
+#[test]
+fn cpp_and_cross_language_via_someipxd() {
+    let root = repo_root();
+    let debug_dir = std::env::var_os("SOMEIPX_LIB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target_debug_dir(&root));
+    let include_dir = std::env::var_os("SOMEIPX_INCLUDE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("crates/sdk-c/include"));
+    let lib_c_dylib = debug_dir.join("libsomeipx_sdk_c.dylib");
+    let lib_c_so = debug_dir.join("libsomeipx_sdk_c.so");
+    assert!(
+        lib_c_dylib.exists() || lib_c_so.exists(),
+        "libsomeipx_sdk_c missing in {}; run `cargo build -p someipx-sdk-c` first",
+        debug_dir.display()
+    );
+
+    let cpp_bin = unique_tmp_path("cpp_typed_codec_probe", "bin");
+    let _cpp_guard = TempFile(cpp_bin.clone());
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".to_string());
+    let rpath_arg = format!("-Wl,-rpath,{}", debug_dir.display());
+    let cpp_compile = Command::new(&cxx)
+        .args([
+            "-std=c++17",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-pthread",
+            "-I",
+            include_dir.to_str().unwrap(),
+            "-I",
+            root.join("examples").to_str().unwrap(),
+            root.join("examples/cpp_typed_codec_probe.cpp")
+                .to_str()
+                .unwrap(),
+            "-L",
+            debug_dir.to_str().unwrap(),
+            "-lsomeipx_sdk_c",
+            &rpath_arg,
+            "-o",
+            cpp_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke C++17 compiler");
+    assert!(
+        cpp_compile.status.success(),
+        "C++17 compile failed:\n{}",
+        String::from_utf8_lossy(&cpp_compile.stderr)
+    );
+
+    let c_bin = unique_tmp_path("c_typed_codec_for_cpp", "bin");
+    let _c_guard = TempFile(c_bin.clone());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let c_compile = Command::new(&cc)
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            "-I",
+            include_dir.to_str().unwrap(),
+            "-I",
+            root.join("examples").to_str().unwrap(),
+            root.join("examples/c_typed_codec_probe.c")
+                .to_str()
+                .unwrap(),
+            root.join("examples/idl/generated/vehicle.c")
+                .to_str()
+                .unwrap(),
+            "-L",
+            debug_dir.to_str().unwrap(),
+            "-lsomeipx_sdk_c",
+            &rpath_arg,
+            "-o",
+            c_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke C compiler");
+    assert!(
+        c_compile.status.success(),
+        "C compile failed:\n{}",
+        String::from_utf8_lossy(&c_compile.stderr)
+    );
+
+    // 1. Pure C++17 <-> someipxd <-> C++17 (including live malformed RR wire rejection)
+    {
+        let daemon = spawn_daemon(&root);
+        let (_owner, cfg) = temp_config_file(&root, &daemon, "fixture-owner");
+        let out = Command::new(&cpp_bin)
+            .args([
+                daemon.socket.to_str().unwrap(),
+                cfg.0.to_str().unwrap(),
+                "both",
+            ])
+            .output()
+            .expect("run C++17 both probe");
+        assert!(
+            out.status.success(),
+            "C++17 both probe failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Rust Provider <-> someipxd <-> C++17 Consumer
+    {
+        let daemon = spawn_daemon(&root);
+        let (provider, cfg) = temp_config_file(&root, &daemon, "rust-to-cpp-provider");
+        let (ff_tx, ff_rx) = mpsc::channel();
+        let rr_seen = Arc::new(AtomicBool::new(false));
+        let setter_seen = Arc::new(AtomicBool::new(false));
+        let service = spawn_rust_provider(&provider, ff_tx, rr_seen.clone(), setter_seen.clone());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_pub = stop.clone();
+        let pub_provider = provider.clone();
+        let pub_thread = std::thread::spawn(move || {
+            let payload = SensorPayload::Temperature(36.5).encode().unwrap();
+            while !stop_pub.load(Ordering::Relaxed) {
+                let _ = pub_provider
+                    .publish_event(service, 0x8001, payload.clone().into())
+                    .and_then(|op| op.wait_blocking(Duration::from_secs(1)));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let out = Command::new(&cpp_bin)
+            .args([
+                daemon.socket.to_str().unwrap(),
+                cfg.0.to_str().unwrap(),
+                "consumer",
+            ])
+            .output()
+            .expect("run C++17 consumer probe");
+        stop.store(true, Ordering::Relaxed);
+        pub_thread.join().unwrap();
+        assert!(
+            out.status.success(),
+            "Rust->C++17 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(rr_seen.load(Ordering::SeqCst));
+        assert!(setter_seen.load(Ordering::SeqCst));
+        assert_eq!(
+            ff_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            sample_diag_meta()
+        );
+        provider.shutdown_blocking().unwrap();
+    }
+
+    // 3. C++17 Provider <-> someipxd <-> Rust Consumer
+    {
+        let daemon = spawn_daemon(&root);
+        let (_owner, cfg) = temp_config_file(&root, &daemon, "fixture-owner");
+        let mut cpp_provider = Command::new(&cpp_bin)
+            .args([
+                daemon.socket.to_str().unwrap(),
+                cfg.0.to_str().unwrap(),
+                "provider",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn C++17 provider");
+        let stdout = cpp_provider.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        reader.read_line(&mut ready_line).unwrap();
+        assert_eq!(
+            ready_line.trim(),
+            "READY",
+            "C++17 provider did not emit READY"
+        );
+
+        let consumer = Application::connect_blocking(
+            &daemon.socket,
+            "rust-from-cpp-consumer",
+            Config::from_file(&cfg.0).unwrap(),
+        )
+        .unwrap();
+        let (watch, token) =
+            resolve_service_blocking(&consumer, service_id().service_id, Duration::from_secs(3));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let sub_ev = consumer
+            .subscribe(
+                &token,
+                0x8001,
+                move |event| {
+                    let _ = ev_tx.send(SensorPayload::decode(event.payload.as_slice()).unwrap());
+                },
+                |_| {},
+            )
+            .unwrap();
+        sub_ev.wait_active_blocking(Duration::from_secs(2)).unwrap();
+
+        let (fld_tx, fld_rx) = mpsc::channel();
+        let sub_fld = consumer
+            .subscribe(
+                &token,
+                0x8002,
+                move |event| {
+                    let _ = fld_tx.send(GearPosition::decode(event.payload.as_slice()).unwrap());
+                },
+                |_| {},
+            )
+            .unwrap();
+        sub_fld
+            .wait_active_blocking(Duration::from_secs(2))
+            .unwrap();
+
+        assert_eq!(
+            ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            SensorPayload::Temperature(36.5)
+        );
+
+        let rr = call_blocking(
+            &consumer,
+            &token,
+            1,
+            sample_request_status().encode().unwrap(),
+            Duration::from_secs(2),
+        );
+        match rr.outcome {
+            RequestOutcome::Response(resp) => assert_eq!(
+                VehicleStatus::decode(resp.payload.as_slice()).unwrap(),
+                sample_response_status()
+            ),
+            other => panic!("unexpected C++17->Rust RR outcome: {other:?}"),
+        }
+
+        let setter_res = call_blocking(
+            &consumer,
+            &token,
+            3,
+            GearPosition::Reverse.encode().unwrap(),
+            Duration::from_secs(2),
+        );
+        match setter_res.outcome {
+            RequestOutcome::Response(resp) => assert_eq!(
+                GearPosition::decode(resp.payload.as_slice()).unwrap(),
+                GearPosition::Reverse
+            ),
+            other => panic!("unexpected C++17->Rust setter outcome: {other:?}"),
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_reverse_notify = false;
+        while Instant::now() < deadline {
+            if let Ok(GearPosition::Reverse) = fld_rx.recv_timeout(Duration::from_millis(200)) {
+                got_reverse_notify = true;
+                break;
+            }
+        }
+        assert!(
+            got_reverse_notify,
+            "expected Reverse field notification from C++17 provider"
+        );
+
+        let getter_res = call_blocking(&consumer, &token, 2, Vec::new(), Duration::from_secs(2));
+        match getter_res.outcome {
+            RequestOutcome::Response(resp) => assert_eq!(
+                GearPosition::decode(resp.payload.as_slice()).unwrap(),
+                GearPosition::Reverse
+            ),
+            other => panic!("unexpected C++17->Rust getter outcome: {other:?}"),
+        }
+
+        let ff = call_blocking(
+            &consumer,
+            &token,
+            4,
+            sample_diag_meta().encode().unwrap(),
+            Duration::from_secs(2),
+        );
+        assert!(matches!(ff.outcome, RequestOutcome::Sent));
+
+        consumer.stop_watch_service(&watch).unwrap();
+        consumer.shutdown_blocking().unwrap();
+
+        let status = cpp_provider.wait().expect("wait C++17 provider");
+        assert!(
+            status.success(),
+            "C++17 provider failed with status {status}"
+        );
+    }
+
+    // 4. C++17 Provider <-> someipxd <-> C99 Consumer
+    {
+        let daemon = spawn_daemon(&root);
+        let (_owner, cfg) = temp_config_file(&root, &daemon, "fixture-owner");
+        let mut cpp_provider = Command::new(&cpp_bin)
+            .args([
+                daemon.socket.to_str().unwrap(),
+                cfg.0.to_str().unwrap(),
+                "provider",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn C++17 provider for C99 consumer");
+        let stdout = cpp_provider.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        reader.read_line(&mut ready_line).unwrap();
+        assert_eq!(ready_line.trim(), "READY");
+
+        let c_out = Command::new(&c_bin)
+            .args([
+                daemon.socket.to_str().unwrap(),
+                cfg.0.to_str().unwrap(),
+                "consumer",
+            ])
+            .output()
+            .expect("run C99 consumer against C++17 provider");
+        assert!(
+            c_out.status.success(),
+            "C++17->C99 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&c_out.stdout),
+            String::from_utf8_lossy(&c_out.stderr)
+        );
+        let status = cpp_provider.wait().expect("wait C++17 provider");
+        assert!(status.success(), "C++17 provider failed after C99 consumer");
+    }
 }
 
 struct TempDir(PathBuf);
