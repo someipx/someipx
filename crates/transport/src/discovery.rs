@@ -5,7 +5,7 @@ use someipx_observability::{KeyedRateLimiter, Suppressed};
 #[cfg(test)]
 use someipx_wire::Message;
 
-static SD_RATE: KeyedRateLimiter<8> = KeyedRateLimiter::protocol();
+static SD_RATE: KeyedRateLimiter<9> = KeyedRateLimiter::protocol();
 const RATE_ACK_DOWNGRADE: usize = 0;
 const RATE_TRANSMIT: usize = 1;
 const RATE_DECODE: usize = 2;
@@ -14,6 +14,7 @@ const RATE_OFFER: usize = 4;
 const RATE_SUBSCRIBE_NACK: usize = 5;
 const RATE_ACK_REJECT: usize = 6;
 const RATE_ENTRY_DROP: usize = 7;
+const RATE_PEER_REBOOT: usize = 8;
 use someipx_wire::protocol::ip_protocol;
 use someipx_wire::sd::{
     DecodeError, Entry, Lease, OfferScheduler, OfferTiming, OfferTrigger, OptionValue, Packet,
@@ -2995,12 +2996,22 @@ impl DiscoveryEngine {
                     true
                 }
             });
-            log::info!(
-                target: "network.sd",
-                "event=peer_rebooted peer={source} multicast={multicast} ses=0x{session:04x} lost_offers={gone_count} revoked_subs={revoked_subs}"
-            );
-            self.provider_subscription_revision =
-                self.provider_subscription_revision.wrapping_add(1);
+            if gone_count > 0 || revoked_subs > 0 {
+                log::info!(
+                    target: "network.sd",
+                    "event=peer_rebooted peer={source} multicast={multicast} ses=0x{session:04x} lost_offers={gone_count} revoked_subs={revoked_subs}"
+                );
+            } else if let Some(suppressed) = SD_RATE.check(RATE_PEER_REBOOT) {
+                log::info!(
+                    target: "network.sd",
+                    "event=peer_rebooted peer={source} multicast={multicast} ses=0x{session:04x} lost_offers=0 revoked_subs=0{}",
+                    Suppressed(suppressed)
+                );
+            }
+            if revoked_subs > 0 {
+                self.provider_subscription_revision =
+                    self.provider_subscription_revision.wrapping_add(1);
+            }
             if let Err(error) = self.emit(Event::PeerRestarted(source)) {
                 first_error.get_or_insert(error);
             }

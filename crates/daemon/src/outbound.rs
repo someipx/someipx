@@ -14,9 +14,8 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     net::SocketAddr,
-    pin::Pin,
     rc::{Rc, Weak},
-    task::{Context, Poll},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -485,46 +484,6 @@ fn allocate_client_id(
             someipx_runtime::client_id_quarantine(transport, tp_timeout_ms),
         )
         .map(Rc::new)
-}
-// The stream owns its CID lease. The actual socket/TLS object is dropped first,
-// and the CID returns to the pool only after both split I/O halves are gone.
-struct ClientIo<S> {
-    inner: S,
-    _client: Rc<ClientId>,
-}
-impl<S: AsyncRead + Unpin> AsyncRead for ClientIo<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-impl<S: AsyncWrite + Unpin> AsyncWrite for ClientIo<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, buf)
-    }
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
 }
 fn new_association(definition: Definition, next: u32) -> io::Result<Rc<Association>> {
     let client_id = allocate_client_id(
@@ -1173,8 +1132,19 @@ async fn plain_tcp(
         readiness,
     }
 }
+#[cfg(test)]
 async fn stream<S: AsyncRead + AsyncWrite + Unpin + 'static>(
     socket: S,
+    diagnostic: someipx_runtime::connections::Connection,
+    local: Option<SocketAddr>,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+) -> Connection {
+    let (read, write) = tokio::io::split(socket);
+    stream_halves(read, write, diagnostic, local, receive_return_code).await
+}
+async fn stream_halves<R: AsyncRead + Unpin + 'static, W: AsyncWrite + Unpin + 'static>(
+    mut read: R,
+    mut write: W,
     diagnostic: someipx_runtime::connections::Connection,
     local: Option<SocketAddr>,
     receive_return_code: someipx_wire::ReceiveReturnCode,
@@ -1182,7 +1152,6 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin + 'static>(
     let readiness = Readiness::new();
     readiness.local.set(local);
     readiness.active.set(true);
-    let (mut read, mut write) = tokio::io::split(socket);
     let (tx, events) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
     let (writer, mut jobs) = mpsc::channel::<SendJob>(OUTBOUND_QUEUE_ITEMS);
     let writer_busy = Rc::new(Cell::new(false));
@@ -1957,16 +1926,8 @@ async fn connect_work(
             )
             .await?;
             let local = socket.get_ref().local_addr()?;
-            Ok(stream(
-                ClientIo {
-                    inner: socket,
-                    _client: client_id,
-                },
-                diagnostic,
-                Some(local),
-                d.receive_return_code,
-            )
-            .await)
+            let (read, write) = someipx_platform::async_security::split_tls(socket, client_id);
+            Ok(stream_halves(read, write, diagnostic, Some(local), d.receive_return_code).await)
         }
         Transport::Dtls => {
             #[cfg(unix)]

@@ -2691,3 +2691,94 @@ async fn tp_separation_spaces_consecutive_segments_and_honors_binding_invalidati
         "expected >= 3 gaps * 8ms spacing, got {elapsed:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn notification_lifetime_drains_pending_tcp_accept_before_listener_poll() {
+    use someipx_runtime::connections::{Identity, Monitor};
+    let iface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let doc = someipx_config::ConfigDocument::parse(
+        "tcp-drain",
+        &format!(
+            "schema_version = 1\n\
+            [[domains]]\nname = 'd'\ninterface = '{iface}'\naddress = '127.0.0.1'\n\
+            [[services]]\ndomain = 'd'\nservice_id = 0x3200\ninstance_id = 1\nmajor = 1\ntcp_port = 0\ngroups = [1]\n\
+            [[services.events]]\nid = 0x8001\ngroups = [1]\ntransport = 'tcp'\n"
+        ),
+    )
+    .unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut doc = doc;
+    doc.services[0].contract.tcp_port = Some(port);
+    let mut store = someipx_config::ConfigStore::new();
+    store.attach("tcp-drain", vec![doc]).unwrap();
+    let effective = store.effective().clone();
+    let service = effective.services.values().next().unwrap().clone();
+    let service_key = key(&service);
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let ctx = WorkerContext::for_test(std::sync::Arc::new(someipx_runtime::Runtime::new(1)));
+    ctx.endpoints().prepare(&effective).unwrap();
+    let epoch = ctx.endpoints().generation(addr, false, false).unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let diagnostic = Monitor::default().register(Identity {
+        domain: "d".into(),
+        services: vec![service_key.clone()],
+        role: "listener",
+        transport: "tcp",
+        local: Some(addr),
+        peer: None,
+        recoverable: true,
+    });
+    let table: Table = Rc::new(RefCell::new(Rc::new(vec![service])));
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let listener_task = tokio::task::spawn_local(endpoint(
+                EndpointConfig {
+                    epoch,
+                    interface: iface.into(),
+                    socket_buffers: Default::default(),
+                    socket_qos: Default::default(),
+                    tcp_keepalive: Default::default(),
+                    multicast_ttl: None,
+                    addr,
+                    transport: Transport::Tcp,
+                    budget: usize::MAX,
+                    profile: None,
+                    drain: false,
+                    tp_timeout_ms: 1000,
+                    tp_separation_time_us: 0,
+                    receive_return_code: Default::default(),
+                },
+                table,
+                ctx.clone(),
+                stop_rx,
+                diagnostic,
+            ));
+            // Let `endpoint` bind and enter its accept select once.
+            tokio::task::yield_now().await;
+
+            // Connect synchronously via std so `listener_task` has NOT been polled
+            // since the kernel completed the 3-way TCP handshake (simulating UDP
+            // SubscribeEventgroup arriving before `listener.accept()` wakes).
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            let client_peer = client.local_addr().unwrap();
+            let lifetime = ctx
+                .gateway()
+                .notification_lifetime(&service_key, client_peer, &Transport::Tcp)
+                .expect("notification_lifetime must drain pending TCP accept immediately");
+            assert!(lifetime());
+
+            drop(client);
+            let _ = stop_tx.send(true);
+            listener_task.await.unwrap().unwrap();
+        })
+        .await;
+}

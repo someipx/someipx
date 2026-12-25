@@ -1194,7 +1194,7 @@ mod tests {
 /// Async TLS/DTLS connections use `async_security` and `async_dtls`.
 pub mod security_material;
 pub mod security {
-    use openssl::ssl::{SslAcceptor, SslMethod, SslVersion};
+    use openssl::ssl::{SslAcceptor, SslMethod, SslMode, SslVersion};
     use std::io;
     fn error(e: impl std::fmt::Display) -> io::Error {
         io::Error::other(e.to_string())
@@ -1208,6 +1208,11 @@ pub mod security {
         acceptor
             .set_min_proto_version(Some(SslVersion::TLS1_2))
             .map_err(error)?;
+        acceptor.set_mode(
+            SslMode::AUTO_RETRY
+                | SslMode::ACCEPT_MOVING_WRITE_BUFFER
+                | SslMode::ENABLE_PARTIAL_WRITE,
+        );
         super::security_material::install_identity(&mut acceptor, identity)?;
         if let Some(policy) = client_auth {
             super::security_material::install_server_client_auth(&mut acceptor, &policy)?;

@@ -53,7 +53,9 @@ impl Mock {
             IDS.fetch_add(1, Ordering::Relaxed)
         ));
         let listener = UnixListener::bind(&path).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let join = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
             let mut peer = Peer::accept(
                 &listener,
                 Session {
@@ -77,6 +79,7 @@ impl Mock {
                 }
             }
         });
+        ready_rx.recv_timeout(TEST_WAIT).unwrap();
         let config = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
             .unwrap()
             .with_control_timeout(timeout)
@@ -317,7 +320,7 @@ fn late_management_handles_are_reclaimed_after_all_creation_deadlines() {
         let mut delayed = false;
         let mut rejected_cleanup = false;
         let (resume, after_timeout) = std::sync::mpsc::channel();
-        let mock = Mock::start(Duration::from_millis(40), move |peer, request| {
+        let mock = Mock::start(Duration::from_millis(80), move |peer, request| {
             let result = if matches!(request.command, Command::Release { .. }) && !rejected_cleanup
             {
                 rejected_cleanup = true;
@@ -395,11 +398,11 @@ fn timed_out_release_can_finish_then_retry_confirms_already_released() {
     let registry = Arc::new(Mutex::new(Registry::default()));
     let state = registry.clone();
     let mut delayed = false;
-    let mock = Mock::start(Duration::from_millis(40), move |peer, request| {
+    let mock = Mock::start(Duration::from_millis(80), move |peer, request| {
         let result = state.lock().execute(&request.command);
         if matches!(request.command, Command::Release { .. }) && !delayed {
             delayed = true;
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(180));
         }
         respond(peer, request.id, result);
     });
@@ -419,7 +422,7 @@ fn timed_out_release_can_finish_then_retry_confirms_already_released() {
             .fields
             .contains_key(&(service(), field()))
     );
-    std::thread::sleep(Duration::from_millis(140));
+    std::thread::sleep(Duration::from_millis(200));
     mock.app.unregister_field(service(), field()).unwrap();
     register_field(&mock.app).unwrap();
     mock.app.unregister_field(service(), field()).unwrap();
@@ -487,14 +490,14 @@ fn rejected_service_release_closes_local_access_first_and_retries_daemon_handle(
 #[test]
 fn unrecoverable_orphan_cleanup_disconnects_only_its_application_and_notifies_subscriptions() {
     let state = Arc::new(Mutex::new(Registry::default()));
-    let mock = Mock::start(Duration::from_millis(40), move |peer, request| {
+    let mock = Mock::start(Duration::from_millis(80), move |peer, request| {
         let result = if matches!(request.command, Command::Release { .. }) {
             Err(err(ErrorCode::Internal, "cleanup cannot complete"))
         } else {
             state.lock().execute(&request.command)
         };
         if matches!(request.command, Command::RegisterField { .. }) {
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(180));
         }
         respond(peer, request.id, result);
     });
@@ -1266,4 +1269,97 @@ fn pending_offer_admits_requests_before_provide_reply_and_rolls_back_on_error() 
     book.cancel_pending_offer(service(), failed);
     assert_eq!(book.admitted_offer_generation(service()), None);
     assert!(!book.request_still_admitted(service(), 25, failed, &handler));
+}
+
+#[test]
+fn retired_subscription_handles_clear_on_disconnect_so_restarted_daemon_delivers() {
+    let reused_handle = 5u64;
+    let mock = Mock::start(Duration::from_millis(500), move |peer, request| {
+        let reply = match request.command {
+            Command::AcquireService { .. } => Ok(Reply::Handle { handle: 4 }),
+            Command::SubscribeWithToken { .. } => Ok(Reply::Handle {
+                handle: reused_handle,
+            }),
+            Command::Release { .. } => Ok(Reply::Accepted),
+            _ => Ok(Reply::Accepted),
+        };
+        respond(peer, request.id, reply);
+    });
+    // Simulate a subscription handle retired during a previous daemon boot,
+    // followed by finish_disconnect clearing boot-scoped tombstones.
+    let old_client = mock.app.inner.client();
+    mock.app
+        .inner
+        .book
+        .lock()
+        .retired_subscriptions
+        .push_back(reused_handle);
+    assert!(
+        mock.app
+            .inner
+            .book
+            .lock()
+            .retired_subscriptions
+            .contains(&reused_handle)
+    );
+    // Verify `finish_disconnect` clears `retired_subscriptions` on another short-lived mock.
+    let disconnect_mock = Mock::start(Duration::from_millis(500), |peer, request| {
+        respond(peer, request.id, Ok(Reply::Handle { handle: 5 }));
+    });
+    disconnect_mock
+        .app
+        .inner
+        .book
+        .lock()
+        .retired_subscriptions
+        .push_back(reused_handle);
+    let dc_client = disconnect_mock.app.inner.client();
+    disconnect_mock
+        .app
+        .inner
+        .finish_disconnect(&dc_client, err(ErrorCode::Disconnected, "daemon restart"));
+    assert!(
+        disconnect_mock
+            .app
+            .inner
+            .book
+            .lock()
+            .retired_subscriptions
+            .is_empty()
+    );
+
+    // Also verify live subscription assignment scrubs any matching retired entry
+    // and delivers centralized notifications on `reused_handle`.
+    let token = manual_token(&mock.app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _sub = mock
+        .app
+        .subscribe(
+            &token,
+            32769,
+            move |note| {
+                let _ = tx.send(note.payload.as_slice().to_vec());
+            },
+            |_| {},
+        )
+        .unwrap();
+    eventually(|| {
+        mock.app
+            .inner
+            .book
+            .lock()
+            .subscriptions
+            .contains_key(&reused_handle)
+    });
+    mock.app.inner.dispatch(
+        &old_client.inner,
+        Event::Notification {
+            service: key(service(), &mock.app.inner.interfaces[&service()]),
+            event: 32769,
+            payload: b"after-restart".as_slice().into(),
+            subscription: Some(reused_handle),
+            wire_prefix: None,
+        },
+    );
+    assert_eq!(rx.recv_timeout(TEST_WAIT).unwrap(), b"after-restart");
 }

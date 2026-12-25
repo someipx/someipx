@@ -1993,6 +1993,7 @@ impl Application {
                         return;
                     }
                     book.subscription_creations.remove(&(owner, event));
+                    book.retired_subscriptions.retain(|&retired| retired != handle);
                     book.event_subscriptions.insert((owner, event), handle);
                     book.subscriptions
                         .entry(handle)
@@ -2546,6 +2547,8 @@ impl Inner {
             book.offers.clear();
             book.publications.clear();
             book.fields.clear();
+            book.retired_subscriptions.clear();
+            book.early_notifications.clear();
             for (_, handle, _) in book.field_setters.values_mut() {
                 *handle = 0;
             }

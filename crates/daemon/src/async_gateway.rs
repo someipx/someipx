@@ -782,12 +782,48 @@ struct Notification {
     service: EffectiveProvidedService,
     budget: usize,
 }
+type TcpAcceptHook = Rc<dyn Fn(&ServiceKey)>;
+
 #[derive(Default)]
 pub(crate) struct GatewayRegistry {
     entries: RefCell<HashMap<(ServiceKey, SocketAddr, Transport), Notification>>,
+    tcp_acceptors: RefCell<BTreeMap<u64, TcpAcceptHook>>,
+    next_acceptor_id: Cell<u64>,
+}
+
+struct TcpAcceptHookGuard {
+    ctx: Rc<WorkerContext>,
+    id: u64,
+}
+impl Drop for TcpAcceptHookGuard {
+    fn drop(&mut self) {
+        self.ctx
+            .gateway()
+            .tcp_acceptors
+            .borrow_mut()
+            .remove(&self.id);
+    }
 }
 
 impl GatewayRegistry {
+    fn register_tcp_acceptor(
+        &self,
+        ctx: Rc<WorkerContext>,
+        hook: TcpAcceptHook,
+    ) -> TcpAcceptHookGuard {
+        let id = self.next_acceptor_id.get().wrapping_add(1);
+        self.next_acceptor_id.set(id);
+        self.tcp_acceptors.borrow_mut().insert(id, hook);
+        TcpAcceptHookGuard { ctx, id }
+    }
+
+    fn drain_pending_tcp_accepts(&self, service: &ServiceKey) {
+        let hooks: Vec<TcpAcceptHook> = self.tcp_acceptors.borrow().values().cloned().collect();
+        for hook in hooks {
+            hook(service);
+        }
+    }
+
     /// Capture the actual accepted association, never a future connection at the
     /// same address. Queue pressure does not revoke this lifetime.
     pub fn notification_lifetime(
@@ -798,6 +834,20 @@ impl GatewayRegistry {
     ) -> Option<someipx_transport::discovery::SubscriptionLifetime> {
         if *transport == Transport::Udp {
             return None;
+        }
+        if *transport == Transport::Tcp {
+            // PRS_SOMEIPSD_00712: a remote subscriber completes TCP connect()
+            // before sending SubscribeEventgroup over UDP. Drain any already-
+            // completed kernel TCP handshakes before deciding SD admission so
+            // UDP SD polling cannot outrun the local listener task.
+            let missing =
+                !self
+                    .entries
+                    .borrow()
+                    .contains_key(&(service.clone(), peer, Transport::Tcp));
+            if missing {
+                self.drain_pending_tcp_accepts(service);
+            }
         }
         let registry = self.entries.borrow();
         let entry = registry.get(&(service.clone(), peer, transport.clone()))?;
@@ -1156,15 +1206,26 @@ impl GatewayRegistry {
         }
     }
 }
-struct SessionGuard {
+struct RegistryGuard {
     ctx: Rc<WorkerContext>,
-    session: someipx_runtime::SessionHandle,
     generation: u64,
+}
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        self.ctx.gateway().unregister(self.generation);
+    }
+}
+struct SessionGuard {
+    registry: RegistryGuard,
+    session: someipx_runtime::SessionHandle,
 }
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.ctx.gateway().unregister(self.generation);
-        self.ctx.runtime().disconnect(&self.session);
+        self.registry
+            .ctx
+            .gateway()
+            .unregister(self.registry.generation);
+        self.registry.ctx.runtime().disconnect(&self.session);
     }
 }
 fn header(m: &Message) -> Message {
@@ -1532,7 +1593,16 @@ struct ConnectionContext {
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
 }
-async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Writer) {
+#[cfg(test)]
+async fn connection(context: ConnectionContext, incoming: Reader, writer: Writer) {
+    connection_registered(context, incoming, writer, None).await;
+}
+async fn connection_registered(
+    context: ConnectionContext,
+    mut incoming: Reader,
+    writer: Writer,
+    pre_registered: Option<(RegistryGuard, Rc<Vec<EffectiveProvidedService>>)>,
+) {
     let ConnectionContext {
         table,
         ctx,
@@ -1545,7 +1615,17 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         diagnostic,
     } = context;
     let runtime = std::sync::Arc::clone(ctx.runtime());
-    let generation = ctx.daemon().next_gateway_generation();
+    let (registry_guard, mut registered) = match pre_registered {
+        Some((guard, initial)) => (guard, Some(initial)),
+        None => (
+            RegistryGuard {
+                ctx: ctx.clone(),
+                generation: ctx.daemon().next_gateway_generation(),
+            },
+            None,
+        ),
+    };
+    let generation = registry_guard.generation;
     let (tx, mut rx) = runtime_channel(SESSION_QUEUE_ITEMS);
     let session = match runtime.attach_network(format!("network-async-{generation}"), tx) {
         Ok(s) => s,
@@ -1560,9 +1640,8 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
         }
     };
     let _guard = SessionGuard {
-        ctx: ctx.clone(),
+        registry: registry_guard,
         session: session.clone(),
-        generation,
     };
     let datagram = matches!(transport, Transport::Udp | Transport::Dtls);
     let _association = AssociationGuard(writer.active.clone());
@@ -1603,7 +1682,6 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
     let mut peers: HashMap<SocketAddr, u64, someipx_runtime::FastBuildHasher> =
         HashMap::with_hasher(someipx_runtime::FastBuildHasher::new());
     let mut tick = tokio::time::interval(NETWORK_RECONCILE);
-    let mut registered: Option<Rc<Vec<EffectiveProvidedService>>> = None;
     let direct = incoming.direct_responder();
     let direct_udp = incoming.direct_udp();
     let responder_routes = routes.clone();
@@ -2217,8 +2295,9 @@ async fn connection(context: ConnectionContext, mut incoming: Reader, writer: Wr
     writer.active.set(false);
     writer.flush().await;
 }
+#[allow(clippy::too_many_arguments)]
 async fn tcp_connection(
-    stream: tokio::net::TcpStream,
+    stream: Rc<tokio::net::TcpStream>,
     peer: SocketAddr,
     table: Table,
     ctx: Rc<WorkerContext>,
@@ -2227,13 +2306,12 @@ async fn tcp_connection(
         u64,
         someipx_wire::ReceiveReturnCode,
         someipx_runtime::connections::Connection,
-        Binding,
     ),
+    writer: Writer,
+    writes: mpsc::Receiver<WriteJob>,
+    pre_registered: (RegistryGuard, Rc<Vec<EffectiveProvidedService>>),
 ) {
-    let (tp_timeout_ms, receive_return_code, diagnostic, binding) = settings;
-    diagnostic.ready(None, None);
-    let stream = Rc::new(stream);
-    let (writer, writes) = Writer::channel(binding);
+    let (tp_timeout_ms, receive_return_code, diagnostic) = settings;
     let mut tasks = JoinSet::new();
     let write_active = writer.active.clone();
     tasks.spawn_local(stream_writer(
@@ -2242,7 +2320,7 @@ async fn tcp_connection(
         write_active,
         false,
     ));
-    connection(
+    connection_registered(
         ConnectionContext {
             table,
             ctx,
@@ -2256,18 +2334,18 @@ async fn tcp_connection(
         },
         Reader::Tcp(stream, peer),
         writer,
+        Some(pre_registered),
     )
     .await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
-async fn stream_connection<S: AsyncRead + AsyncWrite + Unpin + 'static>(
-    stream: S,
+async fn tls_connection(
+    stream: someipx_platform::async_security::TlsStream,
     peer: SocketAddr,
     table: Table,
     ctx: Rc<WorkerContext>,
     stop: watch::Receiver<bool>,
-    transport: Transport,
     settings: (
         u64,
         someipx_wire::ReceiveReturnCode,
@@ -2277,22 +2355,32 @@ async fn stream_connection<S: AsyncRead + AsyncWrite + Unpin + 'static>(
 ) {
     let (tp_timeout_ms, receive_return_code, diagnostic, binding) = settings;
     diagnostic.ready(None, None);
-    let (read, write) = tokio::io::split(stream);
+    let (read, write) = someipx_platform::async_security::split_tls(stream, ());
     let (writer, writes) = Writer::channel(binding);
+    let registry_guard = RegistryGuard {
+        ctx: ctx.clone(),
+        generation: ctx.daemon().next_gateway_generation(),
+    };
+    let initial_services = table.borrow().clone();
+    diagnostic.services(initial_services.iter().map(key).collect());
+    ctx.gateway().register(
+        &initial_services,
+        peer,
+        &Transport::Tls,
+        &writer,
+        None,
+        usize::MAX,
+        registry_guard.generation,
+    );
     let mut tasks = JoinSet::new();
     let write_active = writer.active.clone();
-    tasks.spawn_local(stream_writer(
-        write,
-        writes,
-        write_active,
-        transport == Transport::Tls,
-    ));
-    connection(
+    tasks.spawn_local(stream_writer(write, writes, write_active, true));
+    connection_registered(
         ConnectionContext {
             table,
             ctx,
             stop,
-            transport,
+            transport: Transport::Tls,
             peer,
             budget: usize::MAX,
             tp_timeout_ms,
@@ -2301,8 +2389,10 @@ async fn stream_connection<S: AsyncRead + AsyncWrite + Unpin + 'static>(
         },
         Reader::Stream(Box::new(read), peer),
         writer,
+        Some((registry_guard, initial_services)),
     )
     .await;
+    let _ = tokio::time::timeout(Duration::from_millis(50), tasks.join_next()).await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
@@ -2345,7 +2435,7 @@ async fn dtls_connection(
             }
         }
     });
-    connection(
+    connection_registered(
         ConnectionContext {
             table,
             ctx,
@@ -2359,6 +2449,7 @@ async fn dtls_connection(
         },
         Reader::Dtls(reader, peer),
         writer,
+        None,
     )
     .await;
     tasks.abort_all();
@@ -2479,7 +2570,7 @@ async fn endpoint_work(
             children.spawn_local(async move {
                 datagram_writer(socket.as_ref(), writes, write_active, tp_separation).await;
             });
-            connection(
+            connection_registered(
                 ConnectionContext {
                     table,
                     ctx,
@@ -2493,6 +2584,7 @@ async fn endpoint_work(
                 },
                 Reader::Udp(read),
                 writer,
+                None,
             )
             .await;
         }
@@ -2515,14 +2607,126 @@ async fn endpoint_work(
                     tokio::task::yield_now().await;
                 }
             }
+            let try_raw = if transport == Transport::Tcp {
+                Some(raw.try_clone()?)
+            } else {
+                None
+            };
             let listener = tokio::net::TcpListener::from_std(raw)?;
             diagnostic.ready(Some(listener.local_addr()?), None);
+            let shared_children: Rc<RefCell<JoinSet<()>>> = Rc::new(RefCell::new(JoinSet::new()));
+            let children_added = Rc::new(tokio::sync::Notify::new());
+            let tcp_tuning = someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos)
+                .with_tcp_keepalive(tcp_keepalive);
+            let admit_plain_tcp = {
+                let shared_children = shared_children.clone();
+                let children_added = children_added.clone();
+                let table = table.clone();
+                let ctx = ctx.clone();
+                let stop = stop.clone();
+                let binding = binding.clone();
+                Rc::new(move |stream: tokio::net::TcpStream, peer: SocketAddr| {
+                    if shared_children.borrow().len() >= 64 {
+                        return;
+                    }
+                    let initial_services = table.borrow().clone();
+                    let connection = ctx.connection(someipx_runtime::connections::Identity {
+                        domain: initial_services
+                            .first()
+                            .map(|s| s.domain.clone())
+                            .unwrap_or_default(),
+                        services: initial_services.iter().map(key).collect(),
+                        role: "inbound",
+                        transport: "tcp",
+                        local: Some(addr),
+                        peer: Some(peer),
+                        recoverable: false,
+                    });
+                    if let Err(error) =
+                        someipx_platform::configure_async_tcp_stream(&stream, tcp_tuning)
+                    {
+                        connection.failed(error.kind());
+                        return;
+                    }
+                    connection.ready(None, None);
+                    connection.services(initial_services.iter().map(key).collect());
+                    let stream = Rc::new(stream);
+                    let (writer, writes) = Writer::channel(binding.clone());
+                    let registry_guard = RegistryGuard {
+                        ctx: ctx.clone(),
+                        generation: ctx.daemon().next_gateway_generation(),
+                    };
+                    ctx.gateway().register(
+                        &initial_services,
+                        peer,
+                        &Transport::Tcp,
+                        &writer,
+                        None,
+                        usize::MAX,
+                        registry_guard.generation,
+                    );
+                    let was_empty = shared_children.borrow().is_empty();
+                    shared_children.borrow_mut().spawn_local(tcp_connection(
+                        stream,
+                        peer,
+                        table.clone(),
+                        ctx.clone(),
+                        stop.clone(),
+                        (tp_timeout_ms, receive_return_code, connection),
+                        writer,
+                        writes,
+                        (registry_guard, initial_services),
+                    ));
+                    if was_empty {
+                        children_added.notify_one();
+                    }
+                })
+            };
+            let _tcp_hook_guard = try_raw.map(|try_raw| {
+                let table = table.clone();
+                let shared_children = shared_children.clone();
+                let admit_plain_tcp = admit_plain_tcp.clone();
+                let hook_ctx = ctx.clone();
+                ctx.gateway().register_tcp_acceptor(
+                    hook_ctx,
+                    Rc::new(move |wanted: &ServiceKey| {
+                        if !table.borrow().iter().any(|s| key(s) == *wanted) {
+                            return;
+                        }
+                        for _ in 0..64 {
+                            if shared_children.borrow().len() >= 64 {
+                                break;
+                            }
+                            match try_raw.accept() {
+                                Ok((std_stream, peer)) => {
+                                    if std_stream.set_nonblocking(true).is_ok()
+                                        && let Ok(stream) =
+                                            tokio::net::TcpStream::from_std(std_stream)
+                                    {
+                                        admit_plain_tcp(stream, peer);
+                                    }
+                                }
+                                Err(error)
+                                    if error.kind() != io::ErrorKind::WouldBlock
+                                        && classify_accept_error(&error)
+                                            == AcceptErrorAction::Retry =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }),
+                )
+            });
             loop {
+                let has_children = !shared_children.borrow().is_empty();
                 tokio::select! {
                     biased;
                     _ = binding.wait_invalidated() => break,
-                    _  =  stop.changed() => break,
-                    Some(_) = children.join_next(), if !children.is_empty() => {
+                    _ = stop.changed() => break,
+                    _ = children_added.notified(), if !has_children => {},
+                    Some(_) = std::future::poll_fn(|cx| shared_children.borrow_mut().poll_join_next(cx)), if has_children => {
                     },
                     accepted = listener.accept() => {
                         let (stream, peer) = match accepted {
@@ -2550,58 +2754,88 @@ async fn endpoint_work(
                                 AcceptErrorAction::Fatal => return Err(error),
                             },
                         };
-                        if children.len() >= 64 {
+                        if transport == Transport::Tcp {
+                            admit_plain_tcp(stream, peer);
                             continue;
                         }
-                        let (table, child_ctx, child_stop, t, p, c, binding) = (
+                        if shared_children.borrow().len() >= 64 {
+                            continue;
+                        }
+                        let (table, child_ctx, child_stop, p, c, binding) = (
                             table.clone(),
                             ctx.clone(),
                             stop.clone(),
-                            transport.clone(),
                             profile.clone(),
                             contexts.clone(),
                             binding.clone(),
                         );
-                        let connection=ctx.connection(someipx_runtime::connections::Identity{domain:table.borrow().first().map(|s|s.domain.clone()).unwrap_or_default(),services:table.borrow().iter().map(key).collect(),role:"inbound",transport:crate::execution::transport(&t),local:Some(addr),peer:Some(peer),recoverable:false});
-                        children.spawn_local(async move {
-                            if t == Transport::Tls {
-                                connection.handshaking();
-                                if let Some(acceptor)=c.and_then(|c|c.tls_server) {
-                                    match someipx_platform::async_security::tls_accept(&acceptor,stream,someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos).with_tcp_keepalive(tcp_keepalive),Duration::from_millis(p.unwrap().handshake_timeout_ms)).await {
-                                        Ok(tls)=>stream_connection(tls,peer,table,child_ctx,child_stop,t,(tp_timeout_ms,receive_return_code,connection.clone(),binding)).await,
-                                        Err(error)=>{
-                                            connection.failed(error.kind());
-                                            let dom = table.borrow().first().map(|s| s.domain.clone());
-                                            child_ctx.runtime().record_flight_event(
-                                                "security",
-                                                "handshake_failed",
-                                                dom.as_deref(),
-                                                None,
-                                                None,
-                                                format!("transport=tls peer={peer} kind={:?}", error.kind()),
+                        let connection = ctx.connection(someipx_runtime::connections::Identity {
+                            domain: table.borrow().first().map(|s| s.domain.clone()).unwrap_or_default(),
+                            services: table.borrow().iter().map(key).collect(),
+                            role: "inbound",
+                            transport: "tls",
+                            local: Some(addr),
+                            peer: Some(peer),
+                            recoverable: false,
+                        });
+                        shared_children.borrow_mut().spawn_local(async move {
+                            connection.handshaking();
+                            if let Some(acceptor) = c.and_then(|c| c.tls_server) {
+                                match someipx_platform::async_security::tls_accept(
+                                    &acceptor,
+                                    stream,
+                                    tcp_tuning,
+                                    Duration::from_millis(p.unwrap().handshake_timeout_ms),
+                                )
+                                .await
+                                {
+                                    Ok(tls) => {
+                                        tls_connection(
+                                            tls,
+                                            peer,
+                                            table,
+                                            child_ctx,
+                                            child_stop,
+                                            (tp_timeout_ms, receive_return_code, connection.clone(), binding),
+                                        )
+                                        .await
+                                    }
+                                    Err(error) => {
+                                        connection.failed(error.kind());
+                                        let dom = table.borrow().first().map(|s| s.domain.clone());
+                                        child_ctx.runtime().record_flight_event(
+                                            "security",
+                                            "handshake_failed",
+                                            dom.as_deref(),
+                                            None,
+                                            None,
+                                            format!("transport=tls peer={peer} kind={:?}", error.kind()),
+                                        );
+                                        static TLS_ACCEPT_RATE: someipx_observability::RateLimiter =
+                                            someipx_observability::RateLimiter::protocol();
+                                        if let Some(suppressed) = TLS_ACCEPT_RATE.check() {
+                                            log::warn!(
+                                                target: "network.connection",
+                                                "event=handshake_failed role=inbound transport=tls local={addr} peer={peer} kind={:?} detail={error}{}",
+                                                error.kind(),
+                                                someipx_observability::Suppressed(suppressed)
                                             );
-                                            static TLS_ACCEPT_RATE: someipx_observability::RateLimiter =
-                                                someipx_observability::RateLimiter::protocol();
-                                            if let Some(suppressed) = TLS_ACCEPT_RATE.check() {
-                                                log::warn!(
-                                                    target: "network.connection",
-                                                    "event=handshake_failed role=inbound transport=tls local={addr} peer={peer} kind={:?} detail={error}{}",
-                                                    error.kind(),
-                                                    someipx_observability::Suppressed(suppressed)
-                                                );
-                                            }
                                         }
                                     }
-                                } else {connection.failed(io::ErrorKind::InvalidInput);}
-                            } else if let Err(error) = someipx_platform::configure_async_tcp_stream(&stream, someipx_config::SocketTuning::new(socket_buffers.tcp(), socket_qos).with_tcp_keepalive(tcp_keepalive)) {
-                                connection.failed(error.kind());
+                                }
                             } else {
-                                tcp_connection(stream, peer, table, child_ctx, child_stop, (tp_timeout_ms,receive_return_code,connection.clone(),binding)).await;
+                                connection.failed(io::ErrorKind::InvalidInput);
                             }
                         });
                     },
                 }
             }
+            drop(_tcp_hook_guard);
+            shared_children.borrow_mut().abort_all();
+            while std::future::poll_fn(|cx| shared_children.borrow_mut().poll_join_next(cx))
+                .await
+                .is_some()
+            {}
         }
         Transport::Dtls => {
             #[cfg(unix)]

@@ -11,7 +11,6 @@ openssl-sys = "0.9"
 foreign-types = "0.3"
 socket2 = {version = "0.6", features = ["all"]}
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
-tokio-openssl = "0.6"
 
 [features]
 # Build target-native OpenSSL from source for toolchains without a system package.

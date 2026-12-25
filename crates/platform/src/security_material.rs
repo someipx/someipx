@@ -609,10 +609,7 @@ pub(crate) fn tls_client_context(
             & !SslOptions::DONT_INSERT_EMPTY_FRAGMENTS,
     );
     context.set_mode(
-        SslMode::AUTO_RETRY
-            | SslMode::ACCEPT_MOVING_WRITE_BUFFER
-            | SslMode::ENABLE_PARTIAL_WRITE
-            | SslMode::RELEASE_BUFFERS,
+        SslMode::AUTO_RETRY | SslMode::ACCEPT_MOVING_WRITE_BUFFER | SslMode::ENABLE_PARTIAL_WRITE,
     );
     apply_cipher_policy(&mut context)?;
     install_trust(&mut context, trust)?;

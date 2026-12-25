@@ -1224,11 +1224,20 @@ def run(duration: float, out_dir: Path = None):
             prov_stop_flag = locals().get('prov_stop')
             if prov_stop_flag:
                 prov_stop_flag.set()
+            for th in locals().get('flood_threads', ()):
+                if th.is_alive():
+                    th.join(timeout=2.0)
+            for th in locals().get('healthy_threads', ()):
+                if th.is_alive():
+                    th.join(timeout=2.0)
             for stream in app_streams:
                 try:
                     close_app(stream)
                 except OSError:
                     pass
+            prov_th = locals().get('prov_thread')
+            if prov_th is not None and prov_th.is_alive():
+                prov_th.join(timeout=2.0)
 
 
 def main():
