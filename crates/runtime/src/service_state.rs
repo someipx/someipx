@@ -813,7 +813,8 @@ impl DomainShard {
             );
             log::info!(
                 target: "runtime.domain",
-                "domain={domain} online={online} paused={}",
+                "boot={} domain={domain} online={online} paused={}",
+                global.boot,
                 self.paused_domains.contains(domain)
             );
         }
@@ -842,7 +843,11 @@ impl DomainShard {
         global
             .flight_recorder
             .record("domain", "paused", Some(domain), None, None, "");
-        log::info!(target: "runtime.domain", "domain={domain} paused=true");
+        log::info!(
+            target: "runtime.domain",
+            "boot={} domain={domain} paused=true",
+            global.boot
+        );
         global.connections.domain_state(domain, false);
         self.deactivate_domain(
             global,
@@ -874,7 +879,8 @@ impl DomainShard {
         );
         log::info!(
             target: "runtime.domain",
-            "domain={domain} paused=false offline={}",
+            "boot={} domain={domain} paused=false offline={}",
+            global.boot,
             self.offline_domains.contains(domain)
         );
         self.domain_pause_tx
@@ -951,6 +957,19 @@ impl DomainShard {
         if released > 0 {
             self.calls_lease.release(&global.calls_quota, released);
         }
+        global.flight_recorder.record(
+            "domain",
+            "forgotten",
+            Some(domain),
+            None,
+            None,
+            format!("dropped_pub_bytes={released}"),
+        );
+        log::info!(
+            target: "runtime.domain",
+            "boot={} domain={domain} event=forgotten dropped_pub_bytes={released}",
+            global.boot
+        );
     }
 
     pub(crate) fn subscription_intents(&self) -> Vec<(u64, ServiceKey, Vec<u16>)> {
@@ -1017,6 +1036,12 @@ impl DomainShard {
             .subscribers_index
             .get(&member_index_key(&service, event))
         else {
+            log::debug!(
+                target: "runtime.delivery",
+                "boot={} event=network_notification_dropped reason=no_subscribers {} event=0x{event:04x}",
+                global.boot,
+                crate::file_diagnostics::FmtService(&service)
+            );
             return;
         };
         let shard_idx = self.shard_index();
@@ -1297,21 +1322,37 @@ impl DomainShard {
                 self.calls_lease
                     .release(&global.calls_quota, global_charged_bytes);
             }
+            log::debug!(
+                target: "runtime.delivery",
+                "boot={} event=publication_dropped reason=service_not_local_available {} event=0x{event:04x} handle={publisher}",
+                global.boot,
+                crate::file_diagnostics::FmtService(s)
+            );
             return;
         }
         let shard_idx = self.shard_index();
         let has_sibling_domain = self.local_offers.keys().any(|k| k.domain != s.domain)
             || self.publication_wakeups.keys().any(|d| d != &s.domain);
         let validity = self.publication_validity(publisher, s);
+        let need_bytes = payload.len().max(64);
         let (effective_global_bytes, quota_ok) = if global_charged_bytes > 0 {
             (global_charged_bytes, true)
+        } else if self
+            .calls_lease
+            .try_acquire(&global.calls_quota, need_bytes)
+        {
+            (need_bytes, true)
         } else {
-            let need = payload.len().max(64);
-            if self.calls_lease.try_acquire(&global.calls_quota, need) {
-                (need, true)
-            } else {
-                (0, false)
-            }
+            global.calls_rejections.record_rejection(
+                someipx_observability::resource::ResourceKind::DaemonCentralizedCalls,
+                someipx_observability::resource::ResourceReason::BytesExhausted,
+                format_args!(
+                    "boot={} stage=publication_queue {} event=0x{event:04x} handle={publisher} requested={need_bytes}",
+                    global.boot,
+                    crate::file_diagnostics::FmtService(s),
+                ),
+            );
+            (0, false)
         };
         let pushed = quota_ok
             && self.network_publications.push_isolated(
@@ -1331,12 +1372,17 @@ impl DomainShard {
                 self.calls_lease
                     .release(&global.calls_quota, effective_global_bytes);
             }
+            let cap_reason = if !quota_ok {
+                "global_budget"
+            } else {
+                "publication_queue"
+            };
             static PUB_QUEUE_RATE: someipx_observability::RateLimiter =
                 someipx_observability::RateLimiter::data_path();
             if let Some(suppressed) = PUB_QUEUE_RATE.check() {
                 log::warn!(
                     target: "runtime.delivery",
-                    "boot={} stage=publication_queue {} event=0x{event:04x} handle={publisher} queued_items={} queued_bytes={} reason=capacity{}",
+                    "boot={} stage=publication_queue {} event=0x{event:04x} handle={publisher} queued_items={} queued_bytes={} reason={cap_reason}{}",
                     global.boot,
                     crate::file_diagnostics::FmtService(s),
                     self.network_publications.items,

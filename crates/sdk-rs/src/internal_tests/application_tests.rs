@@ -327,3 +327,28 @@ fn sdk_worker_counts_parse_all_toml_forms_and_validate_bounds() {
     rx.recv_timeout(WAIT).unwrap();
     pools.shutdown();
 }
+
+#[test]
+fn connect_blocking_applies_sdk_logging_config() {
+    let missing_dir = std::env::temp_dir().join(format!(
+        "sx-nonexistent-log-dir-{}-{}/app.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let toml = format!(
+        "schema_version = 1\n[sdk.logging]\nfile = \"{}\"\n",
+        missing_dir.display()
+    );
+    let config = Config::from_toml(&toml).unwrap();
+    let err = Application::connect_blocking(
+        "/tmp/sx-unused-connect-blocking.sock",
+        "blocking-log-test",
+        config,
+    )
+    .err()
+    .expect("invalid [sdk.logging].file must fail in connect_blocking");
+    assert_eq!(err.code, ErrorCode::InvalidConfig);
+}

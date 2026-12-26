@@ -120,6 +120,21 @@ impl DirectConnection {
             let mut provider = self.provider.lock();
             let Some(entry) = provider.slots.get_mut(&generation) else {
                 drop(provider);
+                static PROV_SLOT_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::data_path();
+                if let Some(suppressed) = PROV_SLOT_RATE.check() {
+                    someipx_observability::warn(
+                        "sdk.direct",
+                        format_args!(
+                            "boot={} session={} app={} peer={} generation={generation} operation={op_id} method=0x{method:04x} stage=provider_reject reason=slot_missing{}",
+                            self.owner_boot,
+                            self.owner_session,
+                            self.owner_app,
+                            self.peer_app,
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
                 self.send_provider_error(
                     ff,
                     generation,
@@ -160,6 +175,21 @@ impl DirectConnection {
                 // Deadline already elapsed by the time the full request arrived.
                 return;
             } else if expired_check.is_none() {
+                static CLOCK_ERR_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = CLOCK_ERR_RATE.check() {
+                    someipx_observability::warn(
+                        "sdk.direct",
+                        format_args!(
+                            "boot={} session={} app={} peer={} generation={generation} operation={op_id} method=0x{method:04x} stage=provider_reject reason=clock_domain_mismatch{}",
+                            self.owner_boot,
+                            self.owner_session,
+                            self.owner_app,
+                            self.peer_app,
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
                 (
                     grant_key,
                     service,
@@ -544,7 +574,7 @@ impl DirectConnection {
         stage: &'static str,
     ) {
         let mut head_buf = [0u8; 64];
-        if let Ok(len) = encode_direct_reply_head(
+        match encode_direct_reply_head(
             generation,
             op_id,
             message_type,
@@ -555,22 +585,58 @@ impl DirectConnection {
             payload.len(),
             &mut head_buf,
         ) {
-            let mut submit = self.submit.lock();
-            let result = self.send_with_submit_locked(
-                &mut submit,
-                DirectHead(head_buf, len),
-                payload,
-                QueuedOp::None,
-                generation,
-                None,
-                false,
-                stage,
-            );
-            drop(submit);
-            if let Err(error) = result
-                && error.code == ErrorCode::Transport
-            {
-                self.fail_all("provider_error_reply", error)
+            Ok(len) => {
+                let mut submit = self.submit.lock();
+                let result = self.send_with_submit_locked(
+                    &mut submit,
+                    DirectHead(head_buf, len),
+                    payload,
+                    QueuedOp::None,
+                    generation,
+                    None,
+                    false,
+                    stage,
+                );
+                drop(submit);
+                if let Err(error) = result {
+                    if error.code == ErrorCode::Transport {
+                        self.fail_all("provider_error_reply", error)
+                    } else {
+                        static PROV_SEND_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::data_path();
+                        if let Some(suppressed) = PROV_SEND_RATE.check() {
+                            someipx_observability::warn(
+                                "sdk.direct",
+                                format_args!(
+                                    "boot={} session={} app={} peer={} generation={generation} operation={op_id} stage={stage} rc=0x{return_code:02x} error={:?}{}",
+                                    self.owner_boot,
+                                    self.owner_session,
+                                    self.owner_app,
+                                    self.peer_app,
+                                    error.code,
+                                    someipx_observability::Suppressed(suppressed)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                static PROV_ENC_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = PROV_ENC_RATE.check() {
+                    someipx_observability::warn(
+                        "sdk.direct",
+                        format_args!(
+                            "boot={} session={} app={} peer={} generation={generation} operation={op_id} stage={stage} reason=reply_head_encode_failed error={error}{}",
+                            self.owner_boot,
+                            self.owner_session,
+                            self.owner_app,
+                            self.peer_app,
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
             }
         }
     }

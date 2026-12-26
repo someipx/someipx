@@ -707,7 +707,16 @@ impl GlobalState {
                 let lease = self
                     .client_ids
                     .allocate(domain.client_id_prefix, quarantine)
-                    .map_err(|_| {
+                    .map_err(|io_err| {
+                        table.rejections.record_rejection(
+                            ResourceKind::DaemonSessions,
+                            ResourceReason::IdSpaceExhausted,
+                            format_args!(
+                                "boot={} app={name} domain={domain_name} stage=e2e_client_id reason={:?}",
+                                self.boot,
+                                io_err.kind()
+                            ),
+                        );
                         Self::err_resource(
                             ResourceReason::IdSpaceExhausted,
                             "E2E Client ID prefix exhausted",
@@ -736,6 +745,16 @@ impl GlobalState {
                 candidate = candidate.wrapping_add(1);
                 tries += 1;
                 if tries >= usize::from(u16::MAX) {
+                    table.rejections.record_rejection(
+                        ResourceKind::DaemonSessions,
+                        ResourceReason::IdSpaceExhausted,
+                        format_args!(
+                            "boot={} app={name} stage=local_client_id used={} limit={}",
+                            self.boot,
+                            u16::MAX,
+                            u16::MAX
+                        ),
+                    );
                     return Err(Self::err_resource(
                         ResourceReason::IdSpaceExhausted,
                         "local Client ID space exhausted",
@@ -788,6 +807,8 @@ impl GlobalState {
             disconnect_mu: Mutex::new(()),
         });
         table.apps.insert(id, Arc::clone(&record));
+        let app_count = table.apps.len();
+        drop(table);
         if role == AppRole::Local {
             self.flight_recorder.record(
                 "session",
@@ -800,9 +821,8 @@ impl GlobalState {
         }
         log::info!(
             target: "runtime.session",
-            "application attached session={} applications={} name={} role={} boot={}",
+            "application attached session={} applications={app_count} name={} role={} boot={}",
             session.id,
-            table.apps.len(),
             record.name,
             file_diagnostics::app_role_str(role),
             self.boot
@@ -1009,38 +1029,102 @@ impl GlobalState {
             return;
         }
         let app = application.id();
-        if let Event::Subscription { handle, state } = &e {
-            log::info!(
-                target: "runtime.subscription",
-                "boot={} app={app} handle={handle} state={}",
-                self.boot,
-                file_diagnostics::subscription_state_str(*state)
-            );
-        }
+        let sub_transition = match &e {
+            Event::Subscription { handle, state } => Some((*handle, *state)),
+            _ => None,
+        };
         let send_result = {
             let tx_guard = application.tx.read();
             let Some(tx) = tx_guard.as_ref() else {
                 return;
             };
-            tx.try_send(ServerMessage::Event(e))
+            tx.try_send_detailed(ServerMessage::Event(e), None)
         };
-        if let Err(err) = send_result {
-            use tokio::sync::mpsc::error::TrySendError;
-            let (cause, message) = match err {
-                TrySendError::Full(m) => ("queue_full", m),
-                TrySendError::Closed(m) => ("queue_closed", m),
-            };
-            self.metrics
-                .inc_shard(metric_shard, "session_queue_failure");
-            if self.mark_session_failed(application)
-                && let ServerMessage::Event(event) = *message
-            {
-                log::warn!(
-                    target: "runtime.delivery",
-                    "boot={} app={app} action=disconnect reason={cause} {}",
-                    self.boot,
-                    file_diagnostics::event_identity(&event)
-                );
+        match send_result {
+            Ok(cleared) => {
+                if let Some((handle, state)) = sub_transition {
+                    log::info!(
+                        target: "runtime.subscription",
+                        "boot={} app={app} handle={handle} state={}",
+                        self.boot,
+                        file_diagnostics::subscription_state_str(state)
+                    );
+                }
+                if cleared != 0 {
+                    if cleared & QUEUE_REJECT_ITEMS != 0 {
+                        application.rejections.record_recovered(
+                            ResourceKind::DaemonSessionQueue,
+                            ResourceReason::ItemsExhausted,
+                        );
+                    }
+                    if cleared & QUEUE_REJECT_BYTES != 0 {
+                        application.rejections.record_recovered(
+                            ResourceKind::DaemonSessionQueue,
+                            ResourceReason::BytesExhausted,
+                        );
+                    }
+                    if cleared & QUEUE_REJECT_OVERSIZE != 0 {
+                        application.rejections.record_recovered(
+                            ResourceKind::DaemonSessionQueue,
+                            ResourceReason::SingleItemTooLarge,
+                        );
+                    }
+                }
+            }
+            Err((reject, message)) => {
+                let cause = match reject {
+                    QueueReject::Closed => "queue_closed",
+                    QueueReject::Items { limit } => {
+                        application.rejections.record_rejection(
+                            ResourceKind::DaemonSessionQueue,
+                            ResourceReason::ItemsExhausted,
+                            format_args!(
+                                "boot={} session={app} app={} stage=event_delivery limit={limit} requested=1",
+                                self.boot, application.name
+                            ),
+                        );
+                        "queue_items_exhausted"
+                    }
+                    QueueReject::Bytes {
+                        used,
+                        limit,
+                        requested,
+                    } => {
+                        application.rejections.record_rejection(
+                            ResourceKind::DaemonSessionQueue,
+                            ResourceReason::BytesExhausted,
+                            format_args!(
+                                "boot={} session={app} app={} stage=event_delivery used={used} limit={limit} requested={requested}",
+                                self.boot, application.name
+                            ),
+                        );
+                        "queue_bytes_exhausted"
+                    }
+                    QueueReject::SingleItemTooLarge { limit, requested } => {
+                        application.rejections.record_rejection(
+                            ResourceKind::DaemonSessionQueue,
+                            ResourceReason::SingleItemTooLarge,
+                            format_args!(
+                                "boot={} session={app} app={} stage=event_delivery limit={limit} requested={requested}",
+                                self.boot, application.name
+                            ),
+                        );
+                        "single_item_too_large"
+                    }
+                };
+                self.metrics
+                    .inc_shard(metric_shard, "session_queue_failure");
+                if self.mark_session_failed(application)
+                    && let ServerMessage::Event(event) = *message
+                {
+                    log::warn!(
+                        target: "runtime.delivery",
+                        "boot={} app={app} name={} action=disconnect reason={cause} {}",
+                        self.boot,
+                        application.name,
+                        file_diagnostics::event_identity(&event)
+                    );
+                }
             }
         }
     }
@@ -1051,8 +1135,21 @@ impl GlobalState {
         kind: &'static str,
         details: serde_json::Value,
     ) {
+        static FAILURE_RATE: someipx_observability::KeyedRateLimiter<8> =
+            someipx_observability::KeyedRateLimiter::protocol();
         self.metrics.inc_shard(metric_shard, kind);
-        let formatted = file_diagnostics::fmt_failure_kv(self.boot, kind, &details);
+        let slot = match kind {
+            "call_failures" => 0,
+            "subscription_failures" => 1,
+            "delivery_failures" => 2,
+            _ => 3,
+        };
+        let formatted = FAILURE_RATE.check(slot).map(|suppressed| {
+            (
+                file_diagnostics::fmt_failure_kv(self.boot, kind, &details),
+                suppressed,
+            )
+        });
         let event = serde_json::json!({
             "unix_millis": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1062,12 +1159,20 @@ impl GlobalState {
             "kind": kind,
             "details": details,
         });
-        log::warn!(target: "runtime.failure", "{formatted}");
-        let mut history = self.recent_failures.lock();
-        if history.len() == 64 {
-            history.pop_front();
+        {
+            let mut history = self.recent_failures.lock();
+            if history.len() == 64 {
+                history.pop_front();
+            }
+            history.push_back(event);
         }
-        history.push_back(event);
+        if let Some((formatted, suppressed)) = formatted {
+            log::warn!(
+                target: "runtime.failure",
+                "{formatted}{}",
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1130,24 +1235,38 @@ impl GlobalState {
                                 details["registered_handler"] = handler_info.clone();
                             }
                             self.record_failure_on_shard(metric_shard, "call_failures", details);
-                        } else {
-                            let mut msg = format!(
-                                "boot={} app={app} operation={id} stage={stage}",
-                                self.boot
-                            );
-                            if let Some(c) = &code {
-                                let _ = std::fmt::Write::write_fmt(
-                                    &mut msg,
-                                    format_args!(" error={c:?}"),
+                        } else if stage != "dispatch" {
+                            static RESULT_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = RESULT_RATE.check() {
+                                let mut msg = format!(
+                                    "boot={} app={app} operation={id} stage={stage}",
+                                    self.boot
+                                );
+                                if let Some(c) = &code {
+                                    let _ = std::fmt::Write::write_fmt(
+                                        &mut msg,
+                                        format_args!(" error={c:?}"),
+                                    );
+                                }
+                                if let Some(r) = reason {
+                                    let _ = std::fmt::Write::write_fmt(
+                                        &mut msg,
+                                        format_args!(" reason={r}"),
+                                    );
+                                }
+                                if let Some(rc) = response {
+                                    let _ = std::fmt::Write::write_fmt(
+                                        &mut msg,
+                                        format_args!(" rc=0x{rc:02x}"),
+                                    );
+                                }
+                                log::warn!(
+                                    target: "runtime.result",
+                                    "{msg}{}",
+                                    someipx_observability::Suppressed(suppressed)
                                 );
                             }
-                            if let Some(rc) = response {
-                                let _ = std::fmt::Write::write_fmt(
-                                    &mut msg,
-                                    format_args!(" rc=0x{rc:02x}"),
-                                );
-                            }
-                            log::warn!(target: "runtime.result", "{msg}");
                         }
                     } else {
                         log::debug!(

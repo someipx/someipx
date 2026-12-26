@@ -355,7 +355,21 @@ impl DomainShard {
                         minor,
                         member: direct_member,
                     };
-                    if policy.authorize_direct(&ctx).is_err() {
+                    if let Err(err) = policy.authorize_direct(&ctx) {
+                        static AUTHZ_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = AUTHZ_RATE.check() {
+                            log::warn!(
+                                target: "runtime.direct",
+                                "boot={} event=grant_denied {} member=0x{member:04x} caller={} provider={} error={:?}{}",
+                                global.boot,
+                                crate::file_diagnostics::FmtService(service),
+                                caller.id(),
+                                provider.id(),
+                                err.code,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
                         continue;
                     }
                 }
@@ -457,13 +471,48 @@ impl DomainShard {
             grant.channel = channel;
             caller_grant.channel = channel;
             (None, None)
-        } else if let Ok(Some((left, right))) = pair {
-            grant.channel = generation;
-            caller_grant.channel = generation;
-            (Some(Arc::new(left.into())), Some(Arc::new(right.into())))
         } else {
-            self.direct.grants.remove(&key);
-            return;
+            match pair {
+                Ok(Some((left, right))) => {
+                    grant.channel = generation;
+                    caller_grant.channel = generation;
+                    (Some(Arc::new(left.into())), Some(Arc::new(right.into())))
+                }
+                Ok(None) => {
+                    self.direct.grants.remove(&key);
+                    log::debug!(
+                        target: "runtime.direct",
+                        "boot={} event=attach_aborted_missing_pair grant={} gen={} {} caller={} provider={}",
+                        global.boot,
+                        key.grant_id,
+                        generation,
+                        crate::file_diagnostics::FmtService(&grant.service),
+                        caller.id(),
+                        provider.id()
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.direct.grants.remove(&key);
+                    static PAIR_ERR_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = PAIR_ERR_RATE.check() {
+                        log::warn!(
+                            target: "runtime.direct",
+                            "boot={} event=socketpair_failed grant={} gen={} {} caller={} provider={} kind={:?} error={error}{}",
+                            global.boot,
+                            key.grant_id,
+                            generation,
+                            crate::file_diagnostics::FmtService(&grant.service),
+                            caller.id(),
+                            provider.id(),
+                            error.kind(),
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
+                    return;
+                }
+            }
         };
         #[cfg(not(unix))]
         let (provider_fd, caller_fd): (
@@ -506,6 +555,17 @@ impl DomainShard {
                 provider.id()
             ),
         );
+        log::debug!(
+            target: "runtime.direct",
+            "boot={} event=grant_issued grant={} gen={} channel={} {} caller={} provider={}",
+            global.boot,
+            key.grant_id,
+            generation,
+            grant.channel,
+            crate::file_diagnostics::FmtService(&grant.service),
+            caller.id(),
+            provider.id()
+        );
         let mut peers = [
             (provider, grant, provider_fd),
             (caller, caller_grant, caller_fd),
@@ -514,8 +574,24 @@ impl DomainShard {
             peers.swap(0, 1);
         }
         for (app, grant, endpoint) in peers {
+            let service_desc = grant.service.clone();
             let event = Event::DirectAttach { grant, endpoint };
             if let Err(e) = global.try_send_to(shard_id, &app, ServerMessage::Event(event)) {
+                static ATTACH_SEND_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = ATTACH_SEND_RATE.check() {
+                    log::warn!(
+                        target: "runtime.direct",
+                        "boot={} event=attach_delivery_failed grant={} gen={} {} app={} error={:?}{}",
+                        global.boot,
+                        key.grant_id,
+                        generation,
+                        crate::file_diagnostics::FmtService(&service_desc),
+                        app.id(),
+                        e.code,
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
                 self.abort_grant_internal(global, key, generation, Some(app.id()), &e.message);
                 break;
             }
@@ -568,8 +644,25 @@ impl DomainShard {
             if let Some((_, key)) = self.direct.unacked_fds.pop_front()
                 && let Some(entry) = self.direct.grants.get_mut(&key)
             {
-                entry.provider_fd = None;
-                entry.caller_fd = None;
+                let provider_unacked = entry.provider_fd.take().is_some();
+                let caller_unacked = entry.caller_fd.take().is_some();
+                if provider_unacked || caller_unacked {
+                    static FD_EXPIRE_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = FD_EXPIRE_RATE.check() {
+                        log::warn!(
+                            target: "runtime.direct",
+                            "boot={} event=attach_ack_timeout grant={} gen={} {} caller={} provider={} caller_unacked={caller_unacked} provider_unacked={provider_unacked}{}",
+                            key.issuer_boot,
+                            key.grant_id,
+                            entry.generation,
+                            crate::file_diagnostics::FmtService(&entry.service),
+                            entry.caller.id(),
+                            entry.provider.id(),
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
+                }
             }
         }
         #[cfg(not(unix))]
@@ -664,6 +757,17 @@ impl DomainShard {
                 "grant={} gen={} drain={drain} reason={reason}",
                 key.grant_id, generation
             ),
+        );
+        log::debug!(
+            target: "runtime.direct",
+            "boot={} event={} grant={} gen={} {} caller={} provider={} drain={drain} reason={reason}",
+            global.boot,
+            if drain { "grant_drained" } else { "grant_revoked" },
+            key.grant_id,
+            generation,
+            crate::file_diagnostics::FmtService(&entry.service),
+            entry.caller.id(),
+            entry.provider.id()
         );
         let shard_idx = self.shard_index();
         let err = GlobalState::err(code, reason);
@@ -957,7 +1061,18 @@ impl DirectAttachment {
             for fd in [&pair.0, &pair.1] {
                 fd.set_nonblocking(true)?;
                 if let Err(e) = someipx_ipc::tune_data_socket(fd) {
-                    log::warn!(target: "runtime.direct", "event=socket_buffer_tune_failed error={e}");
+                    static TUNE_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = TUNE_RATE.check() {
+                        log::warn!(
+                            target: "runtime.direct",
+                            "boot={} event=socket_buffer_tune_failed grant={} {} error={e}{}",
+                            self.grant.key.issuer_boot,
+                            self.grant.key.grant_id,
+                            crate::file_diagnostics::FmtService(&self.grant.service),
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
                 }
             }
             Ok(Some(pair))

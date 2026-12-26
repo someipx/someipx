@@ -404,20 +404,18 @@ fn commit_field_update(
         let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
         (seq, None, business_value, false)
     };
-    if client
-        .submit_method(
-            Command::UpdateField {
-                handle,
-                payload: notif_payload,
-                notify,
-                wire_prefix: notif_prefix,
-            },
-            deadline,
-            None,
-            Box::new(move |_id, res| {
-                if res.is_ok()
-                    && let Some(inner) = weak.upgrade()
-                {
+    match client.submit_method(
+        Command::UpdateField {
+            handle,
+            payload: notif_payload,
+            notify,
+            wire_prefix: notif_prefix,
+        },
+        deadline,
+        None,
+        Box::new(move |_id, res| match res {
+            Ok(_) => {
+                if let Some(inner) = weak.upgrade() {
                     inner.e2e.lock().cache_field_value_if_newer(
                         service,
                         accessors,
@@ -425,14 +423,49 @@ fn commit_field_update(
                         cached_value,
                     );
                 }
-            }),
-        )
-        .is_ok()
-    {
-        inner
-            .e2e
-            .lock()
-            .record_field_submission(service, accessors, seq);
+            }
+            Err(error) => {
+                static FIELD_COMMIT_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = FIELD_COMMIT_RATE.check() {
+                    someipx_observability::warn(
+                        "sdk.publish",
+                        format_args!(
+                            "stage=field_setter_commit svc=0x{:04x} inst=0x{:04x} major={} field={handle} error={:?}{}",
+                            service.service_id,
+                            service.instance_id,
+                            service.major,
+                            error.code,
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
+            }
+        }),
+    ) {
+        Ok(_) => {
+            inner
+                .e2e
+                .lock()
+                .record_field_submission(service, accessors, seq);
+        }
+        Err(error) => {
+            static FIELD_ENQ_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = FIELD_ENQ_RATE.check() {
+                someipx_observability::warn(
+                    "sdk.publish",
+                    format_args!(
+                        "stage=field_setter_enqueue svc=0x{:04x} inst=0x{:04x} major={} field={handle} error={:?}{}",
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        error.code,
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -464,17 +497,28 @@ impl ResponseSender {
             let commit = mt == message_type::RESPONSE && rc == return_code::OK;
             // Non-E2E Setter paired with an E2E Notifier must still check Notifier bounds.
             if commit
-                && self
-                    .field_commit
-                    .as_ref()
-                    .and_then(|f| f.notifier_e2e.as_ref())
-                    .is_some_and(|n_cfg| {
-                        n_cfg
-                            .protection
-                            .validate_business_length(response.payload.len())
-                            .is_err()
-                    })
+                && let Some(field) = self.field_commit.as_ref()
+                && let Some(n_cfg) = field.notifier_e2e.as_ref()
+                && n_cfg
+                    .protection
+                    .validate_business_length(response.payload.len())
+                    .is_err()
             {
+                static SETTER_NOTIF_E2E_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = SETTER_NOTIF_E2E_RATE.check() {
+                    someipx_observability::warn(
+                        "sdk.e2e",
+                        format_args!(
+                            "event=setter_notifier_length_rejected svc=0x{:04x} inst=0x{:04x} major={} payload_len={} action=reply_e2e_not_available{}",
+                            field.service.service_id,
+                            field.service.instance_id,
+                            field.service.major,
+                            response.payload.len(),
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
                 return (
                     message_type::ERROR,
                     return_code::E2E_NOT_AVAILABLE,
@@ -765,25 +809,43 @@ impl ResponseSender {
                         },
                         deadline,
                         None,
-                        Box::new(move |_id, result| {
-                            if result.is_ok()
-                                && let Some(inner) = weak.upgrade()
-                            {
-                                if info.is_e2e_field {
-                                    commit_field_update(
-                                        &inner,
-                                        &info,
-                                        field_seq,
-                                        business,
-                                        &reply_client,
-                                        control_timeout,
-                                    );
-                                } else if let Some(seq) = field_seq {
-                                    inner.e2e.lock().cache_field_value_if_newer(
-                                        info.service,
-                                        info.accessors,
-                                        seq,
-                                        business,
+                        Box::new(move |_id, result| match result {
+                            Ok(_) => {
+                                if let Some(inner) = weak.upgrade() {
+                                    if info.is_e2e_field {
+                                        commit_field_update(
+                                            &inner,
+                                            &info,
+                                            field_seq,
+                                            business,
+                                            &reply_client,
+                                            control_timeout,
+                                        );
+                                    } else if let Some(seq) = field_seq {
+                                        inner.e2e.lock().cache_field_value_if_newer(
+                                            info.service,
+                                            info.accessors,
+                                            seq,
+                                            business,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                static SETTER_REPLY_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = SETTER_REPLY_RATE.check() {
+                                    someipx_observability::warn(
+                                        "sdk.publish",
+                                        format_args!(
+                                            "stage=field_setter_reply_failed svc=0x{:04x} inst=0x{:04x} major={} field={} error={:?}{}",
+                                            info.service.service_id,
+                                            info.service.instance_id,
+                                            info.service.major,
+                                            info.handle,
+                                            error.code,
+                                            someipx_observability::Suppressed(suppressed)
+                                        ),
                                     );
                                 }
                             }
@@ -819,23 +881,28 @@ impl ResponseSender {
                 };
                 res.inspect_err(|error| {
                     if error.code == ErrorCode::ResourceExhausted
-                        && client
-                            .enqueue(
-                                Command::Reply {
-                                    confirm: false,
-                                    sdk_failure: Some(someipx_ipc::SdkReplyFailure::ReplyCapacity),
-                                    timing: self.timing,
-                                    token,
-                                    message_type: message_type::ERROR,
-                                    return_code: return_code::NOT_READY,
-                                    payload: Payload::new(),
-                                    wire_prefix: None,
-                                },
-                                None,
-                            )
-                            .is_err()
+                        && let Err(fallback_err) = client.enqueue(
+                            Command::Reply {
+                                confirm: false,
+                                sdk_failure: Some(someipx_ipc::SdkReplyFailure::ReplyCapacity),
+                                timing: self.timing,
+                                token,
+                                message_type: message_type::ERROR,
+                                return_code: return_code::NOT_READY,
+                                payload: Payload::new(),
+                                wire_prefix: None,
+                            },
+                            None,
+                        )
                     {
                         // A critical control reply cannot be silently discarded.
+                        client.inner.error(
+                            "sdk.reply",
+                            format_args!(
+                                "stage=reply_capacity_fallback trace_id={token} error={:?} action=disconnect",
+                                fallback_err.code
+                            ),
+                        );
                         client.inner.fail();
                     }
                 })
@@ -862,7 +929,7 @@ impl ResponseSender {
                             .is_err()
                     {
                         // Fail only the owning direct peer connection, never the daemon session.
-                        direct.fail_connection("direct reply capacity fallback failed");
+                        direct.fail_connection("direct_reply_capacity_fallback_failed");
                     }
                 }),
         }

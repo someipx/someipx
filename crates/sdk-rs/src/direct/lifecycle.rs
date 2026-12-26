@@ -10,12 +10,50 @@ impl DirectManager {
         grant: DirectGrant,
         fd: Option<someipx_ipc::DirectEndpoint>,
     ) {
-        let (key, generation) = (grant.key, grant.generation);
+        let (key, generation, role) = (grant.key, grant.generation, grant.role);
+        let svc = grant.service.clone();
+        let peer_app = grant.peer.application.clone();
         let received_fd = fd.is_some();
         match self.install_endpoint(app, grant, fd) {
-            Ok(()) if received_fd => self.notify_daemon_attach_ack(key, generation),
-            Ok(()) => {}
-            Err(e) => self.notify_daemon_detach(key, generation, e),
+            Ok(()) => {
+                someipx_observability::debug(
+                    "sdk.direct",
+                    format_args!(
+                        "event=attached app={} peer={peer_app} role={role:?} grant_id={} generation={generation} domain={} svc=0x{:04x} inst=0x{:04x} major={} new_socket={received_fd}",
+                        app.name,
+                        key.grant_id,
+                        svc.domain,
+                        svc.service_id,
+                        svc.instance_id,
+                        svc.major
+                    ),
+                );
+                if received_fd {
+                    self.notify_daemon_attach_ack(key, generation);
+                }
+            }
+            Err(e) => {
+                static ATTACH_ERR_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = ATTACH_ERR_RATE.check() {
+                    someipx_observability::warn(
+                        "sdk.direct",
+                        format_args!(
+                            "event=attach_failed app={} peer={peer_app} role={role:?} grant_id={} generation={generation} domain={} svc=0x{:04x} inst=0x{:04x} major={} error={:?} detail={}{}",
+                            app.name,
+                            key.grant_id,
+                            svc.domain,
+                            svc.service_id,
+                            svc.instance_id,
+                            svc.major,
+                            e.code,
+                            e.message,
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
+                self.notify_daemon_detach(key, generation, e);
+            }
         }
     }
 
@@ -557,19 +595,47 @@ impl DirectManager {
 
     fn notify_daemon_attach_ack(&self, key: GrantKey, generation: u64) {
         let client = self.state.lock().online_client();
-        if let Some(client) = client {
-            let _ = client.submit(Command::DirectAttachAck { key, generation });
+        if let Some(client) = client
+            && let Err(e) = client.submit(Command::DirectAttachAck { key, generation })
+        {
+            static ACK_SEND_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = ACK_SEND_RATE.check() {
+                someipx_observability::warn(
+                    "sdk.direct",
+                    format_args!(
+                        "event=attach_ack_submit_failed grant_id={} generation={generation} error={:?}{}",
+                        key.grant_id,
+                        e.code,
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
         }
     }
 
     fn notify_daemon_detach(&self, key: GrantKey, generation: u64, reason: Error) {
         let client = self.state.lock().online_client();
-        if let Some(client) = client {
-            let _ = client.submit(Command::DirectDetach {
+        if let Some(client) = client
+            && let Err(e) = client.submit(Command::DirectDetach {
                 key,
                 generation,
                 reason: reason.to_ipc(),
-            });
+            })
+        {
+            static DETACH_SEND_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = DETACH_SEND_RATE.check() {
+                someipx_observability::warn(
+                    "sdk.direct",
+                    format_args!(
+                        "event=detach_submit_failed grant_id={} generation={generation} error={:?}{}",
+                        key.grant_id,
+                        e.code,
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
         }
     }
 }

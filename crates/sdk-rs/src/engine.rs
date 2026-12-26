@@ -356,8 +356,8 @@ impl Inner {
         app_log::warn(
             target,
             format_args!(
-                "boot={} session={} {args}",
-                self.session.boot, self.session.id
+                "boot={} session={} app={} {args}",
+                self.session.boot, self.session.id, self.app_name
             ),
         );
     }
@@ -365,8 +365,17 @@ impl Inner {
         app_log::info(
             target,
             format_args!(
-                "boot={} session={} {args}",
-                self.session.boot, self.session.id
+                "boot={} session={} app={} {args}",
+                self.session.boot, self.session.id, self.app_name
+            ),
+        );
+    }
+    fn error(&self, target: &'static str, args: std::fmt::Arguments<'_>) {
+        app_log::error(
+            target,
+            format_args!(
+                "boot={} session={} app={} {args}",
+                self.session.boot, self.session.id, self.app_name
             ),
         );
     }
@@ -547,12 +556,18 @@ fn start_lane(
                     match (&mut received.frame.value, control.finish()) {
                         (ServerMessage::Event(Event::DirectAttach { endpoint, grant }), fd) => {
                             if (grant.channel == grant.generation) != fd.is_some() {
-                                return Err(std::io::ErrorKind::InvalidData.into());
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "missing or extra SCM_RIGHTS fd for DirectAttach",
+                                ));
                             }
                             *endpoint = fd.map(Arc::new);
                         }
                         (_, Some(_)) => {
-                            return Err(std::io::ErrorKind::InvalidData.into());
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "unexpected SCM_RIGHTS fd on control lane",
+                            ));
                         }
                         (_, None) => {}
                     }
@@ -590,6 +605,12 @@ fn start_lane(
                                 ServerMessage::Event(Event::Gap { dropped: 1 })
                             }
                             _ => {
+                                inner.warn(
+                                    "sdk.ipc",
+                                    format_args!(
+                                        "stage=receive_budget lane={physical:?} action=disconnect"
+                                    ),
+                                );
                                 inner.fail();
                                 break;
                             }
@@ -607,7 +628,10 @@ fn start_lane(
                         match invalid {
                             Err(e) => inner.warn(
                                 "sdk.ipc",
-                                format_args!("stage=read lane={physical:?} io={:?}", e.kind()),
+                                format_args!(
+                                    "stage=read lane={physical:?} io={:?} detail={e}",
+                                    e.kind()
+                                ),
                             ),
                             Ok(_) => inner.warn(
                                 "sdk.ipc",
@@ -621,12 +645,17 @@ fn start_lane(
             };
             match frame.value {
                 ServerMessage::Result { id, result } => {
-                    if let Err(e) = &result {
+                    static IPC_RESULT_RATE: someipx_observability::KeyedRateLimiter<2> =
+                        someipx_observability::KeyedRateLimiter::data_path();
+                    if let Err(e) = &result
+                        && let Some(suppressed) = IPC_RESULT_RATE.check(0)
+                    {
                         inner.warn(
                             "sdk.ipc",
                             format_args!(
-                                "stage=result operation={id} lane={physical:?} error={:?}",
-                                e.code
+                                "stage=result operation={id} lane={physical:?} error={:?}{}",
+                                e.code,
+                                someipx_observability::Suppressed(suppressed)
                             ),
                         );
                     }
@@ -635,12 +664,15 @@ fn start_lane(
                     let result = result.map_err(Error::from);
                     if let Some(c) = completion {
                         c.finish(id, result);
-                    } else if let Err(e) = &result {
+                    } else if let Err(e) = &result
+                        && let Some(suppressed) = IPC_RESULT_RATE.check(1)
+                    {
                         inner.warn(
                             "sdk.ipc",
                             format_args!(
-                                "stage=unawaited_result operation={id} lane={physical:?} error={:?} message={}",
-                                e.code, e.message
+                                "stage=unawaited_result operation={id} lane={physical:?} error={:?}{}",
+                                e.code,
+                                someipx_observability::Suppressed(suppressed)
                             ),
                         );
                     }
@@ -685,22 +717,34 @@ fn start_lane(
                             else {
                                 unreachable!()
                             };
-                            if let Some(sub) = subscription {
-                                inner.warn(
-                                    "sdk.loss",
-                                    format_args!(
-                                        "reason=receive_queue_full domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} subscription={sub}",
-                                        service.domain, service.service_id, service.instance_id, service.major
-                                    ),
-                                );
-                            } else {
-                                inner.warn(
-                                    "sdk.loss",
-                                    format_args!(
-                                        "reason=receive_queue_full domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x}",
-                                        service.domain, service.service_id, service.instance_id, service.major
-                                    ),
-                                );
+                            static LOSS_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::data_path();
+                            if let Some(suppressed) = LOSS_RATE.check() {
+                                if let Some(sub) = subscription {
+                                    inner.warn(
+                                        "sdk.loss",
+                                        format_args!(
+                                            "reason=receive_queue_full domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} subscription={sub}{}",
+                                            service.domain,
+                                            service.service_id,
+                                            service.instance_id,
+                                            service.major,
+                                            someipx_observability::Suppressed(suppressed)
+                                        ),
+                                    );
+                                } else {
+                                    inner.warn(
+                                        "sdk.loss",
+                                        format_args!(
+                                            "reason=receive_queue_full domain={} svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x}{}",
+                                            service.domain,
+                                            service.service_id,
+                                            service.instance_id,
+                                            service.major,
+                                            someipx_observability::Suppressed(suppressed)
+                                        ),
+                                    );
+                                }
                             }
                             // Report even if no later event arrives. If the reserved
                             // control queue cannot report loss, terminate explicitly.
@@ -709,6 +753,12 @@ fn start_lane(
                                 .try_send(Event::Gap { dropped: 1 })
                                 .is_err()
                             {
+                                inner.warn(
+                                    "sdk.ipc",
+                                    format_args!(
+                                        "stage=gap_delivery lane={physical:?} reason=control_queue_full action=disconnect"
+                                    ),
+                                );
                                 inner.fail();
                                 break;
                             }
@@ -794,6 +844,17 @@ impl Client {
             })
             .is_err()
         {
+            static CLIENT_CAP_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = CLIENT_CAP_RATE.check() {
+                app_log::warn(
+                    "sdk.connect",
+                    format_args!(
+                        "app={name:?} endpoint={path:?} stage=client_limit error=ResourceExhausted limit=128{}",
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
             return Err(resource_error(
                 ResourceCause::ItemsExhausted,
                 "SDK client limit (128)",
@@ -960,13 +1021,19 @@ impl Client {
                 Ok(result) => result,
                 Err(error) => {
                     reactor::CLIENTS.fetch_sub(1, Ordering::Relaxed);
-                    app_log::warn(
-                        "sdk.connect",
-                        format_args!(
-                            "app={name:?} endpoint={path:?} stage={stage} error={:?}",
-                            error.code
-                        ),
-                    );
+                    static CONNECT_FAIL_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = CONNECT_FAIL_RATE.check() {
+                        app_log::warn(
+                            "sdk.connect",
+                            format_args!(
+                                "app={name:?} endpoint={path:?} stage={stage} error={:?} detail={}{}",
+                                error.code,
+                                error.message,
+                                someipx_observability::Suppressed(suppressed)
+                            ),
+                        );
+                    }
                     return Err(error);
                 }
             };
@@ -996,10 +1063,7 @@ impl Client {
         });
         inner.info(
             "sdk.session",
-            format_args!(
-                "connected app={name:?} pid={} endpoint={path:?}",
-                std::process::id()
-            ),
+            format_args!("connected pid={} endpoint={path:?}", std::process::id()),
         );
         start_lane(
             &inner.control,
@@ -1066,12 +1130,17 @@ impl Client {
                     "invalid_callback_reply"
                 }
             };
-            self.inner.warn(
-                "sdk.reply",
-                format_args!(
-                    "stage=attempt trace_id={token} rc=0x{return_code:02x} fallback={fallback}"
-                ),
-            );
+            static REPLY_ATTEMPT_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::data_path();
+            if let Some(suppressed) = REPLY_ATTEMPT_RATE.check() {
+                self.inner.warn(
+                    "sdk.reply",
+                    format_args!(
+                        "stage=attempt trace_id={token} rc=0x{return_code:02x} fallback={fallback}{}",
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
         }
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(disconnected());
@@ -1151,13 +1220,7 @@ impl Client {
                 "operation ID exhaustion",
             ));
         }
-        state.next = state
-            .next
-            .checked_add(1)
-            .filter(|next| *next < methods::DIRECT_OP_BIT)
-            .ok_or_else(|| {
-                resource_error(ResourceCause::IdSpaceExhausted, "operation ID exhaustion")
-            })?;
+        state.next = state.next.saturating_add(1);
         frame.stamp_request_id(id);
         let weight = frame.wire_len();
         let permit = budget

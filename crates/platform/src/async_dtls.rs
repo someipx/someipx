@@ -274,15 +274,30 @@ impl Listener {
                     continue;
                 }
                 let code = unsafe { ffi::SSL_get_error(self.ssl.as_ptr(), rc) };
-                unsafe { ffi::ERR_clear_error() };
                 if code == ffi::SSL_ERROR_WANT_READ || read_retry {
+                    unsafe { ffi::ERR_clear_error() };
                     guard.clear_ready();
                     break;
                 }
                 if code == ffi::SSL_ERROR_WANT_WRITE || write_retry {
+                    unsafe { ffi::ERR_clear_error() };
                     drop(guard);
                     self.socket.writable().await?.clear_ready();
                     break;
+                }
+                if code == ffi::SSL_ERROR_SYSCALL {
+                    let os_err = io::Error::last_os_error();
+                    let stack = ErrorStack::get();
+                    if stack.errors().is_empty()
+                        && matches!(
+                            os_err.raw_os_error(),
+                            Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL)
+                        )
+                    {
+                        return Err(os_err);
+                    }
+                } else {
+                    unsafe { ffi::ERR_clear_error() };
                 }
                 // Reset the reusable listen SSL after a fatal/decode error so one
                 // malformed peer packet can never poison subsequent handshakes.
@@ -449,7 +464,17 @@ impl Session {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DTLS closed"));
             }
             if code != ffi::SSL_ERROR_WANT_READ && code != ffi::SSL_ERROR_WANT_WRITE {
-                return Err(error(format!("DTLS failure {code}: {}", ErrorStack::get())));
+                let stack = ErrorStack::get();
+                if code == ffi::SSL_ERROR_SYSCALL && stack.errors().is_empty() {
+                    let os_err = io::Error::last_os_error();
+                    if os_err.raw_os_error().is_some_and(|raw| raw != 0) {
+                        return Err(io::Error::new(
+                            os_err.kind(),
+                            format!("DTLS syscall error: {os_err}"),
+                        ));
+                    }
+                }
+                return Err(error(format!("DTLS failure {code}: {stack}")));
             }
             unsafe {
                 ffi::ERR_clear_error();
@@ -477,7 +502,19 @@ impl Session {
                 _=sleep_until(wake)=>{
                     if Instant::now()>=deadline{return Err(io::Error::new(io::ErrorKind::TimedOut,"DTLS operation deadline"));}
                     let ssl=self.inner.ssl.borrow_mut();
-                    if unsafe{ffi::SSL_ctrl(ssl.as_ptr(),74,0,std::ptr::null_mut())}<0{return Err(error(ErrorStack::get()));}
+                    if unsafe{ffi::SSL_ctrl(ssl.as_ptr(),74,0,std::ptr::null_mut())}<0{
+                        let stack = ErrorStack::get();
+                        if stack.errors().is_empty() {
+                            let os_err = io::Error::last_os_error();
+                            if os_err.raw_os_error().is_some_and(|raw| raw != 0) {
+                                return Err(io::Error::new(
+                                    os_err.kind(),
+                                    format!("DTLS timeout retransmit failed: {os_err}"),
+                                ));
+                            }
+                        }
+                        return Err(error(stack));
+                    }
                     unsafe { ffi::ERR_clear_error() };
                 }
             }

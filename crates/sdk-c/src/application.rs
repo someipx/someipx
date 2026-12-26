@@ -203,10 +203,6 @@ impl InputStaging {
                 use someipx_observability::resource::{ResourceKind, ResourceReason};
                 self.rejections
                     .record_recovered(ResourceKind::CInputStaging, ResourceReason::BytesExhausted);
-                self.rejections.record_recovered(
-                    ResourceKind::CInputStaging,
-                    ResourceReason::SingleItemTooLarge,
-                );
             }
             Payload::from(
                 reservation
@@ -331,15 +327,37 @@ fn status(e: Error) -> i32 {
     }
 }
 fn ffi(operation: &'static str, f: impl FnOnce() -> Result<(), i32>) -> i32 {
-    let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .map_or(SX_INTERNAL, |r| r.err().unwrap_or(0));
-    if status != 0 {
-        someipx_observability::warn(
-            "sdk.c",
-            format_args!("operation={operation} status={status}"),
-        );
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(status)) => {
+            static FFI_ERR_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = FFI_ERR_RATE.check() {
+                someipx_observability::warn(
+                    "sdk.c",
+                    format_args!(
+                        "operation={operation} status={status}{}",
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
+            status
+        }
+        Err(_) => {
+            static FFI_PANIC_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = FFI_PANIC_RATE.check() {
+                someipx_observability::error(
+                    "sdk.c",
+                    format_args!(
+                        "operation={operation} status={SX_INTERNAL} reason=panic{}",
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
+            SX_INTERNAL
+        }
     }
-    status
 }
 fn blocking() -> Result<(), i32> {
     if IN_CALLBACK.get() {

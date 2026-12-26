@@ -975,11 +975,28 @@ impl TransportBridge {
                             validity,
                             ..
                         } = publication;
-                        let Ok(endpoint) = someipx_platform::scope_socket_addr(
+                        let endpoint = match someipx_platform::scope_socket_addr(
                             subscriber.endpoint,
                             &domain.interface,
-                        ) else {
-                            continue;
+                        ) {
+                            Ok(endpoint) => endpoint,
+                            Err(error) => {
+                                static STATIC_SCOPE_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = STATIC_SCOPE_RATE.check() {
+                                    log::warn!(
+                                        target: "network.event",
+                                        "event=static_initial_scope_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} peer={} error={error}{}",
+                                        key.domain,
+                                        key.service_id,
+                                        key.instance_id,
+                                        key.major,
+                                        subscriber.endpoint,
+                                        someipx_observability::Suppressed(suppressed)
+                                    );
+                                }
+                                continue;
+                            }
                         };
                         let token = (key.clone(), event, subscriber.clone(), generation);
                         if self.static_initial.get(&token).is_some_and(|old| {
@@ -989,25 +1006,37 @@ impl TransportBridge {
                         }
                         let fixed_session = wire_prefix.is_some();
                         let message = Self::message(&api(key), event, wire_prefix, payload);
-                        if self
-                            .ctx
-                            .gateway()
-                            .send_udp_notification(
-                                &api(key),
-                                &message,
-                                fixed_session,
-                                &[NotificationTarget {
-                                    address: endpoint,
-                                    failures: vec![NotificationFailure {
-                                        valid: Rc::new(|| true),
-                                        fail: Rc::new(|| {}),
-                                    }],
+                        match self.ctx.gateway().send_udp_notification(
+                            &api(key),
+                            &message,
+                            fixed_session,
+                            &[NotificationTarget {
+                                address: endpoint,
+                                failures: vec![NotificationFailure {
+                                    valid: Rc::new(|| true),
+                                    fail: Rc::new(|| {}),
                                 }],
-                                &validity,
-                            )
-                            .is_ok()
-                        {
-                            self.static_initial.insert(token, validity);
+                            }],
+                            &validity,
+                        ) {
+                            Ok(()) => {
+                                self.static_initial.insert(token, validity);
+                            }
+                            Err(error) => {
+                                static STATIC_SEND_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::data_path();
+                                if let Some(suppressed) = STATIC_SEND_RATE.check() {
+                                    log::warn!(
+                                        target: "network.event",
+                                        "event=static_initial_send_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} peer={endpoint} error={error}{}",
+                                        key.domain,
+                                        key.service_id,
+                                        key.instance_id,
+                                        key.major,
+                                        someipx_observability::Suppressed(suppressed)
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1323,21 +1352,65 @@ impl TransportBridge {
             use std::ops::Bound::{Excluded, Included, Unbounded};
             let last = receiver.last_multicast_group;
             let mut remaining = 16;
+            let mut failed_multicast = Vec::new();
             for range in [(Excluded(last), Unbounded), (Unbounded, Included(last))] {
                 for (&group, (_, socket)) in receiver.multicast.range_mut(range).take(remaining) {
                     receiver.last_multicast_group = group;
                     remaining -= 1;
-                    if receiver.active.contains(&group)
-                        && let Ok((m, source)) = socket.try_recv()
-                        && source == receiver.source
-                        && m.service_id == k.service_id
-                        && m.interface_version == k.major
-                        && m.message_type == message_type::NOTIFICATION
-                        && receiver.events.contains(&m.method_id)
-                    {
-                        multicast_messages.push((m, group));
+                    if !receiver.active.contains(&group) {
+                        continue;
+                    }
+                    match socket.try_recv() {
+                        Ok((m, source))
+                            if source == receiver.source
+                                && m.service_id == k.service_id
+                                && m.interface_version == k.major
+                                && m.message_type == message_type::NOTIFICATION
+                                && receiver.events.contains(&m.method_id) =>
+                        {
+                            multicast_messages.push((m, group));
+                        }
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(e) => {
+                            static MCAST_RECV_ERR_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = MCAST_RECV_ERR_RATE.check() {
+                                log::warn!(
+                                    target: "network.event",
+                                    "event=multicast_receiver_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} peer={} kind={:?} error={e}{}",
+                                    k.domain,
+                                    k.service_id,
+                                    k.instance_id,
+                                    k.major,
+                                    receiver.source,
+                                    e.kind(),
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
+                            state.record_failure(
+                                "subscription_failures",
+                                serde_json::json!({
+                                    "service": api(k),
+                                    "group": group,
+                                    "peer": receiver.source,
+                                    "stage": "multicast_receive",
+                                    "error": format!("{:?}", e.kind()),
+                                }),
+                            );
+                            failed_multicast.push(group);
+                        }
                     }
                 }
+            }
+            for group in failed_multicast {
+                receiver.multicast.remove(&group);
+                receiver.active.remove(&group);
+                failed.push((k.clone(), SubscriptionState::Recovering));
             }
             for (message, group) in multicast_messages {
                 if let Some(remote) = routes.get(k)
@@ -1804,11 +1877,12 @@ impl TransportBridge {
                         if let Some(suppressed) = INITIAL_SEND_RATE.check() {
                             log::warn!(
                                 target: "network.event",
-                                "event=field_initial_send_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} peer={} error={e}{}",
+                                "event=field_initial_send_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x} event_id=0x{event:04x} peer={} error={e}{}",
                                 service.domain,
                                 service.service_id,
                                 service.instance_id,
                                 service.major,
+                                registration.group,
                                 registration.peer,
                                 someipx_observability::Suppressed(suppressed)
                             );
@@ -2194,7 +2268,21 @@ impl Bridge {
                 .cloned()
                 .collect();
             for (key, group) in groups {
-                let _ = engine.unsubscribe(wire(&key), group);
+                if let Err(error) = engine.unsubscribe(wire(&key), group) {
+                    static UNSUB_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = UNSUB_RATE.check() {
+                        log::warn!(
+                            target: "network.event",
+                            "event=unsubscribe_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} stage=interest_retired error={error}{}",
+                            key.domain,
+                            key.service_id,
+                            key.instance_id,
+                            key.major,
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
+                }
                 self.subscriptions.remove(&(key.clone(), group));
                 self.ready.borrow_mut().remove(&(key, group));
             }
@@ -2233,8 +2321,25 @@ impl Bridge {
             .map(|(group, _)| group.clone())
             .collect();
         for (service, group) in changed {
-            if engine.unsubscribe(wire(&service), group).is_ok() {
-                self.subscriptions.remove(&(service, group));
+            match engine.unsubscribe(wire(&service), group) {
+                Ok(()) => {
+                    self.subscriptions.remove(&(service, group));
+                }
+                Err(error) => {
+                    static UNSUB_CHG_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = UNSUB_CHG_RATE.check() {
+                        log::warn!(
+                            target: "network.event",
+                            "event=unsubscribe_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} stage=endpoint_changed error={error}{}",
+                            service.domain,
+                            service.service_id,
+                            service.instance_id,
+                            service.major,
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
+                }
             }
         }
         *self.ready.borrow_mut() = ready;

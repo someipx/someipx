@@ -45,10 +45,17 @@ impl Application {
     ) -> Result<Watch, Error> {
         self.install_watch(&query, ObserverMode::Watched(Arc::new(handler)))
             .inspect_err(|e| {
-                self.inner.client().inner.warn("sdk.discovery", format_args!(
-                    "action=watch service={} instance={:?} major={} minor={:?} error={:?} reason={}",
-                    query.service_id, query.instance, query.major, query.minor, e.code, local_cause(e)
-                ));
+                let inst_str = match query.instance {
+                    Instance::Exact(i) => format!("0x{i:04x}"),
+                    Instance::Any => "any".to_owned(),
+                };
+                self.inner.client().inner.warn(
+                    "sdk.discovery",
+                    format_args!(
+                        "action=watch svc=0x{:04x} inst={inst_str} major={} minor={:?} error={:?} reason={}",
+                        query.service_id, query.major, query.minor, e.code, local_cause(e)
+                    ),
+                );
             })
     }
     fn install_watch(&self, query: &ServiceMatch, mode: ObserverMode) -> Result<Watch, Error> {

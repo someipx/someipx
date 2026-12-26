@@ -236,12 +236,25 @@ impl WorkerPool {
         let incoming = Incoming::Raw(stream, Admission::new(permit, Arc::clone(&self.daemon)));
         let index = self.next;
         self.next = (index + 1) % self.senders.len();
-        self.senders[index]
-            .try_send(incoming)
-            .map_err(|e| match e.into_inner() {
+        self.senders[index].try_send(incoming).map_err(|e| {
+            static INBOX_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            let reason = match &e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => "inbox_full",
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => "worker_closed",
+            };
+            if let Some(suppressed) = INBOX_RATE.check() {
+                log::warn!(
+                    target: "runtime.lifecycle",
+                    "event=worker_dispatch_failed worker={index} reason={reason}{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+            match e.into_inner() {
                 Incoming::Raw(stream, _) => stream,
                 Incoming::Prepared(_) => unreachable!(),
-            })
+            }
+        })
     }
 
     pub fn join(self) -> std::io::Result<()> {
@@ -386,7 +399,15 @@ async fn run_worker(
         tokio::select! {
             _ = stop.changed() => break,
             update = updates.changed() => {
-                if update.is_err() { break; }
+                if update.is_err() {
+                    if !daemon.runtime().is_stopping() {
+                        log::warn!(
+                            target: "runtime.lifecycle",
+                            "event=config_channel_closed worker={index}"
+                        );
+                    }
+                    break;
+                }
                 *configs.borrow_mut() = updates.borrow_and_update().partition(index, count);
                 config_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
             },
@@ -398,17 +419,31 @@ async fn run_worker(
                 sessions.spawn_local(async move {
                     match incoming {
                         Incoming::Raw(stream, permit) => {
-                            if let Ok(stream) = tokio::net::UnixStream::from_std(stream) {
-                                crate::ipc_session::run(
-                                    stream,
-                                    permit,
-                                    ctx,
-                                    configuration,
-                                    admin_policy,
-                                    allow_unconfigured,
-                                    stop,
-                                )
-                                .await;
+                            match tokio::net::UnixStream::from_std(stream) {
+                                Ok(stream) => {
+                                    crate::ipc_session::run(
+                                        stream,
+                                        permit,
+                                        ctx,
+                                        configuration,
+                                        admin_policy,
+                                        allow_unconfigured,
+                                        stop,
+                                    )
+                                    .await;
+                                }
+                                Err(error) => {
+                                    static FROM_STD_RATE: someipx_observability::RateLimiter =
+                                        someipx_observability::RateLimiter::protocol();
+                                    if let Some(suppressed) = FROM_STD_RATE.check() {
+                                        log::warn!(
+                                            target: "runtime.session",
+                                            "event=ipc_stream_from_std_failed worker={index} kind={:?} error={error}{}",
+                                            error.kind(),
+                                            someipx_observability::Suppressed(suppressed)
+                                        );
+                                    }
+                                }
                             }
                         }
                         Incoming::Prepared(prepared) => {
@@ -464,8 +499,13 @@ async fn run_worker(
     }
     if tokio::time::timeout_at(deadline, async {
         while let Some(result) = sessions.join_next().await {
-            if result.is_err() {
-                log::warn!(target: "runtime.session", "IPC task failed during shutdown worker={index}");
+            if let Err(error) = result {
+                log::warn!(
+                    target: "runtime.session",
+                    "IPC task failed during shutdown worker={index} cancelled={} panicked={}",
+                    error.is_cancelled(),
+                    error.is_panic()
+                );
             }
         }
     })

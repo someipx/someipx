@@ -284,22 +284,31 @@ pub fn monitor(
                     }
                     failed = false;
                 }
-                failure => {
+                Err(join_err) => {
                     if !failed {
                         log::warn!(
                             target: "runtime.domain",
-                            "interface enumeration failed outcome={}",
-                            if failure.is_err() {
-                                "task_failed"
-                            } else {
-                                "platform_error"
-                            }
+                            "interface enumeration failed outcome=task_failed cancelled={} error={join_err}",
+                            join_err.is_cancelled()
                         );
                     }
                     failed = true;
-                    if failure.is_err() {
-                        let _ = host.publish_interfaces(Vec::new());
+                    if let Err(err) = host.publish_interfaces(Vec::new()) {
+                        log::warn!(
+                            target: "runtime.domain",
+                            "interface snapshot clear failed error={err}"
+                        );
                     }
+                }
+                Ok(Err(io_err)) => {
+                    if !failed {
+                        log::warn!(
+                            target: "runtime.domain",
+                            "interface enumeration failed outcome=platform_error kind={:?} error={io_err}",
+                            io_err.kind()
+                        );
+                    }
+                    failed = true;
                 }
             }
             configuration.refresh_network();

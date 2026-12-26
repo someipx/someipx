@@ -239,10 +239,18 @@ impl Client {
                         operation: id,
                         deadline_elapsed: true,
                     }) {
-                        self.inner.warn(
-                            "sdk.call",
-                            format_args!("stage=timeout_cancel operation={id} error={:?}", e.code),
-                        );
+                        static CANCEL_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = CANCEL_RATE.check() {
+                            self.inner.warn(
+                                "sdk.call",
+                                format_args!(
+                                    "stage=timeout_cancel operation={id} error={:?}{}",
+                                    e.code,
+                                    someipx_observability::Suppressed(suppressed)
+                                ),
+                            );
+                        }
                     }
                     let (deliver, error) = finish.into_timeout();
                     deliver(id, Err(error));

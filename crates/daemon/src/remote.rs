@@ -193,15 +193,21 @@ async fn service_worker(
     ) {
         Ok(s) => s,
         Err(err) => {
-            log::warn!(
-                target: "runtime.remote",
-                "event=proxy_attach_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={:?}",
-                service.domain,
-                service.service_id,
-                service.instance_id,
-                service.major,
-                err.code
-            );
+            static PROXY_ATTACH_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = PROXY_ATTACH_RATE.check() {
+                log::warn!(
+                    target: "runtime.remote",
+                    "event=proxy_attach_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={:?} detail={}{}",
+                    service.domain,
+                    service.service_id,
+                    service.instance_id,
+                    service.major,
+                    err.code,
+                    err.message,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             wait_retry_backoff(&mut stop, REMOTE_REGISTER_RETRY_BACKOFF).await;
             return;
         }
@@ -225,15 +231,21 @@ async fn service_worker(
         )
         .await
         {
-            log::warn!(
-                target: "runtime.remote",
-                "event=proxy_register_method_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} method=0x{:04x} error={code:?}",
-                service.domain,
-                service.service_id,
-                service.instance_id,
-                service.major,
-                method.id
-            );
+            static PROXY_REG_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = PROXY_REG_RATE.check() {
+                log::warn!(
+                    target: "runtime.remote",
+                    "event=proxy_register_method_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} method=0x{:04x} error={}{}",
+                    service.domain,
+                    service.service_id,
+                    service.instance_id,
+                    service.major,
+                    method.id,
+                    code.map_or_else(|| "timeout_or_closed".to_owned(), |c| format!("{c:?}")),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             drop(registration);
             wait_retry_backoff(&mut stop, REMOTE_REGISTER_RETRY_BACKOFF).await;
             return;
@@ -251,14 +263,20 @@ async fn service_worker(
     )
     .await
     {
-        log::warn!(
-            target: "runtime.remote",
-            "event=proxy_provide_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={code:?}",
-            service.domain,
-            service.service_id,
-            service.instance_id,
-            service.major
-        );
+        static PROXY_PROV_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        if let Some(suppressed) = PROXY_PROV_RATE.check() {
+            log::warn!(
+                target: "runtime.remote",
+                "event=proxy_provide_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={}{}",
+                service.domain,
+                service.service_id,
+                service.instance_id,
+                service.major,
+                code.map_or_else(|| "timeout_or_closed".to_owned(), |c| format!("{c:?}")),
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
         drop(registration);
         wait_retry_backoff(&mut stop, REMOTE_REGISTER_RETRY_BACKOFF).await;
         return;
@@ -281,7 +299,18 @@ async fn service_worker(
         }
         tokio::select! {biased;
             _=stop.changed()=>break,
-            _=calls.join_next(),if !calls.is_empty()=>{},
+            joined=calls.join_next(),if !calls.is_empty()=>{
+                if let Some(Err(err)) = joined && err.is_panic() {
+                    log::error!(
+                        target: "runtime.remote",
+                        "event=forwarded_call_panicked domain={} svc=0x{:04x} inst=0x{:04x} major={}",
+                        service.domain,
+                        service.service_id,
+                        service.instance_id,
+                        service.major
+                    );
+                }
+            },
             changed=route.changed()=>{
                 if changed.is_err() { break; }
                 calls.abort_all();
@@ -499,11 +528,41 @@ pub fn start(
                     .any(|transport| matches!(transport, Transport::Tls | Transport::Dtls));
                 let security = if secure {
                     let Some(profile) = profile.as_ref() else {
+                        static REMOTE_SEC_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = REMOTE_SEC_RATE.check() {
+                            log::warn!(
+                                target: "runtime.remote",
+                                "event=remote_security_unavailable domain={} svc=0x{:04x} inst=0x{:04x} major={} reason=profile_missing{}",
+                                key.domain,
+                                key.service_id,
+                                key.instance_id,
+                                key.major,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
                         continue;
                     };
                     match ctx.endpoints().security_profile(profile) {
                         Ok(context) => Some(context),
-                        Err(_) => continue,
+                        Err(error) => {
+                            static REMOTE_SEC_ERR_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = REMOTE_SEC_ERR_RATE.check() {
+                                log::warn!(
+                                    target: "runtime.remote",
+                                    "event=remote_security_unavailable domain={} svc=0x{:04x} inst=0x{:04x} major={} profile={} reason={:?}{}",
+                                    key.domain,
+                                    key.service_id,
+                                    key.instance_id,
+                                    key.major,
+                                    profile.name,
+                                    error.kind(),
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
+                            continue;
+                        }
                     }
                 } else {
                     None

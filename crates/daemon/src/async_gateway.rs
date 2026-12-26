@@ -221,6 +221,7 @@ struct Writer {
     bytes: Rc<Cell<usize>>,
     active: Rc<Cell<bool>>,
     notification_session: Rc<Cell<u16>>,
+    last_error: Rc<Cell<Option<io::ErrorKind>>>,
 }
 impl Writer {
     fn channel(binding: Binding) -> (Self, mpsc::Receiver<WriteJob>) {
@@ -232,6 +233,7 @@ impl Writer {
                 bytes: Rc::new(Cell::new(0)),
                 active: Rc::new(Cell::new(true)),
                 notification_session: Rc::new(Cell::new(1)),
+                last_error: Rc::new(Cell::new(None)),
             },
             rx,
         )
@@ -807,10 +809,21 @@ struct PacedWriteJob {
 
 async fn datagram_writer(
     socket: &impl DatagramWrite,
+    writes: mpsc::Receiver<WriteJob>,
+    active: Rc<Cell<bool>>,
+    binding: Binding,
+    fatal_on_any_error: bool,
+) {
+    datagram_writer_inner(socket, writes, active, binding, fatal_on_any_error, None).await;
+}
+
+async fn datagram_writer_inner(
+    socket: &impl DatagramWrite,
     mut writes: mpsc::Receiver<WriteJob>,
     active: Rc<Cell<bool>>,
     binding: Binding,
     fatal_on_any_error: bool,
+    last_error: Option<Rc<Cell<Option<io::ErrorKind>>>>,
 ) {
     let _association = AssociationGuard(active);
     let mut scratch = Vec::with_capacity(1416);
@@ -831,6 +844,19 @@ async fn datagram_writer(
 
     let handle_error = |target: SocketAddr, error: &io::Error, job_binding: &Binding| -> bool {
         if fatal_on_any_error {
+            if let Some(cell) = &last_error {
+                cell.set(Some(error.kind()));
+            }
+            static DTLS_SEND_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::data_path();
+            if let Some(suppressed) = DTLS_SEND_RATE.check() {
+                log::warn!(
+                    target: "network.egress",
+                    "event=dtls_send_failed peer={target} kind={:?} error={error}{}",
+                    error.kind(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             return true;
         }
         if !job_binding.is_valid() && error.kind() == io::ErrorKind::ConnectionAborted {
@@ -1099,23 +1125,49 @@ where
     })
     .await
 }
+#[cfg(test)]
 async fn stream_writer<W: AsyncWrite + Unpin>(
+    write: W,
+    writes: mpsc::Receiver<WriteJob>,
+    active: Rc<Cell<bool>>,
+    tls: bool,
+) {
+    stream_writer_inner(write, writes, active, tls, None, None).await;
+}
+
+async fn stream_writer_inner<W: AsyncWrite + Unpin>(
     mut write: W,
     mut writes: mpsc::Receiver<WriteJob>,
     active: Rc<Cell<bool>>,
     tls: bool,
+    peer: Option<SocketAddr>,
+    last_error: Option<Rc<Cell<Option<io::ErrorKind>>>>,
 ) {
     let _association = AssociationGuard(active);
     let mut burst = someipx_ipc::FrameBurst::default();
     while let Some(mut job) = burst.receive(writes.recv()).await {
         job.scope.writing();
-        if with_lazy_timeout(
+        if let Err(err) = with_lazy_timeout(
             NETWORK_WRITE_TIMEOUT,
             write_stream_job(&mut write, &mut job, tls),
         )
         .await
-        .is_err()
         {
+            if let Some(cell) = &last_error {
+                cell.set(Some(err.kind()));
+            }
+            static STREAM_SEND_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::data_path();
+            if let Some(suppressed) = STREAM_SEND_RATE.check() {
+                let peer_str = peer.map_or_else(|| "-".to_owned(), |p| p.to_string());
+                log::warn!(
+                    target: "network.egress",
+                    "event=stream_send_failed transport={} peer={peer_str} kind={:?} error={err}{}",
+                    if tls { "tls" } else { "tcp" },
+                    err.kind(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             // Dropping the queue also releases byte reservations and closes any
             // waiting flush result. The connection actor observes tx.closed(),
             // disconnects its Runtime session and cancels pending invocations.
@@ -2008,12 +2060,22 @@ async fn connection_registered(
     let session = match runtime.attach_network(format!("network-async-{generation}"), tx) {
         Ok(s) => s,
         Err(error) => {
-            log::warn!(
-                target: "network.connection",
-                "event=inbound_session_attach_failed peer={peer} transport={} error={:?}",
-                crate::execution::transport(&transport),
-                error.code
-            );
+            diagnostic.failed(io::ErrorKind::Other);
+            let dom = table
+                .borrow()
+                .first()
+                .map_or_else(|| "-".to_owned(), |s| s.domain.clone());
+            static ATTACH_NET_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = ATTACH_NET_RATE.check() {
+                log::warn!(
+                    target: "network.connection",
+                    "event=inbound_session_attach_failed domain={dom} peer={peer} transport={} error={:?}{}",
+                    crate::execution::transport(&transport),
+                    error.code,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             return;
         }
     };
@@ -2066,6 +2128,7 @@ async fn connection_registered(
     let responder_routes = routes.clone();
     let responder_writer = writer.clone();
     let responder_trace = trace.clone();
+    let responder_transport = crate::execution::transport(&transport);
     let responder_work = async move {
         let mut burst = someipx_ipc::FrameBurst::default();
         while let Some(result) = burst.receive(rx.recv()).await {
@@ -2146,7 +2209,7 @@ async fn connection_registered(
                     if let Some(suppressed) = RESP_REJECT_RATE.check() {
                         log::warn!(
                             target: "network.egress",
-                            "event=response_rejected peer={target} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={:?}{}",
+                            "event=response_rejected transport={responder_transport} peer={target} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={:?} detail={failure}{}",
                             original.service_id,
                             original.method_id,
                             original.client_id,
@@ -2208,7 +2271,12 @@ async fn connection_registered(
             biased;
             _ = &mut binding_invalidated => break,
             _ = stop.changed() => break,
-            _ = writer.tx.closed() => { if !*stop.borrow(){diagnostic.failed(io::ErrorKind::BrokenPipe);} break },
+            _ = writer.tx.closed() => {
+                if !*stop.borrow() {
+                    diagnostic.failed(writer.last_error.get().unwrap_or(io::ErrorKind::BrokenPipe));
+                }
+                break
+            },
             _ = tick.tick(), if !reassembly.is_empty() || !peers.is_empty() => {
                 let now = started.elapsed().as_millis() as u64;
                 reassembly.expire(now);
@@ -2277,9 +2345,10 @@ async fn connection_registered(
                     };
                     if let Some(code) = code {
                         if let Some(suppressed) = INGRESS_RATE.check(INGRESS_RATE_LOOKUP) {
+                            let dom = services.first().map_or("-", |s| s.domain.as_str());
                             log::warn!(
                                 target: "network.ingress",
-                                "stage=lookup transport={} peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} iface_ver={} rc=0x{code:02x}{}",
+                                "stage=lookup domain={dom} transport={} peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} iface_ver={} rc=0x{code:02x}{}",
                                 crate::execution::transport(&transport),
                                 m.service_id,
                                 m.method_id,
@@ -2316,9 +2385,11 @@ async fn connection_registered(
                         peers.retain(|_, seen| now.saturating_sub(*seen) < tp_timeout_ms);
                         if peers.len() >= UDP_PEERS {
                             if let Some(suppressed) = INGRESS_RATE.check(INGRESS_RATE_PEER_CAP) {
+                                let dom = services.first().map_or("-", |s| s.domain.as_str());
                                 log::warn!(
                                     target: "network.ingress",
-                                    "stage=peer_capacity peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} limit={UDP_PEERS}{}",
+                                    "stage=peer_capacity domain={dom} transport={} peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} limit={UDP_PEERS}{}",
+                                    crate::execution::transport(&transport),
                                     m.service_id,
                                     m.method_id,
                                     m.client_id,
@@ -2346,13 +2417,32 @@ async fn connection_registered(
                     }
                     peers.insert(source, now);
                     let m = if datagram {
+                        let is_tp = m.message_type & message_type::TP_FLAG != 0;
+                        let (svc, method, cli, ses) =
+                            (m.service_id, m.method_id, m.client_id, m.session_id);
                         let res = match borrowed_payload {
                             Some(slice) => reassembly.push_borrowed(source, m, slice, now),
                             None => reassembly.push(source, m, now),
                         };
                         match res {
                             Ok(Some(m)) => m,
-                            _ => return,
+                            Ok(None) => return,
+                            Err(err) => {
+                                if !is_tp {
+                                    static BUDGET_RATE: someipx_observability::RateLimiter =
+                                        someipx_observability::RateLimiter::data_path();
+                                    if let Some(suppressed) = BUDGET_RATE.check() {
+                                        let dom = services.first().map_or("-", |s| s.domain.as_str());
+                                        log::warn!(
+                                            target: "network.ingress",
+                                            "stage=receive_budget domain={dom} transport={} peer={source} svc=0x{svc:04x} method=0x{method:04x} cli=0x{cli:04x} ses=0x{ses:04x} error={err:?}{}",
+                                            crate::execution::transport(&transport),
+                                            someipx_observability::Suppressed(suppressed)
+                                        );
+                                    }
+                                }
+                                return;
+                            }
                         }
                     } else {
                         m
@@ -2361,9 +2451,11 @@ async fn connection_registered(
                         && routes.borrow().len() >= UDP_PENDING_ROUTES
                     {
                         if let Some(suppressed) = INGRESS_RATE.check(INGRESS_RATE_ROUTE_CAP) {
+                            let dom = services.first().map_or("-", |s| s.domain.as_str());
                             log::warn!(
                                 target: "network.ingress",
-                                "stage=route_capacity peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} limit={UDP_PENDING_ROUTES}{}",
+                                "stage=route_capacity domain={dom} transport={} peer={source} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} limit={UDP_PENDING_ROUTES}{}",
+                                crate::execution::transport(&transport),
                                 m.service_id,
                                 m.method_id,
                                 m.client_id,
@@ -2656,6 +2748,7 @@ async fn connection_registered(
                             );
                         }
                         if let Some(error) = failure {
+                            diagnostic.failed(io::ErrorKind::InvalidData);
                             log_decode_error(
                                 &transport,
                                 source,
@@ -2707,11 +2800,14 @@ async fn tcp_connection(
     let (tp_timeout_ms, receive_return_code, diagnostic) = settings;
     let mut tasks = JoinSet::new();
     let write_active = writer.active.clone();
-    tasks.spawn_local(stream_writer(
+    let write_error = writer.last_error.clone();
+    tasks.spawn_local(stream_writer_inner(
         RcTcpWrite(stream.clone()),
         writes,
         write_active,
         false,
+        Some(peer),
+        Some(write_error),
     ));
     connection_registered(
         ConnectionContext {
@@ -2769,7 +2865,15 @@ async fn tls_connection(
     );
     let mut tasks = JoinSet::new();
     let write_active = writer.active.clone();
-    tasks.spawn_local(stream_writer(write, writes, write_active, true));
+    let write_error = writer.last_error.clone();
+    tasks.spawn_local(stream_writer_inner(
+        write,
+        writes,
+        write_active,
+        true,
+        Some(peer),
+        Some(write_error),
+    ));
     connection_registered(
         ConnectionContext {
             table,
@@ -2815,8 +2919,17 @@ async fn dtls_connection(
     let mut tasks = JoinSet::new();
     let reader = session.clone();
     let write_active = writer.active.clone();
+    let write_error = writer.last_error.clone();
     tasks.spawn_local(async move {
-        datagram_writer(&session, writes, write_active, binding, true).await;
+        datagram_writer_inner(
+            &session,
+            writes,
+            write_active,
+            binding,
+            true,
+            Some(write_error),
+        )
+        .await;
     });
     connection_registered(
         ConnectionContext {
@@ -3012,6 +3125,19 @@ async fn endpoint_work(
                 let binding = binding.clone();
                 Rc::new(move |stream: tokio::net::TcpStream, peer: SocketAddr| {
                     if shared_children.borrow().len() >= 64 {
+                        static TCP_CAP_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = TCP_CAP_RATE.check() {
+                            let dom = table
+                                .borrow()
+                                .first()
+                                .map_or_else(|| "-".to_owned(), |s| s.domain.clone());
+                            log::warn!(
+                                target: "network.listener",
+                                "event=connection_cap_rejected domain={dom} transport=tcp local={addr} peer={peer} limit=64{}",
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
                         return;
                     }
                     let initial_services = table.borrow().clone();
@@ -3112,7 +3238,14 @@ async fn endpoint_work(
                     _ = binding.wait_invalidated() => break,
                     _ = stop.changed() => break,
                     _ = children_added.notified(), if !has_children => {},
-                    Some(_) = std::future::poll_fn(|cx| shared_children.borrow_mut().poll_join_next(cx)), if has_children => {
+                    Some(joined) = std::future::poll_fn(|cx| shared_children.borrow_mut().poll_join_next(cx)), if has_children => {
+                        if let Err(err) = joined && err.is_panic() {
+                            log::error!(
+                                target: "network.listener",
+                                "event=inbound_connection_panicked transport={} local={addr}",
+                                crate::execution::transport(&transport)
+                            );
+                        }
                     },
                     accepted = listener.accept() => {
                         let (stream, peer) = match accepted {
@@ -3123,9 +3256,14 @@ async fn endpoint_work(
                                     static ACCEPT_BACKOFF_RATE: someipx_observability::RateLimiter =
                                         someipx_observability::RateLimiter::protocol();
                                     if let Some(suppressed) = ACCEPT_BACKOFF_RATE.check() {
+                                        let dom = table
+                                            .borrow()
+                                            .first()
+                                            .map_or_else(|| "-".to_owned(), |s| s.domain.clone());
                                         log::warn!(
                                             target: "network.listener",
-                                            "event=tcp_accept_backoff addr={addr} error={error}{}",
+                                            "event=tcp_accept_backoff domain={dom} transport={} local={addr} error={error}{}",
+                                            crate::execution::transport(&transport),
                                             someipx_observability::Suppressed(suppressed)
                                         );
                                     }
@@ -3145,6 +3283,19 @@ async fn endpoint_work(
                             continue;
                         }
                         if shared_children.borrow().len() >= 64 {
+                            static TLS_CAP_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = TLS_CAP_RATE.check() {
+                                let dom = table
+                                    .borrow()
+                                    .first()
+                                    .map_or_else(|| "-".to_owned(), |s| s.domain.clone());
+                                log::warn!(
+                                    target: "network.listener",
+                                    "event=connection_cap_rejected domain={dom} transport=tls local={addr} peer={peer} limit=64{}",
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
                             continue;
                         }
                         let (table, child_ctx, child_stop, p, c, binding) = (
@@ -3202,7 +3353,8 @@ async fn endpoint_work(
                                         if let Some(suppressed) = TLS_ACCEPT_RATE.check() {
                                             log::warn!(
                                                 target: "network.connection",
-                                                "event=handshake_failed role=inbound transport=tls local={addr} peer={peer} kind={:?} detail={error}{}",
+                                                "event=handshake_failed role=inbound domain={} transport=tls local={addr} peer={peer} kind={:?} detail={error}{}",
+                                                dom.as_deref().unwrap_or("-"),
                                                 error.kind(),
                                                 someipx_observability::Suppressed(suppressed)
                                             );
@@ -3244,15 +3396,51 @@ async fn endpoint_work(
                         biased;
                         _ = binding.wait_invalidated() => break,
                         _ = stop.changed() => break,
-                        Some(_) = children.join_next(), if !children.is_empty() => {
+                        Some(joined) = children.join_next(), if !children.is_empty() => {
+                            if let Err(err) = joined && err.is_panic() {
+                                log::error!(
+                                    target: "network.listener",
+                                    "event=inbound_connection_panicked transport=dtls local={addr}"
+                                );
+                            }
                         },
                         verified = listener.listen_verified() => {
                             let (verified_client, raw_peer) = verified?;
                             let peer = match someipx_platform::scope_socket_addr(raw_peer, &interface) {
                                 Ok(scoped) => scoped,
-                                Err(_) => continue,
+                                Err(error) => {
+                                    static DTLS_SCOPE_RATE: someipx_observability::RateLimiter =
+                                        someipx_observability::RateLimiter::protocol();
+                                    if let Some(suppressed) = DTLS_SCOPE_RATE.check() {
+                                        log::warn!(
+                                            target: "network.listener",
+                                            "event=dtls_peer_scope_failed local={addr} peer={raw_peer} interface={interface} error={error}{}",
+                                            someipx_observability::Suppressed(suppressed)
+                                        );
+                                    }
+                                    continue;
+                                }
                             };
                             if peers.borrow().len() >= 32 || !peers.borrow_mut().insert(peer) {
+                                static DTLS_CAP_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = DTLS_CAP_RATE.check() {
+                                    let dom = table
+                                        .borrow()
+                                        .first()
+                                        .map_or_else(|| "-".to_owned(), |s| s.domain.clone());
+                                    let reason = if peers.borrow().len() >= 32 {
+                                        "peer_limit"
+                                    } else {
+                                        "duplicate_peer"
+                                    };
+                                    log::warn!(
+                                        target: "network.listener",
+                                        "event=connection_cap_rejected domain={dom} transport=dtls local={addr} peer={peer} reason={reason} active={} limit=32{}",
+                                        peers.borrow().len(),
+                                        someipx_observability::Suppressed(suppressed)
+                                    );
+                                }
                                 continue;
                             }
                             let raw = someipx_platform::bind_reusable_udp(
@@ -3290,7 +3478,8 @@ async fn endpoint_work(
                                         if let Some(suppressed) = DTLS_ACCEPT_RATE.check() {
                                             log::warn!(
                                                 target: "network.connection",
-                                                "event=handshake_failed role=inbound transport=dtls local={addr} peer={peer} kind={:?} detail={error}{}",
+                                                "event=handshake_failed role=inbound domain={} transport=dtls local={addr} peer={peer} kind={:?} detail={error}{}",
+                                                dom.as_deref().unwrap_or("-"),
                                                 error.kind(),
                                                 someipx_observability::Suppressed(suppressed)
                                             );

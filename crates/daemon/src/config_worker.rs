@@ -34,9 +34,12 @@ pub fn attach_configuration<D: Into<someipx_config::AttachedDocument>>(
     store
         .attach_validated(owner, documents, |effective| {
             endpoints.prepare(effective).map_err(|e| {
-                // The OS or TLS library can include a key path in its error text.
-                log::warn!(target: "runtime.config",
-                    "configuration rejected source={source} stage=endpoint_preparation reason={:?}", e.kind());
+                // `EndpointPool` emits sanitized stage/profile errors without key paths.
+                log::warn!(
+                    target: "runtime.config",
+                    "configuration rejected source={source} stage=endpoint_preparation reason={:?} detail={e}",
+                    e.kind()
+                );
                 format!("endpoint preparation: {e}")
             })
         })
@@ -66,13 +69,19 @@ pub fn detach_configuration(
     match store.detach(source) {
         Ok(true) if store.effective().revision != before_revision => {
             if let Err(e) = endpoints.prepare(store.effective()) {
-                log::warn!(target: "runtime.config", "endpoint cleanup failed error={e}");
+                log::warn!(
+                    target: "runtime.config",
+                    "endpoint cleanup failed source={source} error={e}"
+                );
             }
             true
         }
         Ok(_) => false,
         Err(e) => {
-            log::warn!(target: "runtime.config", "configuration cleanup failed error={e}");
+            log::warn!(
+                target: "runtime.config",
+                "configuration cleanup failed source={source} error={e}"
+            );
             false
         }
     }
@@ -170,37 +179,40 @@ impl Configuration {
                                     .endpoints()
                                     .reload_security(store.effective())
                                     .map_err(|error| {
-                                        // Avoid echoing raw private key paths/URIs in IPC replies.
+                                        // `EndpointPool` returns redacted stage/profile summaries without key paths.
                                         log::warn!(
                                             target: "runtime.config",
-                                            "security reload rejected reason={:?}",
+                                            "security reload rejected reason={:?} detail={error}",
                                             error.kind()
                                         );
-                                        format!("security reload failed: {:?}", error.kind())
+                                        format!("security reload failed: {error}")
                                     });
-                            if let Ok(generations) = &res {
-                                daemon.runtime().record_flight_event(
-                                    "security",
-                                    "reloaded",
-                                    None,
-                                    None,
-                                    None,
-                                    format!("profiles={}", generations.len()),
-                                );
-                                log::info!(
-                                    target: "runtime.config",
-                                    "security reloaded profiles={:?}",
-                                    generations
-                                );
-                            } else {
-                                daemon.runtime().record_flight_event(
-                                    "security",
-                                    "reload_rejected",
-                                    None,
-                                    None,
-                                    None,
-                                    "atomic rollback preserved active contexts",
-                                );
+                            match &res {
+                                Ok(generations) => {
+                                    daemon.runtime().record_flight_event(
+                                        "security",
+                                        "reloaded",
+                                        None,
+                                        None,
+                                        None,
+                                        format!("profiles={}", generations.len()),
+                                    );
+                                    log::info!(
+                                        target: "runtime.config",
+                                        "security reloaded profiles={:?}",
+                                        generations
+                                    );
+                                }
+                                Err(detail) => {
+                                    daemon.runtime().record_flight_event(
+                                        "security",
+                                        "reload_rejected",
+                                        None,
+                                        None,
+                                        None,
+                                        format!("rollback detail={detail}"),
+                                    );
+                                }
                             }
                             let _ = reply.send(res);
                             continue;
@@ -312,6 +324,11 @@ impl Configuration {
                         && attaching
                         && detach_configuration(&mut store, daemon.endpoints(), &source)
                     {
+                        log::info!(
+                            target: "runtime.config",
+                            "configuration reverted source={source} reason=caller_disconnected revision={}",
+                            store.effective().revision
+                        );
                         last_network_revision = None;
                         execution::publish_config_diagnostics(daemon.runtime(), &store);
                         publications.send_replace(store.effective_view());
@@ -348,9 +365,22 @@ impl Configuration {
     pub(crate) fn refresh_network(&self) {
         use std::sync::atomic::Ordering::{AcqRel, Release};
         if !self.refresh_pending.swap(true, AcqRel)
-            && self.sender.try_send(ConfigCommand::Refresh).is_err()
+            && let Err(err) = self.sender.try_send(ConfigCommand::Refresh)
         {
             self.refresh_pending.store(false, Release);
+            static REFRESH_DROP_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = REFRESH_DROP_RATE.check() {
+                let reason = match err {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => "queue_full",
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => "worker_closed",
+                };
+                log::warn!(
+                    target: "runtime.config",
+                    "event=network_refresh_dropped reason={reason}{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
         }
     }
     pub(crate) fn has_domain(&self, domain: &str) -> bool {

@@ -358,10 +358,17 @@ impl ThreadCallbacks {
                             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
                                 .is_err()
                             {
-                                someipx_observability::warn(
-                                    "sdk.callback",
-                                    format_args!("reason=panic worker={kind}"),
-                                );
+                                static CB_PANIC_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = CB_PANIC_RATE.check() {
+                                    someipx_observability::error(
+                                        "sdk.callback",
+                                        format_args!(
+                                            "reason=panic stage=action worker={kind}{}",
+                                            someipx_observability::Suppressed(suppressed)
+                                        ),
+                                    );
+                                }
                             }
                             drop((_slot, _bytes));
                             burst += 1;
@@ -375,10 +382,17 @@ impl ThreadCallbacks {
                                 && std::panic::catch_unwind(std::panic::AssertUnwindSafe(after))
                                     .is_err()
                             {
-                                someipx_observability::warn(
-                                    "sdk.callback",
-                                    format_args!("reason=panic worker={kind}"),
-                                );
+                                static CB_AFTER_PANIC_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = CB_AFTER_PANIC_RATE.check() {
+                                    someipx_observability::error(
+                                        "sdk.callback",
+                                        format_args!(
+                                            "reason=panic stage=after worker={kind}{}",
+                                            someipx_observability::Suppressed(suppressed)
+                                        ),
+                                    );
+                                }
                             }
                             if let Some(next) = next {
                                 if burst < MAX_SERIAL_BURST {
@@ -772,6 +786,23 @@ impl Callbacks {
         // A rejected first job must never leave an orphaned serial queue.
         let state = self.ready.state.lock();
         if state.closed || state.threads.is_empty() {
+            let reason = if state.closed {
+                "pool_closed"
+            } else {
+                "no_workers"
+            };
+            drop(state);
+            static ENQ_DROP_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = ENQ_DROP_RATE.check() {
+                someipx_observability::warn(
+                    "sdk.callback",
+                    format_args!(
+                        "event=callback_job_dropped reason={reason}{}",
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
             return false;
         }
         let mut serial = self.serial.lock();

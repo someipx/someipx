@@ -348,54 +348,64 @@ impl Application {
                 return Err(err(ErrorCode::StaleHandle, "publication incarnation changed"));
             }
             drop(book);
-            let (seq, operation) = {
-                // Hold `field_serial` strictly for non-blocking E2E numbering
-                // and FIFO enqueue; never hold it while waiting for daemon ack.
-                let _serial = app.inner.field_serial.lock();
-                let (seq, wire_prefix, protected) = if let Some(cfg) = accessors
-                    .notifier
-                    .and_then(|n| app.inner.e2e_configs.get(&(service, n)))
-                {
-                    let notifier = accessors.notifier.unwrap();
-                    super::e2e::prepare_field_notification(
-                        &app.inner.e2e,
-                        service,
-                        cfg,
-                        notifier,
-                        payload.clone(),
-                    )?
-                } else {
-                    let seq = app.inner.e2e.lock().next_field_seq();
-                    (seq, None, payload.clone())
+            let result = (|| -> Result<(), Error> {
+                let (seq, operation) = {
+                    // Hold `field_serial` strictly for non-blocking E2E numbering
+                    // and FIFO enqueue; never hold it while waiting for daemon ack.
+                    let _serial = app.inner.field_serial.lock();
+                    let (seq, wire_prefix, protected) = if let Some(cfg) = accessors
+                        .notifier
+                        .and_then(|n| app.inner.e2e_configs.get(&(service, n)))
+                    {
+                        let notifier = accessors.notifier.unwrap();
+                        super::e2e::prepare_field_notification(
+                            &app.inner.e2e,
+                            service,
+                            cfg,
+                            notifier,
+                            payload.clone(),
+                        )?
+                    } else {
+                        let seq = app.inner.e2e.lock().next_field_seq();
+                        (seq, None, payload.clone())
+                    };
+                    let op = app.inner.client().submit(Command::UpdateField {
+                        handle,
+                        payload: protected,
+                        notify: true,
+                        wire_prefix,
+                    })?;
+                    app.inner
+                        .e2e
+                        .lock()
+                        .record_field_submission(service, accessors, seq);
+                    (seq, op)
                 };
-                let op = app.inner.client().submit(Command::UpdateField {
-                    handle,
-                    payload: protected,
-                    notify: true,
-                    wire_prefix,
-                })?;
-                app.inner
-                    .e2e
-                    .lock()
-                    .record_field_submission(service, accessors, seq);
-                (seq, op)
-            };
-            drop(_administration);
-            let result = operation.wait(app.inner.control_timeout).map(|_| ());
-            if result.is_ok() {
+                drop(_administration);
+                operation.wait(app.inner.control_timeout).map(|_| ())?;
                 app.inner
                     .e2e
                     .lock()
                     .cache_field_value_if_newer(service, accessors, seq, payload);
-            }
+                Ok(())
+            })();
             result.inspect_err(|e| {
-                app.inner.client().inner.warn(
-                    "sdk.publish",
-                    format_args!(
-                        "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={handle} error={:?}",
-                        service.service_id, service.instance_id, service.major, e.code
-                    ),
-                );
+                static FIELD_PUB_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::data_path();
+                if let Some(suppressed) = FIELD_PUB_RATE.check() {
+                    app.inner.client().inner.warn(
+                        "sdk.publish",
+                        format_args!(
+                            "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={handle} error={:?} reason={}{}",
+                            service.service_id,
+                            service.instance_id,
+                            service.major,
+                            e.code,
+                            local_cause(e),
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
             })
         })
     }

@@ -296,6 +296,7 @@ impl Monitor {
     pub fn register(&self, identity: Identity) -> Connection {
         let mut b = self.0.lock();
         let weight = identity.weight();
+        let mut omitted_info = None;
         let (id, queue) = if b.entries.len() < TRACKED
             && b.next < u64::MAX
             && weight <= METADATA_BYTES.saturating_sub(b.entry_bytes)
@@ -323,8 +324,27 @@ impl Monitor {
         } else {
             b.omitted_active += 1;
             b.metrics.omitted_registrations = b.metrics.omitted_registrations.saturating_add(1);
+            omitted_info = Some((
+                identity.domain,
+                identity.role,
+                identity.transport,
+                b.entries.len(),
+                b.entry_bytes,
+            ));
             (None, None)
         };
+        drop(b);
+        if let Some((domain, role, transport, entries, entry_bytes)) = omitted_info {
+            static OMIT_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = OMIT_RATE.check() {
+                log::warn!(
+                    target: "network.connection",
+                    "event=monitor_registration_omitted domain={domain} role={role} transport={transport} active={entries} bytes={entry_bytes}{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+        }
         Connection(Arc::new(Lease {
             monitor: self.clone(),
             id,
@@ -423,15 +443,21 @@ impl Connection {
     pub fn decode_failure(&self, error: &someipx_wire::Error) {
         static RATE: someipx_observability::KeyedRateLimiter<4> =
             someipx_observability::KeyedRateLimiter::data_path();
-        let book = self.0.monitor.0.lock();
-        let identity = self
-            .0
-            .id
-            .and_then(|id| book.entries.get(&id))
-            .map(|entry| &entry.identity);
-        let conn = self.0.id.unwrap_or(0);
-        let domain = identity.map_or("-", |i| i.domain.as_str());
-        let transport = identity.map_or("-", |i| i.transport);
+        let (conn, domain, role, transport, peer) = {
+            let book = self.0.monitor.0.lock();
+            let identity = self
+                .0
+                .id
+                .and_then(|id| book.entries.get(&id))
+                .map(|entry| &entry.identity);
+            (
+                self.0.id.unwrap_or(0),
+                identity.map_or_else(|| "-".to_owned(), |i| i.domain.clone()),
+                identity.map_or("-", |i| i.role),
+                identity.map_or("-", |i| i.transport),
+                identity.and_then(|i| i.peer),
+            )
+        };
         let slot = match transport {
             "udp" => 0,
             "tcp" => 1,
@@ -441,15 +467,15 @@ impl Connection {
         let Some(suppressed) = RATE.check(slot) else {
             return;
         };
-        match identity.and_then(|i| i.peer) {
+        match peer {
             Some(peer) => log::warn!(
                 target: "network.response",
-                "ignored reason=decode error={error:?} conn={conn} domain={domain} peer={peer} transport={transport}{}",
+                "ignored reason=decode error={error:?} conn={conn} domain={domain} role={role} peer={peer} transport={transport}{}",
                 someipx_observability::Suppressed(suppressed)
             ),
             None => log::warn!(
                 target: "network.response",
-                "ignored reason=decode error={error:?} conn={conn} domain={domain} transport={transport}{}",
+                "ignored reason=decode error={error:?} conn={conn} domain={domain} role={role} transport={transport}{}",
                 someipx_observability::Suppressed(suppressed)
             ),
         }
@@ -465,54 +491,98 @@ impl Connection {
         static RATE: someipx_observability::KeyedRateLimiter<16> =
             someipx_observability::KeyedRateLimiter::protocol();
         use someipx_wire::tp::ReassemblyFailure;
-        let mut book = self.0.monitor.0.lock();
-        let mut superseded_by = None;
-        let (reason, reason_idx) = match failure {
-            ReassemblyFailure::InactivityTimeout => {
-                book.metrics.tp_timeouts += 1;
-                ("inactivity_timeout", 0usize)
+        let (recorder, flight_domain, log_payload) = {
+            let mut book = self.0.monitor.0.lock();
+            let mut superseded_by = None;
+            let mut wire_error: Option<someipx_wire::Error> = None;
+            let (reason, reason_idx) = match failure {
+                ReassemblyFailure::InactivityTimeout => {
+                    book.metrics.tp_timeouts += 1;
+                    ("inactivity_timeout", 0usize)
+                }
+                ReassemblyFailure::SessionSuperseded { by_session } => {
+                    book.metrics.tp_session_superseded += 1;
+                    superseded_by = Some(by_session);
+                    ("session_superseded", 1)
+                }
+                ReassemblyFailure::Rejected(someipx_wire::Error::ResourceExhausted) => {
+                    book.metrics.tp_resource_rejections += 1;
+                    ("resource_exhausted", 2)
+                }
+                ReassemblyFailure::Rejected(err) => {
+                    book.metrics.tp_invalid_segments += 1;
+                    wire_error = Some(err);
+                    ("invalid_segment", 3)
+                }
+            };
+            let entry = self.0.id.and_then(|k| book.entries.get(&k));
+            let peer = source.or_else(|| entry.and_then(|e| e.identity.peer));
+            let domain = entry.map_or_else(|| "-".to_owned(), |e| e.identity.domain.clone());
+            let role = entry.map_or("-", |e| e.identity.role);
+            let role_idx = match role {
+                "inbound" => 0usize,
+                "outbound" => 1,
+                "event_multicast" | "notification" => 2,
+                _ => 3,
+            };
+            let event = serde_json::json!({"unix_millis":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+                "connection_id":self.0.id,"domain":entry.map(|e|&e.identity.domain),"role":entry.map(|e|e.identity.role),
+                "peer":peer,"service":id.service,"method":id.method,
+                "client_id":id.client,"session_id":id.session,"reason":reason,"superseded_by_session":superseded_by});
+            let recorder = book.flight_recorder.clone();
+            let flight_domain = entry.map(|e| e.identity.domain.clone());
+            if book.recent_tp_failures.len() == 64 {
+                book.recent_tp_failures.pop_front();
             }
-            ReassemblyFailure::SessionSuperseded { by_session } => {
-                book.metrics.tp_session_superseded += 1;
-                superseded_by = Some(by_session);
-                ("session_superseded", 1)
-            }
-            ReassemblyFailure::Rejected(someipx_wire::Error::ResourceExhausted) => {
-                book.metrics.tp_resource_rejections += 1;
-                ("resource_exhausted", 2)
-            }
-            ReassemblyFailure::Rejected(_) => {
-                book.metrics.tp_invalid_segments += 1;
-                ("invalid_segment", 3)
-            }
-        };
-        let entry = self.0.id.and_then(|k| book.entries.get(&k));
-        let peer = source.or_else(|| entry.and_then(|e| e.identity.peer));
-        let domain = entry.map_or("-", |e| e.identity.domain.as_str());
-        let role = entry.map_or("-", |e| e.identity.role);
-        let role_idx = match role {
-            "inbound" => 0usize,
-            "outbound" => 1,
-            "notification" => 2,
-            _ => 3,
-        };
-        let event = serde_json::json!({"unix_millis":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
-            "connection_id":self.0.id,"domain":entry.map(|e|&e.identity.domain),"role":entry.map(|e|e.identity.role),
-            "peer":peer,"service":id.service,"method":id.method,
-            "client_id":id.client,"session_id":id.session,"reason":reason,"superseded_by_session":superseded_by});
-        let recorder = book.flight_recorder.clone();
-        let flight_domain = entry.map(|e| e.identity.domain.clone());
-        if let Some(recorder) = recorder {
-            let mut detail = format!(
-                "role={role} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={reason}",
-                id.method, id.client, id.session
-            );
-            if let Some(by) = superseded_by {
+            book.recent_tp_failures.push_back(event);
+            let log_payload = RATE.check(role_idx * 4 + reason_idx).map(|suppressed| {
+                let conn = self.0.id.unwrap_or(0);
+                let mut msg =
+                    format!("event=reassembly_failed conn={conn} domain={domain} role={role}");
+                if let Some(peer) = peer {
+                    let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
+                }
                 let _ = std::fmt::Write::write_fmt(
-                    &mut detail,
-                    format_args!(" superseded_by=0x{by:04x}"),
+                    &mut msg,
+                    format_args!(
+                        " svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={reason}",
+                        id.service, id.method, id.client, id.session
+                    ),
                 );
-            }
+                if let Some(err) = &wire_error {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut msg, format_args!(" wire_error={err:?}"));
+                }
+                if let Some(by) = superseded_by {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut msg,
+                        format_args!(" superseded_by=0x{by:04x}"),
+                    );
+                }
+                (msg, suppressed)
+            });
+            let detail = recorder.as_ref().map(|_| {
+                let mut detail = format!(
+                    "role={role} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={reason}",
+                    id.method, id.client, id.session
+                );
+                if let Some(err) = &wire_error {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut detail,
+                        format_args!(" wire_error={err:?}"),
+                    );
+                }
+                if let Some(by) = superseded_by {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut detail,
+                        format_args!(" superseded_by=0x{by:04x}"),
+                    );
+                }
+                detail
+            });
+            (recorder.zip(detail), flight_domain, log_payload)
+        };
+        if let Some((recorder, detail)) = recorder {
             recorder.record(
                 "tp",
                 "reassembly_failed",
@@ -522,34 +592,13 @@ impl Connection {
                 detail,
             );
         }
-        if let Some(suppressed) = RATE.check(role_idx * 4 + reason_idx) {
-            let conn = self.0.id.unwrap_or(0);
-            let mut msg =
-                format!("event=reassembly_failed conn={conn} domain={domain} role={role}");
-            if let Some(peer) = peer {
-                let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
-            }
-            let _ = std::fmt::Write::write_fmt(
-                &mut msg,
-                format_args!(
-                    " svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} reason={reason}",
-                    id.service, id.method, id.client, id.session
-                ),
-            );
-            if let Some(by) = superseded_by {
-                let _ =
-                    std::fmt::Write::write_fmt(&mut msg, format_args!(" superseded_by=0x{by:04x}"));
-            }
+        if let Some((msg, suppressed)) = log_payload {
             log::warn!(
                 target: "network.tp",
                 "{msg}{}",
                 someipx_observability::Suppressed(suppressed)
             );
         }
-        if book.recent_tp_failures.len() == 64 {
-            book.recent_tp_failures.pop_front();
-        }
-        book.recent_tp_failures.push_back(event);
     }
 
     pub fn session(&self, session: u64, role: &'static str) {
@@ -645,7 +694,7 @@ impl Connection {
         }
         e.state = State::Ready;
         e.error = None;
-        if let Some(f) = b.faults.remove(&key) {
+        let recovered_log = if let Some(f) = b.faults.remove(&key) {
             b.fault_bytes = b.fault_bytes.saturating_sub(f.weight);
             let ms = f.since.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let mut msg = format!(
@@ -662,112 +711,172 @@ impl Connection {
             if let Some(peer) = f.peer {
                 let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
             }
-            log::info!(
-                target: "network.connection",
-                "{msg} elapsed_ms={ms} prior_error={}",
-                f.error
-            );
             b.metrics.recoveries = b.metrics.recoveries.saturating_add(1);
             b.metrics.recovery_total_ms = b.metrics.recovery_total_ms.saturating_add(ms);
             b.metrics.recovery_max_ms = b.metrics.recovery_max_ms.max(ms);
+            Some((msg, ms, f.error))
+        } else {
+            None
+        };
+        drop(b);
+        if let Some((msg, ms, prior_error)) = recovered_log {
+            log::info!(
+                target: "network.connection",
+                "{msg} elapsed_ms={ms} prior_error={prior_error}"
+            );
         }
     }
     pub fn failed(&self, kind: io::ErrorKind) {
-        let mut b = self.0.monitor.0.lock();
-        let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) else {
-            return;
-        };
-        if e.state == State::Failed {
-            return;
-        }
-        let mut msg = format!(
-            "failed id={} domain={} role={} transport={}",
-            self.0.id.unwrap_or(0),
-            e.identity.domain,
-            e.identity.role,
-            e.identity.transport
-        );
-        if let Some(session) = e.session {
-            let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" session={session}"));
-        }
-        if let Some(local) = e.identity.local {
-            let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" local={local}"));
-        }
-        if let Some(peer) = e.identity.peer {
-            let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
-        }
-        let _ = std::fmt::Write::write_fmt(
-            &mut msg,
-            format_args!(
-                " previous={:?} error={kind:?} service_count={}",
-                e.state,
-                e.identity.services.len()
-            ),
-        );
-        if !e.identity.services.is_empty() {
-            msg.push_str(" services=");
-            for (idx, s) in e.identity.services.iter().take(4).enumerate() {
-                if idx > 0 {
-                    msg.push(',');
+        static FAIL_RATE: someipx_observability::KeyedRateLimiter<16> =
+            someipx_observability::KeyedRateLimiter::protocol();
+        static OMIT_FAULT_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        let (log_payload, omitted_fault) = {
+            let mut b = self.0.monitor.0.lock();
+            let Some(id) = self.0.id else {
+                drop(b);
+                if let Some(suppressed) = FAIL_RATE.check(15) {
+                    log::warn!(
+                        target: "network.connection",
+                        "failed id=0 omitted=true error={kind:?}{}",
+                        someipx_observability::Suppressed(suppressed)
+                    );
                 }
-                let _ = std::fmt::Write::write_fmt(
-                    &mut msg,
-                    format_args!("0x{:04x}:0x{:04x}", s.service_id, s.instance_id),
-                );
+                return;
+            };
+            let Some(e) = b.entries.get_mut(&id) else {
+                return;
+            };
+            if e.state == State::Failed {
+                return;
             }
+            let role_slot = match e.identity.role {
+                "inbound" => 0usize,
+                "outbound" => 1,
+                "listener" | "discovery" => 2,
+                _ => 3,
+            };
+            let transport_slot = match e.identity.transport {
+                "tcp" => 0usize,
+                "tls" => 1,
+                "dtls" => 2,
+                _ => 3,
+            };
+            let log_payload = FAIL_RATE
+                .check(role_slot * 4 + transport_slot)
+                .map(|suppressed| {
+                    let mut msg = format!(
+                        "failed id={id} domain={} role={} transport={}",
+                        e.identity.domain, e.identity.role, e.identity.transport
+                    );
+                    if let Some(session) = e.session {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut msg,
+                            format_args!(" session={session}"),
+                        );
+                    }
+                    if let Some(local) = e.identity.local {
+                        let _ =
+                            std::fmt::Write::write_fmt(&mut msg, format_args!(" local={local}"));
+                    }
+                    if let Some(peer) = e.identity.peer {
+                        let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" peer={peer}"));
+                    }
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut msg,
+                        format_args!(
+                            " previous={:?} error={kind:?} service_count={}",
+                            e.state,
+                            e.identity.services.len()
+                        ),
+                    );
+                    if !e.identity.services.is_empty() {
+                        msg.push_str(" services=");
+                        for (idx, s) in e.identity.services.iter().take(4).enumerate() {
+                            if idx > 0 {
+                                msg.push(',');
+                            }
+                            let _ = std::fmt::Write::write_fmt(
+                                &mut msg,
+                                format_args!("0x{:04x}:0x{:04x}", s.service_id, s.instance_id),
+                            );
+                        }
+                    }
+                    (msg, suppressed)
+                });
+            let handshake = e.state == State::Handshaking;
+            e.state = State::Failed;
+            e.since = Instant::now();
+            e.error = Some(format!("{kind:?}"));
+            let (role, transport, local, peer) = (
+                e.identity.role,
+                e.identity.transport,
+                e.identity.local,
+                e.identity.peer,
+            );
+            let (key, recoverable, domain, services) = (
+                e.identity.key(),
+                e.identity.recoverable,
+                e.identity.domain.clone(),
+                e.identity.services.clone(),
+            );
+            b.metrics.failure_events = b.metrics.failure_events.saturating_add(1);
+            b.metrics.handshake_failures = b
+                .metrics
+                .handshake_failures
+                .saturating_add(u64::from(handshake));
+            b.metrics.affected_service_observations = b
+                .metrics
+                .affected_service_observations
+                .saturating_add(services.len() as u64);
+            b.metrics.affected_domain_observations = b
+                .metrics
+                .affected_domain_observations
+                .saturating_add(u64::from(!domain.is_empty()));
+            let mut omitted_fault = None;
+            if recoverable && !b.faults.contains_key(&key) {
+                let weight = fault_weight(&domain, &services);
+                if b.faults.len() < TRACKED
+                    && weight <= METADATA_BYTES.saturating_sub(b.fault_bytes)
+                {
+                    b.fault_bytes += weight;
+                    b.faults.insert(
+                        key,
+                        Fault {
+                            since: Instant::now(),
+                            domain,
+                            services,
+                            weight,
+                            connection_id: self.0.id,
+                            role,
+                            transport,
+                            local,
+                            peer,
+                            error: format!("{kind:?}"),
+                        },
+                    );
+                } else {
+                    b.metrics.omitted_faults = b.metrics.omitted_faults.saturating_add(1);
+                    omitted_fault = Some((domain, role, transport, b.faults.len(), b.fault_bytes));
+                }
+            }
+            (log_payload, omitted_fault)
+        };
+        if let Some((msg, suppressed)) = log_payload {
+            log::warn!(
+                target: "network.connection",
+                "{msg}{}",
+                someipx_observability::Suppressed(suppressed)
+            );
         }
-        log::warn!(target: "network.connection", "{msg}");
-        let handshake = e.state == State::Handshaking;
-        e.state = State::Failed;
-        e.since = Instant::now();
-        e.error = Some(format!("{kind:?}"));
-        let (role, transport, local, peer) = (
-            e.identity.role,
-            e.identity.transport,
-            e.identity.local,
-            e.identity.peer,
-        );
-        let (key, recoverable, domain, services) = (
-            e.identity.key(),
-            e.identity.recoverable,
-            e.identity.domain.clone(),
-            e.identity.services.clone(),
-        );
-        b.metrics.failure_events = b.metrics.failure_events.saturating_add(1);
-        b.metrics.handshake_failures = b
-            .metrics
-            .handshake_failures
-            .saturating_add(u64::from(handshake));
-        b.metrics.affected_service_observations = b
-            .metrics
-            .affected_service_observations
-            .saturating_add(services.len() as u64);
-        b.metrics.affected_domain_observations = b
-            .metrics
-            .affected_domain_observations
-            .saturating_add(u64::from(!domain.is_empty()));
-        if recoverable && !b.faults.contains_key(&key) {
-            let weight = fault_weight(&domain, &services);
-            if b.faults.len() < TRACKED && weight <= METADATA_BYTES.saturating_sub(b.fault_bytes) {
-                b.fault_bytes += weight;
-                b.faults.insert(
-                    key,
-                    Fault {
-                        since: Instant::now(),
-                        domain,
-                        services,
-                        weight,
-                        connection_id: self.0.id,
-                        role,
-                        transport,
-                        local,
-                        peer,
-                        error: format!("{kind:?}"),
-                    },
-                );
-            } else {
-                b.metrics.omitted_faults = b.metrics.omitted_faults.saturating_add(1)
-            }
+        if let Some((domain, role, transport, faults, fault_bytes)) = omitted_fault
+            && let Some(suppressed) = OMIT_FAULT_RATE.check()
+        {
+            log::warn!(
+                target: "network.connection",
+                "event=monitor_fault_omitted domain={domain} role={role} transport={transport} faults={faults} bytes={fault_bytes}{}",
+                someipx_observability::Suppressed(suppressed)
+            );
         }
     }
     pub fn queue(&self, items: usize, bytes: Option<usize>) {

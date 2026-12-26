@@ -3,7 +3,7 @@
 
 use crate::Runtime;
 use crate::direct::DirectAttachment;
-use crate::file_diagnostics::{self, DispatchProgress};
+use crate::file_diagnostics::{self, CommandIdentity, DispatchProgress};
 use crate::global::{AppRole, GlobalState, InFlightOp, SessionHandle, SessionRecord};
 use crate::limits::*;
 use crate::metrics::member_index_key;
@@ -219,6 +219,20 @@ impl DomainShard {
                 ResourceReason::BytesExhausted,
             );
         }
+        if pending.caller.rejections.has_active() {
+            pending.caller.rejections.record_recovered(
+                ResourceKind::DaemonCentralizedCalls,
+                ResourceReason::ItemsExhausted,
+            );
+            pending.caller.rejections.record_recovered(
+                ResourceKind::DaemonCentralizedCalls,
+                ResourceReason::BytesExhausted,
+            );
+            pending.caller.rejections.record_recovered(
+                ResourceKind::DaemonCentralizedCalls,
+                ResourceReason::SingleItemTooLarge,
+            );
+        }
         pending
             .caller
             .admission
@@ -260,12 +274,17 @@ impl DomainShard {
                 }
                 probes.push_back(token);
             } else {
-                log::warn!(
-                    target: "runtime.callback",
-                    "boot={} trace_id={token} handler_session={} observation=probe_not_queued",
-                    global.boot,
-                    pending.handler.id()
-                );
+                static PROBE_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = PROBE_RATE.check() {
+                    log::warn!(
+                        target: "runtime.callback",
+                        "boot={} trace_id={token} handler_session={} observation=probe_not_queued{}",
+                        global.boot,
+                        pending.handler.id(),
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
             }
         }
         let non_ok = match &result {
@@ -328,6 +347,12 @@ impl DomainShard {
         outcome: Result<(), Error>,
     ) {
         if !self.calls.get(&token).is_some_and(|p| p.send_only) {
+            log::debug!(
+                target: "runtime.operation",
+                "boot={} trace_id={token} event=orphan_complete_send ok={}",
+                global.boot,
+                outcome.is_ok()
+            );
             return;
         }
         let p = self.remove_call(global, token).unwrap();
@@ -358,6 +383,13 @@ impl DomainShard {
                     error
                 }),
                 "transport",
+            );
+        } else {
+            log::debug!(
+                target: "runtime.operation",
+                "boot={} trace_id={token} event=orphan_fail_request error={:?}",
+                global.boot,
+                error.code
             );
         }
         self.refresh_service_interests(global);
@@ -1725,11 +1757,17 @@ impl Runtime {
             "application receive queue exhausted" => Some("handler_queue_full"),
             "response queue byte/item budget" => Some("response_queue_full"),
             "deadline elapsed before dispatch" => Some("deadline_before_dispatch"),
+            "deadline elapsed; execution may have occurred" => Some("deadline_elapsed"),
+            "local send deadline expired; delivery may have occurred" => {
+                Some("local_send_deadline")
+            }
+            "request deadline expired" => Some("request_deadline"),
             "handler disconnected; execution may have occurred" => Some("handler_disconnected"),
             "invalid or owned method" => Some("method_already_owned"),
             "invalid or owned event" => Some("event_already_owned"),
             "service withdrawn; remote execution may have occurred" => Some("service_withdrawn"),
             "network domain offline; remote execution may have occurred" => Some("domain_offline"),
+            "network domain paused; remote execution may have occurred" => Some("domain_paused"),
             "daemon stopping; execution may have occurred" => Some("daemon_stopping"),
             "SDK wait deadline elapsed" => Some("caller_deadline"),
             "SDK deadline elapsed before dispatch" => Some("caller_deadline_before_dispatch"),
@@ -1738,10 +1776,11 @@ impl Runtime {
             "field uninitialized" => Some("field_uninitialized"),
             "getter payload must be empty" => Some("invalid_getter_payload"),
             "handler released" => Some("handler_released"),
-            "application pending call quota (128)" => Some("caller_pending_limit"),
-            "call quota" => Some("daemon_pending_limit"),
-            "application resource quota" => Some("app_resource_limit"),
-            "resource quota" => Some("daemon_resource_limit"),
+            "per-session pending centralized call limit" => Some("session_pending_limit"),
+            "per-session centralized memory limit" => Some("session_memory_limit"),
+            "centralized pending call byte budget" => Some("centralized_call_budget"),
+            "centralized memory byte budget" => Some("centralized_memory_budget"),
+            "registry memory byte budget" => Some("registry_memory_budget"),
             "daemon IPC receive byte budget" => Some("ipc_receive_capacity"),
             "late reply" => Some("late_reply"),
             "completed/FF request" => Some("no_pending_request"),
@@ -1756,7 +1795,75 @@ impl Runtime {
             }
             "call mode differs from interface" => Some("wrong_call_mode"),
             "field setter busy" => Some("field_setter_busy"),
+            "service token required for this session" => Some("service_token_required"),
+            "status busy" => Some("status_busy"),
+            "E2E Client ID prefix exhausted" => Some("e2e_client_id_exhausted"),
+            "local Client ID space exhausted" => Some("local_client_id_exhausted"),
+            "grant generation mismatch" => Some("grant_generation_mismatch"),
+            "not grant participant" => Some("not_grant_participant"),
+            "publisher" => Some("stale_publisher"),
+            "field" => Some("stale_field"),
+            "subscription" => Some("stale_subscription"),
+            "token" => Some("stale_token"),
+            "resource handle" => Some("stale_resource"),
+            "service access token" => Some("stale_service_token"),
+            "remote interest period ended" => Some("remote_interest_ended"),
+            msg if msg.starts_with("local transport failed:") => {
+                if msg.contains("outbound payload quota") {
+                    Some("outbound_payload_quota")
+                } else if msg.contains("outbound request queue full") {
+                    Some("outbound_queue_full")
+                } else if msg.contains("connection write queue full") {
+                    Some("outbound_write_queue_full")
+                } else if msg.contains("retired transport quota") {
+                    Some("outbound_retired_quota")
+                } else if msg.contains("client id pool exhausted") {
+                    Some("outbound_client_id_exhausted")
+                } else if msg.contains("client security context is no longer current") {
+                    Some("security_context_rotated")
+                } else if msg.contains("gateway sequence exhausted") {
+                    Some("gateway_sequence_exhausted")
+                } else if msg.contains("RR transport returned no response") {
+                    Some("remote_no_response")
+                } else if msg.contains("already pending") {
+                    Some("outbound_session_conflict")
+                } else {
+                    Some("remote_transport_failed")
+                }
+            }
+            msg if msg.contains("wire_prefix") || msg.contains("E2E") => Some("e2e_prefix_error"),
             _ => None,
+        }
+    }
+
+    fn log_operation_failure(
+        boot: u64,
+        app: u64,
+        id: u64,
+        operation_kind: &str,
+        action: &CommandIdentity,
+        error: &Error,
+    ) {
+        static OP_ERR_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        let Some(suppressed) = OP_ERR_RATE.check() else {
+            return;
+        };
+        let reason = Self::call_reason(error).unwrap_or("unspecified");
+        if action.is_empty() {
+            log::warn!(
+                target: "runtime.operation",
+                "boot={boot} app={app} operation={id} kind={operation_kind} error={:?} reason={reason}{}",
+                error.code,
+                someipx_observability::Suppressed(suppressed)
+            );
+        } else {
+            log::warn!(
+                target: "runtime.operation",
+                "boot={boot} app={app} operation={id} kind={operation_kind} {action} error={:?} reason={reason}{}",
+                error.code,
+                someipx_observability::Suppressed(suppressed)
+            );
         }
     }
 
@@ -2233,15 +2340,24 @@ impl Runtime {
                         self.disconnect(session);
                     }
                     Err(e) => {
-                        log::warn!(
-                            target: "runtime.operation",
-                            "boot={} app={app} operation={id} kind={operation_kind} {} error={:?} reason={}",
+                        Self::log_operation_failure(
                             self.global.boot,
-                            action,
-                            e.code,
-                            Self::call_reason(&e).unwrap_or("unspecified")
+                            app,
+                            id,
+                            operation_kind,
+                            &action,
+                            &e,
                         );
-                        self.result(session, id, Err(e));
+                        self.global.deliver_result_to_with_permit(
+                            MAX_REACTORS,
+                            record,
+                            id,
+                            Err(e),
+                            None,
+                            None,
+                            "dispatch",
+                            None,
+                        );
                     }
                 }
                 (None, Vec::new())
@@ -2249,13 +2365,13 @@ impl Runtime {
             CommandTarget::Cancel => {
                 let outcome = self.execute_cancel_command(record, id, req.command, &context);
                 if let Err(error) = &outcome {
-                    log::warn!(
-                        target: "runtime.operation",
-                        "boot={} app={app} operation={id} kind={operation_kind} {} error={:?} reason={}",
+                    Self::log_operation_failure(
                         self.global.boot,
-                        action,
-                        error.code,
-                        Self::call_reason(error).unwrap_or("unspecified")
+                        app,
+                        id,
+                        operation_kind,
+                        &action,
+                        error,
                     );
                 }
                 match outcome {
@@ -2286,13 +2402,13 @@ impl Runtime {
             CommandTarget::SessionOnly => {
                 let outcome = self.execute_session_only_command(record, id, req.command, &context);
                 if let Err(error) = &outcome {
-                    log::warn!(
-                        target: "runtime.operation",
-                        "boot={} app={app} operation={id} kind={operation_kind} {} error={:?} reason={}",
+                    Self::log_operation_failure(
                         self.global.boot,
-                        action,
-                        error.code,
-                        Self::call_reason(error).unwrap_or("unspecified")
+                        app,
+                        id,
+                        operation_kind,
+                        &action,
+                        error,
                     );
                 }
                 match outcome {
@@ -2338,13 +2454,13 @@ impl Runtime {
                 if let Err(error) = &outcome
                     && site.is_none()
                 {
-                    log::warn!(
-                        target: "runtime.operation",
-                        "boot={} app={app} operation={id} kind={operation_kind} {} error={:?} reason={}",
+                    Self::log_operation_failure(
                         self.global.boot,
-                        action,
-                        error.code,
-                        Self::call_reason(error).unwrap_or("unspecified")
+                        app,
+                        id,
+                        operation_kind,
+                        &action,
+                        error,
                     );
                 }
                 match outcome {
@@ -2489,18 +2605,10 @@ impl Runtime {
                     } else {
                         (None, None)
                     };
-                    if let Err(error) = &outcome
-                        && site.is_none()
-                    {
-                        log::warn!(
-                            target: "runtime.operation",
-                            "boot={} app={app} operation={id} kind={operation_kind} {} error={:?} reason={}",
-                            self.global.boot,
-                            action,
-                            error.code,
-                            Self::call_reason(error).unwrap_or("unspecified")
-                        );
-                    }
+                    let op_err_to_log = match &outcome {
+                        Err(error) if site.is_none() => Some(error.clone()),
+                        _ => None,
+                    };
                     match outcome {
                         Ok(Some(reply)) => self.global.deliver_result_to_with_permit(
                             s,
@@ -2530,6 +2638,17 @@ impl Runtime {
                     {
                         shard.invalidate_changed_access(&self.global);
                         shard.notify_service(&self.global, &service);
+                    }
+                    drop(shard);
+                    if let Some(error) = &op_err_to_log {
+                        Self::log_operation_failure(
+                            self.global.boot,
+                            app,
+                            id,
+                            operation_kind,
+                            &action,
+                            error,
+                        );
                     }
                 }
                 (sample, attachments)
@@ -2584,6 +2703,15 @@ impl Runtime {
                 {
                     adm.cancelled.entry(op).or_insert(deadline_elapsed);
                     record.cancel_epoch.fetch_add(1, Ordering::Release);
+                } else {
+                    log::debug!(
+                        target: "runtime.operation",
+                        "boot={} app={} target_op={op} event=cancel_outside_window highest_seen={} pending_cancels={}",
+                        self.global.boot,
+                        record.id(),
+                        adm.seen.highest_id(),
+                        adm.cancelled.len()
+                    );
                 }
                 None
             }
@@ -2764,8 +2892,28 @@ impl Runtime {
                     "completed/FF request",
                 ))
             }
-            Command::DirectAttachAck { .. } => Ok(None),
-            Command::DirectDetach { .. } => Ok(Some(Reply::Accepted)),
+            Command::DirectAttachAck { key, generation } => {
+                log::debug!(
+                    target: "runtime.direct",
+                    "boot={} app={} grant={} gen={generation} event=forged_attach_ack_ignored",
+                    self.global.boot,
+                    record.id(),
+                    key.grant_id
+                );
+                Ok(None)
+            }
+            Command::DirectDetach {
+                key, generation, ..
+            } => {
+                log::debug!(
+                    target: "runtime.direct",
+                    "boot={} app={} grant={} gen={generation} event=forged_detach_ignored",
+                    self.global.boot,
+                    record.id(),
+                    key.grant_id
+                );
+                Ok(Some(Reply::Accepted))
+            }
             _ => unreachable!("non-handle command routed to forged handle handler"),
         }
     }

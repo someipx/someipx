@@ -152,15 +152,21 @@ impl Display for Resource {
 #[derive(Default)]
 pub(super) struct CommandIdentity {
     service: Option<ServiceKey>,
+    domain: Option<String>,
     member: Option<u16>,
     handle: Option<u64>,
     token: Option<u64>,
+    operation: Option<u64>,
+    grant_id: Option<u64>,
 }
 impl CommandIdentity {
     pub(super) fn of(c: &Command) -> Self {
         let mut m = Self::default();
         let key = match c {
             Command::RegisterMethod {
+                service, method, ..
+            }
+            | Command::Call {
                 service, method, ..
             } => {
                 m.member = Some(*method);
@@ -174,10 +180,30 @@ impl CommandIdentity {
                 m.member = Some(*field);
                 Some(service)
             }
+            Command::Find {
+                domain,
+                service_id,
+                instance_id,
+                major,
+                ..
+            } => {
+                m.service = Some(ServiceKey {
+                    domain: domain.chars().take(128).collect(),
+                    service_id: *service_id,
+                    instance_id: instance_id.unwrap_or(0xFFFF),
+                    major: major.unwrap_or(0xFF),
+                });
+                None
+            }
             Command::Use { service }
             | Command::Provide { service }
             | Command::AcquireService { service, .. }
             | Command::Subscribe { service, .. } => Some(service),
+            Command::CallWithToken { handle, method, .. } => {
+                m.handle = Some(*handle);
+                m.member = Some(*method);
+                None
+            }
             Command::Release { handle }
             | Command::UpdateField { handle, .. }
             | Command::PublishRemaining { handle, .. }
@@ -190,30 +216,77 @@ impl CommandIdentity {
                 m.token = Some(*token);
                 None
             }
+            Command::Cancel { operation, .. } => {
+                m.operation = Some(*operation);
+                None
+            }
+            Command::DirectAttachAck { key, .. } | Command::DirectDetach { key, .. } => {
+                m.grant_id = Some(key.grant_id);
+                None
+            }
+            Command::PauseDomain { domain } | Command::ResumeDomain { domain } => {
+                m.domain = Some(domain.chars().take(128).collect());
+                None
+            }
             _ => None,
         };
-        m.service = key.map(|s| ServiceKey {
-            domain: s.domain.chars().take(128).collect(),
-            service_id: s.service_id,
-            instance_id: s.instance_id,
-            major: s.major,
-        });
+        if let Some(s) = key {
+            m.service = Some(ServiceKey {
+                domain: s.domain.chars().take(128).collect(),
+                service_id: s.service_id,
+                instance_id: s.instance_id,
+                major: s.major,
+            });
+        }
         m
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.service.is_none()
+            && self.domain.is_none()
+            && self.member.is_none()
+            && self.handle.is_none()
+            && self.token.is_none()
+            && self.operation.is_none()
+            && self.grant_id.is_none()
     }
 }
 impl Display for CommandIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut sep = "";
         if let Some(s) = &self.service {
-            write!(f, "{} ", FmtService(s))?;
+            write!(f, "{sep}{}", FmtService(s))?;
+            sep = " ";
+        } else if let Some(domain) = &self.domain {
+            write!(
+                f,
+                "{sep}domain={}",
+                if domain.is_empty() {
+                    "-"
+                } else {
+                    domain.as_str()
+                }
+            )?;
+            sep = " ";
         }
         if let Some(id) = self.member {
-            write!(f, "member=0x{id:04x} ")?;
+            write!(f, "{sep}member=0x{id:04x}")?;
+            sep = " ";
         }
         if let Some(h) = self.handle {
-            write!(f, "handle={h} ")?;
+            write!(f, "{sep}handle={h}")?;
+            sep = " ";
         }
         if let Some(t) = self.token {
-            write!(f, "trace_id={t} ")?;
+            write!(f, "{sep}trace_id={t}")?;
+            sep = " ";
+        }
+        if let Some(op) = self.operation {
+            write!(f, "{sep}target_op={op}")?;
+            sep = " ";
+        }
+        if let Some(grant_id) = self.grant_id {
+            write!(f, "{sep}grant={grant_id}")?;
         }
         Ok(())
     }
@@ -290,6 +363,38 @@ fn push_service_json(out: &mut String, v: &serde_json::Value) {
     }
 }
 
+fn push_network_origin(out: &mut String, prefix: &str, v: &serde_json::Value) {
+    let Some(obj) = v
+        .get("Network")
+        .and_then(|x| x.as_object())
+        .or_else(|| v.as_object())
+    else {
+        return;
+    };
+    if let Some(peer) = obj.get("peer").and_then(|x| x.as_str()) {
+        let key = if prefix.is_empty() {
+            "peer"
+        } else {
+            "origin_peer"
+        };
+        push_kv_str(out, key, peer);
+    }
+    if let Some(transport) = obj.get("transport").and_then(|x| x.as_str()) {
+        let key = if prefix.is_empty() {
+            "transport"
+        } else {
+            "origin_transport"
+        };
+        push_kv_str(out, key, transport);
+    }
+    if let Some(cli) = obj.get("client_id").and_then(|x| x.as_u64()) {
+        let _ = write!(out, " {prefix}cli=0x{cli:04x}");
+    }
+    if let Some(ses) = obj.get("session_id").and_then(|x| x.as_u64()) {
+        let _ = write!(out, " {prefix}ses=0x{ses:04x}");
+    }
+}
+
 fn push_flat_fields(
     out: &mut String,
     prefix: Option<&str>,
@@ -327,13 +432,25 @@ fn push_flat_fields(
                     if let Some(sf) = call.get("sdk_failure").and_then(|x| x.as_str()) {
                         push_kv_str(out, "sdk_failure", sf);
                     }
-                    if let Some(outbound) = call.get("outbound").and_then(|x| x.as_object()) {
-                        if let Some(cli) = outbound.get("client_id").and_then(|x| x.as_u64()) {
-                            let _ = write!(out, " cli=0x{cli:04x}");
-                        }
-                        if let Some(ses) = outbound.get("session_id").and_then(|x| x.as_u64()) {
-                            let _ = write!(out, " ses=0x{ses:04x}");
-                        }
+                    let has_outbound_net = call
+                        .get("outbound")
+                        .and_then(|o| o.get("Network").or(Some(o)))
+                        .and_then(|o| o.as_object())
+                        .is_some_and(|o| {
+                            o.contains_key("client_id")
+                                || o.contains_key("session_id")
+                                || o.contains_key("peer")
+                        });
+                    if let Some(outbound) = call.get("outbound")
+                        && has_outbound_net
+                    {
+                        push_network_origin(out, "", outbound);
+                    }
+                    if let Some(origin) = call.get("origin")
+                        && origin.get("Network").is_some()
+                    {
+                        let pfx = if has_outbound_net { "origin_" } else { "" };
+                        push_network_origin(out, pfx, origin);
                     }
                 }
             }
@@ -400,4 +517,113 @@ pub(crate) fn fmt_failure_kv(boot: u64, kind: &str, details: &serde_json::Value)
         push_flat_fields(&mut out, None, obj);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn fmt_failure_kv_extracts_externally_tagged_network_origins() {
+        let outbound = someipx_ipc::RequestOrigin::Network {
+            peer: "127.0.0.1:30509".parse::<SocketAddr>().unwrap(),
+            transport: someipx_ipc::RequestTransport::Udp,
+            client_id: 0x0102,
+            session_id: 0x0045,
+        };
+        let inbound = someipx_ipc::RequestOrigin::Network {
+            peer: "127.0.0.1:40001".parse::<SocketAddr>().unwrap(),
+            transport: someipx_ipc::RequestTransport::Tcp,
+            client_id: 0x0304,
+            session_id: 0x0009,
+        };
+        let details = serde_json::json!({
+            "app": 7,
+            "operation": 99,
+            "call": {
+                "service": { "domain": "veh", "service_id": 0x1234, "instance_id": 1, "major": 1 },
+                "method": 0x000a,
+                "origin": inbound,
+                "outbound": outbound,
+            }
+        });
+        let formatted = fmt_failure_kv(42, "call_failures", &details);
+        assert!(formatted.contains("peer=127.0.0.1:30509"), "{formatted}");
+        assert!(formatted.contains("cli=0x0102"), "{formatted}");
+        assert!(formatted.contains("ses=0x0045"), "{formatted}");
+        assert!(
+            formatted.contains("origin_peer=127.0.0.1:40001"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("origin_cli=0x0304"), "{formatted}");
+        assert!(formatted.contains("origin_ses=0x0009"), "{formatted}");
+    }
+
+    #[test]
+    fn command_identity_covers_extended_commands_without_trailing_spaces() {
+        let svc = ServiceKey {
+            domain: "d".into(),
+            service_id: 0x1234,
+            instance_id: 1,
+            major: 1,
+        };
+        let cancel = CommandIdentity::of(&Command::Cancel {
+            deadline_elapsed: true,
+            operation: 77,
+        });
+        assert_eq!(cancel.to_string(), "target_op=77");
+
+        let pause = CommandIdentity::of(&Command::PauseDomain {
+            domain: "chassis".into(),
+        });
+        assert_eq!(pause.to_string(), "domain=chassis");
+
+        let call = CommandIdentity::of(&Command::Call {
+            service: svc,
+            method: 0x0007,
+            payload: Payload::new(),
+            timeout_ms: 100,
+            fire_and_forget: false,
+            wire_prefix: None,
+        });
+        assert_eq!(
+            call.to_string(),
+            "domain=d svc=0x1234 inst=0x0001 major=1 member=0x0007"
+        );
+    }
+
+    #[test]
+    fn call_reason_maps_active_error_messages() {
+        for (msg, expected) in [
+            (
+                "deadline elapsed; execution may have occurred",
+                "deadline_elapsed",
+            ),
+            (
+                "network domain paused; remote execution may have occurred",
+                "domain_paused",
+            ),
+            (
+                "per-session pending centralized call limit",
+                "session_pending_limit",
+            ),
+            (
+                "service token required for this session",
+                "service_token_required",
+            ),
+            (
+                "local transport failed: outbound payload quota exceeded",
+                "outbound_payload_quota",
+            ),
+            ("E2E wire_prefix mismatch", "e2e_prefix_error"),
+        ] {
+            let err = Error::new(ErrorCode::Timeout, msg);
+            assert_eq!(
+                Runtime::call_reason(&err),
+                Some(expected),
+                "unexpected call_reason for {msg:?}"
+            );
+        }
+    }
 }

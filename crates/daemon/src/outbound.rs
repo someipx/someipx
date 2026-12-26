@@ -959,6 +959,7 @@ async fn plain_tcp(
     let mut tasks = JoinSet::new();
     let reader_tx = tx.clone();
     let reader_readiness = readiness.clone();
+    let reader_diagnostic = diagnostic.clone();
     let writer_readiness = readiness.clone();
     let read_stream = stream.clone();
     let read_client = client.clone();
@@ -1017,6 +1018,7 @@ async fn plain_tcp(
                                     return;
                                 }
                             }
+                            reader_diagnostic.decode_failure(&e);
                             reader_readiness.fail(io::ErrorKind::InvalidData, &e.to_string());
                             let _ = reader_tx.send(Event::Failed(protocol(e))).await;
                             break;
@@ -1162,6 +1164,7 @@ async fn stream_halves<R: AsyncRead + Unpin + 'static, W: AsyncWrite + Unpin + '
     let mut tasks = JoinSet::new();
     let reader_tx = tx.clone();
     let reader_readiness = readiness.clone();
+    let reader_diagnostic = diagnostic.clone();
     let writer_readiness = readiness.clone();
     tasks.spawn_local(async move {
         let mut bytes = vec![0u8; TCP_READ_BYTES];
@@ -1205,6 +1208,7 @@ async fn stream_halves<R: AsyncRead + Unpin + 'static, W: AsyncWrite + Unpin + '
                                     return;
                                 }
                             }
+                            reader_diagnostic.decode_failure(&e);
                             reader_readiness.fail(io::ErrorKind::InvalidData, &e.to_string());
                             let _ = reader_tx.send(Event::Failed(protocol(e))).await;
                             break;
@@ -2175,6 +2179,21 @@ async fn connect(d: &Definition, deadline: Instant, shared: &Shared) -> io::Resu
     });
     if let Err(error) = &result {
         diagnostic.failed(error.kind());
+        if matches!(d.transport, Transport::Tls | Transport::Dtls) {
+            d.ctx.runtime().record_flight_event(
+                "security",
+                "outbound_handshake_failed",
+                Some(&d.interface.domain),
+                None,
+                None,
+                format!(
+                    "transport={} peer={} kind={:?}",
+                    crate::execution::transport(&d.transport),
+                    d.target,
+                    error.kind()
+                ),
+            );
+        }
         static CONNECT_ERR_RATE: someipx_observability::KeyedRateLimiter<4> =
             someipx_observability::KeyedRateLimiter::protocol();
         let slot = match d.transport {
@@ -2784,6 +2803,24 @@ fn handle_event(
             {
                 let p = pending.remove(&id).unwrap();
                 let _ = p.result.send(Err(error));
+            } else {
+                static ORPHAN_REJ_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::data_path();
+                if let Some(suppressed) = ORPHAN_REJ_RATE.check() {
+                    log::warn!(
+                        target: "network.response",
+                        "event=inbound_message_rejected domain={} peer={} transport={} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} kind={:?} error={error}{}",
+                        definition.interface.domain,
+                        definition.target,
+                        crate::execution::transport(&definition.transport),
+                        message.service_id,
+                        message.method_id,
+                        message.client_id,
+                        message.session_id,
+                        error.kind(),
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
             }
         }
         error => {

@@ -49,6 +49,11 @@ fn log_sm_transition(
     to: SmState,
     check: ProfileCheckStatus,
 ) {
+    static SM_RATE: someipx_observability::RateLimiter =
+        someipx_observability::RateLimiter::protocol();
+    let Some(suppressed) = SM_RATE.check() else {
+        return;
+    };
     let level = if to == SmState::Invalid {
         Level::Warn
     } else {
@@ -59,8 +64,11 @@ fn log_sm_transition(
             level,
             "sdk.e2e",
             format_args!(
-                "event=sm_transition direction={direction} svc=0x{:04x} inst=0x{:04x} major={} mem=0x{member:04x} profile={profile:?} from={from:?} to={to:?} check={check:?}",
-                svc.service_id, svc.instance_id, svc.major
+                "event=sm_transition direction={direction} svc=0x{:04x} inst=0x{:04x} major={} mem=0x{member:04x} profile={profile:?} from={from:?} to={to:?} check={check:?}{}",
+                svc.service_id,
+                svc.instance_id,
+                svc.major,
+                Suppressed(suppressed)
             ),
         );
     } else {
@@ -68,7 +76,8 @@ fn log_sm_transition(
             level,
             "sdk.e2e",
             format_args!(
-                "event=sm_transition direction={direction} mem=0x{member:04x} profile={profile:?} from={from:?} to={to:?} check={check:?}"
+                "event=sm_transition direction={direction} mem=0x{member:04x} profile={profile:?} from={from:?} to={to:?} check={check:?}{}",
+                Suppressed(suppressed)
             ),
         );
     }

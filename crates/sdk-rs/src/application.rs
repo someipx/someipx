@@ -433,6 +433,7 @@ impl Application {
         name: impl Into<String>,
         config: Config,
     ) -> Result<Self, Error> {
+        config.apply_logging()?;
         let path = endpoint.as_ref().to_owned();
         let name = name.into();
         let timeout = config.control_timeout;
@@ -1830,32 +1831,44 @@ impl Application {
                     RequestOutcome::Failed(err(ErrorCode::InvalidMessage, "unexpected call result"))
                 }
             };
+            static CALL_RESULT_RATE: someipx_observability::KeyedRateLimiter<2> =
+                someipx_observability::KeyedRateLimiter::data_path();
             match &outcome {
-                RequestOutcome::Failed(e) => app_log::warn(
-                    "sdk.call",
-                    format_args!(
-                        "boot={} session={} operation={request_id} svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} stage=result error={:?} reason={}",
-                        session.boot,
-                        session.id,
-                        service.service_id,
-                        service.instance_id,
-                        service.major,
-                        e.code,
-                        local_cause(e)
-                    ),
-                ),
-                RequestOutcome::Response(r) if r.wire_return_code() != 0 => app_log::warn(
-                    "sdk.call",
-                    format_args!(
-                        "boot={} session={} operation={request_id} svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} stage=response rc=0x{:02x}",
-                        session.boot,
-                        session.id,
-                        service.service_id,
-                        service.instance_id,
-                        service.major,
-                        r.wire_return_code()
-                    ),
-                ),
+                RequestOutcome::Failed(e) => {
+                    if let Some(suppressed) = CALL_RESULT_RATE.check(0) {
+                        app_log::warn(
+                            "sdk.call",
+                            format_args!(
+                                "boot={} session={} operation={request_id} svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} stage=result error={:?} reason={}{}",
+                                session.boot,
+                                session.id,
+                                service.service_id,
+                                service.instance_id,
+                                service.major,
+                                e.code,
+                                local_cause(e),
+                                someipx_observability::Suppressed(suppressed)
+                            ),
+                        );
+                    }
+                }
+                RequestOutcome::Response(r) if r.wire_return_code() != 0 => {
+                    if let Some(suppressed) = CALL_RESULT_RATE.check(1) {
+                        app_log::warn(
+                            "sdk.call",
+                            format_args!(
+                                "boot={} session={} operation={request_id} svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} stage=response rc=0x{:02x}{}",
+                                session.boot,
+                                session.id,
+                                service.service_id,
+                                service.instance_id,
+                                service.major,
+                                r.wire_return_code(),
+                                someipx_observability::Suppressed(suppressed)
+                            ),
+                        );
+                    }
+                }
                 _ => {}
             }
             completion.deliver(
@@ -2335,6 +2348,12 @@ fn cleanup_handle(client: &Arc<Client>, handle: u64) {
     let client = client.clone();
     let deadline = tokio::time::Instant::now() + WAIT;
     let Ok(reactor) = client.io_handle() else {
+        client.inner.warn(
+            "sdk.session",
+            format_args!(
+                "stage=cleanup_handle handle={handle} reason=io_pool_unavailable action=disconnect"
+            ),
+        );
         client.inner.fail();
         return;
     };
@@ -2343,6 +2362,12 @@ fn cleanup_handle(client: &Arc<Client>, handle: u64) {
 async fn cleanup_resource(client: Arc<Client>, handle: u64, deadline: tokio::time::Instant) {
     loop {
         if tokio::time::Instant::now() >= deadline {
+            client.inner.warn(
+                "sdk.session",
+                format_args!(
+                    "stage=cleanup_resource handle={handle} reason=deadline_elapsed action=disconnect"
+                ),
+            );
             client.inner.fail();
             return;
         }
@@ -2373,7 +2398,17 @@ async fn cleanup_resource(client: Arc<Client>, handle: u64, deadline: tokio::tim
             // An orphan cannot be left owned by a still-live application.
             // Closing only this IPC session releases its daemon resources and
             // completes its pending work with Disconnected, without replay.
-            _ => {
+            other => {
+                let reason = match other {
+                    Err(e) => format!("{:?}", e.code),
+                    Ok(_) => "unexpected_reply".to_owned(),
+                };
+                client.inner.warn(
+                    "sdk.session",
+                    format_args!(
+                        "stage=cleanup_resource handle={handle} reason={reason} action=disconnect"
+                    ),
+                );
                 client.inner.fail();
                 return;
             }
@@ -2397,7 +2432,18 @@ async fn resource_result(
                     Ok(Err(_)) => {}
                     // A missing or malformed creation result leaves ownership
                     // unknown. End only this session rather than retain it forever.
-                    Ok(Ok(_)) | Err(_) => client.inner.fail(),
+                    outcome => {
+                        let reason = if outcome.is_err() {
+                            "orphan_reap_timeout"
+                        } else {
+                            "unexpected_creation_reply"
+                        };
+                        client.inner.warn(
+                            "sdk.session",
+                            format_args!("stage=resource_result reason={reason} action=disconnect"),
+                        );
+                        client.inner.fail();
+                    }
                 }
             });
             Err(err(
@@ -2491,6 +2537,14 @@ impl Inner {
             ControlState::Reconciling => {
                 // The new session died before its reconnect committed. The
                 // reconnect loop sees the state change and tries again.
+                failed_client.inner.warn(
+                    "sdk.session",
+                    format_args!(
+                        "state=reconcile_disconnected error={:?} reason={}",
+                        error.code,
+                        local_cause(&error)
+                    ),
+                );
                 self.set_control(&transition, ControlState::Offline);
                 self.direct.on_control_disconnect(&error);
                 drop(transition);
@@ -2618,30 +2672,73 @@ impl Inner {
             };
             let endpoint = inner.endpoint.clone();
             let name = inner.name.clone();
-            app_log::info(
-                "sdk.session",
-                format_args!(
-                    "state=reconnecting attempt={} backoff_ms={}",
-                    attempt,
-                    delay.as_millis()
-                ),
-            );
+            static RECONNECT_LOG_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if attempt == 1 {
+                app_log::info(
+                    "sdk.session",
+                    format_args!(
+                        "app={name:?} endpoint={endpoint:?} state=reconnecting attempt={attempt} backoff_ms={}",
+                        delay.as_millis()
+                    ),
+                );
+            } else if let Some(suppressed) = RECONNECT_LOG_RATE.check() {
+                app_log::debug(
+                    "sdk.session",
+                    format_args!(
+                        "app={name:?} endpoint={endpoint:?} state=reconnecting attempt={attempt} backoff_ms={}{}",
+                        delay.as_millis(),
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
             let connected = tokio::time::timeout(
                 inner.control_timeout,
                 Client::connect_async(&endpoint, &name, &config, inner.pools.io.clone()),
             )
             .await;
-            let Ok(Ok(new_client)) = connected else {
-                continue;
+            let new_client = match connected {
+                Ok(Ok(c)) => c,
+                Ok(Err(_)) => continue,
+                Err(_) => {
+                    if let Some(suppressed) = RECONNECT_LOG_RATE.check() {
+                        app_log::warn(
+                            "sdk.session",
+                            format_args!(
+                                "app={name:?} endpoint={endpoint:?} state=reconnect_timeout attempt={attempt}{}",
+                                someipx_observability::Suppressed(suppressed)
+                            ),
+                        );
+                    }
+                    continue;
+                }
             };
             if inner.closed.load(Ordering::Acquire) {
                 return stopped;
             }
             let req_tokens = match new_client.submit(Command::RequireServiceTokens) {
                 Ok(op) => tokio::time::timeout(inner.control_timeout, op).await,
-                Err(_) => continue,
+                Err(error) => {
+                    new_client.inner.warn(
+                        "sdk.session",
+                        format_args!(
+                            "state=reconnect_require_tokens_failed stage=submit error={:?}",
+                            error.code
+                        ),
+                    );
+                    continue;
+                }
             };
             if !matches!(req_tokens, Ok(Ok(Reply::Accepted))) {
+                let reason = match req_tokens {
+                    Err(_) => "timeout".to_owned(),
+                    Ok(Err(e)) => format!("{:?}", e.code),
+                    Ok(Ok(_)) => "unexpected_reply".to_owned(),
+                };
+                new_client.inner.warn(
+                    "sdk.session",
+                    format_args!("state=reconnect_require_tokens_failed reason={reason}"),
+                );
                 continue;
             }
             let new_client = Arc::new(new_client);
@@ -2804,8 +2901,8 @@ impl Inner {
             new_client.inner.info(
                 "sdk.session",
                 format_args!(
-                    "state=control_reconnected previous_session={} session={}",
-                    previous_session.id, new_session.id
+                    "state=control_reconnected previous_session={}",
+                    previous_session.id
                 ),
             );
             return ReconnectEnd { committed: true };
@@ -2815,6 +2912,13 @@ impl Inner {
     /// not already done so, return to Offline and drop grants that only an
     /// online session may keep.
     fn abandon_reconnect(&self, client: &Arc<Client>, reason: &'static str) {
+        client.inner.warn(
+            "sdk.session",
+            format_args!(
+                "state=reconnect_abandoned reason={}",
+                reason.replace(' ', "_")
+            ),
+        );
         {
             let transition = self.control_transition.lock();
             if Arc::ptr_eq(&self.client(), client) && self.control() == ControlState::Reconciling {
@@ -3307,53 +3411,59 @@ impl Inner {
                 };
                 // Verify E2E inside the provider SDK before invoking any handler
                 // or reading the local E2E Field cache. Skip locking on non-E2E methods.
-                let (payload, e2e, mut reply_protection) =
-                    if let Some(cfg) = self.e2e_configs.get(&(service_id, method)) {
-                        let origin = e2e::origin_key(&context.origin);
-                        match e2e::verify_request(
-                            &self.e2e,
-                            service_id,
-                            cfg,
-                            method,
-                            fire_and_forget,
-                            origin,
+                let (payload, e2e, mut reply_protection) = if let Some(cfg) =
+                    self.e2e_configs.get(&(service_id, method))
+                {
+                    let origin = e2e::origin_key(&context.origin);
+                    match e2e::verify_request(
+                        &self.e2e,
+                        service_id,
+                        cfg,
+                        method,
+                        fire_and_forget,
+                        origin,
+                        wire_prefix,
+                        payload,
+                    ) {
+                        e2e::ServerRxOutcome::Drop => return,
+                        e2e::ServerRxOutcome::Reject {
+                            message_type,
+                            return_code,
                             wire_prefix,
                             payload,
-                        ) {
-                            e2e::ServerRxOutcome::Drop => return,
-                            e2e::ServerRxOutcome::Reject {
-                                message_type,
-                                return_code,
-                                wire_prefix,
-                                payload,
-                            } => {
-                                if !fire_and_forget
-                                    && client
-                                        .submit(Command::Reply {
-                                            confirm: false,
-                                            sdk_failure: None,
-                                            timing: None,
-                                            token,
-                                            message_type,
-                                            return_code,
-                                            payload,
-                                            wire_prefix,
-                                        })
-                                        .is_err()
-                                {
-                                    client.inner.fail();
-                                }
-                                return;
+                        } => {
+                            if !fire_and_forget
+                                && let Err(e) = client.submit(Command::Reply {
+                                    confirm: false,
+                                    sdk_failure: None,
+                                    timing: None,
+                                    token,
+                                    message_type,
+                                    return_code,
+                                    payload,
+                                    wire_prefix,
+                                })
+                            {
+                                client.inner.warn(
+                                        "sdk.reply",
+                                        format_args!(
+                                            "stage=e2e_reject_reply trace_id={token} error={:?} action=disconnect",
+                                            e.code
+                                        ),
+                                    );
+                                client.inner.fail();
                             }
-                            e2e::ServerRxOutcome::Deliver {
-                                payload,
-                                e2e,
-                                reply_ctx,
-                            } => (payload, e2e, reply_ctx),
+                            return;
                         }
-                    } else {
-                        (payload, None, None)
-                    };
+                        e2e::ServerRxOutcome::Deliver {
+                            payload,
+                            e2e,
+                            reply_ctx,
+                        } => (payload, e2e, reply_ctx),
+                    }
+                } else {
+                    (payload, None, None)
+                };
                 // E2E Field Getter: reply directly from the provider SDK's pure
                 // business cache without requiring any user callback.
                 if let Some(accessors) = getter_accessors {
@@ -3390,19 +3500,24 @@ impl Inner {
                         )
                     };
                     if !fire_and_forget
-                        && client
-                            .submit(Command::Reply {
-                                confirm: false,
-                                sdk_failure: None,
-                                timing: None,
-                                token,
-                                message_type: mt,
-                                return_code: rc,
-                                payload: reply_payload,
-                                wire_prefix: reply_prefix,
-                            })
-                            .is_err()
+                        && let Err(e) = client.submit(Command::Reply {
+                            confirm: false,
+                            sdk_failure: None,
+                            timing: None,
+                            token,
+                            message_type: mt,
+                            return_code: rc,
+                            payload: reply_payload,
+                            wire_prefix: reply_prefix,
+                        })
                     {
+                        client.inner.warn(
+                            "sdk.reply",
+                            format_args!(
+                                "stage=e2e_getter_reply trace_id={token} error={:?} action=disconnect",
+                                e.code
+                            ),
+                        );
                         client.inner.fail();
                     }
                     return;
@@ -3537,25 +3652,29 @@ impl Inner {
                         },
                     );
                 } else if !fire_and_forget {
-                    if client
-                        .submit(Command::Reply {
-                            confirm: true,
-                            sdk_failure: Some(if handler_missing {
-                                someipx_ipc::SdkReplyFailure::HandlerMissing
-                            } else {
-                                someipx_ipc::SdkReplyFailure::CallbackCapacity
-                            }),
-                            timing: None,
-                            token,
-                            message_type: message_type::ERROR,
-                            // PRS_SOMEIP_00191: callback admission failure is not ready;
-                            // E_TIMEOUT is an internal code, never a wire response.
-                            return_code: return_code::NOT_READY,
-                            payload: Payload::new(),
-                            wire_prefix: None,
-                        })
-                        .is_err()
-                    {
+                    if let Err(e) = client.submit(Command::Reply {
+                        confirm: true,
+                        sdk_failure: Some(if handler_missing {
+                            someipx_ipc::SdkReplyFailure::HandlerMissing
+                        } else {
+                            someipx_ipc::SdkReplyFailure::CallbackCapacity
+                        }),
+                        timing: None,
+                        token,
+                        message_type: message_type::ERROR,
+                        // PRS_SOMEIP_00191: callback admission failure is not ready;
+                        // E_TIMEOUT is an internal code, never a wire response.
+                        return_code: return_code::NOT_READY,
+                        payload: Payload::new(),
+                        wire_prefix: None,
+                    }) {
+                        client.inner.warn(
+                            "sdk.reply",
+                            format_args!(
+                                "stage=admission_reject_reply trace_id={token} error={:?} action=disconnect",
+                                e.code
+                            ),
+                        );
                         client.inner.fail();
                     }
                 } else {

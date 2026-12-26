@@ -54,6 +54,19 @@ impl DirectSentCommitter {
 impl DirectResultCommitter {
     /// Deliver an immutable failure without requiring additional result payload capacity.
     pub(super) fn commit_error(self, op_id: u64, error: Error) {
+        static DIRECT_CALL_ERR_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::data_path();
+        if let Some(suppressed) = DIRECT_CALL_ERR_RATE.check() {
+            app_log::warn(
+                "sdk.call",
+                format_args!(
+                    "operation={op_id} stage=direct_result error={:?} reason={}{}",
+                    error.code,
+                    error.message,
+                    someipx_observability::Suppressed(suppressed)
+                ),
+            );
+        }
         let e2e = if error.code == ErrorCode::Timeout {
             error.e2e
         } else {
@@ -620,7 +633,23 @@ impl DirectConnection {
                     e2e,
                 )
             }
-            _ => {
+            bad_type => {
+                static BAD_REPLY_TYPE_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = BAD_REPLY_TYPE_RATE.check() {
+                    app_log::warn(
+                        "sdk.direct",
+                        format_args!(
+                            "boot={} session={} app={} peer={} grant_id={} generation={generation} operation={op_id} stage=invalid_reply_type message_type=0x{bad_type:02x}{}",
+                            self.owner_boot,
+                            self.owner_session,
+                            self.owner_app,
+                            self.peer_app,
+                            call.key.grant_id,
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
                 call.deliver.commit_error(
                     op_id,
                     err(ErrorCode::InvalidMessage, "invalid direct reply type"),
@@ -646,19 +675,25 @@ impl DirectConnection {
                     ResourceCause::BytesExhausted,
                 );
                 if return_code != 0 || failure_cause.is_some() {
-                    app_log::warn(
-                        "sdk.direct",
-                        format_args!(
-                            "boot={} session={} peer={} grant_id={} generation={} operation={} stage=reply_code return_code={} fallback={failure_cause:?}",
-                            self.owner_boot,
-                            self.owner_session,
-                            self.peer_app,
-                            call.key.grant_id,
-                            generation,
-                            op_id,
-                            return_code
-                        ),
-                    );
+                    static REPLY_CODE_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::data_path();
+                    if let Some(suppressed) = REPLY_CODE_RATE.check() {
+                        app_log::warn(
+                            "sdk.direct",
+                            format_args!(
+                                "boot={} session={} app={} peer={} grant_id={} generation={} operation={} stage=reply_code rc=0x{:02x} fallback={failure_cause:?}{}",
+                                self.owner_boot,
+                                self.owner_session,
+                                self.owner_app,
+                                self.peer_app,
+                                call.key.grant_id,
+                                generation,
+                                op_id,
+                                return_code,
+                                someipx_observability::Suppressed(suppressed)
+                            ),
+                        );
+                    }
                 }
                 if confirm
                     && let Err(e) = self.send_control(&DirectMessage::ReplyAck {
@@ -667,19 +702,25 @@ impl DirectConnection {
                         status: ReplyAckStatus::Accepted,
                     })
                 {
-                    app_log::warn(
-                        "sdk.direct",
-                        format_args!(
-                            "boot={} session={} peer={} grant_id={} generation={} operation={} stage=reply_ack_send_failed error={:?}",
-                            self.owner_boot,
-                            self.owner_session,
-                            self.peer_app,
-                            call.key.grant_id,
-                            generation,
-                            op_id,
-                            e.code
-                        ),
-                    );
+                    static REPLY_ACK_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = REPLY_ACK_RATE.check() {
+                        app_log::warn(
+                            "sdk.direct",
+                            format_args!(
+                                "boot={} session={} app={} peer={} grant_id={} generation={} operation={} stage=reply_ack_send_failed error={:?}{}",
+                                self.owner_boot,
+                                self.owner_session,
+                                self.owner_app,
+                                self.peer_app,
+                                call.key.grant_id,
+                                generation,
+                                op_id,
+                                e.code,
+                                someipx_observability::Suppressed(suppressed)
+                            ),
+                        );
+                    }
                 }
             }
             Err((_error, limit)) => {
@@ -721,6 +762,21 @@ impl DirectConnection {
         };
         let Some(ack) = ack else { return };
         if !ack.sent {
+            static EARLY_ACK_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = EARLY_ACK_RATE.check() {
+                app_log::warn(
+                    "sdk.direct",
+                    format_args!(
+                        "boot={} session={} app={} peer={} generation={generation} operation={op_id} stage=premature_reply_ack status={status:?}{}",
+                        self.owner_boot,
+                        self.owner_session,
+                        self.owner_app,
+                        self.peer_app,
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
             ack.completion.finish(Err(err(
                 ErrorCode::InvalidMessage,
                 "direct reply acknowledgement arrived before reply write completed",
@@ -1177,7 +1233,15 @@ impl DirectConnection {
         let Some(grant) = submit.grants.get(&generation).cloned() else {
             return Err(Self::disconnected_err());
         };
-        let id = next_direct_op_id().map_err(|_| {
+        let id = next_direct_op_id().map_err(|used| {
+            self.record_rejection(
+                ResourceKind::DirectOperationId,
+                ResourceCause::IdSpaceExhausted,
+                "send_one_way_operation_id",
+                used,
+                DIRECT_OP_BIT - 1,
+                1,
+            );
             resource_error(ResourceCause::IdSpaceExhausted, "direct operation ID space")
         })?;
         let mut head = [0; 64];
@@ -1237,12 +1301,12 @@ impl DirectManager {
         payload: &Payload,
         timeout: Duration,
     ) -> Result<(Vec<u64>, Option<Error>), Error> {
-        let routes: Vec<_> = {
+        let (routes, total_matching) = {
             let state = self.state.lock();
             if !state.daemon_online {
                 return Err(DirectConnection::disconnected_err());
             }
-            state
+            let matching = state
                 .grants
                 .iter()
                 .filter(|(_, g)| {
@@ -1252,10 +1316,33 @@ impl DirectManager {
                 })
                 .filter_map(|((_, generation), g)| {
                     Some((g.subscription?, *generation, g.conn.clone()))
-                })
-                .take(1024)
-                .collect()
+                });
+            let mut routes = Vec::new();
+            let mut total = 0usize;
+            for item in matching {
+                total += 1;
+                if routes.len() < 1024 {
+                    routes.push(item);
+                }
+            }
+            (routes, total)
         };
+        if total_matching > routes.len() {
+            static FANOUT_CAP_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = FANOUT_CAP_RATE.check() {
+                app_log::warn(
+                    "sdk.direct",
+                    format_args!(
+                        "stage=publish_local_truncated svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} matched={total_matching} limit=1024{}",
+                        service.service_id,
+                        service.instance_id,
+                        service.major,
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
+        }
         if routes.is_empty() {
             return Ok((Vec::new(), None));
         }

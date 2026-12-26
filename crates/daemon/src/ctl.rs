@@ -48,7 +48,12 @@ fn run(path: &str, command: someipx_ipc::Command) -> Result<(), Box<dyn std::err
         ServerMessage::Result {
             id: 1,
             result: Err(error),
-        } => return Err(format!("{action} rejected: {:?}", error.code).into()),
+        } => {
+            if error.message.is_empty() {
+                return Err(format!("{action} rejected: {:?}", error.code).into());
+            }
+            return Err(format!("{action} rejected: {:?}: {}", error.code, error.message).into());
+        }
         _ => return Err(format!("invalid {action} response").into()),
     }
     Ok(())

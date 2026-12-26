@@ -15,10 +15,18 @@ pub async fn connect(path: &Path) -> Result<Stream, Error> {
     let stream = Stream::connect(path)
         .await
         .inspect_err(|e| {
-            someipx_observability::warn(
-                "sdk.ipc",
-                format_args!("stage=connect endpoint={path:?} io={:?}", e.kind()),
-            )
+            static IPC_CONNECT_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = IPC_CONNECT_RATE.check() {
+                someipx_observability::warn(
+                    "sdk.ipc",
+                    format_args!(
+                        "stage=connect endpoint={path:?} io={:?}{}",
+                        e.kind(),
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
         })
         .map_err(super::io_error)?;
     someipx_ipc::local_auth::ensure_cloexec(&stream).map_err(super::io_error)?;

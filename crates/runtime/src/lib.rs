@@ -312,6 +312,11 @@ impl Runtime {
             None,
             format!("method=0x{method:04x} seconds={seconds} revoked_grants={total_drained}"),
         );
+        log::info!(
+            target: "runtime.direct",
+            "boot={} event=trace_pause svc=0x{service_id:04x} method=0x{method:04x} seconds={seconds} revoked_grants={total_drained}",
+            self.global.boot
+        );
         Ok(RuntimeTraceWindow {
             window: Some(window),
             direct_pause: Some((Arc::clone(self), service_id, method)),
@@ -357,6 +362,11 @@ impl Runtime {
             Some(service_id),
             None,
             format!("method=0x{method:04x} restored_grants={restored}"),
+        );
+        log::info!(
+            target: "runtime.direct",
+            "boot={} event=trace_resume svc=0x{service_id:04x} method=0x{method:04x} restored_grants={restored}",
+            self.global.boot
         );
     }
 
@@ -523,6 +533,15 @@ impl Runtime {
         let projected = if size <= DIAGNOSTIC_BYTES {
             state.raw.clone()
         } else {
+            static TRUNC_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = TRUNC_RATE.check() {
+                log::warn!(
+                    target: "runtime.diagnostics",
+                    "event=diagnostics_truncated encoded_bytes={size} limit={DIAGNOSTIC_BYTES}{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             serde_json::json!({"truncated": true, "encoded_bytes": size})
         };
         state.projected = Arc::new(projected);
@@ -712,10 +731,21 @@ impl Runtime {
             removed
         };
         if let Some(a) = &removed {
+            if a.role == AppRole::Local {
+                self.global.flight_recorder.record(
+                    "session",
+                    "disconnected",
+                    None,
+                    None,
+                    None,
+                    format!("session={app_id} name={} reason={reason:?}", a.name),
+                );
+            }
             log::info!(
                 target: "runtime.session",
-                "application disconnected session={app_id} name={} boot={}",
+                "application disconnected session={app_id} name={} role={} reason={reason:?} boot={}",
                 a.name,
+                file_diagnostics::app_role_str(a.role),
                 self.global.boot
             );
         }
@@ -737,7 +767,8 @@ impl Runtime {
         }
         log::info!(
             target: "runtime.lifecycle",
-            "shutdown started applications={app_count} pending_calls={pending_total} resources={resource_total}"
+            "shutdown started boot={} applications={app_count} pending_calls={pending_total} resources={resource_total}",
+            self.global.boot
         );
         // Deliver direct revocations and pending call terminals before closing
         // any session so peers observe DirectDetach before control EOF.

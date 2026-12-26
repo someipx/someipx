@@ -93,8 +93,13 @@ impl BoundSocketPath {
 #[cfg(unix)]
 impl Drop for BoundSocketPath {
     fn drop(&mut self) {
+        let path_display = self.path.as_ref().map(|p| p.to_string_lossy().into_owned());
         if let Err(error) = self.remove_owned() {
-            log::warn!(target: "runtime.lifecycle", "IPC socket path cleanup failed: {error}");
+            log::warn!(
+                target: "runtime.lifecycle",
+                "IPC socket path cleanup failed path={} error={error}",
+                path_display.as_deref().unwrap_or("-")
+            );
         }
     }
 }

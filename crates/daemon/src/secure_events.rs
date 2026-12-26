@@ -177,6 +177,15 @@ impl DatagramReceiver {
                         received = socket.recv_from(&mut bytes) => received?,
                     };
                     if peer != source {
+                        static MCAST_SRC_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::data_path();
+                        if let Some(suppressed) = MCAST_SRC_RATE.check() {
+                            log::debug!(
+                                target: "network.event",
+                                "event=multicast_source_mismatch expected={source} actual={peer}{}",
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
                         continue;
                     }
                     enqueue_datagram(&bytes[..n], &mut reassembly, origin, &mut expiry, &tx)
@@ -326,11 +335,40 @@ async fn enqueue_datagram(
     reassembly.expire(received_ms);
     // Complete this bounded datagram before awaiting the consumer: its tail
     // arrived with its prefix, even when an earlier message fills the queue.
-    let messages: Vec<_> = decode_datagram(bytes, usize::MAX, Default::default())
-        .into_iter()
-        .flatten()
-        .filter_map(|message| reassembly.push(1, message, received_ms).ok().flatten())
-        .collect();
+    let mut messages = Vec::new();
+    for decoded in decode_datagram(bytes, usize::MAX, Default::default()) {
+        let message = match decoded {
+            Ok(message) => message,
+            Err(error) => {
+                tx.diagnostic.decode_failure(&error);
+                continue;
+            }
+        };
+        let is_tp = message.message_type & someipx_wire::protocol::message_type::TP_FLAG != 0;
+        let (svc, method, cli, ses) = (
+            message.service_id,
+            message.method_id,
+            message.client_id,
+            message.session_id,
+        );
+        match reassembly.push(1, message, received_ms) {
+            Ok(Some(complete)) => messages.push(complete),
+            Ok(None) => {}
+            Err(error) => {
+                if !is_tp {
+                    static MCAST_BUDGET_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::data_path();
+                    if let Some(suppressed) = MCAST_BUDGET_RATE.check() {
+                        log::warn!(
+                            target: "network.event",
+                            "event=multicast_receive_budget_dropped svc=0x{svc:04x} event_id=0x{method:04x} cli=0x{cli:04x} ses=0x{ses:04x} error={error:?}{}",
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
+                }
+            }
+        }
+    }
     for message in messages {
         let send = tx.send(message);
         tokio::pin!(send);

@@ -102,6 +102,8 @@ fn ensure_providers(names: &[String]) -> io::Result<()> {
         let ptr = unsafe { OSSL_PROVIDER_try_load(ptr::null_mut(), c"default".as_ptr(), 1) };
         if !ptr.is_null() {
             cache.insert("default".to_owned(), ProviderHandle(ptr));
+        } else {
+            let _ = ErrorStack::get();
         }
     }
     for name in names {

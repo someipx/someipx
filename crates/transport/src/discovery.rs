@@ -5,7 +5,7 @@ use someipx_observability::{KeyedRateLimiter, Suppressed};
 #[cfg(test)]
 use someipx_wire::Message;
 
-static SD_RATE: KeyedRateLimiter<9> = KeyedRateLimiter::protocol();
+static SD_RATE: KeyedRateLimiter<12> = KeyedRateLimiter::protocol();
 const RATE_ACK_DOWNGRADE: usize = 0;
 const RATE_TRANSMIT: usize = 1;
 const RATE_DECODE: usize = 2;
@@ -15,6 +15,9 @@ const RATE_SUBSCRIBE_NACK: usize = 5;
 const RATE_ACK_REJECT: usize = 6;
 const RATE_ENTRY_DROP: usize = 7;
 const RATE_PEER_REBOOT: usize = 8;
+const RATE_BAD_OPTIONS: usize = 9;
+const RATE_RETRY_EXHAUSTED: usize = 10;
+const RATE_ACK_MISMATCH: usize = 11;
 use someipx_wire::protocol::ip_protocol;
 use someipx_wire::sd::{
     DecodeError, Entry, Lease, OfferScheduler, OfferTiming, OfferTrigger, OptionValue, Packet,
@@ -143,6 +146,7 @@ struct WantedSubscription {
     next_retry: Option<u64>,
     sent_once: bool,
     retries: u32,
+    retry_exhausted_logged: bool,
     awaiting_ack: bool,
     monitor_ack: bool,
     initial_requested: bool,
@@ -465,6 +469,7 @@ pub struct DiscoveryInspection {
     pub outbound_packets: usize,
 }
 pub struct DiscoveryEngine {
+    domain: String,
     udp: TransportBackend,
     #[cfg(unix)]
     readiness: Option<DatagramReadiness>,
@@ -535,6 +540,7 @@ impl DiscoveryEngine {
             return Err(WireError::Configuration.into());
         }
         Ok(Self {
+            domain: "-".to_owned(),
             udp: TransportBackend::Socket(udp),
             #[cfg(unix)]
             readiness: None,
@@ -593,6 +599,7 @@ impl DiscoveryEngine {
             return Err(WireError::Configuration.into());
         }
         Ok(Self {
+            domain: "-".to_owned(),
             udp: TransportBackend::Simulated {
                 local,
                 interface: 0,
@@ -638,6 +645,15 @@ impl DiscoveryEngine {
             send_failures: VecDeque::new(),
         })
     }
+    pub fn set_domain(&mut self, domain: impl Into<String>) {
+        let name = domain.into();
+        self.domain = if name.is_empty() {
+            "-".to_owned()
+        } else {
+            name
+        };
+    }
+
     fn sample_delay(&mut self, min: u64, max: u64) -> Result<u64, Error> {
         if min > max || max > 60_000 {
             return Err(WireError::Configuration.into());
@@ -1378,7 +1394,9 @@ impl DiscoveryEngine {
                         if let Some(suppressed) = SD_RATE.check(RATE_ACK_DOWNGRADE) {
                             log::warn!(
                                 target: "network.sd",
-                                "event=ack_downgraded_to_nack peer={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x} counter={}{}",
+                                "event=ack_downgraded_to_nack domain={} local={} peer={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x} counter={}{}",
+                                self.domain,
+                                self.udp.local_addr(),
                                 pending.target,
                                 key.service,
                                 key.instance,
@@ -1486,7 +1504,9 @@ impl DiscoveryEngine {
                     if let Some(suppressed) = SD_RATE.check(RATE_TRANSMIT) {
                         log::warn!(
                             target: "network.sd",
-                            "event=transmit_failed peer={target} reply={is_reply} error={error}{}",
+                            "event=transmit_failed domain={} local={} peer={target} reply={is_reply} error={error}{}",
+                            self.domain,
+                            self.udp.local_addr(),
                             Suppressed(suppressed)
                         );
                     }
@@ -1893,6 +1913,7 @@ impl DiscoveryEngine {
                 next_retry: Some(self.now()),
                 sent_once: false,
                 retries: 0,
+                retry_exhausted_logged: false,
                 awaiting_ack: true,
                 monitor_ack,
                 initial_requested: false,
@@ -2009,6 +2030,7 @@ impl DiscoveryEngine {
         let (counter, peer) = (s.counter, s.peer);
         s.awaiting_ack = true;
         s.retries = 0;
+        s.retry_exhausted_logged = false;
         s.sent_once = false;
         s.initial_requested = true;
         s.next_retry = Some(now);
@@ -2179,9 +2201,32 @@ impl DiscoveryEngine {
             && self.udp.interface_index() != 0
             && d.interface != self.udp.interface_index()
         {
+            if let Some(suppressed) = SD_RATE.check(RATE_ENTRY_DROP) {
+                log::debug!(
+                    target: "network.sd",
+                    "event=datagram_filtered reason=interface_mismatch domain={} local={} peer={} expected_if={} actual_if={}{}",
+                    self.domain,
+                    self.udp.local_addr(),
+                    d.source,
+                    self.udp.interface_index(),
+                    d.interface,
+                    Suppressed(suppressed)
+                );
+            }
             return Ok(());
         }
         if d.destination != self.udp.local_addr().ip() && d.destination != self.target.ip() {
+            if let Some(suppressed) = SD_RATE.check(RATE_ENTRY_DROP) {
+                log::debug!(
+                    target: "network.sd",
+                    "event=datagram_filtered reason=destination_mismatch domain={} local={} peer={} dst={}{}",
+                    self.domain,
+                    self.udp.local_addr(),
+                    d.source,
+                    d.destination,
+                    Suppressed(suppressed)
+                );
+            }
             return Ok(());
         }
         // SD arrays may exceed the ordinary 1400-byte business payload policy.
@@ -2190,81 +2235,108 @@ impl DiscoveryEngine {
         // message before each positive Subscribe can receive its ACK/NACK.
         let mut first_error = None;
         for message in decode_datagram(&d.bytes, d.bytes.len(), Default::default()) {
-            let result = message.map_err(Error::from).and_then(|m| {
-                // Twelve bytes are SD flags and the two array lengths. Each
-                // Entry occupies 16 bytes; even an invalid Option needs its
-                // two-byte Length and one-byte Type before Entry-level checks.
-                let array_bytes = m.payload.len().saturating_sub(12);
-                match Packet::decode(
-                    &m,
-                    array_bytes / someipx_wire::sd::ENTRY_BYTES,
-                    array_bytes / 3,
-                ) {
-                    Err(DecodeError::Discard(error)) => {
-                        if let Some(suppressed) = SD_RATE.check(RATE_DECODE) {
-                            log::warn!(
-                                target: "network.sd",
-                                "event=decode_discard peer={} ses=0x{:04x} error={error:?}{}",
-                                d.source,
-                                m.session_id,
-                                Suppressed(suppressed)
-                            );
-                        }
-                        Err(error.into())
+            let result = match message {
+                Err(error) => {
+                    if let Some(suppressed) = SD_RATE.check(RATE_DECODE) {
+                        log::warn!(
+                            target: "network.sd",
+                            "event=decode_discard stage=someip_header domain={} local={} peer={} error={error:?}{}",
+                            self.domain,
+                            self.udp.local_addr(),
+                            d.source,
+                            Suppressed(suppressed)
+                        );
                     }
-                    Ok(packet) => {
-                        // PRS_SOMEIPSD_00462/00463: a new Offer can cause a
-                        // second Stop/Subscribe while the previous ACK is still
-                        // queued. Send writable replies before that Stop retires
-                        // their registrations; batching input must not create a
-                        // NACK on an otherwise healthy link. Actual backpressure
-                        // still retains the reply and its registration guard.
-                        if !d.destination.is_multicast()
-                            && packet.unicast
-                            && packet.entries.iter().any(|entry| {
-                                entry.kind == entry_type::SUBSCRIBE_EVENTGROUP && entry.ttl == 0
-                            })
-                            && let Err(error) = self.flush_outbound()
-                        {
-                            first_error.get_or_insert(error);
-                        }
-                        self.receive(packet, d.source, m.session_id, d.destination.is_multicast())
-                    }
-                    Err(DecodeError::RejectSubscriptions(replies)) => {
-                        if d.destination.is_multicast() || d.source == self.udp.local_addr() {
-                            return Ok(());
-                        }
-                        self.reserve_subscribe_replies(replies.len())?;
-                        if !self.admit_peer(d.source) {
-                            self.peer_capacity_drops = self.peer_capacity_drops.saturating_add(1);
-                            if let Some(suppressed) = SD_RATE.check(RATE_PEER_CAP) {
+                    Err(Error::from(error))
+                }
+                Ok(m) => {
+                    // Twelve bytes are SD flags and the two array lengths. Each
+                    // Entry occupies 16 bytes; even an invalid Option needs its
+                    // two-byte Length and one-byte Type before Entry-level checks.
+                    let array_bytes = m.payload.len().saturating_sub(12);
+                    match Packet::decode(
+                        &m,
+                        array_bytes / someipx_wire::sd::ENTRY_BYTES,
+                        array_bytes / 3,
+                    ) {
+                        Err(DecodeError::Discard(error)) => {
+                            if let Some(suppressed) = SD_RATE.check(RATE_DECODE) {
                                 log::warn!(
                                     target: "network.sd",
-                                    "event=peer_capacity_drop peer={} peers={} limit={}{}",
+                                    "event=decode_discard domain={} local={} peer={} ses=0x{:04x} error={error:?}{}",
+                                    self.domain,
+                                    self.udp.local_addr(),
                                     d.source,
-                                    self.peers.len(),
-                                    self.max_objects,
+                                    m.session_id,
                                     Suppressed(suppressed)
                                 );
                             }
-                            return Ok(());
+                            Err(error.into())
                         }
-                        if let Some(suppressed) = SD_RATE.check(RATE_DECODE) {
-                            log::warn!(
-                                target: "network.sd",
-                                "event=malformed_subscribe_nack peer={} count={}{}",
+                        Ok(packet) => {
+                            // PRS_SOMEIPSD_00462/00463: a new Offer can cause a
+                            // second Stop/Subscribe while the previous ACK is still
+                            // queued. Send writable replies before that Stop retires
+                            // their registrations; batching input must not create a
+                            // NACK on an otherwise healthy link. Actual backpressure
+                            // still retains the reply and its registration guard.
+                            if !d.destination.is_multicast()
+                                && packet.unicast
+                                && packet.entries.iter().any(|entry| {
+                                    entry.kind == entry_type::SUBSCRIBE_EVENTGROUP && entry.ttl == 0
+                                })
+                                && let Err(error) = self.flush_outbound()
+                            {
+                                first_error.get_or_insert(error);
+                            }
+                            self.receive(
+                                packet,
                                 d.source,
-                                replies.len(),
-                                Suppressed(suppressed)
-                            );
+                                m.session_id,
+                                d.destination.is_multicast(),
+                            )
                         }
-                        for nack in replies {
-                            self.queue_packet(vec![nack], vec![], d.source, true)?;
+                        Err(DecodeError::RejectSubscriptions(replies)) => {
+                            if d.destination.is_multicast() || d.source == self.udp.local_addr() {
+                                return Ok(());
+                            }
+                            self.reserve_subscribe_replies(replies.len())?;
+                            if !self.admit_peer(d.source) {
+                                self.peer_capacity_drops =
+                                    self.peer_capacity_drops.saturating_add(1);
+                                if let Some(suppressed) = SD_RATE.check(RATE_PEER_CAP) {
+                                    log::warn!(
+                                        target: "network.sd",
+                                        "event=peer_capacity_drop domain={} local={} peer={} peers={} limit={}{}",
+                                        self.domain,
+                                        self.udp.local_addr(),
+                                        d.source,
+                                        self.peers.len(),
+                                        self.max_objects,
+                                        Suppressed(suppressed)
+                                    );
+                                }
+                                return Ok(());
+                            }
+                            if let Some(suppressed) = SD_RATE.check(RATE_DECODE) {
+                                log::warn!(
+                                    target: "network.sd",
+                                    "event=malformed_subscribe_nack domain={} local={} peer={} count={}{}",
+                                    self.domain,
+                                    self.udp.local_addr(),
+                                    d.source,
+                                    replies.len(),
+                                    Suppressed(suppressed)
+                                );
+                            }
+                            for nack in replies {
+                                self.queue_packet(vec![nack], vec![], d.source, true)?;
+                            }
+                            Ok(())
                         }
-                        Ok(())
                     }
                 }
-            });
+            };
             if let Err(error) = result {
                 // A known message boundary permits later messages to be handled;
                 // the decoder itself stops on an untrustworthy length boundary.
@@ -2659,10 +2731,28 @@ impl DiscoveryEngine {
             if self.remote.contains_key(key)
                 && s.awaiting_ack
                 && s.next_retry.is_some_and(|at| now >= at)
-                && (!s.sent_once || s.retries < self.retry_max)
             {
-                let initial = s.initial_requested || (s.sent_once && s.monitor_ack);
-                retry.push((*key, *group, initial, s.sent_once));
+                if !s.sent_once || s.retries < self.retry_max {
+                    let initial = s.initial_requested || (s.sent_once && s.monitor_ack);
+                    retry.push((*key, *group, initial, s.sent_once));
+                } else if !s.retry_exhausted_logged {
+                    s.retry_exhausted_logged = true;
+                    if let Some(suppressed) = SD_RATE.check(RATE_RETRY_EXHAUSTED) {
+                        log::warn!(
+                            target: "network.sd",
+                            "event=subscribe_retries_exhausted domain={} local={} peer={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x} retries={}{}",
+                            self.domain,
+                            self.udp.local_addr(),
+                            s.peer,
+                            key.service,
+                            key.instance,
+                            key.major,
+                            group,
+                            s.retries,
+                            Suppressed(suppressed)
+                        );
+                    }
+                }
             }
         }
         for (key, group) in expired_client {
@@ -2954,6 +3044,15 @@ impl DiscoveryEngine {
                 .iter()
                 .any(|entry| entry.kind == entry_type::FIND_SERVICE);
         if !packet.unicast && !accept_flag_zero_find && !self.peers.contains_key(&source) {
+            if let Some(suppressed) = SD_RATE.check(RATE_ENTRY_DROP) {
+                log::debug!(
+                    target: "network.sd",
+                    "event=packet_ignored reason=unicast_flag_zero domain={} local={} peer={source} multicast={multicast}{}",
+                    self.domain,
+                    self.udp.local_addr(),
+                    Suppressed(suppressed)
+                );
+            }
             return Ok(());
         }
         let replies = if multicast || !packet.unicast {
@@ -2974,7 +3073,9 @@ impl DiscoveryEngine {
             if let Some(suppressed) = SD_RATE.check(RATE_PEER_CAP) {
                 log::warn!(
                     target: "network.sd",
-                    "event=peer_capacity_drop peer={source} multicast={multicast} peers={} limit={}{}",
+                    "event=peer_capacity_drop domain={} local={} peer={source} multicast={multicast} peers={} limit={}{}",
+                    self.domain,
+                    self.udp.local_addr(),
                     self.peers.len(),
                     self.max_objects,
                     Suppressed(suppressed)
@@ -3019,12 +3120,16 @@ impl DiscoveryEngine {
             if gone_count > 0 || revoked_subs > 0 {
                 log::info!(
                     target: "network.sd",
-                    "event=peer_rebooted peer={source} multicast={multicast} ses=0x{session:04x} lost_offers={gone_count} revoked_subs={revoked_subs}"
+                    "event=peer_rebooted domain={} local={} peer={source} multicast={multicast} ses=0x{session:04x} lost_offers={gone_count} revoked_subs={revoked_subs}",
+                    self.domain,
+                    self.udp.local_addr()
                 );
             } else if let Some(suppressed) = SD_RATE.check(RATE_PEER_REBOOT) {
                 log::info!(
                     target: "network.sd",
-                    "event=peer_rebooted peer={source} multicast={multicast} ses=0x{session:04x} lost_offers=0 revoked_subs=0{}",
+                    "event=peer_rebooted domain={} local={} peer={source} multicast={multicast} ses=0x{session:04x} lost_offers=0 revoked_subs=0{}",
+                    self.domain,
+                    self.udp.local_addr(),
                     Suppressed(suppressed)
                 );
             }
@@ -3073,7 +3178,9 @@ impl DiscoveryEngine {
             if let Some(suppressed) = SD_RATE.check(RATE_ENTRY_DROP) {
                 log::debug!(
                     target: "network.sd",
-                    "event=entry_ignored reason=multicast_subscription peer={source} kind=0x{:02x} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x}{}",
+                    "event=entry_ignored reason=multicast_subscription domain={} local={} peer={source} kind=0x{:02x} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{:04x}{}",
+                    self.domain,
+                    self.udp.local_addr(),
                     e.kind,
                     e.service,
                     e.instance,
@@ -3092,7 +3199,19 @@ impl DiscoveryEngine {
         };
         match e.kind {
             entry_type::FIND_SERVICE => {
-                if options.is_err() {
+                if let Err(err) = options {
+                    if let Some(suppressed) = SD_RATE.check(RATE_BAD_OPTIONS) {
+                        log::warn!(
+                            target: "network.sd",
+                            "event=find_ignored reason=invalid_options domain={} local={} peer={source} svc=0x{:04x} inst=0x{:04x} major={} error={err:?}{}",
+                            self.domain,
+                            self.udp.local_addr(),
+                            key.service,
+                            key.instance,
+                            key.major,
+                            Suppressed(suppressed)
+                        );
+                    }
                     return Ok(());
                 } // PRS_SOMEIPSD_00232
                 let minor = u32::from_be_bytes(e.tail);
@@ -3120,8 +3239,24 @@ impl DiscoveryEngine {
                 }
             }
             entry_type::OFFER_SERVICE => {
-                let Ok(options) = options else {
-                    return Ok(());
+                let options = match options {
+                    Ok(options) => options,
+                    Err(err) => {
+                        if let Some(suppressed) = SD_RATE.check(RATE_BAD_OPTIONS) {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=offer_ignored reason=invalid_options domain={} local={} peer={source} svc=0x{:04x} inst=0x{:04x} major={} ttl={} error={err:?}{}",
+                                self.domain,
+                                self.udp.local_addr(),
+                                key.service,
+                                key.instance,
+                                key.major,
+                                e.ttl,
+                                Suppressed(suppressed)
+                            );
+                        }
+                        return Ok(());
+                    }
                 }; // PRS_SOMEIPSD_00233
                 if e.ttl == 0 {
                     if self
@@ -3167,7 +3302,9 @@ impl DiscoveryEngine {
                     if let Some(suppressed) = SD_RATE.check(RATE_OFFER) {
                         log::warn!(
                             target: "network.sd",
-                            "event=offer_rejected reason=remote_capacity peer={source} svc=0x{:04x} inst=0x{:04x} major={} limit={}{}",
+                            "event=offer_rejected reason=remote_capacity domain={} local={} peer={source} svc=0x{:04x} inst=0x{:04x} major={} limit={}{}",
+                            self.domain,
+                            self.udp.local_addr(),
                             key.service,
                             key.instance,
                             key.major,
@@ -3181,7 +3318,9 @@ impl DiscoveryEngine {
                     if let Some(suppressed) = SD_RATE.check(RATE_OFFER) {
                         log::warn!(
                             target: "network.sd",
-                            "event=offer_rejected reason=peer_conflict peer={source} existing_peer={} svc=0x{:04x} inst=0x{:04x} major={}{}",
+                            "event=offer_rejected reason=peer_conflict domain={} local={} peer={source} existing_peer={} svc=0x{:04x} inst=0x{:04x} major={}{}",
+                            self.domain,
+                            self.udp.local_addr(),
                             existing.peer,
                             key.service,
                             key.instance,
@@ -3232,6 +3371,7 @@ impl DiscoveryEngine {
                     s.peer = source;
                     s.awaiting_ack = true;
                     s.retries = 0;
+                    s.retry_exhausted_logged = false;
                     s.sent_once = false;
                     s.next_retry = Some(now);
                     self.trigger_subscription(key, group, initial, multicast)?;
@@ -3245,6 +3385,18 @@ impl DiscoveryEngine {
                 let mut opts = options.unwrap_or_default();
                 if e.ttl == 0 {
                     if !options_valid {
+                        if let Some(suppressed) = SD_RATE.check(RATE_BAD_OPTIONS) {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=stop_subscribe_ignored reason=invalid_options domain={} local={} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={counter}{}",
+                                self.domain,
+                                self.udp.local_addr(),
+                                key.service,
+                                key.instance,
+                                key.major,
+                                Suppressed(suppressed)
+                            );
+                        }
                         return Ok(());
                     }
                     if let Some(subscription) = self.provided.get_mut(&sk) {
@@ -3346,7 +3498,9 @@ impl DiscoveryEngine {
                     };
                     log::warn!(
                         target: "network.sd",
-                        "event=subscribe_nack reason={reason} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={counter}{}",
+                        "event=subscribe_nack reason={reason} domain={} local={} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={counter}{}",
+                        self.domain,
+                        self.udp.local_addr(),
                         key.service,
                         key.instance,
                         key.major,
@@ -3471,6 +3625,19 @@ impl DiscoveryEngine {
                     .get(&key)
                     .is_none_or(|remote| remote.peer != source || !remote.lease.valid(now))
                 {
+                    if let Some(suppressed) = SD_RATE.check(RATE_ACK_MISMATCH) {
+                        log::debug!(
+                            target: "network.sd",
+                            "event=subscribe_ack_ignored reason=unknown_or_expired_remote domain={} local={} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={}{}",
+                            self.domain,
+                            self.udp.local_addr(),
+                            key.service,
+                            key.instance,
+                            key.major,
+                            e.counter(),
+                            Suppressed(suppressed)
+                        );
+                    }
                     return Ok(());
                 }
                 // Validate before changing any state or publishing an endpoint.
@@ -3500,6 +3667,23 @@ impl DiscoveryEngine {
                     || !wanted.awaiting_ack
                     || !wanted.sent_once
                 {
+                    if let Some(suppressed) = SD_RATE.check(RATE_ACK_MISMATCH) {
+                        log::debug!(
+                            target: "network.sd",
+                            "event=subscribe_ack_ignored reason=state_or_counter_mismatch domain={} local={} peer={source} expected_peer={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={} expected_counter={} awaiting_ack={} sent_once={}{}",
+                            self.domain,
+                            self.udp.local_addr(),
+                            wanted.peer,
+                            key.service,
+                            key.instance,
+                            key.major,
+                            e.counter(),
+                            wanted.counter,
+                            wanted.awaiting_ack,
+                            wanted.sent_once,
+                            Suppressed(suppressed)
+                        );
+                    }
                     return Ok(());
                 }
                 // PRS_SOMEIPSD_00132, PRS_SOMEIPSD_00235: reserve room
@@ -3541,7 +3725,9 @@ impl DiscoveryEngine {
                     };
                     log::warn!(
                         target: "network.sd",
-                        "event=subscribe_rejected reason={reason_str} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={}{}",
+                        "event=subscribe_rejected reason={reason_str} domain={} local={} peer={source} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} counter={}{}",
+                        self.domain,
+                        self.udp.local_addr(),
                         key.service,
                         key.instance,
                         key.major,

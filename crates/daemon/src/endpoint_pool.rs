@@ -238,21 +238,73 @@ impl EndpointPool {
         let mut contexts = BTreeMap::new();
         let mut bytes = 0usize;
         let mut certificates = 0usize;
-        let read = |path: &str, used: &mut usize| -> io::Result<Vec<u8>> {
+        let redact_reason = |stage: &'static str, err: &io::Error| -> &'static str {
+            let msg = err.to_string();
+            if msg.contains("ordinary file") {
+                "ordinary file required"
+            } else if msg.contains("encrypted private keys") {
+                "encrypted private keys are not supported"
+            } else if msg.contains("32 MiB") {
+                "security setup exceeds 32 MiB input budget"
+            } else if msg.contains("4096") {
+                "security setup exceeds 4096 certificate budget"
+            } else if matches!(
+                stage,
+                "crl_read" | "trust_read" | "cert_read" | "private_key_read"
+            ) && (msg.contains("4 MiB") || msg.contains("exceeds"))
+            {
+                "security file exceeds 4 MiB limit (32 MiB total budget)"
+            } else if msg.contains("OpenSSL provider") {
+                "failed to load OpenSSL provider"
+            } else if msg.contains("OSSL_STORE") {
+                "OSSL_STORE private key load failed"
+            } else if msg.contains("CRL") || msg.contains("crl") {
+                "invalid CRL"
+            } else {
+                ""
+            }
+        };
+        let profile_err = |profile: &str, stage: &'static str, err: io::Error| -> io::Error {
+            let kind = err.kind();
+            let safe_reason = redact_reason(stage, &err);
+            if safe_reason.is_empty() {
+                log::warn!(
+                    target: "runtime.config",
+                    "event=security_profile_failed profile={profile} stage={stage} kind={kind:?}"
+                );
+                io::Error::new(
+                    kind,
+                    format!("security profile '{profile}' {stage} failed ({kind:?})"),
+                )
+            } else {
+                log::warn!(
+                    target: "runtime.config",
+                    "event=security_profile_failed profile={profile} stage={stage} kind={kind:?} reason={safe_reason}"
+                );
+                io::Error::new(
+                    kind,
+                    format!("security profile '{profile}' {stage} failed: {safe_reason}"),
+                )
+            }
+        };
+        let read = |profile: &str,
+                    stage: &'static str,
+                    path: &str,
+                    used: &mut usize|
+         -> io::Result<Vec<u8>> {
             let remaining = MAX_SECURITY_SETUP_BYTES.saturating_sub(*used);
             if remaining == 0 {
-                return Err(invalid("security setup exceeds 32 MiB input budget"));
+                return Err(profile_err(
+                    profile,
+                    "input_budget",
+                    invalid("security setup exceeds 32 MiB input budget"),
+                ));
             }
             let data = someipx_config::read_bounded_regular_file(
                 path,
                 MAX_SECURITY_FILE_BYTES.min(remaining),
             )
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("security setup (4 MiB per file, 32 MiB total): {error}"),
-                )
-            })?;
+            .map_err(|error| profile_err(profile, stage, error))?;
             *used += data.len();
             Ok(data)
         };
@@ -264,12 +316,20 @@ impl EndpointPool {
             {
                 if contexts_for_profile.input_bytes > MAX_SECURITY_SETUP_BYTES.saturating_sub(bytes)
                 {
-                    return Err(invalid("security setup exceeds 32 MiB input budget"));
+                    return Err(profile_err(
+                        name,
+                        "input_budget",
+                        invalid("security setup exceeds 32 MiB input budget"),
+                    ));
                 }
                 bytes += contexts_for_profile.input_bytes;
                 certificates += contexts_for_profile.certificate_count;
                 if certificates > MAX_SECURITY_SETUP_CERTIFICATES {
-                    return Err(invalid("security setup exceeds 4096 certificate budget"));
+                    return Err(profile_err(
+                        name,
+                        "certificate_budget",
+                        invalid("security setup exceeds 4096 certificate budget"),
+                    ));
                 }
                 contexts.insert(name.clone(), contexts_for_profile.clone());
                 continue;
@@ -278,21 +338,31 @@ impl EndpointPool {
             let crl = p
                 .crl_file
                 .as_deref()
-                .map(|path| read(path, &mut bytes))
+                .map(|path| read(name, "crl_read", path, &mut bytes))
                 .transpose()?;
-            let trust = TrustMaterial::from_pem(&read(&p.trust_file, &mut bytes)?, crl.as_deref())?;
+            let trust_pem = read(name, "trust_read", &p.trust_file, &mut bytes)?;
+            let trust = TrustMaterial::from_pem(&trust_pem, crl.as_deref())
+                .map_err(|e| profile_err(name, "trust_or_crl_parse", e))?;
             let identity = match (&p.certificate_file, &p.private_key_file, &p.private_key_uri) {
-                (Some(cert), Some(key), None) => Some(IdentityMaterial::from_pem(
-                    &read(cert, &mut bytes)?,
-                    &read(key, &mut bytes)?,
-                )?),
+                (Some(cert), Some(key), None) => {
+                    let cert_pem = read(name, "cert_read", cert, &mut bytes)?;
+                    let key_pem = read(name, "private_key_read", key, &mut bytes)?;
+                    Some(
+                        IdentityMaterial::from_pem(&cert_pem, &key_pem)
+                            .map_err(|e| profile_err(name, "identity_parse", e))?,
+                    )
+                }
                 (Some(cert), None, Some(key_uri)) => {
-                    Some(IdentityMaterial::from_pem_and_store_uri(
-                        &read(cert, &mut bytes)?,
-                        key_uri,
-                        &p.openssl_providers,
-                        p.openssl_property_query.as_deref(),
-                    )?)
+                    let cert_pem = read(name, "cert_read", cert, &mut bytes)?;
+                    Some(
+                        IdentityMaterial::from_pem_and_store_uri(
+                            &cert_pem,
+                            key_uri,
+                            &p.openssl_providers,
+                            p.openssl_property_query.as_deref(),
+                        )
+                        .map_err(|e| profile_err(name, "identity_store_load", e))?,
+                    )
                 }
                 _ => None,
             };
@@ -302,21 +372,28 @@ impl EndpointPool {
                     .map_or(0, IdentityMaterial::certificate_count);
             certificates += certificate_count;
             if certificates > MAX_SECURITY_SETUP_CERTIFICATES {
-                return Err(invalid("security setup exceeds 4096 certificate budget"));
+                return Err(profile_err(
+                    name,
+                    "certificate_budget",
+                    invalid("security setup exceeds 4096 certificate budget"),
+                ));
             }
             let client_auth = p.require_client_auth.then_some(ServerAuthPolicy {
                 trust: &trust,
                 allowed_client_names: &p.allowed_client_names,
             });
             let tls_client =
-                someipx_platform::async_security::client_context(&trust, identity.as_ref())?;
+                someipx_platform::async_security::client_context(&trust, identity.as_ref())
+                    .map_err(|e| profile_err(name, "tls_client_context", e))?;
             let tls_server = identity
                 .as_ref()
                 .map(|id| someipx_platform::security::tls_acceptor(id, client_auth))
-                .transpose()?;
+                .transpose()
+                .map_err(|e| profile_err(name, "tls_server_context", e))?;
             #[cfg(unix)]
             let dtls_client =
-                someipx_platform::async_dtls::client_context(&trust, identity.as_ref())?;
+                someipx_platform::async_dtls::client_context(&trust, identity.as_ref())
+                    .map_err(|e| profile_err(name, "dtls_client_context", e))?;
             #[cfg(unix)]
             let dtls_server = identity
                 .as_ref()
@@ -327,13 +404,20 @@ impl EndpointPool {
                     });
                     someipx_platform::async_dtls::server_context(id, policy)
                 })
-                .transpose()?;
+                .transpose()
+                .map_err(|e| profile_err(name, "dtls_server_context", e))?;
             let context_generation = self
                 .next_context
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                     next.checked_add(1)
                 })
-                .map_err(|_| io::Error::other("security context generation exhausted"))?;
+                .map_err(|_| {
+                    profile_err(
+                        name,
+                        "generation_exhausted",
+                        io::Error::other("security context generation exhausted"),
+                    )
+                })?;
             contexts.insert(
                 name.clone(),
                 SecurityContexts {
@@ -415,8 +499,15 @@ impl EndpointPool {
     pub fn prepare(&self, config: &EffectiveConfig) -> io::Result<()> {
         let profiles = self.build_profiles(config)?;
         let snapshot = self.host.sample_interfaces()?;
-        self.prepare_endpoints(config, &snapshot, profiles, false)
-            .map(|_| ())
+        let failures = self.prepare_endpoints(config, &snapshot, profiles, false)?;
+        if let Some((addr, kind)) = failures.first() {
+            log::warn!(
+                target: "runtime.config",
+                "event=endpoint_bind_deferred count={} first_endpoint={addr} kind={kind:?}",
+                failures.len()
+            );
+        }
+        Ok(())
     }
 
     /// Reconcile network changes on the configuration thread without reloading
@@ -748,6 +839,11 @@ impl EndpointPool {
                     continue;
                 }
                 Err(error) => {
+                    log::warn!(
+                        target: "runtime.config",
+                        "event=endpoint_bind_failed addr={addr} kind={:?} error={error}",
+                        error.kind()
+                    );
                     return Err(io::Error::new(
                         error.kind(),
                         format!("endpoint {addr}: {error}"),

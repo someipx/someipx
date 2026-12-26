@@ -63,8 +63,22 @@ async fn bind_data(
     else {
         return;
     };
-    let Ok(peer) = someipx_ipc::local_auth::peer_identity(&stream) else {
-        return;
+    let peer = match someipx_ipc::local_auth::peer_identity(&stream) {
+        Ok(peer) => peer,
+        Err(error) => {
+            static BIND_AUTH_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = BIND_AUTH_RATE.check() {
+                log::warn!(
+                    target: "runtime.session",
+                    "event=bind_data_rejected session={} stage=peer_identity kind={:?} error={error}{}",
+                    session.id,
+                    error.kind(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+            return;
+        }
     };
     let binding = {
         let mut registry = ctx.daemon().bindings().lock();
@@ -82,6 +96,19 @@ async fn bind_data(
         }
     };
     let Some(binding) = binding else {
+        static BIND_REJECT_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        if let Some(suppressed) = BIND_REJECT_RATE.check() {
+            log::warn!(
+                target: "runtime.session",
+                "event=bind_data_rejected session={} lane={:?} uid={} pid={:?} reason=invalid_or_expired_binding{}",
+                session.id,
+                first.lane,
+                peer.uid,
+                peer.pid,
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
         diagnostic.failed(std::io::ErrorKind::PermissionDenied);
         let _ = send(
             &mut stream,
@@ -98,9 +125,18 @@ async fn bind_data(
         return;
     };
     if let Err(error) = tune_data_socket(&stream) {
-        log::warn!(target:"runtime.session", "stage=data_buffers session={} io={error}",session.id);
+        static DATA_BUF_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        if let Some(suppressed) = DATA_BUF_RATE.check() {
+            log::warn!(
+                target: "runtime.session",
+                "stage=data_buffers session={} io={error}{}",
+                session.id,
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
     }
-    if send(
+    if let Err(error) = send(
         &mut stream,
         &ServerMessage::Result {
             id,
@@ -109,14 +145,40 @@ async fn bind_data(
         Lane::Data,
     )
     .await
-    .is_err()
     {
+        static BIND_SEND_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        if let Some(suppressed) = BIND_SEND_RATE.check() {
+            log::warn!(
+                target: "runtime.session",
+                "event=bind_data_failed session={} stage=send_accepted kind={:?} error={error}{}",
+                session.id,
+                error.kind(),
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
         return;
     }
-    if let Ok(stream) = stream.into_std() {
-        diagnostic.session(session.id, "ipc_data");
-        diagnostic.ready(None, None);
-        let _ = binding.sender.send((stream, permit, diagnostic));
+    match stream.into_std() {
+        Ok(stream) => {
+            diagnostic.session(session.id, "ipc_data");
+            diagnostic.ready(None, None);
+            if binding.sender.send((stream, permit, diagnostic)).is_err() {
+                log::warn!(
+                    target: "runtime.session",
+                    "event=bind_data_failed session={} stage=handoff reason=control_session_gone",
+                    session.id
+                );
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                target: "runtime.session",
+                "event=bind_data_failed session={} stage=into_std kind={:?} error={error}",
+                session.id,
+                error.kind()
+            );
+        }
     }
 }
 async fn reader(
@@ -273,13 +335,65 @@ async fn dual(
     };
     tokio::pin!(control_write);
     tokio::pin!(data_write);
-    let (closed_normally, control_done, data_done) = tokio::select! {biased;
-        result=control_read=>{if let Err(error)=&result && error.kind()!=std::io::ErrorKind::UnexpectedEof {diagnostics.0.failed(error.kind());}(result.is_ok(), false, false)},
-        result=data_read=>{if let Err(error)=result && error.kind()!=std::io::ErrorKind::UnexpectedEof {diagnostics.1.failed(error.kind());}(false, false, false)},
-        result=&mut control_write=>{if let Err(error)=result {diagnostics.0.failed(error.kind());}(false, true, false)},
-        result=&mut data_write=>{if let Err(error)=result {diagnostics.1.failed(error.kind());}(false, false, true)},
-        _=stop.changed()=>(false, false, false),
+    let (closed_normally, control_done, data_done, trigger, io_detail) = tokio::select! {biased;
+        result=control_read=>{
+            match result {
+                Ok(()) => (true, false, false, "control_close", None),
+                Err(error) => {
+                    let eof = error.kind() == std::io::ErrorKind::UnexpectedEof;
+                    if !eof {
+                        diagnostics.0.failed(error.kind());
+                    }
+                    (false, false, false, if eof { "control_eof" } else { "control_read" }, (!eof).then_some(error))
+                }
+            }
+        },
+        result=data_read=>{
+            match result {
+                Ok(()) => (false, false, false, "data_close", None),
+                Err(error) => {
+                    let eof = error.kind() == std::io::ErrorKind::UnexpectedEof;
+                    if !eof {
+                        diagnostics.1.failed(error.kind());
+                    }
+                    (false, false, false, if eof { "data_eof" } else { "data_read" }, (!eof).then_some(error))
+                }
+            }
+        },
+        result=&mut control_write=>{
+            match result {
+                Ok(()) => (false, true, false, "control_write_closed", None),
+                Err(error) => {
+                    diagnostics.0.failed(error.kind());
+                    (false, true, false, "control_write", Some(error))
+                }
+            }
+        },
+        result=&mut data_write=>{
+            match result {
+                Ok(()) => (false, false, true, "data_write_closed", None),
+                Err(error) => {
+                    diagnostics.1.failed(error.kind());
+                    (false, false, true, "data_write", Some(error))
+                }
+            }
+        },
+        _=stop.changed()=>(false, false, false, "daemon_stopping", None),
     };
+    if let Some(error) = &io_detail {
+        static IPC_IO_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        if let Some(suppressed) = IPC_IO_RATE.check() {
+            log::warn!(
+                target: "runtime.session",
+                "event=ipc_lane_error boot={} session={} trigger={trigger} kind={:?} error={error}{}",
+                session.boot,
+                session.id,
+                error.kind(),
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
+    }
     // Another worker can accept the same application as soon as the client
     // observes EOF. Release the old name before dropping either socket half.
     let stopping = ctx.runtime().is_stopping();
@@ -292,7 +406,7 @@ async fn dual(
     drop(bound);
     log::info!(
         target:"runtime.session",
-        "session_end boot={} session={} close_received={closed_normally} daemon_stopping={stopping} reason={end_reason:?}",
+        "session_end boot={} session={} trigger={trigger} close_received={closed_normally} daemon_stopping={stopping} reason={end_reason:?}",
         session.boot,
         session.id
     );
@@ -311,11 +425,13 @@ async fn dual(
         .await;
         match drain {
             Err(_) => log::warn!(
+                target: "runtime.session",
                 "IPC shutdown drain deadline exceeded session={}",
                 session.id
             ),
             Ok(Err(error)) => log::debug!(
-                "IPC shutdown write failed session={} reason={:?}",
+                target: "runtime.session",
+                "IPC shutdown write failed session={} kind={:?} error={error}",
                 session.id,
                 error.kind()
             ),
@@ -553,28 +669,72 @@ async fn reply_admin(
     mut stop: watch::Receiver<bool>,
 ) {
     let id = frame.value.id;
-    let auth = (|| -> Result<(), Error> {
+    let cmd_name = match &frame.value.command {
+        Command::ReloadSecurity => "reload_security",
+        Command::PauseDomain { .. } => "pause_domain",
+        Command::ResumeDomain { .. } => "resume_domain",
+        Command::SetLogFilter { .. } => "set_log_filter",
+        Command::TraceRequests { .. } => "trace_requests",
+        _ => "admin",
+    };
+    let mut caller_uid = None;
+    let mut caller_pid = None;
+    let auth = (|| -> Result<(), (&'static str, Error)> {
         if !from_admin_socket && admin_policy.require_admin_socket {
-            return Err(error(
-                ErrorCode::NotOwner,
-                "administrative command requires --admin-socket",
+            return Err((
+                "admin_socket_required",
+                error(
+                    ErrorCode::NotOwner,
+                    "administrative command requires --admin-socket",
+                ),
             ));
         }
-        let peer = someipx_ipc::local_auth::peer_identity(&stream).map_err(|_| {
-            error(
-                ErrorCode::NotOwner,
-                "failed to verify caller identity for administrative command",
+        let peer = someipx_ipc::local_auth::peer_identity(&stream).map_err(|io_err| {
+            (
+                "peer_identity_failed",
+                error(
+                    ErrorCode::NotOwner,
+                    &format!(
+                        "failed to verify caller identity for administrative command ({:?})",
+                        io_err.kind()
+                    ),
+                ),
             )
         })?;
+        caller_uid = Some(peer.uid);
+        caller_pid = peer.pid;
         if !admin_policy.allowed_uids.contains(&peer.uid) {
-            return Err(error(
-                ErrorCode::NotOwner,
-                "caller UID is not authorized for administrative commands",
+            return Err((
+                "uid_not_allowed",
+                error(
+                    ErrorCode::NotOwner,
+                    "caller UID is not authorized for administrative commands",
+                ),
             ));
         }
-        runtime.authorize_admin(id, &frame.value.command, &peer)
+        runtime
+            .authorize_admin(id, &frame.value.command, &peer)
+            .map_err(|err| ("authorizer_denied", err))
     })();
-    if let Err(err) = auth {
+    if let Err((reason, err)) = auth {
+        static ADMIN_DENY_RATE: someipx_observability::RateLimiter =
+            someipx_observability::RateLimiter::protocol();
+        runtime.record_flight_event(
+            "security",
+            "admin_denied",
+            None,
+            None,
+            None,
+            format!("cmd={cmd_name} reason={reason} uid={caller_uid:?} pid={caller_pid:?}"),
+        );
+        if let Some(suppressed) = ADMIN_DENY_RATE.check() {
+            log::warn!(
+                target: "runtime.admin",
+                "event=admin_denied cmd={cmd_name} from_admin_socket={from_admin_socket} uid={caller_uid:?} pid={caller_pid:?} reason={reason} error={:?}{}",
+                err.code,
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
         let _ = send(
             &mut stream,
             &ServerMessage::Result {
@@ -701,29 +861,69 @@ pub async fn serve_admin(
     admin_policy: AdminPolicy,
     stop: watch::Receiver<bool>,
 ) {
-    if let Ok(Ok(frame)) = tokio::time::timeout(
+    static ADMIN_HS_RATE: someipx_observability::RateLimiter =
+        someipx_observability::RateLimiter::protocol();
+    match tokio::time::timeout(
         IPC_HANDSHAKE_TIMEOUT,
         read_message_async::<Request>(&mut rights::ControlReader::plain(&stream), MAX_FRAME),
     )
     .await
     {
-        if is_admin(&frame) {
-            reply_admin(stream, runtime, config, admin_policy, frame, true, stop).await;
-        } else if is_observer(&frame) {
-            reply_observer(stream, runtime, frame, stop).await;
-        } else if frame.value.id != 0 && frame.value.session.is_none() {
-            let _ = send(
-                &mut stream,
-                &ServerMessage::Result {
-                    id: frame.value.id,
-                    result: Err(error(
-                        ErrorCode::NotOwner,
-                        "application attach is not permitted on admin socket",
-                    )),
-                },
-                Lane::Control,
-            )
-            .await;
+        Ok(Ok(frame)) => {
+            if is_admin(&frame) {
+                reply_admin(stream, runtime, config, admin_policy, frame, true, stop).await;
+            } else if is_observer(&frame) {
+                reply_observer(stream, runtime, frame, stop).await;
+            } else if frame.value.id != 0 && frame.value.session.is_none() {
+                if let Some(suppressed) = ADMIN_HS_RATE.check() {
+                    log::warn!(
+                        target: "runtime.admin",
+                        "event=admin_socket_command_rejected reason=attach_not_permitted{}",
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
+                let _ = send(
+                    &mut stream,
+                    &ServerMessage::Result {
+                        id: frame.value.id,
+                        result: Err(error(
+                            ErrorCode::NotOwner,
+                            "application attach is not permitted on admin socket",
+                        )),
+                    },
+                    Lane::Control,
+                )
+                .await;
+            } else if let Some(suppressed) = ADMIN_HS_RATE.check() {
+                log::warn!(
+                    target: "runtime.admin",
+                    "event=admin_socket_frame_ignored id={} has_session={}{}",
+                    frame.value.id,
+                    frame.value.session.is_some(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+        }
+        Ok(Err(error)) => {
+            if error.kind() != std::io::ErrorKind::UnexpectedEof
+                && let Some(suppressed) = ADMIN_HS_RATE.check()
+            {
+                log::warn!(
+                    target: "runtime.admin",
+                    "event=admin_handshake_failed kind={:?} error={error}{}",
+                    error.kind(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+        }
+        Err(_) => {
+            if let Some(suppressed) = ADMIN_HS_RATE.check() {
+                log::warn!(
+                    target: "runtime.admin",
+                    "event=admin_handshake_timeout{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
         }
     }
 }
@@ -734,8 +934,22 @@ async fn reply_observer(
     frame: Frame<Request>,
     mut stop: watch::Receiver<bool>,
 ) {
+    static OBSERVER_ERR_RATE: someipx_observability::RateLimiter =
+        someipx_observability::RateLimiter::protocol();
     let id = frame.value.id;
-    let peer = someipx_ipc::local_auth::peer_identity(&stream).ok();
+    let peer = match someipx_ipc::local_auth::peer_identity(&stream) {
+        Ok(peer) => Some(peer),
+        Err(error) => {
+            log::debug!(
+                target: "runtime.admin",
+                "event=observer_peer_identity_failed kind={:?} error={error}",
+                error.kind()
+            );
+            None
+        }
+    };
+    let uid = peer.as_ref().map(|p| p.uid);
+    let pid = peer.as_ref().and_then(|p| p.pid);
     if let Command::TraceRequests {
         service_id,
         method,
@@ -744,6 +958,22 @@ async fn reply_observer(
     } = frame.value.command
     {
         if let Err(err) = runtime.authorize_observer(id, &frame.value.command, peer.as_ref()) {
+            runtime.record_flight_event(
+                "security",
+                "observer_denied",
+                None,
+                Some(service_id),
+                None,
+                format!("cmd=trace_requests uid={uid:?} pid={pid:?}"),
+            );
+            if let Some(suppressed) = OBSERVER_ERR_RATE.check() {
+                log::warn!(
+                    target: "runtime.admin",
+                    "event=observer_denied cmd=trace_requests uid={uid:?} pid={pid:?} error={:?}{}",
+                    err.code,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             let _ = send(
                 &mut stream,
                 &ServerMessage::Result {
@@ -784,8 +1014,36 @@ async fn reply_observer(
     {
         let permit = runtime.try_acquire_observer_snapshot_permit();
         let result = if permit.is_some() {
-            runtime.observer_flight_events(id, peer.as_ref(), domain, category, limit)
+            let res = runtime.observer_flight_events(id, peer.as_ref(), domain, category, limit);
+            if let Err(err) = &res
+                && err.code == ErrorCode::NotOwner
+            {
+                runtime.record_flight_event(
+                    "security",
+                    "observer_denied",
+                    None,
+                    None,
+                    None,
+                    format!("cmd=flight_events uid={uid:?} pid={pid:?}"),
+                );
+                if let Some(suppressed) = OBSERVER_ERR_RATE.check() {
+                    log::warn!(
+                        target: "runtime.admin",
+                        "event=observer_denied cmd=flight_events uid={uid:?} pid={pid:?} error={:?}{}",
+                        err.code,
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
+            }
+            res
         } else {
+            if let Some(suppressed) = OBSERVER_ERR_RATE.check() {
+                log::warn!(
+                    target: "runtime.diagnostics",
+                    "event=observer_snapshot_busy cmd=flight_events uid={uid:?} pid={pid:?}{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             Err(Error::resource_exhausted(
                 ResourceCause::ItemsExhausted,
                 "status busy",
@@ -802,12 +1060,40 @@ async fn reply_observer(
     }
     let permit = runtime.try_acquire_observer_snapshot_permit();
     let result = if permit.is_some() {
-        runtime
+        let res = runtime
             .capture_observer_snapshot(id, peer.as_ref())
             .map(|data| Reply::Snapshot {
                 value: data.into_value(),
-            })
+            });
+        if let Err(err) = &res
+            && err.code == ErrorCode::NotOwner
+        {
+            runtime.record_flight_event(
+                "security",
+                "observer_denied",
+                None,
+                None,
+                None,
+                format!("cmd=snapshot uid={uid:?} pid={pid:?}"),
+            );
+            if let Some(suppressed) = OBSERVER_ERR_RATE.check() {
+                log::warn!(
+                    target: "runtime.admin",
+                    "event=observer_denied cmd=snapshot uid={uid:?} pid={pid:?} error={:?}{}",
+                    err.code,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+        }
+        res
     } else {
+        if let Some(suppressed) = OBSERVER_ERR_RATE.check() {
+            log::warn!(
+                target: "runtime.diagnostics",
+                "event=observer_snapshot_busy cmd=snapshot uid={uid:?} pid={pid:?}{}",
+                someipx_observability::Suppressed(suppressed)
+            );
+        }
         Err(Error::resource_exhausted(
             ResourceCause::ItemsExhausted,
             "status busy",
@@ -831,32 +1117,64 @@ pub async fn serve_reserved(
     admin_policy: AdminPolicy,
     stop: watch::Receiver<bool>,
 ) {
-    if let Ok(Ok(frame)) = tokio::time::timeout(
+    static RESERVED_HS_RATE: someipx_observability::RateLimiter =
+        someipx_observability::RateLimiter::protocol();
+    match tokio::time::timeout(
         IPC_HANDSHAKE_TIMEOUT,
         read_message_async::<Request>(&mut rights::ControlReader::plain(&stream), MAX_FRAME),
     )
     .await
     {
-        if is_observer(&frame) {
-            reply_observer(stream, runtime, frame, stop).await;
-        } else if is_admin(&frame) {
-            reply_admin(stream, runtime, config, admin_policy, frame, false, stop).await;
-        } else if frame.value.id != 0
-            && frame.value.session.is_none()
-            && matches!(frame.value.command, Command::Attach { .. })
-        {
-            let _ = send(
-                &mut stream,
-                &ServerMessage::Result {
-                    id: frame.value.id,
-                    result: Err(Error::resource_exhausted(
-                        ResourceCause::ItemsExhausted,
-                        "IPC connection capacity",
-                    )),
-                },
-                Lane::Control,
-            )
-            .await;
+        Ok(Ok(frame)) => {
+            if is_observer(&frame) {
+                reply_observer(stream, runtime, frame, stop).await;
+            } else if is_admin(&frame) {
+                reply_admin(stream, runtime, config, admin_policy, frame, false, stop).await;
+            } else if frame.value.id != 0
+                && frame.value.session.is_none()
+                && matches!(frame.value.command, Command::Attach { .. })
+            {
+                if let Some(suppressed) = RESERVED_HS_RATE.check() {
+                    log::warn!(
+                        target: "runtime.session",
+                        "event=reserved_attach_rejected reason=ipc_connection_capacity{}",
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
+                let _ = send(
+                    &mut stream,
+                    &ServerMessage::Result {
+                        id: frame.value.id,
+                        result: Err(Error::resource_exhausted(
+                            ResourceCause::ItemsExhausted,
+                            "IPC connection capacity",
+                        )),
+                    },
+                    Lane::Control,
+                )
+                .await;
+            }
+        }
+        Ok(Err(error)) => {
+            if error.kind() != std::io::ErrorKind::UnexpectedEof
+                && let Some(suppressed) = RESERVED_HS_RATE.check()
+            {
+                log::warn!(
+                    target: "runtime.session",
+                    "event=reserved_handshake_failed kind={:?} error={error}{}",
+                    error.kind(),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+        }
+        Err(_) => {
+            if let Some(suppressed) = RESERVED_HS_RATE.check() {
+                log::warn!(
+                    target: "runtime.session",
+                    "event=reserved_handshake_timeout{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
         }
     }
 }
@@ -980,7 +1298,12 @@ pub(crate) async fn run(
     let target = ctx.daemon().session_worker(inferred_domain.as_deref());
     let stream = match stream.into_std() {
         Ok(stream) => stream,
-        Err(_) => {
+        Err(error) => {
+            log::warn!(
+                target: "runtime.session",
+                "event=attach_aborted source={source} stage=into_std kind={:?} error={error}",
+                error.kind()
+            );
             let _ = config.change(&source, None).await;
             return;
         }
@@ -997,7 +1320,20 @@ pub(crate) async fn run(
     let prepared = if target != ctx.worker_index() {
         match ctx.daemon().handoff(prepared, target) {
             Ok(()) => return,
-            Err(prepared) => *prepared,
+            Err(prepared) => {
+                static HANDOFF_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = HANDOFF_RATE.check() {
+                    log::warn!(
+                        target: "runtime.session",
+                        "event=worker_handoff_fallback source={} target_worker={target} active_worker={}{}",
+                        prepared.source,
+                        ctx.worker_index(),
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
+                *prepared
+            }
         }
     } else {
         prepared
@@ -1034,7 +1370,12 @@ pub(crate) async fn run_prepared(
     } = prepared;
     let mut stream = match UnixStream::from_std(stream) {
         Ok(stream) => stream,
-        Err(_) => {
+        Err(error) => {
+            log::warn!(
+                target: "runtime.session",
+                "event=attach_aborted source={source} stage=from_std kind={:?} error={error}",
+                error.kind()
+            );
             let _ = config.change(&source, None).await;
             return;
         }
@@ -1054,7 +1395,17 @@ pub(crate) async fn run_prepared(
     };
     match attached {
         Err(e) => {
-            log::warn!(target:"runtime.session","attach rejected source={source:?} error={:?}",e.code);
+            static ATTACH_REJECT_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = ATTACH_REJECT_RATE.check() {
+                log::warn!(
+                    target: "runtime.session",
+                    "attach rejected source={source:?} error={:?} detail={}{}",
+                    e.code,
+                    e.message,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
             let _ = send(
                 &mut stream,
                 &ServerMessage::Result { id, result: Err(e) },
@@ -1087,71 +1438,145 @@ pub(crate) async fn run_prepared(
                 reason: TerminationReason::ControlDisconnect,
             };
             let mut secret = [0u8; 32];
-            if getrandom::fill(&mut secret).is_ok() {
+            static HS_FAIL_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Err(err) = getrandom::fill(&mut secret) {
+                if let Some(suppressed) = HS_FAIL_RATE.check() {
+                    log::warn!(
+                        target: "runtime.session",
+                        "event=handshake_aborted session={} stage=credential_rng error={err}{}",
+                        session.id,
+                        someipx_observability::Suppressed(suppressed)
+                    );
+                }
+            } else {
                 let credential = secret
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>();
-                if let Ok(expected_peer) = someipx_ipc::local_auth::peer_identity(&stream) {
-                    ctx.runtime()
-                        .set_peer_identity(&session, expected_peer.clone());
-                    let (tx, joined) = oneshot::channel();
-                    ctx.daemon().bindings().lock().insert(
-                        raw_session,
-                        Binding {
-                            session: raw_session,
-                            expected_peer,
-                            credential: credential.clone(),
-                            sender: tx,
-                        },
-                    );
-                    if send(
-                        &mut stream,
-                        &ServerMessage::Result {
-                            id,
-                            result: Ok(Reply::BindRequired {
+                match someipx_ipc::local_auth::peer_identity(&stream) {
+                    Err(err) => {
+                        if let Some(suppressed) = HS_FAIL_RATE.check() {
+                            log::warn!(
+                                target: "runtime.session",
+                                "event=handshake_aborted session={} stage=peer_identity kind={:?} error={err}{}",
+                                session.id,
+                                err.kind(),
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
+                    }
+                    Ok(expected_peer) => {
+                        ctx.runtime()
+                            .set_peer_identity(&session, expected_peer.clone());
+                        let (tx, joined) = oneshot::channel();
+                        ctx.daemon().bindings().lock().insert(
+                            raw_session,
+                            Binding {
                                 session: raw_session,
-                                credential,
-                            }),
-                        },
-                        Lane::Control,
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        let joined = tokio::select! {_=stop.changed()=>None,result=tokio::time::timeout(IPC_HANDSHAKE_TIMEOUT,joined)=>result.ok().and_then(Result::ok)};
-                        if let Some((data, _data_permit, data_diagnostic)) =
-                            joined.and_then(|(s, permit, diagnostic)| {
-                                UnixStream::from_std(s)
-                                    .ok()
-                                    .map(|stream| (stream, permit, diagnostic))
-                            })
-                            && send(
-                                &mut stream,
-                                &ServerMessage::Result {
-                                    id,
-                                    result: Ok(Reply::Attached {
-                                        session: raw_session,
-                                        local_client_id,
-                                        e2e_client_ids,
-                                    }),
-                                },
-                                Lane::Control,
-                            )
-                            .await
-                            .is_ok()
+                                expected_peer,
+                                credential: credential.clone(),
+                                sender: tx,
+                            },
+                        );
+                        if let Err(err) = send(
+                            &mut stream,
+                            &ServerMessage::Result {
+                                id,
+                                result: Ok(Reply::BindRequired {
+                                    session: raw_session,
+                                    credential,
+                                }),
+                            },
+                            Lane::Control,
+                        )
+                        .await
                         {
-                            data_diagnostic.scope_from(&diagnostic);
-                            dual(
-                                stream,
-                                data,
-                                &ctx,
-                                bound,
-                                rx,
-                                stop,
-                                (diagnostic.clone(), data_diagnostic),
-                            )
-                            .await;
+                            if let Some(suppressed) = HS_FAIL_RATE.check() {
+                                log::warn!(
+                                    target: "runtime.session",
+                                    "event=handshake_aborted session={} stage=send_bind_required kind={:?} error={err}{}",
+                                    session.id,
+                                    err.kind(),
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
+                        } else {
+                            let joined_res = tokio::select! {
+                                _ = stop.changed() => Err("daemon_stopping"),
+                                result = tokio::time::timeout(IPC_HANDSHAKE_TIMEOUT, joined) => match result {
+                                    Ok(Ok(item)) => Ok(item),
+                                    Ok(Err(_)) => Err("binding_cancelled"),
+                                    Err(_) => Err("bind_data_timeout"),
+                                },
+                            };
+                            match joined_res {
+                                Err(stage_reason) => {
+                                    if stage_reason != "daemon_stopping"
+                                        && let Some(suppressed) = HS_FAIL_RATE.check()
+                                    {
+                                        log::warn!(
+                                            target: "runtime.session",
+                                            "event=handshake_aborted session={} stage=await_bind_data reason={stage_reason}{}",
+                                            session.id,
+                                            someipx_observability::Suppressed(suppressed)
+                                        );
+                                    }
+                                }
+                                Ok((s, _data_permit, data_diagnostic)) => {
+                                    match UnixStream::from_std(s) {
+                                        Err(err) => {
+                                            if let Some(suppressed) = HS_FAIL_RATE.check() {
+                                                log::warn!(
+                                                    target: "runtime.session",
+                                                    "event=handshake_aborted session={} stage=data_from_std kind={:?} error={err}{}",
+                                                    session.id,
+                                                    err.kind(),
+                                                    someipx_observability::Suppressed(suppressed)
+                                                );
+                                            }
+                                        }
+                                        Ok(data) => {
+                                            if let Err(err) = send(
+                                                &mut stream,
+                                                &ServerMessage::Result {
+                                                    id,
+                                                    result: Ok(Reply::Attached {
+                                                        session: raw_session,
+                                                        local_client_id,
+                                                        e2e_client_ids,
+                                                    }),
+                                                },
+                                                Lane::Control,
+                                            )
+                                            .await
+                                            {
+                                                if let Some(suppressed) = HS_FAIL_RATE.check() {
+                                                    log::warn!(
+                                                        target: "runtime.session",
+                                                        "event=handshake_aborted session={} stage=send_attached kind={:?} error={err}{}",
+                                                        session.id,
+                                                        err.kind(),
+                                                        someipx_observability::Suppressed(suppressed)
+                                                    );
+                                                }
+                                            } else {
+                                                data_diagnostic.scope_from(&diagnostic);
+                                                dual(
+                                                    stream,
+                                                    data,
+                                                    &ctx,
+                                                    bound,
+                                                    rx,
+                                                    stop,
+                                                    (diagnostic.clone(), data_diagnostic),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -786,9 +786,23 @@ fn reload_security_bumps_generation_and_rolls_back_atomically_on_corrupted_file(
     assert!(watch.has_changed().unwrap());
     watch.borrow_and_update();
 
-    // Corrupting the cert file causes atomic rollback: cache & generation stay untouched.
+    // Corrupting the cert file causes atomic rollback: cache & generation stay untouched,
+    // and the returned error carries redacted profile+stage context without raw key paths.
     std::fs::write(&cert_path, b"corrupted pem").unwrap();
-    assert!(endpoints.reload_security(&config).is_err());
+    let reload_err = endpoints
+        .reload_security(&config)
+        .expect_err("corrupted cert must fail reload");
+    let err_text = reload_err.to_string();
+    assert!(err_text.contains("reload-prof"), "{err_text}");
+    assert!(err_text.contains("trust_or_crl_parse"), "{err_text}");
+    assert!(
+        !err_text.contains(&key_path.display().to_string()),
+        "private key path leaked: {err_text}"
+    );
+    assert!(
+        !err_text.contains(&cert_path.display().to_string()),
+        "cert path leaked: {err_text}"
+    );
     assert!(second.current());
     assert_eq!(
         endpoints

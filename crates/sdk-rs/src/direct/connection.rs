@@ -827,19 +827,47 @@ impl DirectConnection {
             keys
         };
 
-        app_log::warn(
-            "sdk.direct",
-            format_args!(
-                "boot={} session={} peer={} stage={stage} error={:?} caller_grants={} provider_grants={} pending_calls={}",
-                self.owner_boot,
-                self.owner_session,
-                self.peer_app,
-                reason.code,
-                caller_keys.len(),
-                provider_keys.len(),
-                calls.len()
-            ),
+        let expected_teardown = matches!(
+            stage,
+            "local_detach" | "daemon_detach" | "caller_detach_drain" | "soft_drain_complete"
         );
+        if expected_teardown {
+            app_log::debug(
+                "sdk.direct",
+                format_args!(
+                    "boot={} session={} app={} peer={} stage={stage} error={:?} caller_grants={} provider_grants={} pending_calls={}",
+                    self.owner_boot,
+                    self.owner_session,
+                    self.owner_app,
+                    self.peer_app,
+                    reason.code,
+                    caller_keys.len(),
+                    provider_keys.len(),
+                    calls.len()
+                ),
+            );
+        } else {
+            static FAIL_ALL_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = FAIL_ALL_RATE.check() {
+                app_log::warn(
+                    "sdk.direct",
+                    format_args!(
+                        "boot={} session={} app={} peer={} stage={stage} error={:?} detail={} caller_grants={} provider_grants={} pending_calls={}{}",
+                        self.owner_boot,
+                        self.owner_session,
+                        self.owner_app,
+                        self.peer_app,
+                        reason.code,
+                        reason.message,
+                        caller_keys.len(),
+                        provider_keys.len(),
+                        calls.len(),
+                        someipx_observability::Suppressed(suppressed)
+                    ),
+                );
+            }
+        }
 
         if let Some(manager) = self.manager.upgrade() {
             manager.on_connection_failed(
@@ -1062,13 +1090,21 @@ impl DirectConnection {
                                     continue;
                                 }
                                 Lookup::Missing { .. } if one_way => {
-                                    app_log::warn(
-                                        "sdk.direct",
-                                        format_args!(
-                                            "boot={} session={} peer={} generation={generation} member={method} stage=drop_unknown_one_way",
-                                            conn.owner_boot, conn.owner_session, conn.peer_app,
-                                        ),
-                                    );
+                                    static UNKNOWN_OW_RATE: someipx_observability::RateLimiter =
+                                        someipx_observability::RateLimiter::data_path();
+                                    if let Some(suppressed) = UNKNOWN_OW_RATE.check() {
+                                        app_log::warn(
+                                            "sdk.direct",
+                                            format_args!(
+                                                "boot={} session={} app={} peer={} generation={generation} member=0x{method:04x} stage=drop_unknown_one_way{}",
+                                                conn.owner_boot,
+                                                conn.owner_session,
+                                                conn.owner_app,
+                                                conn.peer_app,
+                                                someipx_observability::Suppressed(suppressed)
+                                            ),
+                                        );
+                                    }
                                     continue;
                                 }
                                 Lookup::Missing { .. } => {
@@ -1096,7 +1132,15 @@ impl DirectConnection {
                                     conn.fail_all("event_session", Self::disconnected_err());
                                     break;
                                 }
-                                if frame.rejection.is_some() {
+                                if let Some(rej) = frame.rejection {
+                                    conn.record_rejection(
+                                        ResourceKind::DirectReceiveBytes,
+                                        ResourceCause::BytesExhausted,
+                                        "direct_event_receive",
+                                        rej.used as u64,
+                                        rej.limit as u64,
+                                        rej.requested as u64,
+                                    );
                                     app.report_loss(
                                         1,
                                         format_args!(

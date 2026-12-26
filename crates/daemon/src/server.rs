@@ -448,11 +448,16 @@ impl DaemonBuilder {
             sd_notify(state)
         };
         if let Err(error) = outcome {
-            log::warn!(
-                target: "runtime.lifecycle",
-                "sd_notify failed state={} error={error}",
-                state.lines().next().unwrap_or("")
-            );
+            static NOTIFY_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = NOTIFY_RATE.check() {
+                log::warn!(
+                    target: "runtime.lifecycle",
+                    "sd_notify failed state={} error={error}{}",
+                    state.lines().next().unwrap_or(""),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
         }
     }
 
@@ -648,9 +653,9 @@ impl DaemonBuilder {
             || !initial.effective().security_profiles.is_empty()
         {
             if let Err(error) = daemon.endpoints().prepare(initial.effective()) {
-                log::warn!(
+                log::error!(
                     target: "runtime.config",
-                    "configuration rejected source=daemon stage=endpoint_preparation reason={:?}",
+                    "configuration rejected source=daemon stage=endpoint_preparation reason={:?} detail={error}",
                     error.kind()
                 );
                 return Err(error);
@@ -680,27 +685,57 @@ impl DaemonBuilder {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid socket path"))?;
             // SAFETY: `cpath` is NUL-terminated; `uid = u32::MAX` (-1) leaves owner unchanged.
             if unsafe { libc::chown(cpath.as_ptr(), u32::MAX, gid) } != 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                log::error!(
+                    target: "runtime.lifecycle",
+                    "stage=ipc_chown path={path_display:?} gid={gid} error={err}"
+                );
+                return Err(err);
             }
         }
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
             &self.socket_path,
             std::fs::Permissions::from_mode(self.socket_mode),
-        )?;
+        )
+        .inspect_err(|e| {
+            log::error!(
+                target: "runtime.lifecycle",
+                "stage=ipc_chmod path={path_display:?} mode={:04o} error={e}",
+                self.socket_mode
+            );
+        })?;
         listener.set_nonblocking(true)?;
         let (admin_listener, admin_socket_path) = if let Some(admin_path) = &self.admin_socket_path
         {
-            let admin = std::os::unix::net::UnixListener::bind(admin_path)?;
+            let admin_display = admin_path.to_string_lossy().into_owned();
+            let admin = std::os::unix::net::UnixListener::bind(admin_path).inspect_err(|e| {
+                log::error!(
+                    target: "runtime.lifecycle",
+                    "stage=admin_ipc_listen path={admin_display:?} error={:?}",
+                    e.kind()
+                );
+            })?;
             let guard = BoundSocketPath::capture(admin_path)?;
-            std::fs::set_permissions(admin_path, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(admin_path, std::fs::Permissions::from_mode(0o600))
+                .inspect_err(|e| {
+                    log::error!(
+                        target: "runtime.lifecycle",
+                        "stage=admin_ipc_chmod path={admin_display:?} error={e}"
+                    );
+                })?;
             admin.set_nonblocking(true)?;
             (Some(admin), Some(guard))
         } else {
             (None, None)
         };
         let sighup_pipe = if self.install_signal_handlers {
-            Some(SighupPipe::install()?)
+            Some(SighupPipe::install().inspect_err(|e| {
+                log::error!(
+                    target: "runtime.lifecycle",
+                    "stage=sighup_install error={e}"
+                );
+            })?)
         } else {
             None
         };
@@ -881,10 +916,29 @@ impl DaemonBuilder {
                                         admin_policy.clone(),
                                         stop.clone(),
                                     ));
+                                } else {
+                                    static ADMIN_SLOTS_RATE: someipx_observability::RateLimiter =
+                                        someipx_observability::RateLimiter::protocol();
+                                    if let Some(suppressed) = ADMIN_SLOTS_RATE.check() {
+                                        log::warn!(
+                                            target: "runtime.lifecycle",
+                                            "event=admin_connection_dropped reason=observer_slots_full active={} limit={OBSERVER_SLOTS}{}",
+                                            observers.len(),
+                                            someipx_observability::Suppressed(suppressed)
+                                        );
+                                    }
                                 }
                             }
                             Err(error) => {
-                                log::warn!(target: "runtime.lifecycle", "admin IPC accept failed: {error}");
+                                static ADMIN_ACCEPT_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = ADMIN_ACCEPT_RATE.check() {
+                                    log::warn!(
+                                        target: "runtime.lifecycle",
+                                        "admin IPC accept failed: {error}{}",
+                                        someipx_observability::Suppressed(suppressed)
+                                    );
+                                }
                                 if is_accept_backoff_error(&error) {
                                     tokio::select! {
                                         _ = stop.changed() => break,
@@ -904,7 +958,15 @@ impl DaemonBuilder {
                         let stream = match accepted {
                             Ok((stream, _)) => stream,
                             Err(error) => {
-                                log::warn!(target: "runtime.lifecycle", "IPC accept failed: {error}");
+                                static IPC_ACCEPT_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = IPC_ACCEPT_RATE.check() {
+                                    log::warn!(
+                                        target: "runtime.lifecycle",
+                                        "IPC accept failed: {error}{}",
+                                        someipx_observability::Suppressed(suppressed)
+                                    );
+                                }
                                 if is_accept_backoff_error(&error) {
                                     tokio::select! {
                                         _ = stop.changed() => break,
@@ -923,25 +985,52 @@ impl DaemonBuilder {
                         let std_stream = match stream.into_std() {
                             Ok(stream) => stream,
                             Err(error) => {
-                                log::warn!(target: "runtime.lifecycle", "IPC stream conversion failed: {error}");
+                                static IPC_CONV_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = IPC_CONV_RATE.check() {
+                                    log::warn!(
+                                        target: "runtime.lifecycle",
+                                        "IPC stream conversion failed: {error}{}",
+                                        someipx_observability::Suppressed(suppressed)
+                                    );
+                                }
                                 continue;
                             }
                         };
-                        if let Err(stream) = pool.dispatch(std_stream)
-                            && observers.len() < OBSERVER_SLOTS
-                        {
-                            match tokio::net::UnixStream::from_std(stream) {
-                                Ok(stream) => {
-                                    observers.spawn(ipc_session::serve_reserved(
-                                        stream,
-                                        Arc::clone(&runtime),
-                                        configuration.clone(),
-                                        admin_policy.clone(),
-                                        stop.clone(),
-                                    ));
+                        if let Err(stream) = pool.dispatch(std_stream) {
+                            if observers.len() < OBSERVER_SLOTS {
+                                match tokio::net::UnixStream::from_std(stream) {
+                                    Ok(stream) => {
+                                        observers.spawn(ipc_session::serve_reserved(
+                                            stream,
+                                            Arc::clone(&runtime),
+                                            configuration.clone(),
+                                            admin_policy.clone(),
+                                            stop.clone(),
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        static OBS_CONV_RATE: someipx_observability::RateLimiter =
+                                            someipx_observability::RateLimiter::protocol();
+                                        if let Some(suppressed) = OBS_CONV_RATE.check() {
+                                            log::warn!(
+                                                target: "runtime.lifecycle",
+                                                "observer stream conversion failed: {error}{}",
+                                                someipx_observability::Suppressed(suppressed)
+                                            );
+                                        }
+                                    }
                                 }
-                                Err(error) => {
-                                    log::warn!(target: "runtime.lifecycle", "observer stream conversion failed: {error}");
+                            } else {
+                                static RES_DROP_RATE: someipx_observability::RateLimiter =
+                                    someipx_observability::RateLimiter::protocol();
+                                if let Some(suppressed) = RES_DROP_RATE.check() {
+                                    log::warn!(
+                                        target: "runtime.lifecycle",
+                                        "event=ipc_connection_dropped reason=reserved_observer_slots_full active={} limit={OBSERVER_SLOTS}{}",
+                                        observers.len(),
+                                        someipx_observability::Suppressed(suppressed)
+                                    );
                                 }
                             }
                         }
@@ -975,9 +1064,11 @@ impl DaemonBuilder {
         if let Err(error) = &admin_removed {
             log::warn!(target: "runtime.lifecycle", "admin IPC socket path cleanup failed: {error}");
         }
+        let resources_released =
+            joined.is_ok() && config_joined.is_ok() && removed.is_ok() && admin_removed.is_ok();
         log::info!(
             target: "runtime.lifecycle",
-            "daemon stopped resources_released=true"
+            "daemon stopped resources_released={resources_released}"
         );
         if self.configure_logging && !someipx_observability::flush(LOG_FLUSH_TIMEOUT) {
             std::process::exit(1);
