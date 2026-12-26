@@ -330,17 +330,19 @@ fn sdk_worker_counts_parse_all_toml_forms_and_validate_bounds() {
 
 #[test]
 fn connect_blocking_applies_sdk_logging_config() {
-    let missing_dir = std::env::temp_dir().join(format!(
-        "sx-nonexistent-log-dir-{}-{}/app.log",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let missing_file = std::env::temp_dir()
+        .join(format!(
+            "sx-nonexistent-log-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+        .join("app.log");
     let toml = format!(
-        "schema_version = 1\n[sdk.logging]\nfile = \"{}\"\n",
-        missing_dir.display()
+        "schema_version = 1\n[sdk.logging]\nfile = {}\n",
+        toml::Value::String(missing_file.to_string_lossy().into_owned())
     );
     let config = Config::from_toml(&toml).unwrap();
     let err = Application::connect_blocking(
