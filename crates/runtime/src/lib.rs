@@ -157,6 +157,35 @@ pub trait Authorizer: Send + Sync {
 
 /// Domain-sharded SOME/IP runtime state machine. All public entry points take
 /// `&self` and synchronize exclusively on fine-grained shard or leaf locks.
+/// RAII handle for an active request latency trace window. When `include_direct`
+/// is enabled, finishing or dropping this window automatically lifts the direct
+/// method pause for the target service and re-proposes direct channels.
+pub struct RuntimeTraceWindow {
+    window: Option<request_trace::TraceWindow>,
+    direct_pause: Option<(Arc<Runtime>, u16, u16)>,
+}
+
+impl RuntimeTraceWindow {
+    pub fn finish(mut self) -> serde_json::Value {
+        if let Some((runtime, service_id, method)) = self.direct_pause.take() {
+            runtime.resume_direct_after_trace(service_id, method);
+        }
+        self.window
+            .take()
+            .expect("trace window finished once")
+            .finish()
+    }
+}
+
+impl Drop for RuntimeTraceWindow {
+    fn drop(&mut self) {
+        if let Some((runtime, service_id, method)) = self.direct_pause.take() {
+            runtime.resume_direct_after_trace(service_id, method);
+        }
+        let _ = self.window.take();
+    }
+}
+
 pub struct Runtime {
     pub(crate) global: Arc<GlobalState>,
     pub(crate) shards: Box<[ShardSlot]>,
@@ -209,6 +238,28 @@ impl Runtime {
         self.global.is_stopping()
     }
 
+    /// Returns true when the runtime is not stopping and every registered
+    /// critical task is `Running` with fresh reactor heartbeats.
+    #[inline]
+    pub fn core_ready(&self) -> bool {
+        !self.global.is_stopping() && self.global.health.lock().ready()
+    }
+
+    #[inline]
+    pub fn max_sessions(&self) -> usize {
+        self.global.max_sessions
+    }
+
+    #[inline]
+    pub fn max_session_memory_bytes(&self) -> usize {
+        self.global.max_session_memory_bytes
+    }
+
+    #[inline]
+    pub fn max_session_pending_calls(&self) -> usize {
+        self.global.max_session_pending_calls
+    }
+
     #[inline]
     pub fn boot(&self) -> u64 {
         self.global.boot
@@ -217,6 +268,96 @@ impl Runtime {
     #[inline]
     pub fn request_trace(&self) -> &request_trace::RequestTrace {
         &self.global.request_trace
+    }
+
+    /// Start a bounded request latency trace window. When `include_direct` is
+    /// true, local method direct-IPC grants for `service_id` are temporarily
+    /// revoked and paused for the duration of the window so local calls flow
+    /// through centralized tracing, and automatically restored when the
+    /// returned [`RuntimeTraceWindow`] finishes or is dropped.
+    pub fn start_request_trace(
+        self: &Arc<Self>,
+        service_id: u16,
+        method: u16,
+        seconds: u16,
+        include_direct: bool,
+    ) -> Result<RuntimeTraceWindow, Error> {
+        let window = self
+            .global
+            .request_trace
+            .start(service_id, method, seconds)?;
+        if !include_direct {
+            return Ok(RuntimeTraceWindow {
+                window: Some(window),
+                direct_pause: None,
+            });
+        }
+        self.global
+            .direct_trace_paused_service
+            .store(u32::from(service_id), Ordering::Release);
+        let mut total_drained = 0usize;
+        for slot in &self.shards {
+            let mut shard = slot.lock();
+            total_drained += shard.drain_grants_matching(
+                &self.global,
+                |g| g.service.service_id == service_id && g.subscription.is_none(),
+                "trace --include-direct",
+            );
+        }
+        self.global.flight_recorder.record(
+            "direct",
+            "trace_pause",
+            None,
+            Some(service_id),
+            None,
+            format!("method=0x{method:04x} seconds={seconds} revoked_grants={total_drained}"),
+        );
+        Ok(RuntimeTraceWindow {
+            window: Some(window),
+            direct_pause: Some((Arc::clone(self), service_id, method)),
+        })
+    }
+
+    fn resume_direct_after_trace(&self, service_id: u16, method: u16) {
+        if self
+            .global
+            .direct_trace_paused_service
+            .compare_exchange(
+                u32::from(service_id),
+                u32::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let mut plans = Vec::new();
+        for slot in &self.shards {
+            let mut shard = slot.lock();
+            let services: Vec<ServiceKey> = shard
+                .local_offers
+                .keys()
+                .filter(|s| s.service_id == service_id)
+                .cloned()
+                .collect();
+            for service in services {
+                shard.maybe_propose_direct_for_service(&self.global, &service, &mut plans);
+            }
+        }
+        let restored = plans.len();
+        for plan in plans {
+            let pair = plan.socket_pair();
+            self.finish_direct_attachment(plan, pair);
+        }
+        self.global.flight_recorder.record(
+            "direct",
+            "trace_resume",
+            None,
+            Some(service_id),
+            None,
+            format!("method=0x{method:04x} restored_grants={restored}"),
+        );
     }
 
     #[inline]
@@ -617,7 +758,12 @@ impl Runtime {
                     );
                 }
             }
-            shard.network_publications.clear();
+            let released = shard.network_publications.clear();
+            if released > 0 {
+                shard
+                    .calls_lease
+                    .release(&self.global.calls_quota, released);
+            }
         }
         let handles: Vec<SessionHandle> = self
             .global
@@ -815,6 +961,8 @@ impl Runtime {
             payload,
             deliver_local,
             delivered,
+            0,
+            None,
         );
     }
 

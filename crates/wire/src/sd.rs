@@ -570,6 +570,7 @@ pub enum OfferTrigger {
 /// send advances its phase or resets the response/cyclic timer.
 pub struct OfferScheduler {
     timing: OfferTiming,
+    active: bool,
     next: Option<u64>,
     sent: u8,
     main: bool,
@@ -578,11 +579,14 @@ pub struct OfferScheduler {
 }
 impl OfferScheduler {
     pub fn new(timing: OfferTiming) -> Result<Self, Error> {
-        if timing.cyclic_ms == 0 || timing.repetition_base_ms == 0 || timing.repetitions > 31 {
+        // PRS_SOMEIPSD_00421 / PRS_SOMEIPSD_00422: cyclic_ms == 0 is valid and
+        // disables periodic multicast Offers once Main Phase is reached.
+        if timing.repetition_base_ms == 0 || timing.repetitions > 31 {
             return Err(Error::Configuration);
         }
         Ok(Self {
             timing,
+            active: false,
             next: None,
             sent: 0,
             main: false,
@@ -591,6 +595,7 @@ impl OfferScheduler {
         })
     }
     pub fn start(&mut self, now: u64) {
+        self.active = true;
         self.next = now.checked_add(self.timing.initial_ms);
         self.sent = 0;
         self.last_sent = None;
@@ -598,38 +603,51 @@ impl OfferScheduler {
         self.queued = false;
     }
     pub fn stop(&mut self) {
+        self.active = false;
         self.next = None;
+        self.main = false;
         self.queued = false;
     }
     pub fn in_initial_wait(&self) -> bool {
-        self.next.is_some() && self.sent == 0 && !self.main
+        self.active && self.next.is_some() && self.sent == 0 && !self.main
     }
     /// PRS_SOMEIPSD_00423: choose multicast in Main Phase once the
     /// latest actual Offer is at least half a cyclic interval old.
+    /// PRS_SOMEIPSD_00421 / PRS_SOMEIPSD_00422: when `cyclic_ms == 0`, there is
+    /// no cyclic Offer timer in Main Phase so half-cycle multicast optimization
+    /// does not apply.
     pub fn multicast_find_response(&self, now: u64) -> bool {
-        self.next.is_some()
+        self.active
+            && self.timing.cyclic_ms > 0
+            && self.next.is_some()
             && self.main
             && self.last_sent.is_some_and(|sent| {
                 now.saturating_sub(sent).saturating_mul(2) >= self.timing.cyclic_ms
             })
     }
     pub fn deadline(&self) -> Option<u64> {
-        if self.queued { None } else { self.next }
+        if !self.active || self.queued {
+            None
+        } else {
+            self.next
+        }
     }
     pub fn due(&self, now: u64) -> bool {
         self.deadline().is_some_and(|at| now >= at)
     }
     pub fn queued(&mut self) {
-        self.queued = true;
+        if self.active {
+            self.queued = true;
+        }
     }
     pub fn send_failed(&mut self, retry_at: u64) {
         self.queued = false;
-        if self.next.is_some() {
+        if self.active && self.next.is_some() {
             self.next = Some(retry_at);
         }
     }
     pub fn sent(&mut self, now: u64, trigger: OfferTrigger) {
-        if self.next.is_none() {
+        if !self.active {
             return;
         }
         // PRS_SOMEIPSD_00434: responding to Find via multicast resets the
@@ -652,7 +670,9 @@ impl OfferScheduler {
         self.queued = false;
         self.last_sent = Some(now);
         let delay = if self.main {
-            Some(self.timing.cyclic_ms)
+            // PRS_SOMEIPSD_00421 / PRS_SOMEIPSD_00422: when cyclic_ms == 0,
+            // Main Phase schedules no periodic Offer (`next = None`).
+            (self.timing.cyclic_ms > 0).then_some(self.timing.cyclic_ms)
         } else if trigger == OfferTrigger::MulticastFindResponse {
             self.timing
                 .repetition_base_ms
@@ -666,7 +686,9 @@ impl OfferScheduler {
             delay
         } else {
             self.main = true;
-            Some(self.timing.cyclic_ms)
+            // PRS_SOMEIPSD_00421 / PRS_SOMEIPSD_00422: entering Main Phase with
+            // cyclic_ms == 0 leaves `next = None` (passive Find responder only).
+            (self.timing.cyclic_ms > 0).then_some(self.timing.cyclic_ms)
         };
         // PRS_SOMEIPSD_00404..00413: intervals run from the actual send,
         // not a failed queue admission or a blocked socket write.
@@ -895,6 +917,48 @@ mod tests {
         assert_eq!(s.deadline(), Some(170));
         s.stop();
         assert!(!s.due(200));
+    }
+    #[test]
+    fn cyclic_zero_enters_silent_main_phase_and_disables_half_cycle_multicast() {
+        let mut s = OfferScheduler::new(OfferTiming {
+            initial_ms: 10,
+            repetition_base_ms: 20,
+            repetitions: 2,
+            cyclic_ms: 0,
+        })
+        .unwrap();
+        s.start(0);
+        assert!(s.in_initial_wait());
+        assert_eq!(s.deadline(), Some(10));
+        // Initial Wait -> Repetition 1
+        s.sent(10, OfferTrigger::Scheduled);
+        assert!(!s.in_initial_wait());
+        assert_eq!(s.deadline(), Some(30));
+        // Repetition 1 -> Repetition 2
+        s.sent(30, OfferTrigger::Scheduled);
+        assert_eq!(s.deadline(), Some(70));
+        // Repetition 2 -> Main Phase (silent, next = None, never Some(now + 0))
+        s.sent(70, OfferTrigger::Scheduled);
+        assert!(!s.in_initial_wait());
+        assert_eq!(s.deadline(), None);
+        assert!(!s.due(70));
+        assert!(!s.due(u64::MAX));
+        assert!(!s.multicast_find_response(70));
+        assert!(!s.multicast_find_response(1_000_000));
+        // Passive Find replies in silent Main Phase keep deadline == None
+        s.sent(500, OfferTrigger::UnicastFindResponse);
+        assert_eq!(s.deadline(), None);
+        assert!(!s.multicast_find_response(2_000_000));
+        s.sent(600, OfferTrigger::MulticastFindResponse);
+        assert_eq!(s.deadline(), None);
+        assert!(!s.due(600));
+        // Stop and restart re-enters Initial Wait cleanly
+        s.stop();
+        assert!(!s.in_initial_wait());
+        assert_eq!(s.deadline(), None);
+        s.start(1000);
+        assert!(s.in_initial_wait());
+        assert_eq!(s.deadline(), Some(1010));
     }
 }
 

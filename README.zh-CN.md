@@ -35,7 +35,7 @@ someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议
   - **透明 TP 分片（SOME/IP-TP）**：UDP 大数据自动分片传输、可选片间发送间隔节流（`tp_separation_time_us`，`PRS_SOMEIP_00731`）与乱序重组，应用始终提交与接收完整数据，无需关心网络 MTU。
 - **汽车网络安全**：支持基于 TCP 的 TLS 与基于 UDP 的 DTLS 安全传输，强制证书、主体身份与[证书吊销列表](doc/user/configuration.md)校验，内置 RFC 6347 无状态 DTLS Cookie 交换（`DTLSv1_listen`）抵御源地址伪造洪泛，支持 OpenSSL 3 `OSSL_STORE` / PKCS#11 私钥 URI 加载与在线证书更新（`SIGHUP` / `someipxctl security reload`），握手失败即停止连接。
 - **多应用协作服务**：多个本地独立进程可协同提供同一服务实例的不同方法与字段，对外统一呈现为单一服务提供者。
-- **运行诊断与日志**：内置状态快照、零磁盘 I/O 内存协议事件回放（`someipxctl events`）、原生 `NOTIFY_SOCKET`（`sd_notify`）就绪通知、自动轮转日志，以及基于 `someipxctl` 的微秒级请求分段耗时采样。
+- **运行诊断与日志**：内置状态快照、零磁盘 I/O 内存协议事件回放（`someipxctl events`）、原生 `NOTIFY_SOCKET`（`sd_notify` `READY=1`/`STOPPING=1` 及与 `CoreHealth` 联动的 `WATCHDOG=1`）监管通知、自动轮转日志，以及基于 `someipxctl trace`（含按需授权的 `--include-direct`）的微秒级请求分段耗时采样。
 
 ---
 
@@ -48,7 +48,7 @@ bin/someipxctl config check examples/sdk-example.toml
 (cd rust && cargo build --locked --offline -p someipx-sdk --example application_provider --example application_consumer)
 ```
 
-守护进程、诊断工具和代码生成器已经位于 `bin/`，无需重新编译。Rust SDK 工作区位于 `rust/`；Cargo 命令应先进入该目录，以读取随包的离线依赖配置。C 头文件和库分别位于 `include/`、`lib/`。目录说明和接入步骤见[构建与安装](doc/user/README.md#构建与安装)。
+守护进程、诊断工具和代码生成器已经位于 `bin/`，无需重新编译。Rust SDK 工作区位于 `rust/`；Cargo 命令应先进入该目录，以读取随包的离线依赖配置。C/C++ 头文件、库及可重定位的 CMake（`lib/cmake/someipx/someipxConfig.cmake`）与 `pkg-config`（`lib/pkgconfig/someipx.pc`）文件分别位于 `include/`、`lib/`。目录说明和接入步骤见[构建与安装](doc/user/README.md#构建与安装)。
 
 ---
 

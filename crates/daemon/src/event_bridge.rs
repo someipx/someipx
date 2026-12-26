@@ -1079,6 +1079,7 @@ impl TransportBridge {
             wire_prefix,
             payload,
             validity,
+            ..
         } = publication;
         let cache_key = (
             service.service_id,

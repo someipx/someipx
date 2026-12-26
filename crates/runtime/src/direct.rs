@@ -280,7 +280,10 @@ impl DomainShard {
             .into_iter()
             .filter(|&method| self.is_ordinary_method(caller, provider, service, method))
             .collect();
-        let mut groups = vec![(None, methods)];
+        let mut groups = Vec::new();
+        if !global.is_direct_method_paused(service.service_id) {
+            groups.push((None, methods));
+        }
         for (&handle, &parent) in &self.access_children {
             if parent != token_handle || !self.scoped_subscription_available(handle) {
                 continue;
@@ -433,6 +436,8 @@ impl DomainShard {
                 .authorizer_gen
                 .load(std::sync::atomic::Ordering::Acquire)
                 != auth_gen
+            || (grant.subscription.is_none()
+                && global.is_direct_method_paused(grant.service.service_id))
             || self.domain_effectively_offline(&grant.service.domain)
             || !caller.is_alive()
             || !provider.is_alive()
@@ -624,6 +629,20 @@ impl DomainShard {
         code: ErrorCode,
         reason: &str,
     ) {
+        self.detach_grant_with_options(global, key, generation, exclude_app, code, reason, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detach_grant_with_options(
+        &mut self,
+        global: &GlobalState,
+        key: GrantKey,
+        generation: u64,
+        exclude_app: Option<u64>,
+        code: ErrorCode,
+        reason: &str,
+        drain: bool,
+    ) {
         let Some(entry) = self.direct.grants.remove(&key) else {
             return;
         };
@@ -633,11 +652,18 @@ impl DomainShard {
         }
         global.flight_recorder.record(
             "direct",
-            "grant_revoked",
+            if drain {
+                "grant_drained"
+            } else {
+                "grant_revoked"
+            },
             Some(&entry.service.domain),
             Some(entry.service.service_id),
             Some(entry.service.instance_id),
-            format!("grant={} gen={} reason={reason}", key.grant_id, generation),
+            format!(
+                "grant={} gen={} drain={drain} reason={reason}",
+                key.grant_id, generation
+            ),
         );
         let shard_idx = self.shard_index();
         let err = GlobalState::err(code, reason);
@@ -649,6 +675,7 @@ impl DomainShard {
                     key,
                     generation,
                     reason: err.clone(),
+                    drain,
                 },
             );
         }
@@ -660,6 +687,7 @@ impl DomainShard {
                     key,
                     generation,
                     reason: err,
+                    drain,
                 },
             );
         }
@@ -672,6 +700,37 @@ impl DomainShard {
         reason: &str,
     ) -> usize {
         self.revoke_grants_matching_with_code(global, predicate, ErrorCode::Cancelled, reason)
+    }
+
+    /// Soft-drain matching direct grants (used by `trace --include-direct`):
+    /// peers immediately stop routing new calls over the direct channel while
+    /// allowing already-submitted in-flight calls to complete normally.
+    pub(crate) fn drain_grants_matching(
+        &mut self,
+        global: &GlobalState,
+        predicate: impl Fn(&GrantEntry) -> bool,
+        reason: &str,
+    ) -> usize {
+        let targets: Vec<(GrantKey, u64)> = self
+            .direct
+            .grants
+            .values()
+            .filter(|g| predicate(g))
+            .map(|g| (g.key, g.generation))
+            .collect();
+        let count = targets.len();
+        for (key, generation) in targets {
+            self.detach_grant_with_options(
+                global,
+                key,
+                generation,
+                None,
+                ErrorCode::Cancelled,
+                reason,
+                true,
+            );
+        }
+        count
     }
 
     pub(crate) fn revoke_grants_matching_with_code(

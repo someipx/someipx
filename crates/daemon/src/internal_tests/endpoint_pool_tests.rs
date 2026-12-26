@@ -225,6 +225,7 @@ fn a_missed_down_up_snapshot_retires_old_fds_without_restarting_another_network(
             vec![someipx_config::ConfigDocument {
                 schema_version: 1,
                 logging: None,
+                runtime: None,
                 domains: vec![domain],
                 services: vec![service.contract.into()],
                 remote_services: Vec::new(),

@@ -1553,11 +1553,15 @@ impl DiscoveryEngine {
         // SD 00500/00600/00601: active announcements use the configured
         // multicast group. Deployments use its port for the source by default.
         self.check_multicast_policy()?;
-        // PRS_SOMEIPSD_00356: finite Offer TTL covers the cyclic interval;
-        // MAX_TTL remains valid until reboot rather than a finite deadline.
+        // PRS_SOMEIPSD_00356 / PRS_SOMEIPSD_00421 / PRS_SOMEIPSD_00422:
+        // finite Offer TTL covers the cyclic interval; when cyclic_ms == 0
+        // (silent Main Phase), TTL must be MAX_TTL (0xFFFFFF) so consumers do
+        // not silently expire leases without periodic Offers.
         if ttl == 0
             || ttl > someipx_wire::sd::MAX_TTL
-            || (ttl != someipx_wire::sd::MAX_TTL
+            || (config.schedule.cyclic_ms == 0 && ttl != someipx_wire::sd::MAX_TTL)
+            || (config.schedule.cyclic_ms > 0
+                && ttl != someipx_wire::sd::MAX_TTL
                 && u64::from(ttl) * 1000 < config.schedule.cyclic_ms)
             || endpoints.len() > 15
         {

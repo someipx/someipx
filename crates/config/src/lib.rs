@@ -526,12 +526,14 @@ impl Default for SubscriptionTiming {
 }
 impl OfferTiming {
     fn valid(&self) -> bool {
+        // PRS_SOMEIPSD_00421 / PRS_SOMEIPSD_00422: cyclic_offer_ms = 0 disables
+        // periodic multicast Offers in Main Phase (passive Find responder only).
         valid_repetition(
             self.initial_delay_min_ms,
             self.initial_delay_max_ms,
             self.repetition_base_ms,
             self.repetitions,
-        ) && (1..=86_400_000).contains(&self.cyclic_offer_ms)
+        ) && self.cyclic_offer_ms <= 86_400_000
             && valid_delay(self.request_response_min_ms, self.request_response_max_ms)
     }
 }
@@ -594,6 +596,10 @@ pub struct Method {
     pub transport: Transport,
     #[serde(default)]
     pub fire_and_forget: bool,
+    /// Optional member-level SOME/IP-TP inter-segment separation time in microseconds
+    /// (`PRS_SOMEIP_00731`, UDP/DTLS only; overrides service and domain defaults).
+    #[serde(default)]
+    pub tp_separation_time_us: Option<u32>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -602,6 +608,10 @@ pub struct Event {
     pub id: u16,
     pub transport: Transport,
     pub groups: Vec<u16>,
+    /// Optional member-level SOME/IP-TP inter-segment separation time in microseconds
+    /// (`PRS_SOMEIP_00731`, UDP/DTLS only; overrides service and domain defaults).
+    #[serde(default)]
+    pub tp_separation_time_us: Option<u32>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -672,6 +682,10 @@ pub struct ServiceContract {
     pub security: Option<String>,
     #[serde(default)]
     pub qos: SocketQos,
+    /// Optional service-level SOME/IP-TP inter-segment separation time in microseconds
+    /// (`PRS_SOMEIP_00731`, UDP/DTLS services only; overrides domain default).
+    #[serde(default)]
+    pub tp_separation_time_us: Option<u32>,
 }
 /// Default lease for OfferService and SubscribeEventgroup, in seconds.
 pub const DEFAULT_SERVICE_TTL_SECONDS: u32 = 3;
@@ -746,6 +760,23 @@ impl E2eConfig {
     }
 }
 impl ServiceContract {
+    /// Effective SOME/IP-TP inter-segment separation time in microseconds for a
+    /// member (`PRS_SOMEIP_00731`): member override > service override > domain default.
+    pub fn effective_tp_separation_time_us(&self, member_id: u16, domain_default: u32) -> u32 {
+        self.methods
+            .iter()
+            .find(|m| m.id == member_id)
+            .and_then(|m| m.tp_separation_time_us)
+            .or_else(|| {
+                self.events
+                    .iter()
+                    .find(|e| e.id == member_id)
+                    .and_then(|e| e.tp_separation_time_us)
+            })
+            .or(self.tp_separation_time_us)
+            .unwrap_or(domain_default)
+    }
+
     pub fn member_e2e(&self, id: u16) -> Option<&E2eConfig> {
         self.methods
             .iter()
@@ -969,12 +1000,126 @@ impl LoggingConfig {
     }
 }
 
+pub const DEFAULT_MAX_SESSIONS: usize = 128;
+pub const MAX_CONFIGURABLE_SESSIONS: usize = 1024;
+pub const DEFAULT_CENTRALIZED_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_CENTRALIZED_MEMORY_BYTES: usize = 64 * 1024;
+pub const MAX_CENTRALIZED_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_SESSION_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+pub const MIN_SESSION_MEMORY_BYTES: usize = 4 * 1024;
+pub const DEFAULT_MAX_SESSION_PENDING_CALLS: usize = 4096;
+pub const MAX_CONFIGURABLE_SESSION_PENDING_CALLS: usize = 65_536;
+
+/// Deployment-only `[runtime]` admission and anti-noisy-neighbor quotas for `someipxd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeLimitsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centralized_memory_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_session_memory_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_session_pending_calls: Option<usize>,
+}
+
+/// Resolved daemon runtime resource ceilings applied at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveRuntimeLimits {
+    pub max_sessions: usize,
+    pub centralized_memory_bytes: usize,
+    pub max_session_memory_bytes: usize,
+    pub max_session_pending_calls: usize,
+}
+
+impl Default for EffectiveRuntimeLimits {
+    fn default() -> Self {
+        Self {
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            centralized_memory_bytes: DEFAULT_CENTRALIZED_MEMORY_BYTES,
+            max_session_memory_bytes: DEFAULT_MAX_SESSION_MEMORY_BYTES,
+            max_session_pending_calls: DEFAULT_MAX_SESSION_PENDING_CALLS,
+        }
+    }
+}
+
+impl EffectiveRuntimeLimits {
+    pub fn validate(&self, source: &str) -> Result<(), ConfigError> {
+        let err = |field: &str, reason: String| ConfigError {
+            source_name: source.to_owned(),
+            field: field.to_owned(),
+            reason,
+            other: String::new(),
+        };
+        if !(1..=MAX_CONFIGURABLE_SESSIONS).contains(&self.max_sessions) {
+            return Err(err(
+                "runtime.max_sessions",
+                format!("expected 1..={MAX_CONFIGURABLE_SESSIONS} sessions"),
+            ));
+        }
+        if !(MIN_CENTRALIZED_MEMORY_BYTES..=MAX_CENTRALIZED_MEMORY_BYTES)
+            .contains(&self.centralized_memory_bytes)
+        {
+            return Err(err(
+                "runtime.centralized_memory_bytes",
+                format!(
+                    "expected {MIN_CENTRALIZED_MEMORY_BYTES}..={MAX_CENTRALIZED_MEMORY_BYTES} bytes"
+                ),
+            ));
+        }
+        if self.max_session_memory_bytes < MIN_SESSION_MEMORY_BYTES
+            || self.max_session_memory_bytes > self.centralized_memory_bytes
+        {
+            return Err(err(
+                "runtime.max_session_memory_bytes",
+                format!(
+                    "expected {MIN_SESSION_MEMORY_BYTES}..={} bytes (must not exceed centralized_memory_bytes)",
+                    self.centralized_memory_bytes
+                ),
+            ));
+        }
+        if !(1..=MAX_CONFIGURABLE_SESSION_PENDING_CALLS).contains(&self.max_session_pending_calls) {
+            return Err(err(
+                "runtime.max_session_pending_calls",
+                format!(
+                    "expected 1..={MAX_CONFIGURABLE_SESSION_PENDING_CALLS} pending calls per session"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RuntimeLimitsConfig {
+    pub fn resolve(&self, source: &str) -> Result<EffectiveRuntimeLimits, ConfigError> {
+        let centralized_memory_bytes = self
+            .centralized_memory_bytes
+            .unwrap_or(DEFAULT_CENTRALIZED_MEMORY_BYTES);
+        let max_session_memory_bytes = self
+            .max_session_memory_bytes
+            .unwrap_or_else(|| DEFAULT_MAX_SESSION_MEMORY_BYTES.min(centralized_memory_bytes));
+        let limits = EffectiveRuntimeLimits {
+            max_sessions: self.max_sessions.unwrap_or(DEFAULT_MAX_SESSIONS),
+            centralized_memory_bytes,
+            max_session_memory_bytes,
+            max_session_pending_calls: self
+                .max_session_pending_calls
+                .unwrap_or(DEFAULT_MAX_SESSION_PENDING_CALLS),
+        };
+        limits.validate(source)?;
+        Ok(limits)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigDocument {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<LoggingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeLimitsConfig>,
     #[serde(default)]
     pub domains: Vec<Domain>,
     #[serde(default)]
@@ -1040,6 +1185,7 @@ pub struct EffectiveConfig {
     pub revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logging: Option<LoggingConfig>,
+    pub runtime: EffectiveRuntimeLimits,
     pub domains: BTreeMap<String, Domain>,
     pub services: BTreeMap<ServiceKey, EffectiveProvidedService>,
     pub remote_services: BTreeMap<ServiceKey, ConsumedServiceConfig>,
@@ -1047,6 +1193,8 @@ pub struct EffectiveConfig {
     pub sources: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
     pub e2e_clients: BTreeMap<(ServiceKey, u16, u32), String>,
+    #[serde(skip)]
+    pub deployment_e2e_clients: BTreeMap<(ServiceKey, u16, u32), String>,
     // Current declared rows only. Surviving unrelated commits preserve the
     // generation; removing then recreating a row starts a new relationship.
     #[serde(skip)]
@@ -1231,6 +1379,7 @@ impl OwnerConfiguration {
             let dependency = ConfigDocument {
                 schema_version: 1,
                 logging: None,
+                runtime: None,
                 domains,
                 security_profiles,
                 services: Vec::new(),
@@ -1468,9 +1617,38 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
         .collect();
     docs.sort_by(|(a, _), (b, _)| a.source.cmp(&b.source));
     let mut logging_source: Option<&str> = None;
+    let mut runtime_source: Option<&str> = None;
+    let mut resolved_runtime: Option<EffectiveRuntimeLimits> = None;
     for &(d, deployment) in &docs {
         if d.schema_version != 1 {
             return Err(d.error("schema_version", "supported version is 1"));
+        }
+        if let Some(runtime_cfg) = &d.runtime {
+            if !deployment {
+                return Err(d.error(
+                    "runtime",
+                    "[runtime] is a daemon deployment-only configuration section and cannot be declared by attaching applications",
+                ));
+            }
+            let effective = runtime_cfg.resolve(&d.source)?;
+            match resolved_runtime {
+                None => {
+                    resolved_runtime = Some(effective);
+                    runtime_source = Some(&d.source);
+                }
+                Some(existing) if existing != effective => {
+                    return Err(ConfigError {
+                        source_name: d.source.clone(),
+                        field: "runtime".into(),
+                        reason: "conflicting [runtime] configuration".into(),
+                        other: format!(
+                            " (conflicts with {})",
+                            runtime_source.unwrap_or("another file")
+                        ),
+                    });
+                }
+                Some(_) => {}
+            }
         }
         if let Some(logging) = &d.logging {
             logging.validate(&d.source)?;
@@ -1685,6 +1863,9 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
             )?;
         }
     }
+    if let Some(runtime_limits) = resolved_runtime {
+        out.runtime = runtime_limits;
+    }
     for &(d, _) in &docs {
         for s in &d.services {
             let mut s = s.clone();
@@ -1709,16 +1890,27 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
                 })?;
             s.multicast_groups.sort_by_key(|g| g.group);
             s.static_subscribers.sort_by_key(|s| (s.group, s.endpoint));
-            // PRS_SOMEIPSD_00356: a provided service must remain offered at
-            // least until its next cyclic Offer. This does not constrain a
-            // consumer's Subscribe TTL or a service without SD.
-            if domain.discovery.is_some()
-                && u64::from(s.ttl_seconds) * 1000 < timing.cyclic_offer_ms
-            {
-                return Err(d.error(
-                    format!("services.{:?}.ttl_seconds", s.key()),
-                    "Offer TTL must be greater than or equal to its cyclic Offer interval",
-                ));
+            // PRS_SOMEIPSD_00356 / PRS_SOMEIPSD_00421 / PRS_SOMEIPSD_00422:
+            // when cyclic_offer_ms == 0 (no periodic Offers in Main Phase),
+            // Offer TTL must be infinite (0xFFFFFF) so consumer leases do not
+            // silently expire. Otherwise finite Offer TTL must cover at least
+            // one cyclic Offer interval.
+            if domain.discovery.is_some() {
+                if timing.cyclic_offer_ms == 0 {
+                    if s.ttl_seconds != someipx_wire::sd::MAX_TTL {
+                        return Err(d.error(
+                            format!("services.{:?}.ttl_seconds", s.key()),
+                            "cyclic_offer_ms = 0 requires infinite Offer TTL (ttl_seconds = 16777215 / 0xFFFFFF)",
+                        ));
+                    }
+                } else if s.ttl_seconds != someipx_wire::sd::MAX_TTL
+                    && u64::from(s.ttl_seconds) * 1000 < timing.cyclic_offer_ms
+                {
+                    return Err(d.error(
+                        format!("services.{:?}.ttl_seconds", s.key()),
+                        "Offer TTL must be greater than or equal to its cyclic Offer interval",
+                    ));
+                }
             }
             merge(
                 &mut out.services,
@@ -1735,7 +1927,6 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
             )?;
         }
     }
-    let mut deployment_ids = BTreeMap::new();
     for &(d, deployment) in &docs {
         for remote in &d.remote_services {
             let mut remote = remote.clone();
@@ -1772,7 +1963,7 @@ fn compile(owners: &BTreeMap<String, OwnerConfiguration>) -> Result<EffectiveCon
             )?;
             validate_consumer(&remote, domain, d)?;
             let ids = if deployment {
-                &mut deployment_ids
+                &mut out.deployment_e2e_clients
             } else {
                 &mut out.e2e_clients
             };
@@ -2012,10 +2203,54 @@ fn validate_service(
     {
         return Err(err("invalid or duplicate eventgroup"));
     }
+    if let Some(us) = s.tp_separation_time_us {
+        if us > 1_000_000 {
+            return Err(d.error(
+                format!("{collection}.{:?}.tp_separation_time_us", s.key()),
+                "expected 0..=1000000 microseconds",
+            ));
+        }
+        let has_datagram_member = s
+            .methods
+            .iter()
+            .any(|m| matches!(m.transport, Transport::Udp | Transport::Dtls))
+            || s.events
+                .iter()
+                .any(|e| matches!(e.transport, Transport::Udp | Transport::Dtls));
+        let has_any_member = !s.methods.is_empty() || !s.events.is_empty();
+        if !has_datagram_member && (has_any_member || s.udp_port.is_none()) {
+            return Err(d.error(
+                format!("{collection}.{:?}.tp_separation_time_us", s.key()),
+                "tp_separation_time_us is only valid for services with UDP/DTLS members (PRS_SOMEIP_00731)",
+            ));
+        }
+    }
     let mut ids = BTreeSet::new();
     for m in &s.methods {
         if !valid_method_id(m.id) || !ids.insert(m.id) {
             return Err(err("invalid or duplicate method ID"));
+        }
+        if let Some(us) = m.tp_separation_time_us {
+            if us > 1_000_000 {
+                return Err(d.error(
+                    format!(
+                        "{collection}.{:?}.methods.{}.tp_separation_time_us",
+                        s.key(),
+                        m.id
+                    ),
+                    "expected 0..=1000000 microseconds",
+                ));
+            }
+            if !matches!(m.transport, Transport::Udp | Transport::Dtls) {
+                return Err(d.error(
+                    format!(
+                        "{collection}.{:?}.methods.{}.tp_separation_time_us",
+                        s.key(),
+                        m.id
+                    ),
+                    "tp_separation_time_us is only valid for UDP/DTLS members (PRS_SOMEIP_00731)",
+                ));
+            }
         }
         if let Some(e) = &m.e2e {
             e.validate(false, collection == "remote_services")
@@ -2032,6 +2267,28 @@ fn validate_service(
             || e.groups.iter().copied().collect::<BTreeSet<_>>().len() != e.groups.len()
         {
             return Err(err("invalid event ID or eventgroup reference"));
+        }
+        if let Some(us) = e.tp_separation_time_us {
+            if us > 1_000_000 {
+                return Err(d.error(
+                    format!(
+                        "{collection}.{:?}.events.{}.tp_separation_time_us",
+                        s.key(),
+                        e.id
+                    ),
+                    "expected 0..=1000000 microseconds",
+                ));
+            }
+            if !matches!(e.transport, Transport::Udp | Transport::Dtls) {
+                return Err(d.error(
+                    format!(
+                        "{collection}.{:?}.events.{}.tp_separation_time_us",
+                        s.key(),
+                        e.id
+                    ),
+                    "tp_separation_time_us is only valid for UDP/DTLS members (PRS_SOMEIP_00731)",
+                ));
+            }
         }
         if let Some(c) = &e.e2e {
             c.validate(true, collection == "remote_services")

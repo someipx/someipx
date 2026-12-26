@@ -1239,6 +1239,7 @@ fn virtual_clock_and_field_completion_drive_direct_grants_and_inspect_invariants
             clock: Some(Arc::new(move || {
                 base + Duration::from_millis(clock_ms.load(Ordering::Acquire))
             })),
+            ..crate::RuntimeConfig::default()
         },
     );
     let service = sample_service();
@@ -1402,4 +1403,195 @@ fn virtual_clock_and_field_completion_drive_direct_grants_and_inspect_invariants
     assert_eq!(drained.registry_quota.total_shard_used_bytes, 0);
     assert_eq!(drained.calls_quota.global_leased_bytes, 0);
     assert_eq!(drained.calls_quota.total_shard_used_bytes, 0);
+}
+
+#[test]
+fn trace_include_direct_suspends_method_grants_and_restores_on_finish_and_drop() {
+    let prov_doc = someipx_config::ConfigDocument::parse(
+        "prov",
+        "schema_version = 1\n\
+         [[domains]]\nname = 'local'\ninterface = 'lo'\naddress = '127.0.0.1'\n\
+         [[services]]\ndomain = 'local'\nservice_id = 0x1234\ninstance_id = 1\nmajor = 1\nudp_port = 30500\n\
+         [[services.methods]]\nid = 1\ntransport = 'udp'\n\
+         [[services.events]]\nid = 0x8001\ngroups = [1]\ntransport = 'udp'\n",
+    )
+    .unwrap();
+    let cons_doc = someipx_config::ConfigDocument::parse(
+        "cons",
+        "schema_version = 1\n\
+         [[domains]]\nname = 'local'\ninterface = 'lo'\naddress = '127.0.0.1'\n\
+         [[remote_services]]\ndomain = 'local'\nservice_id = 0x1234\ninstance_id = 1\nmajor = 1\naddress = '127.0.0.1'\nudp_port = 30500\n\
+         [[remote_services.methods]]\nid = 1\ntransport = 'udp'\n\
+         [[remote_services.events]]\nid = 0x8001\ngroups = [1]\ntransport = 'udp'\n",
+    )
+    .unwrap();
+    let r = std::sync::Arc::new(Runtime::new(77));
+    let service = sample_service();
+    let (ptx, mut prx) = crate::runtime_channel(64);
+    let (ctx, mut crx) = crate::runtime_channel(64);
+    let prov = r.attach_configured("prov".into(), ptx, &prov_doc).unwrap();
+    let cons = r.attach_configured("cons".into(), ctx, &cons_doc).unwrap();
+    prov.set_peer_identity(test_peer());
+    cons.set_peer_identity(test_peer());
+
+    let _ = r
+        .execute(
+            prov.id,
+            1,
+            Command::RegisterMethod {
+                service: service.clone(),
+                method: 1,
+            },
+        )
+        .unwrap();
+    let _ = r
+        .execute(
+            prov.id,
+            2,
+            Command::RegisterEvent {
+                service: service.clone(),
+                event: 0x8001,
+            },
+        )
+        .unwrap();
+    let _ = r
+        .execute(
+            prov.id,
+            3,
+            Command::Provide {
+                service: service.clone(),
+            },
+        )
+        .unwrap();
+    let Reply::Handle { handle: token } = r
+        .execute(
+            cons.id,
+            1,
+            Command::AcquireService {
+                service: service.clone(),
+                minor: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected token");
+    };
+    let _ = r
+        .execute(
+            cons.id,
+            2,
+            Command::SubscribeWithToken {
+                handle: token,
+                events: vec![0x8001],
+            },
+        )
+        .unwrap();
+    // Both method grant and event subscription grant are established.
+    let active_grants = || {
+        r.inspect()
+            .shards
+            .iter()
+            .map(|s| s.direct_grant_count)
+            .sum::<usize>()
+    };
+    assert_eq!(active_grants(), 2);
+    let _ = drain_events(&mut crx);
+    let _ = drain_events(&mut prx);
+
+    // 1) Normal finish: pauses method direct grants while preserving event direct grants.
+    let window = r.start_request_trace(0x1234, 1, 2, true).unwrap();
+    assert_eq!(
+        active_grants(),
+        1,
+        "only method direct grant should be revoked; event direct grant remains"
+    );
+    assert!(
+        drain_events(&mut crx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectDetach { drain: true, .. }))
+    );
+    assert!(
+        drain_events(&mut prx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectDetach { drain: true, .. }))
+    );
+    // No new method direct grants proposed while paused.
+    assert!(r.maybe_propose_direct_for_service(&service).is_empty());
+
+    let _summary = window.finish();
+    assert_eq!(
+        active_grants(),
+        2,
+        "method direct grant must be automatically restored on finish"
+    );
+    assert!(
+        drain_events(&mut crx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectAttach { .. }))
+    );
+    assert!(
+        drain_events(&mut prx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectAttach { .. }))
+    );
+
+    // 2) Raced finish_direct_attachment: a plan created before pause must be
+    //    dropped without emitting DirectAttach once pause activates.
+    let revoked_before_race = r.revoke_direct_grants(
+        |info| info.service == &service && info.subscription.is_none(),
+        "prep race",
+    );
+    assert_eq!(revoked_before_race, 1);
+    let _ = drain_events(&mut crx);
+    let _ = drain_events(&mut prx);
+    let raced_plans = r.maybe_propose_direct_for_service(&service);
+    assert_eq!(raced_plans.len(), 1);
+    let early = r.start_request_trace(0x1234, 1, 30, true).unwrap();
+    for plan in raced_plans {
+        let pair = plan.socket_pair();
+        r.finish_direct_attachment(plan, pair);
+    }
+    assert!(
+        drain_events(&mut crx)
+            .iter()
+            .all(|e| !matches!(e, Event::DirectAttach { .. })),
+        "raced finish_direct_attachment must not emit DirectAttach while service is trace-paused"
+    );
+    assert_eq!(active_grants(), 1);
+    let _ = drain_events(&mut prx);
+
+    // 3) Early Drop (client SIGKILL/EOF): RAII Drop restores method direct grant immediately.
+    drop(early);
+    assert_eq!(
+        active_grants(),
+        2,
+        "method direct grant must be automatically restored on early Drop"
+    );
+    assert!(
+        drain_events(&mut crx)
+            .iter()
+            .any(|e| matches!(e, Event::DirectAttach { .. }))
+    );
+
+    let events = r
+        .flight_recorder()
+        .export(r.boot(), None, Some("direct"), 64);
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "trace_pause")
+    );
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "trace_resume")
+    );
+
+    r.disconnect(&cons);
+    r.disconnect(&prov);
 }

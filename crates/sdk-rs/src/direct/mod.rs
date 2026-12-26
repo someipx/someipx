@@ -269,6 +269,10 @@ struct GrantRecord {
 struct DirectState {
     grants: HashMap<(GrantKey, u64), GrantRecord>,
     draining: Vec<Weak<DirectConnection>>,
+    /// Strong holds for connections actively soft-draining in-flight RR/FF calls
+    /// (`trace --include-direct`) so `DirectConnection` stays alive after routes
+    /// and `grants` are removed until drain completes or control/service drops.
+    soft_draining: Vec<Arc<DirectConnection>>,
 
     daemon_client: Option<Arc<Client>>,
     daemon_online: bool,
@@ -378,8 +382,10 @@ impl DirectManager {
                 generation,
                 CallerSlot {
                     key,
+                    token_handle,
                     methods: method_set.clone(),
                     active: true,
+                    draining: false,
                 },
             );
             drop(submit);

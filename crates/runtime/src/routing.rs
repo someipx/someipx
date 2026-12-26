@@ -38,6 +38,8 @@ pub(crate) struct CallSite {
 
 pub(crate) struct Pending {
     pub(crate) charged_bytes: usize,
+    pub(crate) session_memory: Option<someipx_wire::Reservation>,
+    pub(crate) session_call_counted: bool,
     pub(crate) site: CallSite,
     pub(crate) access: Option<u64>,
     pub(crate) send_only: bool,
@@ -192,7 +194,7 @@ impl DomainShard {
     /// Single choke-point for removing a `Pending` call: releases shard call quota
     /// and clears `pending.caller.admission.in_flight_ops[pending.operation]` (Level 1 -> Level 3).
     pub(crate) fn remove_call(&mut self, global: &GlobalState, token: u64) -> Option<Pending> {
-        let pending = self.calls.remove(&token)?;
+        let mut pending = self.calls.remove(&token)?;
         if self.calls.is_empty() {
             self.call_deadlines.clear();
         } else if self.call_deadlines.len() > 256
@@ -206,6 +208,11 @@ impl DomainShard {
         }
         self.calls_lease
             .release(&global.calls_quota, pending.charged_bytes);
+        if pending.session_call_counted {
+            pending.caller.session_quota.release_pending_call();
+        }
+        // Release per-session centralized memory reservation immediately on removal.
+        let _ = pending.session_memory.take();
         if global.calls_rejections.has_active() {
             global.calls_rejections.record_recovered(
                 ResourceKind::DaemonCentralizedCalls,
@@ -911,6 +918,55 @@ impl DomainShard {
                 }
                 let s = s.clone();
                 let e = *e;
+                let pub_bytes = payload.len().max(64);
+                let pub_session_memory = if caller.role == AppRole::Local {
+                    match caller.session_quota.try_reserve_memory(pub_bytes) {
+                        Ok(reservation) => Some(reservation),
+                        Err(rej) => {
+                            let reason = if rej.requested > rej.limit {
+                                ResourceReason::SingleItemTooLarge
+                            } else {
+                                ResourceReason::BytesExhausted
+                            };
+                            caller.rejections.record_rejection(
+                                ResourceKind::DaemonCentralizedCalls,
+                                reason,
+                                format_args!(
+                                    "boot={} session={app} operation={operation} app={} stage=publish_admission used={} limit={} requested={}",
+                                    global.boot, caller.name, rej.used, rej.limit, rej.requested
+                                ),
+                            );
+                            return reject(GlobalState::err_resource(
+                                reason,
+                                "per-session centralized memory limit",
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if !self.calls_lease.try_acquire(&global.calls_quota, pub_bytes) {
+                    let limit = global.calls_quota.limit();
+                    let reason = if pub_bytes > limit {
+                        ResourceReason::SingleItemTooLarge
+                    } else {
+                        ResourceReason::BytesExhausted
+                    };
+                    global.calls_rejections.record_rejection(
+                        ResourceKind::DaemonCentralizedCalls,
+                        reason,
+                        format_args!(
+                            "boot={} session={app} operation={operation} app={} stage=publish_global_budget used={} limit={limit} requested={pub_bytes}",
+                            global.boot,
+                            caller.name,
+                            self.calls_lease.used()
+                        ),
+                    );
+                    return reject(GlobalState::err_resource(
+                        reason,
+                        "centralized memory byte budget",
+                    ));
+                }
                 self.publish(
                     global,
                     handle,
@@ -920,6 +976,8 @@ impl DomainShard {
                     payload,
                     true,
                     &delivered,
+                    pub_bytes,
+                    pub_session_memory,
                 );
                 if is_remaining {
                     return Ok(None);
@@ -998,6 +1056,8 @@ impl DomainShard {
                         payload,
                         already_local,
                         &[],
+                        0,
+                        None,
                     );
                 }
                 Reply::Accepted
@@ -1010,11 +1070,60 @@ impl DomainShard {
                 fire_and_forget,
                 wire_prefix,
             } => {
-                let charged_bytes = pending_metadata_bytes(service.domain.capacity());
+                // Include actual request payload bytes in BOTH per-session and
+                // global centralized memory quotas so total in-flight payload
+                // memory across sessions stays strictly bounded by `centralized_memory_bytes`.
+                let charged_bytes =
+                    pending_metadata_bytes(service.domain.capacity()).saturating_add(payload.len());
+                let (session_call_counted, session_memory) = if caller.role == AppRole::Local {
+                    if let Err((used, limit)) = caller.session_quota.try_acquire_pending_call() {
+                        caller.rejections.record_rejection(
+                            ResourceKind::DaemonCentralizedCalls,
+                            ResourceReason::ItemsExhausted,
+                            format_args!(
+                                "boot={} session={app} operation={operation} app={} stage=session_call_count used={used} limit={limit} requested=1",
+                                global.boot, caller.name
+                            ),
+                        );
+                        return Err(GlobalState::err_resource(
+                            ResourceReason::ItemsExhausted,
+                            "per-session pending centralized call limit",
+                        ));
+                    }
+                    match caller.session_quota.try_reserve_memory(charged_bytes) {
+                        Ok(reservation) => (true, Some(reservation)),
+                        Err(rej) => {
+                            caller.session_quota.release_pending_call();
+                            let reason = if rej.requested > rej.limit {
+                                ResourceReason::SingleItemTooLarge
+                            } else {
+                                ResourceReason::BytesExhausted
+                            };
+                            caller.rejections.record_rejection(
+                                ResourceKind::DaemonCentralizedCalls,
+                                reason,
+                                format_args!(
+                                    "boot={} session={app} operation={operation} app={} stage=session_call_memory used={} limit={} requested={}",
+                                    global.boot, caller.name, rej.used, rej.limit, rej.requested
+                                ),
+                            );
+                            return Err(GlobalState::err_resource(
+                                reason,
+                                "per-session centralized memory limit",
+                            ));
+                        }
+                    }
+                } else {
+                    (false, None)
+                };
                 if !self
                     .calls_lease
                     .try_acquire(&global.calls_quota, charged_bytes)
                 {
+                    if session_call_counted {
+                        caller.session_quota.release_pending_call();
+                    }
+                    drop(session_memory);
                     let limit = global.calls_quota.limit();
                     let reason = if charged_bytes > limit {
                         ResourceReason::SingleItemTooLarge
@@ -1044,6 +1153,8 @@ impl DomainShard {
                     access,
                     context,
                     charged_bytes,
+                    session_memory,
+                    session_call_counted,
                     &mut committed,
                     service,
                     method,
@@ -1053,6 +1164,9 @@ impl DomainShard {
                 );
                 if !committed {
                     self.calls_lease.release(&global.calls_quota, charged_bytes);
+                    if session_call_counted {
+                        caller.session_quota.release_pending_call();
+                    }
                 }
                 return res;
             }
@@ -1134,7 +1248,18 @@ impl DomainShard {
                 if let Some((publisher, s, n)) = notification
                     && self.provider(caller, &s)
                 {
-                    self.publish(global, publisher, &s, n, None, cached.unwrap(), true, &[]);
+                    self.publish(
+                        global,
+                        publisher,
+                        &s,
+                        n,
+                        None,
+                        cached.unwrap(),
+                        true,
+                        &[],
+                        0,
+                        None,
+                    );
                 }
                 self.finish_call(
                     global,
@@ -1178,6 +1303,8 @@ impl DomainShard {
         access: Option<u64>,
         context: &OperationContext,
         charged_bytes: usize,
+        session_memory: Option<someipx_wire::Reservation>,
+        session_call_counted: bool,
         committed: &mut bool,
         service: ServiceKey,
         method: u16,
@@ -1381,6 +1508,8 @@ impl DomainShard {
                 token,
                 Pending {
                     charged_bytes,
+                    session_memory,
+                    session_call_counted,
                     site: CallSite {
                         progress: DispatchProgress {
                             last_confirmed: "handler_queue",

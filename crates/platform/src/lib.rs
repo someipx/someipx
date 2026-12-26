@@ -10,6 +10,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
     Linux,
+    Android,
     MacOs,
     Windows,
     Qnx,
@@ -18,6 +19,8 @@ pub enum Platform {
 pub fn current() -> Platform {
     if cfg!(target_os = "linux") {
         Platform::Linux
+    } else if cfg!(target_os = "android") {
+        Platform::Android
     } else if cfg!(target_os = "macos") {
         Platform::MacOs
     } else if cfg!(target_os = "windows") {
@@ -134,7 +137,7 @@ pub fn bind_macos_interface(
 /// Unprivileged callers have been allowed to use `SO_BINDTODEVICE` since
 /// Linux 5.7; on older unprivileged kernels `EPERM` is ignored so IP binding
 /// and `IP_MULTICAST_ALL=0` remain active.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn bind_linux_interface(socket: &impl std::os::fd::AsFd, interface: &str) -> io::Result<()> {
     if interface.is_empty() || interface == "lo" {
         return Ok(());
@@ -145,8 +148,8 @@ pub fn bind_linux_interface(socket: &impl std::os::fd::AsFd, interface: &str) ->
         Err(error) => Err(error),
     }
 }
-/// Bind a Linux socket by interface index (`ifindex`) via `SO_BINDTODEVICE`.
-#[cfg(target_os = "linux")]
+/// Bind a Linux/Android socket by interface index (`ifindex`) via `SO_BINDTODEVICE`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn bind_linux_interface_index(socket: &impl std::os::fd::AsFd, index: u32) -> io::Result<()> {
     if index == 0 {
         return Ok(());
@@ -163,9 +166,9 @@ pub fn bind_linux_interface_index(socket: &impl std::os::fd::AsFd, index: u32) -
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 interface name"))?;
     bind_linux_interface(socket, interface)
 }
-/// Restrict Linux multicast delivery to memberships explicitly joined on this
+/// Restrict Linux/Android multicast delivery to memberships explicitly joined on this
 /// socket, preventing cross-VLAN leaks when two domains share a group and port.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn disable_linux_multicast_all(
     socket: &impl std::os::fd::AsFd,
     local: SocketAddr,
@@ -256,7 +259,7 @@ pub fn configure_socket_qos(
             }
         }
         if let Some(priority) = qos.so_priority {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 let value = priority as libc::c_int;
                 // SAFETY: `value` is a valid `c_int` living through `setsockopt`.
@@ -277,12 +280,12 @@ pub fn configure_socket_qos(
                     ));
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 let _ = priority;
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "SO_PRIORITY is only supported on Linux",
+                    "SO_PRIORITY is only supported on Linux/Android",
                 ));
             }
         }
@@ -330,8 +333,8 @@ pub fn socket_dscp(socket: &impl std::os::fd::AsFd, local: SocketAddr) -> io::Re
     Ok(((value >> 2) & 0x3f) as u8)
 }
 
-/// Read the kernel-effective Linux `SO_PRIORITY` value.
-#[cfg(target_os = "linux")]
+/// Read the kernel-effective Linux/Android `SO_PRIORITY` value.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn socket_priority(socket: &impl std::os::fd::AsFd) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut value: libc::c_int = 0;
@@ -424,7 +427,7 @@ pub fn configure_tcp_keepalive(
         }
     }
     if let Some(user_timeout_ms) = keepalive.user_timeout_ms {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
             let value = user_timeout_ms as libc::c_uint;
@@ -446,12 +449,12 @@ pub fn configure_tcp_keepalive(
                 ));
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             let _ = user_timeout_ms;
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "TCP_USER_TIMEOUT is only supported on Linux",
+                "TCP_USER_TIMEOUT is only supported on Linux/Android",
             ));
         }
     }
@@ -496,9 +499,9 @@ pub fn bind_domain_udp(
     configure_multicast_ttl(&socket, address, tuning.multicast_ttl)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, address, interface)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     bind_linux_interface(&socket, interface)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     let _ = interface;
     socket.bind(&address.into())?;
     Ok(socket.into())
@@ -523,9 +526,9 @@ pub fn bind_domain_tcp(
     configure_tcp_keepalive(&socket, tuning.tcp_keepalive)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, address, interface)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     bind_linux_interface(&socket, interface)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     let _ = interface;
     // Match std::net::TcpListener's Unix rebind behavior after connections
     // close, without permitting simultaneous listeners on the same endpoint.
@@ -548,9 +551,9 @@ pub fn bind_async_tcp_client(
     configure_tcp_keepalive(&socket, tuning.tcp_keepalive)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, local, interface)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     bind_linux_interface(&socket, interface)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     let _ = interface;
     socket.bind(local)?;
     Ok(socket)
@@ -988,7 +991,7 @@ mod tests {
         assert_eq!(&bytes[..n], b"scoped");
         assert_eq!(peer, sender.local_addr().unwrap());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn linux_multicast_receive_socket_disables_multicast_all() {
         let buffers = SocketTuning::new(SocketBuffers::default().udp(), SocketQos::default());
@@ -1104,12 +1107,12 @@ mod tests {
             dscp: None,
             so_priority: Some(5),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             configure_socket_qos(&sock, "127.0.0.1:0".parse().unwrap(), prio_qos).unwrap();
             assert_eq!(socket_priority(&sock).unwrap(), 5);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             assert_eq!(
                 configure_socket_qos(&sock, "127.0.0.1:0".parse().unwrap(), prio_qos)
@@ -1167,7 +1170,7 @@ mod tests {
             interface,
             SocketTuning::default().with_tcp_keepalive(with_timeout),
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
             let listener = res.expect("Linux TCP_USER_TIMEOUT bind must succeed");
@@ -1185,7 +1188,7 @@ mod tests {
             assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) failed");
             assert_eq!(value, 5_000, "kernel TCP_USER_TIMEOUT mismatch");
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 }
@@ -2068,11 +2071,11 @@ pub fn bind_reusable_udp(
     socket.set_reuse_port(true)?;
     #[cfg(target_os = "macos")]
     bind_macos_interface(&socket, address, interface)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     bind_linux_interface(&socket, interface)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     let _ = interface;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if address.ip().is_multicast() {
         disable_linux_multicast_all(&socket, address)?;
     }

@@ -356,7 +356,7 @@ async fn exhausted_client_prefix_rejects_a_new_notification_interest() {
             let mut store=someipx_config::ConfigStore::new();store.attach("client",vec![document.clone()]).unwrap();
             let(tx,mut rx)=someipx_runtime::runtime_channel(32);
             let session=state.attach_configured("client".into(),tx,&document).unwrap();
-            let declaration=someipx_config::ConfigDocument {schema_version:1,logging:None,domains:document.domains.clone(),services:vec![remote.contract.clone().into()],remote_services:vec![],security_profiles:vec![],source:"proxy".into()};
+            let declaration=someipx_config::ConfigDocument {schema_version:1,logging:None,runtime:None,domains:document.domains.clone(),services:vec![remote.contract.clone().into()],remote_services:vec![],security_profiles:vec![],source:"proxy".into()};
             let(tx,_proxy_rx)=someipx_runtime::runtime_channel(32);
             let service=api(&remote.contract.key());
             state.handle(&session,someipx_ipc::Request {id:1,session:Some(*session),command:someipx_ipc::Command::Use {service:service.clone()}});
@@ -408,18 +408,21 @@ fn selecting_one_transport_preserves_all_endpoints_of_the_shared_group() {
             id: 0x8001,
             groups: vec![1],
             transport: Transport::Udp,
+            tp_separation_time_us: None,
         },
         someipx_config::Event {
             e2e: None,
             id: 0x8002,
             groups: vec![1],
             transport: Transport::Tcp,
+            tp_separation_time_us: None,
         },
         someipx_config::Event {
             e2e: None,
             id: 0x8003,
             groups: vec![2],
             transport: Transport::Udp,
+            tp_separation_time_us: None,
         },
     ];
     // Releasing the UDP event consumer must not release its endpoint:
@@ -450,6 +453,7 @@ fn overlapping_events_do_not_expand_network_groups() {
         id,
         groups,
         transport: Transport::Udp,
+        tp_separation_time_us: None,
     };
     let members = vec![
         event(0x8001, vec![1]),

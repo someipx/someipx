@@ -53,7 +53,7 @@ AUTOSAR 规范中的每一条强制或建议要求均有唯一编号：
 | 数据类型与序列化 | FO §4.1.4–§4.1.5 | PR-064 | `crates/wire/src/codec.rs`、`crates/codegen/src/` | 已核对整数位域承载（00300）、网络序长度与标签（00759）、普通与带标签联合体长度差异（00126、00229）、动态数组与 TLV 跳字段（00114、00205、00217）、TLV 长度宽度继承（00241–00244）及报文偏移对齐（00569、00611） |
 | UDP 承载与多消息处理 | FO §4.2.1–§4.2.1.1 | PR-038、PR-040、PR-041 | `crates/transport/src/datagram.rs`、`crates/wire/src/lib.rs` | 已核实报文级错误处理与同数据报后续合法消息解析 |
 | TCP 承载与流解码 | FO §4.2.1.2 | PR-039、PR-040、PR-041 | `crates/wire/src/lib.rs`、`crates/platform/src/lib.rs`、`crates/daemon/src/async_gateway.rs`、`crates/daemon/src/outbound.rs` | 已核实基于 Length 的流式成帧与跨包解码、同流错误恢复与连接重连恢复 |
-| TP 分片与重组 | FO §4.2.1.4 | PR-043、PR-044、PR-045、PR-046 | `crates/wire/src/tp.rs`、`crates/daemon/src/outbound.rs` | 13 条复核项中 12 条完全通过（含 `PRS_SOMEIP_00731` 可选域级片间发送间隔 `tp_separation_time_us`）；1 条既定产品偏离（容忍有界乱序分片，见下文） |
+| TP 分片与重组 | FO §4.2.1.4 | PR-043、PR-044、PR-045、PR-046 | `crates/wire/src/tp.rs`、`crates/daemon/src/outbound.rs`、`crates/daemon/src/async_gateway.rs` | 13 条复核项中 12 条完全通过（含 `PRS_SOMEIP_00731` 可选域级/服务级/成员级片间发送间隔 `tp_separation_time_us`）；1 条既定产品偏离（容忍有界乱序分片，见下文） |
 | Method 调用与延迟响应 | FO §4.2.2–§4.2.3 | PR-027–PR-031 | `crates/daemon/src/execution.rs`、`crates/daemon/src/outbound.rs` | 已核实区分 RR 与 FF 两种调用方式、异步延迟回复、迟到响应隔离与过载保护 |
 | Event、Notification 与 Field | FO §4.2.4–§4.2.5 | PR-025、PR-026、PR-032–PR-036 | `crates/daemon/src/event_bridge.rs` | 已核实共享订阅合并、协作提供中断保护与 Field 初始值补发机制 |
 | 报文错误与异常输入 | FO §4.2.6、§6.2 | PR-031、PR-048、PR-050 | `crates/wire/src/lib.rs`、`crates/daemon/src/async_gateway.rs` | 已核实非法 Getter 载荷拦截、未就绪错误码回复与格式损坏拒绝 |
@@ -72,7 +72,7 @@ AUTOSAR 规范中的每一条强制或建议要求均有唯一编号：
 
 ### 2. 服务发现时序与组播规范
 - **组播目标与端口绑定（PRS_SOMEIPSD_00500、00501、00600、00601）**：周期性 Offer 与主动 Find 严格使用 SD 组播目标地址，默认以该域的 `SD_PORT` 同时作为本地端口和目的端口。显式指定不同本地端口供非对称测试使用；该模式偏离标准的同端口部署，因此配置生效和离线检查时都会提示。
-- **时序与半周期优化（PRS_SOMEIPSD_00434、00404–00413）**：节点在 Initial Wait 阶段随机取样并忽略收到的 Find。进入稳定期（Main Phase）后，收到 Find 时如果距离上一次广播不足半个周期，采用单播回复；如果达到或超过半个周期，则通过组播回复并重置周期定时器。
+- **时序、静默主阶段与半周期优化（PRS_SOMEIPSD_00356、00404–00413、00421–00423、00434）**：节点在 Initial Wait 阶段随机取样并忽略收到的 Find。进入主阶段（Main Phase）后，若 `cyclic_offer_ms > 0`，收到 Find 时距离上一次广播不足半个周期采用单播回复，达到或超过半个周期则通过组播回复并重置周期定时器；若配置 `cyclic_offer_ms = 0`，完成 Initial Wait 与 Repetition Phase 后不再发送周期组播 Offer（在启用 SD 的域中强制要求 `ttl_seconds = 0xFFFFFF`），且关闭半周期组播优化，仅按标准被动单播回复携带 `Unicast Flag = 1` 的合法 Find。
 - **对端重启识别（PRS_SOMEIPSD_00430、00435、00449）**：系统通过跟踪 Session ID 与 Reboot 标志位的变化识别对端重启。对端重启或收到 StopOffer 时，客户端会立即停止主动 Find 并清理旧路由，等待后续 Offer 到来后重新建立状态。
 
 2026-11-18 按 R24-11 的 `PRS_SOMEIPSD_00449`、`00462`、`00463`、`00577` 复核了 Offer 与 Field 初值请求交错的场景。客户端仍按 Offer 续订，缺少确认时按适用条件发送 Stop/Subscribe，不通过省略恢复报文规避交错。服务端在处理后续单播退订前先尝试发送已排队的确认，避免批量处理输入产生无谓 NACK；真正受阻或已失效的旧注册仍受原有编号校验保护。

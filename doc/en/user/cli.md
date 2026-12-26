@@ -96,8 +96,12 @@ bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
 Profile high latency or bottlenecks without editing application code or enabling debug logs:
 
 ```sh
-# Sample service 0x6a61, method 1 for 10 seconds
+# Sample service 0x6a61, method 1 for 10 seconds (read-only observer; leaves direct channels untouched)
 bin/someipxctl --socket /tmp/someipxd.sock trace 0x6a61 1 10 > trace.json
+
+# Temporarily pause local method direct transport for service 0x6a61 so local calls are captured in `local` stage stats
+# (requires admin authorization; connect to --admin-socket when configured)
+bin/someipxctl --socket /tmp/someipxd-admin.sock trace 0x6a61 1 10 --include-direct > trace.json
 ```
 
 Numeric IDs accept decimal or `0x`-prefixed hexadecimal. When the window ends, extract percentiles and the slowest samples:
@@ -113,11 +117,12 @@ jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' tr
 
 Top-level statistics cover inbound network requests; `local` separately reports same-host calls **forwarded through the daemon's centralized data lane** to a local SDK provider. Both categories have independent sample limits. Local timing starts when the daemon begins handling the request and ends when the reply enters the caller's IPC queue (excluding caller callback execution), so it is not full application-to-application RTT.
 
-> [!NOTE] Local Direct Calls Are Outside `trace` Scope
-> Same-host calls running over local direct transport (`socketpair`) bypass `someipxd` completely and therefore do not appear in `someipxctl trace` or its `local` stats. If a local method shows `0` samples in `trace`, check whether direct transport is active:
-> - Inspect `direct.active_grants` and `direct.centralized_calls_forwarded` in `someipxctl status`, or query `method_path` (C: `sx_app_method_path`) in your application;
-> - For direct-path troubleshooting, inspect `sdk.direct` and `sdk.call` entries in both application logs and correlate them by `boot`, `session`, `peer`, `grant_id`, `generation`, and `operation` (provider `trace_id`);
-> - Measure direct-path latency directly around your application call or inside the provider callback.
+> [!NOTE] Local Direct Calls and `--include-direct` Bounded Sampling
+> By default, same-host calls running over local direct transport (`socketpair`) bypass `someipxd` and do not appear in `local` stats. To profile those calls without modifying or rebuilding applications, pass `--include-direct`:
+> - Because `--include-direct` temporarily alters active direct routing, it requires administrative authorization (`--admin-uid`, optional `--admin-socket`, and `Authorizer`), rejects unauthorized callers with `NotOwner`, and remains available through reserved slots or `--admin-socket` when regular IPC slots are full;
+> - On window start, the daemon pauses new method direct grants for the target `service_id` and revokes active method direct grants via `DirectDetach` (leaving event direct subscriptions intact), routing new local method calls through the centralized path into `local` stage metrics;
+> - Whether the window expires normally or `someipxctl` disconnects early (`SIGINT`/`SIGKILL`), RAII teardown immediately lifts the pause, re-proposes direct channels back to `DirectOnline`, and records `trace_pause` / `trace_resume` in the in-memory flight recorder (`events --category direct`);
+> - Without `--include-direct`, check `direct.active_grants` in `someipxctl status` or inspect `sdk.direct` / `sdk.call` application logs.
 
 - `stages_us`: P50, P95, and P99 latencies per stage in microseconds across complete requests.
 - `slowest`: Detailed per-stage breakdown for the 8 slowest requests.

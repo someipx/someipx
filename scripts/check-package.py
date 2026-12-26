@@ -32,6 +32,9 @@ REQUIRED_FILES = [
     'doc/en/diagrams/thread-model.drawio.svg',
     'rust/examples/sdk-example.toml',
     'rust/.cargo/config.toml',
+    'lib/pkgconfig/someipx.pc',
+    'lib/cmake/someipx/someipxConfig.cmake',
+    'lib/cmake/someipx/someipxConfigVersion.cmake',
     'examples/idl/profiles.toml', 'examples/idl/vehicle.sidl', 'examples/idl/vehicle.override.toml',
     'examples/idl/ets.sidl', 'examples/idl/ets.override.toml',
     'examples/idl/generated/vehicle.rs', 'examples/idl/generated/vehicle.h', 'examples/idl/generated/vehicle.c', 'examples/idl/generated/vehicle.hpp',
@@ -212,10 +215,81 @@ def usage_documentation(package):
     return errors
 
 
+def check_build_descriptors(package, triple):
+    errors = []
+    if triple == 'aarch64-apple-darwin':
+        expected_dynamic = 'libsomeipx_sdk_c.dylib'
+        expected_implib = None
+        disallowed_link_tokens = ()
+    elif '-android' in triple:
+        expected_dynamic = 'libsomeipx_sdk_c.so'
+        expected_implib = None
+        disallowed_link_tokens = ('-lpthread', 'pthread')
+    elif '-linux-' in triple:
+        expected_dynamic = 'libsomeipx_sdk_c.so'
+        expected_implib = None
+        disallowed_link_tokens = ()
+    elif triple == 'x86_64-pc-windows-gnu':
+        expected_dynamic = 'someipx_sdk_c.dll'
+        expected_implib = 'libsomeipx_sdk_c.dll.a'
+        disallowed_link_tokens = ()
+    else:
+        return [f'Unsupported package target: {triple}']
+
+    abs_path_re = re.compile(r'(?:^|[\s"=\':])(?:/(?:Users|home|root|tmp|var|opt|private)/|[A-Za-z]:\\)')
+    descriptor_paths = (
+        'lib/pkgconfig/someipx.pc',
+        'lib/cmake/someipx/someipxConfig.cmake',
+        'lib/cmake/someipx/someipxConfigVersion.cmake',
+    )
+    texts = {}
+    for rel in descriptor_paths:
+        path = package / rel
+        if not path.is_file():
+            errors.append(f'Missing build descriptor: {rel}')
+            continue
+        text = path.read_text()
+        texts[rel] = text
+        if str(ROOT) in text or str(package) in text or abs_path_re.search(text):
+            errors.append(f'Host absolute path leaked in {rel}')
+
+    pc = texts.get('lib/pkgconfig/someipx.pc', '')
+    if pc:
+        for required in ('prefix=${pcfiledir}/../..', 'libdir=', 'includedir=', '-lsomeipx_sdk_c', 'Libs.private:'):
+            if required not in pc:
+                errors.append(f'lib/pkgconfig/someipx.pc missing {required!r}')
+        for forbidden in disallowed_link_tokens:
+            if forbidden in pc:
+                errors.append(f'lib/pkgconfig/someipx.pc must not reference {forbidden!r} on {triple}')
+
+    cmake = texts.get('lib/cmake/someipx/someipxConfig.cmake', '')
+    if cmake:
+        for required in (
+            '${CMAKE_CURRENT_LIST_DIR}',
+            'someipx::sdk_c',
+            'someipx::sdk_c_static',
+            expected_dynamic,
+            'libsomeipx_sdk_c.a',
+        ):
+            if required not in cmake:
+                errors.append(f'lib/cmake/someipx/someipxConfig.cmake missing {required!r}')
+        if expected_implib and expected_implib not in cmake:
+            errors.append(f'lib/cmake/someipx/someipxConfig.cmake missing {expected_implib!r}')
+        for forbidden in disallowed_link_tokens:
+            if forbidden in cmake:
+                errors.append(f'lib/cmake/someipx/someipxConfig.cmake must not reference {forbidden!r} on {triple}')
+
+    ver = texts.get('lib/cmake/someipx/someipxConfigVersion.cmake', '')
+    if ver and 'PACKAGE_VERSION' not in ver:
+        errors.append('lib/cmake/someipx/someipxConfigVersion.cmake missing PACKAGE_VERSION')
+    return errors
+
+
 def validate(package, fix_links, target):
     errors = contents(package) + documentation(package, fix_links) + usage_documentation(package)
     triple, _, baseline = target.partition('.')
     errors.extend(check_binaries(package, triple))
+    errors.extend(check_build_descriptors(package, triple))
     if baseline:
         errors.extend(check_glibc(package, triple, baseline))
     for name in REQUIRED_FILES:

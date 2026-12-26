@@ -188,7 +188,7 @@ user_timeout_ms = 10000  # 可选（仅 Linux）：TCP_USER_TIMEOUT（1..=360000
 #### 组播跳数（`multicast_ttl`）与 TP 片间发送节流（`tp_separation_time_us`）
 
 - **`multicast_ttl`**（`1..=255`，可选）：统一作用于该域的 SOME/IP-SD 组播套接字与 UDP/DTLS 业务组播发送套接字，分别设置 IPv4 `IP_MULTICAST_TTL` 或 IPv6 `IPV6_MULTICAST_HOPS`。需要限制组播仅在本地二层网段内传播时可设为 `1`，跨三层车载网关转发时可按实际跳数调整。
-- **`tp_separation_time_us`**（`0..=1000000`，默认 `0`）：按 `PRS_SOMEIP_00731` 在发送多片 UDP/DTLS SOME/IP-TP 报文时于相邻分片之间插入最小发送间隔（微秒），避免高速 ECU 瞬时突发打满低算力或小缓冲接收端。保持默认 `0` 时维持全速发送并在 Linux 上启用 `sendmmsg` 批量提交。
+- **`tp_separation_time_us`**（`0..=1000000`，默认 `0`）：按 `PRS_SOMEIP_00731` 在发送多片 UDP/DTLS SOME/IP-TP 报文时于相邻分片之间插入最小发送间隔（微秒），避免高速 ECU 瞬时突发打满低算力或小缓冲接收端。支持在 `[[domains]]`、`[[services]]` / `[[remote_services]]` 以及各自的 UDP/DTLS `methods` / `events` 上逐级覆盖（优先级：`member > service > domain`，纯 TCP/TLS 服务或成员设置该项将被拒绝）。共享同一 UDP/DTLS 端口或客户端关联的不同服务/成员可配置不同值，且慢速节流报文不会阻塞共享队列中 `0 µs` 的全速报文（保持 `0` 时在 Linux 上继续启用 `sendmmsg` 批量提交）。
 
 #### `[domains.qos]` 与服务级 `[services.qos]` 以太网 QoS
 
@@ -223,7 +223,7 @@ allowed_subscriber_addresses = ["192.0.2.42"] # 仅在该地址确实用于接�
 [domains.discovery.offer]
 initial_delay_min_ms = 0
 initial_delay_max_ms = 100     # 初始随机等待上限
-cyclic_offer_ms = 1000         # 稳定期周期广播间隔（毫秒）
+cyclic_offer_ms = 1000         # 稳定期周期广播间隔（毫秒，0..=86400000；设为 0 时主阶段仅被动响应 FindService）
 
 [domains.discovery.find]
 initial_delay_min_ms = 0
@@ -266,7 +266,8 @@ someip_receive_return_code = "full_byte"
 | `methods` | 表数组 | 空 | 方法声明列表 |
 | `events` | 表数组 | 空 | 事件声明列表 |
 | `fields` | 表数组 | 空 | Field 声明列表 |
-| `offer_timing` | 表 | 域的 `discovery.offer` | 按字段覆盖域的 Offer 时序 |
+| `offer_timing` | 表 | 域的 `discovery.offer` | 按字段覆盖域的 Offer 时序（支持 `cyclic_offer_ms = 0`） |
+| `tp_separation_time_us` | 整数 | 域默认值 | 可选，服务级 UDP/DTLS TP 片间最小间隔（0～1000000 微秒，纯 TCP/TLS 服务禁止设置） |
 | `multicast_groups` | 表数组 | 空 | 按事件组指定组播目的端点和阈值 |
 | `static_subscribers` | 表数组 | 空 | 按事件组指定静态通知目标 |
 
@@ -279,13 +280,15 @@ someip_receive_return_code = "full_byte"
 cyclic_offer_ms = 1500
 ```
 
-初始等待、重复次数和响应等待仍取域的 `discovery.offer` 设置；域内也没写的字段才取内置默认值。启用 SD 时，服务的 `ttl_seconds × 1000` 不能小于最终的 `cyclic_offer_ms`。
+初始等待、重复次数和响应等待仍取域的 `discovery.offer` 设置；域内也没写的字段才取内置默认值。启用 SD 时：
+- 当最终生效的 `cyclic_offer_ms > 0` 时，服务的 `ttl_seconds × 1000` 不能小于 `cyclic_offer_ms`（`PRS_SOMEIPSD_00356`）；
+- 当最终生效的 `cyclic_offer_ms = 0`（`PRS_SOMEIPSD_00421` / `00422`，完成 Initial Wait 与 Repetition Phase 后进入主阶段不再发送周期组播 Offer，仅被动响应 `FindService`）时，服务的 `ttl_seconds` 必须配置为无限租约 `16777215`（`0xFFFFFF`），防止消费端在无周期续告时租约静默过期。
 
 #### 自动 TP（传输分片）说明
 所有基于 UDP/DTLS 的方法、事件和 Field 访问均在协议栈内部自动启用 TP（SOME/IP-TP）支持。
 - **发送端**：应用提交完整业务载荷。如果数据小于等于 1400 字节，SDK 直接发送单包 UDP；如果超过 1400 字节，底层自动拆分为每片 1392 字节的 TP 分段传输。
 - **接收端**：底层重组器自动处理乱序与片段补齐，重组成完整报文后再交由应用处理。
-- **默认零配置，按需可节流**：无需手动配置 MTU、TP 开关或分片大小；若对端接收缓冲受限，可在所属 `[[domains]]` 中配置 `tp_separation_time_us` 控制片间最小发送间隔。
+- **默认零配置，按需细粒度节流**：无需手动配置 MTU、TP 开关或分片大小；若对端接收缓冲受限，可在 `[[domains]]`、`[[services]]` / `[[remote_services]]` 或具体 UDP/DTLS `methods` / `events` 上配置 `tp_separation_time_us`（`member > service > domain`）控制片间最小发送间隔，共享端口的不同服务可设置不同间隔且互不阻塞。
 
 #### `[[services.fields]]` 字段定义
 ```toml
@@ -369,7 +372,21 @@ handshake_timeout_ms = 5000                           # 握手超时限制（毫
 
 消费端始终检查服务端证书的信任链、有效期和名称。开启 `require_client_auth` 后，必须同时配置服务端身份（`certificate_file` 及 `private_key_file` 或 `private_key_uri`），服务端在 TLS 与 DTLS 上同样强制校验客户端证书、信任链、有效期、可选 CRL 及 `allowed_client_names`。`private_key_uri` 通过 OpenSSL 3 原生 `OSSL_STORE` 在严格非交互模式（`UI_null`）下打开私钥，适合对接 Provider 托管密钥或 PKCS#11 HSM，且与 `private_key_file` 互斥；使用 `file:` scheme 时同样强制执行普通文件校验（拒绝 FIFO 管道、设备文件、目录与非本地 authority）及 4 MiB 大小上限。设置 `crl_file` 后，文件应是单份 PEM 格式的证书吊销列表；文件不可读或格式错误会使配置被拒绝或重载回滚。轮换证书、CA 或吊销列表时，可向 `someipxd` 发送 `SIGHUP` 或执行 [`someipxctl security reload`](cli.md) 触发原子在线更新：重载成功会递增上下文代次并重置现有安全连接、按新上下文重建；仅在重载失败回滚时保持旧上下文与在途连接不受影响。
 
-### 5. SDK 轻量线程档位：`[sdk]`
+### 5. 守护进程部署期资源上限与单应用防饿死配额：`[runtime]`
+
+仅允许在 `someipxd` 启动部署配置中声明可选顶层 `[runtime]` 表，用于按 ECU 内存预算约束全局及单本地应用会话在集中数据通道上的资源占用。**任何本地应用在接入（`Attach`）时提交包含 `[runtime]` 的配置都会被明确拒绝**（不受 `--lock-platform-config` 开关影响）。
+
+```toml
+[runtime]
+max_sessions = 128                     # 本地应用及代理会话上限（1..=1024，默认 128）
+centralized_memory_bytes = 67108864    # 集中路径共享字节总预算（65536..=1073741824，默认 64 MiB）
+max_session_memory_bytes = 8388608     # 单本地会话集中路径最大占用字节数（4096..=centralized_memory_bytes，默认 8 MiB）
+max_session_pending_calls = 4096       # 单本地会话集中路径最大并发未完成调用数（1..=65536，默认 4096）
+```
+
+当同一网络域（同一执行分片）内的单个应用触及 `max_session_memory_bytes` 或 `max_session_pending_calls` 时，仅该应用的新集中调用或事件发布返回 `ResourceExhausted`，同分片的其他正常应用不受影响；该应用释放资源或断开连接后，其配额精确归零。通过 `someipxctl config check` 可离线检查合并后的 `[runtime]` 生效值。
+
+### 6. SDK 轻量线程档位：`[sdk]`
 
 应用配置文件可在 `[sdk]` 表中调整本实例线程池规模（每项合法范围 `1..=16`），使 Rust SDK 与 C SDK 行为一致：
 

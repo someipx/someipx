@@ -31,6 +31,8 @@ struct AppSnapshot {
     name: String,
     generation: u64,
     retained_field_bytes: usize,
+    centralized_memory_bytes: usize,
+    pending_calls: usize,
 }
 
 struct NetworkSessionSnapshot {
@@ -85,7 +87,12 @@ pub struct SnapshotData {
     scheduler_max_us: u64,
     scheduler_over_10ms: u64,
     registry_bytes: usize,
+    registry_bytes_limit: usize,
     centralized_calls_bytes: usize,
+    centralized_calls_bytes_limit: usize,
+    max_sessions: usize,
+    max_session_memory_bytes: usize,
+    max_session_pending_calls: usize,
     active_grants: usize,
     centralized_calls_forwarded: u64,
     recent_failures: Vec<serde_json::Value>,
@@ -119,6 +126,8 @@ impl SnapshotData {
                     "name": text(&app.name),
                     "generation": app.generation,
                     "retained_field_bytes": app.retained_field_bytes,
+                    "centralized_memory_bytes": app.centralized_memory_bytes,
+                    "pending_calls": app.pending_calls,
                 })
             })
             .collect();
@@ -253,16 +262,18 @@ impl SnapshotData {
                 "over_10ms": self.scheduler_over_10ms,
             },
             "capacity": {
-                "sessions_total_including_internal": MAX_SESSIONS,
+                "sessions_total_including_internal": self.max_sessions,
                 "network_sessions_limit": MAX_NETWORK_SESSIONS,
                 "registry_bytes_used": self.registry_bytes,
-                "registry_bytes_limit": REGISTRY_MEMORY_BYTES,
+                "registry_bytes_limit": self.registry_bytes_limit,
                 "centralized_calls_bytes_used": self.centralized_calls_bytes,
-                "centralized_calls_bytes_limit": CENTRALIZED_CALLS_MEMORY_BYTES,
+                "centralized_calls_bytes_limit": self.centralized_calls_bytes_limit,
+                "max_session_memory_bytes": self.max_session_memory_bytes,
+                "max_session_pending_calls": self.max_session_pending_calls,
                 "outbound_pending_per_peer": OUTBOUND_PENDING_CALLS,
                 "callback_probe_history": CALLBACK_PROBE_HISTORY,
                 "session_queue_weight_bytes": SESSION_QUEUE_BYTES,
-                "retained_field_bytes_per_application": SESSION_QUEUE_BYTES,
+                "retained_field_bytes_per_application": self.max_session_memory_bytes,
             },
             "direct": {
                 "active_grants": self.active_grants,
@@ -418,6 +429,8 @@ impl Runtime {
                     name: app.name.clone(),
                     generation: app.session.generation,
                     retained_field_bytes: app.retained_payloads.used(),
+                    centralized_memory_bytes: app.session_quota.memory_used(),
+                    pending_calls: app.session_quota.pending_calls_used(),
                 })
                 .collect();
             let network_sessions: Vec<_> = network_rows
@@ -602,7 +615,12 @@ impl Runtime {
             scheduler_max_us: self.global.scheduler_max_us.load(Ordering::Relaxed),
             scheduler_over_10ms: self.global.scheduler_over_10ms.load(Ordering::Relaxed),
             registry_bytes,
+            registry_bytes_limit: self.global.registry_quota.limit(),
             centralized_calls_bytes,
+            centralized_calls_bytes_limit: self.global.calls_quota.limit(),
+            max_sessions: self.global.max_sessions,
+            max_session_memory_bytes: self.global.max_session_memory_bytes,
+            max_session_pending_calls: self.global.max_session_pending_calls,
             active_grants,
             centralized_calls_forwarded,
             recent_failures,
@@ -681,8 +699,12 @@ impl Runtime {
                 shard.resources.values().map(|r| r.charged_bytes).sum();
             let calls_used_bytes = shard.calls_lease.used();
             let calls_reserved_bytes = shard.calls_lease.reserved();
-            let exact_call_charged_bytes: usize =
-                shard.calls.values().map(|c| c.charged_bytes).sum();
+            let exact_call_charged_bytes: usize = shard
+                .calls
+                .values()
+                .map(|c| c.charged_bytes)
+                .sum::<usize>()
+                .saturating_add(shard.network_publications.charged_bytes);
 
             total_reg_reserved = total_reg_reserved.saturating_add(registry_reserved_bytes);
             total_reg_used = total_reg_used.saturating_add(registry_used_bytes);

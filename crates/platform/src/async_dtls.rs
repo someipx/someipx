@@ -492,6 +492,9 @@ impl Session {
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.inner.socket.get_ref().peer_addr()
     }
+    pub fn is_failed(&self) -> bool {
+        self.inner.failed.get()
+    }
     pub async fn send(&self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
         if bytes.is_empty()
             || bytes.len() > self.plaintext_budget()

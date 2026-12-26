@@ -62,6 +62,12 @@ def verify(package, cargo):
             assert '@rpath/libsomeipx_sdk_c.dylib (' in linked, linked
         run(['sh', '-eu', '-c', code_block(api, '## 用同一份', 'sh')])
         run(['cc', '-std=c99', '-fsyntax-only', 'generated/vehicle.c'])
+        verify_build_descriptors(
+            package,
+            work,
+            env,
+            require_tools=env.get('SOMEIPX_REQUIRE_DESCRIPTOR_TOOLS') == '1',
+        )
 
         processes = []
         streams = []
@@ -128,5 +134,155 @@ def verify(package, cargo):
     print('PASS: extracted README/user paths, offline Rust examples/external project, C linking, code generation and live quick start')
 
 
+def verify_build_descriptors(package, work, env, require_tools=False):
+    import shutil
+    build_dir = work / 'descriptor-check'
+    build_dir.mkdir(parents=True, exist_ok=True)
+    c_src = build_dir / 'probe.c'
+    c_src.write_text(
+        '#include <someipx.h>\n'
+        '#include <stdio.h>\n'
+        'int main(void) {\n'
+        '    if (sx_set_log_level(SX_LOG_WARN) != SX_OK) return 1;\n'
+        '    printf("c-ok\\n");\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    cpp_src = build_dir / 'probe.cpp'
+    cpp_src.write_text(
+        '#include <someipx.hpp>\n'
+        '#include <cstdio>\n'
+        'int main() {\n'
+        '    if (someipx::hooks::set_log_level(SX_LOG_WARN) != SX_OK) return 1;\n'
+        '    std::puts("cpp-ok");\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    cc = env.get('CC', 'cc')
+    cxx = env.get('CXX', 'c++')
+    pc_dir = package / 'lib/pkgconfig'
+    pc_env = dict(env, PKG_CONFIG_PATH=str(pc_dir))
+    rpath = [f'-Wl,-rpath,{package / "lib"}']
+
+    has_pkg_config = bool(shutil.which('pkg-config'))
+    has_cmake = bool(shutil.which('cmake'))
+    if require_tools and (not has_pkg_config or not has_cmake):
+        missing = [tool for tool, present in (('pkg-config', has_pkg_config), ('cmake', has_cmake)) if not present]
+        raise AssertionError(f'Required build descriptor tools missing from PATH: {", ".join(missing)}')
+
+    if has_pkg_config:
+        cflags = shlex.split(subprocess.check_output(
+            ['pkg-config', '--cflags', 'someipx'], env=pc_env, text=True))
+        libs_dyn = shlex.split(subprocess.check_output(
+            ['pkg-config', '--libs', 'someipx'], env=pc_env, text=True))
+        libs_static = shlex.split(subprocess.check_output(
+            ['pkg-config', '--static', '--libs', 'someipx'], env=pc_env, text=True))
+        dyn_bin = build_dir / 'pc-c-dyn'
+        subprocess.run([cc, '-std=c99', str(c_src), *cflags, *libs_dyn, *rpath, '-o', str(dyn_bin)],
+                       env=pc_env, check=True)
+        assert subprocess.check_output([str(dyn_bin)], text=True).strip() == 'c-ok'
+        cpp_bin = build_dir / 'pc-cpp-dyn'
+        subprocess.run([cxx, '-std=c++17', '-fno-exceptions', '-fno-rtti', str(cpp_src),
+                        *cflags, *libs_dyn, *rpath, '-o', str(cpp_bin)],
+                       env=pc_env, check=True)
+        assert subprocess.check_output([str(cpp_bin)], text=True).strip() == 'cpp-ok'
+        static_bin = build_dir / 'pc-c-static'
+        static_flags = [str(package / 'lib/libsomeipx_sdk_c.a') if tok == '-lsomeipx_sdk_c' else tok
+                        for tok in libs_static]
+        subprocess.run([cc, '-std=c99', str(c_src), *cflags, *static_flags, '-o', str(static_bin)],
+                       env=pc_env, check=True)
+        assert subprocess.check_output([str(static_bin)], text=True).strip() == 'c-ok'
+    else:
+        # Parse and expand ${pcfiledir} directly when pkg-config is absent on the host.
+        pc_vars = {'pcfiledir': str(pc_dir)}
+        pc_fields = {}
+        for line in (pc_dir / 'someipx.pc').read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if '=' in line and (':' not in line or line.index('=') < line.index(':')):
+                k, v = line.split('=', 1)
+                for vk, vv in pc_vars.items():
+                    v = v.replace('${' + vk + '}', vv)
+                pc_vars[k.strip()] = v.strip()
+            elif ':' in line:
+                k, v = line.split(':', 1)
+                for vk, vv in pc_vars.items():
+                    v = v.replace('${' + vk + '}', vv)
+                pc_fields[k.strip()] = v.strip()
+        cflags = shlex.split(pc_fields['Cflags'])
+        libs_dyn = shlex.split(pc_fields['Libs'])
+        libs_priv = shlex.split(pc_fields['Libs.private'])
+        dyn_bin = build_dir / 'pc-parsed-dyn'
+        subprocess.run([cc, '-std=c99', str(c_src), *cflags, *libs_dyn, *rpath, '-o', str(dyn_bin)],
+                       env=env, check=True)
+        assert subprocess.check_output([str(dyn_bin)], text=True).strip() == 'c-ok'
+        static_bin = build_dir / 'pc-parsed-static'
+        subprocess.run([cc, '-std=c99', str(c_src), *cflags,
+                        str(package / 'lib/libsomeipx_sdk_c.a'), *libs_priv, '-o', str(static_bin)],
+                       env=env, check=True)
+        assert subprocess.check_output([str(static_bin)], text=True).strip() == 'c-ok'
+        cpp_bin = build_dir / 'pc-parsed-cpp'
+        subprocess.run([cxx, '-std=c++17', '-fno-exceptions', '-fno-rtti', str(cpp_src),
+                        *cflags, *libs_dyn, *rpath, '-o', str(cpp_bin)],
+                       env=env, check=True)
+        assert subprocess.check_output([str(cpp_bin)], text=True).strip() == 'cpp-ok'
+
+    if has_cmake:
+        cmake_src = build_dir / 'cmake-proj'
+        cmake_build = build_dir / 'cmake-build'
+        cmake_src.mkdir()
+        (cmake_src / 'CMakeLists.txt').write_text(
+            'cmake_minimum_required(VERSION 3.16)\n'
+            'project(someipx_pkg_probe C CXX)\n'
+            'find_package(someipx CONFIG REQUIRED)\n'
+            'add_executable(c_dyn probe.c)\n'
+            'target_link_libraries(c_dyn PRIVATE someipx::sdk_c)\n'
+            'set_target_properties(c_dyn PROPERTIES C_STANDARD 99 BUILD_RPATH "${someipx_LIBRARY_DIRS}")\n'
+            'add_executable(cpp_dyn probe.cpp)\n'
+            'target_link_libraries(cpp_dyn PRIVATE someipx::sdk_c)\n'
+            'set_target_properties(cpp_dyn PROPERTIES CXX_STANDARD 17 BUILD_RPATH "${someipx_LIBRARY_DIRS}")\n'
+            'add_executable(c_static probe.c)\n'
+            'target_link_libraries(c_static PRIVATE someipx::sdk_c_static)\n'
+            'set_target_properties(c_static PROPERTIES C_STANDARD 99)\n'
+        )
+        (cmake_src / 'probe.c').write_text(c_src.read_text())
+        (cmake_src / 'probe.cpp').write_text(cpp_src.read_text())
+        subprocess.run(['cmake', '-S', str(cmake_src), '-B', str(cmake_build),
+                        f'-DCMAKE_PREFIX_PATH={package}'], env=env, check=True, timeout=60)
+        subprocess.run(['cmake', '--build', str(cmake_build)], env=env, check=True, timeout=60)
+        assert subprocess.check_output([str(cmake_build / 'c_dyn')], text=True).strip() == 'c-ok'
+        assert subprocess.check_output([str(cmake_build / 'cpp_dyn')], text=True).strip() == 'cpp-ok'
+        assert subprocess.check_output([str(cmake_build / 'c_static')], text=True).strip() == 'c-ok'
+
+    print(
+        f'PASS: build descriptors verified (pkg-config={"cli" if has_pkg_config else "parsed"}, '
+        f'cmake={"verified" if has_cmake else "skipped"})'
+    )
+
+
+def main(argv):
+    descriptors_only = False
+    require_tools = False
+    positional = []
+    for arg in argv:
+        if arg == '--descriptors-only':
+            descriptors_only = True
+        elif arg == '--require-tools':
+            require_tools = True
+        else:
+            positional.append(arg)
+    if descriptors_only:
+        if len(positional) != 1:
+            raise SystemExit('Usage: test-package-usage.py --descriptors-only [--require-tools] <package>')
+        package = Path(positional[0]).resolve()
+        with tempfile.TemporaryDirectory(prefix='sx-desc-', dir='/tmp') as temporary:
+            verify_build_descriptors(package, Path(temporary), dict(os.environ), require_tools=require_tools)
+        return
+    if len(positional) != 2:
+        raise SystemExit('Usage: test-package-usage.py <package> <cargo>')
+    verify(Path(positional[0]).resolve(), positional[1])
+
+
 if __name__ == '__main__':
-    verify(Path(sys.argv[1]).resolve(), sys.argv[2])
+    main(sys.argv[1:])

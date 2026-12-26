@@ -963,7 +963,7 @@ fn prepared_socket(
         s.set_reuse_address(true)?;
         #[cfg(unix)]
         s.set_reuse_port(true)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         someipx_platform::disable_linux_multicast_all(&s, local)?;
     }
     someipx_platform::configure_socket_qos(&s, local, qos)?;
@@ -971,9 +971,9 @@ fn prepared_socket(
     enable_destination_metadata(&s, local)?;
     #[cfg(target_os = "macos")]
     someipx_platform::bind_macos_interface_index(&s, local, interface)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     someipx_platform::bind_linux_interface_index(&s, interface)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     let _ = interface;
     s.bind(&local.into())?;
     let socket: UdpSocket = s.into();

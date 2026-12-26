@@ -161,7 +161,7 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-016 Discovery Timing
 
-**Requirement**: Follow AUTOSAR Initial Wait, Repetition, and Cyclic Offer timers with per-service overrides inheriting from domain defaults. Ignore Finds during Initial Wait; implement half-cycle multicast optimization (`cyclic_offer_ms / 2`) in Main Phase without a toggle. Omit active Find when unconfigured; respond to Offers immediately when subscription response delay is unconfigured. Default local SD port to multicast destination port with a warning on asymmetric test ports.
+**Requirement**: Follow AUTOSAR Initial Wait, Repetition, and Cyclic Offer timers with per-service overrides inheriting from domain defaults, including `cyclic_offer_ms = 0` for a silent Main Phase after Repetition Phase (requiring `ttl_seconds = 0xFFFFFF` in SD-enabled domains). Ignore Finds during Initial Wait; implement half-cycle multicast optimization (`cyclic_offer_ms / 2`) in Main Phase without a toggle when `cyclic_offer_ms > 0`, and disable half-cycle multicast when `cyclic_offer_ms == 0` so valid Finds receive passive replies per spec. Omit active Find when unconfigured; respond to Offers immediately when subscription response delay is unconfigured. Default local SD port to multicast destination port with a warning on asymmetric test ports.
 
 **Acceptance**: Run two instances with different timing schedules in one domain and verify state transitions, send times, and suppression across availability, loss, and recovery.
 
@@ -427,7 +427,7 @@ Quantitative targets and traceability requirements are numbered alongside functi
 
 ### PR-057 Performance Measurement and Benchmarking
 
-**Requirement**: Measure latency, throughput, CPU, and memory under fixed target workloads and benchmark against peer stacks. Support zero-code-change per-service/method timed latency tracing (default off, no payloads logged).
+**Requirement**: Measure latency, throughput, CPU, and memory under fixed target workloads and benchmark against peer stacks. Support zero-code-change per-service/method timed latency tracing (default off, no payloads logged), including an authorized bounded option to temporarily suspend local direct method routing for sampling and automatically restore direct transport on window expiry or early diagnostic disconnect.
 
 **Acceptance**: Benchmark small, large, concurrent, and multi-subscriber workloads (`Q01`) and verify trace filtering, incomplete/dropped accounting, and automatic stop.
 

@@ -109,12 +109,124 @@ if not (destination / 'OpenSSL.txt').is_file():
     raise SystemExit('Missing vendored OpenSSL license')
 NOTICES
 fi
-mkdir -p "$out/bin" "$out/lib" "$out/include" "$out/rust/crates" "$out/doc"
+mkdir -p "$out/bin" "$out/lib" "$out/lib/pkgconfig" "$out/lib/cmake/someipx" "$out/include" "$out/rust/crates" "$out/doc"
 cp "$release_dir/someipxd$exe" "$release_dir/someipxctl$exe" "$release_dir/someipx-gen$exe" "$out/bin/"
 cp "$release_dir/examples/tc8_ets$exe" "$out/bin/"
 cp "$release_dir/$dynamic" "$release_dir/libsomeipx_sdk_c.a" "$out/lib/"
 if [ -n "$import_lib" ]; then cp "$release_dir/$import_lib" "$out/lib/"; fi
 cp crates/sdk-c/include/someipx.h crates/sdk-c/include/someipx.hpp "$out/include/"
+python3 - "$out" "$triple" <<'BUILD_DESCRIPTORS'
+from pathlib import Path
+import re
+import sys
+
+out = Path(sys.argv[1])
+triple = sys.argv[2]
+manifest = Path('crates/sdk-c/Cargo.toml').read_text()
+match = re.search(r'^version\s*=\s*"([^"]+)"', manifest, re.M)
+if not match:
+    raise SystemExit('Unable to determine version from crates/sdk-c/Cargo.toml')
+version = match.group(1)
+parts = version.split('-')[0].split('.')
+major, minor = int(parts[0]), int(parts[1])
+
+if triple == 'aarch64-apple-darwin':
+    dynamic_lib = 'libsomeipx_sdk_c.dylib'
+    import_lib = None
+    pc_libs_private = '-liconv -lSystem -lc -lm'
+    cmake_static_deps = 'iconv;System;c;m'
+elif '-android' in triple:
+    # Android Bionic integrates pthread into libc; linking `-lpthread` fails on NDK.
+    dynamic_lib = 'libsomeipx_sdk_c.so'
+    import_lib = None
+    pc_libs_private = '-ldl -lm'
+    cmake_static_deps = 'dl;m'
+elif '-linux-' in triple:
+    dynamic_lib = 'libsomeipx_sdk_c.so'
+    import_lib = None
+    pc_libs_private = '-lpthread -ldl -lm'
+    cmake_static_deps = 'pthread;dl;m'
+elif triple == 'x86_64-pc-windows-gnu':
+    dynamic_lib = 'someipx_sdk_c.dll'
+    import_lib = 'libsomeipx_sdk_c.dll.a'
+    pc_libs_private = '-lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32'
+    cmake_static_deps = 'ws2_32;userenv;bcrypt;ntdll;advapi32'
+else:
+    raise SystemExit(f'Unsupported package target: {triple}')
+
+pc_text = f"""prefix=${{pcfiledir}}/../..
+exec_prefix=${{prefix}}
+libdir=${{exec_prefix}}/lib
+includedir=${{prefix}}/include
+
+Name: someipx
+Description: Automotive Ethernet SOME/IP C99 and C++17 SDK
+Version: {version}
+Libs: -L${{libdir}} -lsomeipx_sdk_c
+Libs.private: {pc_libs_private}
+Cflags: -I${{includedir}}
+"""
+(out / 'lib/pkgconfig/someipx.pc').write_text(pc_text)
+
+implib_line = (
+    f'    IMPORTED_IMPLIB "${{_SOMEIPX_LIB_DIR}}/{import_lib}"\n'
+    if import_lib else ''
+)
+cmake_config = f"""# Relocatable CMake package configuration for someipx C99 / C++17 SDK.
+get_filename_component(_SOMEIPX_PREFIX "${{CMAKE_CURRENT_LIST_DIR}}/../../.." ABSOLUTE)
+set(_SOMEIPX_INCLUDE_DIR "${{_SOMEIPX_PREFIX}}/include")
+set(_SOMEIPX_LIB_DIR "${{_SOMEIPX_PREFIX}}/lib")
+
+if(NOT TARGET someipx::sdk_c)
+  add_library(someipx::sdk_c SHARED IMPORTED)
+  set_target_properties(someipx::sdk_c PROPERTIES
+    IMPORTED_LOCATION "${{_SOMEIPX_LIB_DIR}}/{dynamic_lib}"
+{implib_line}    INTERFACE_INCLUDE_DIRECTORIES "${{_SOMEIPX_INCLUDE_DIR}}"
+  )
+endif()
+
+if(NOT TARGET someipx::sdk_c_static)
+  add_library(someipx::sdk_c_static STATIC IMPORTED)
+  set_target_properties(someipx::sdk_c_static PROPERTIES
+    IMPORTED_LOCATION "${{_SOMEIPX_LIB_DIR}}/libsomeipx_sdk_c.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${{_SOMEIPX_INCLUDE_DIR}}"
+    INTERFACE_LINK_LIBRARIES "{cmake_static_deps}"
+  )
+endif()
+
+set(someipx_VERSION "{version}")
+set(someipx_INCLUDE_DIRS "${{_SOMEIPX_INCLUDE_DIR}}")
+set(someipx_LIBRARY_DIRS "${{_SOMEIPX_LIB_DIR}}")
+
+unset(_SOMEIPX_LIB_DIR)
+unset(_SOMEIPX_INCLUDE_DIR)
+unset(_SOMEIPX_PREFIX)
+"""
+(out / 'lib/cmake/someipx/someipxConfig.cmake').write_text(cmake_config)
+
+cmake_version = f"""set(PACKAGE_VERSION "{version}")
+
+if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION)
+  set(PACKAGE_VERSION_COMPATIBLE FALSE)
+else()
+  if(PACKAGE_FIND_VERSION_MAJOR EQUAL 0)
+    if(PACKAGE_FIND_VERSION_MINOR EQUAL {minor})
+      set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    else()
+      set(PACKAGE_VERSION_COMPATIBLE FALSE)
+    endif()
+  elseif(PACKAGE_FIND_VERSION_MAJOR EQUAL {major})
+    set(PACKAGE_VERSION_COMPATIBLE TRUE)
+  else()
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+  endif()
+  if(PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)
+    set(PACKAGE_VERSION_EXACT TRUE)
+  endif()
+endif()
+"""
+(out / 'lib/cmake/someipx/someipxConfigVersion.cmake').write_text(cmake_version)
+BUILD_DESCRIPTORS
 for crate in config ipc wire observability sdk-rs codegen; do
  mkdir -p "$out/rust/crates/$crate"
  cp "crates/$crate/Cargo.toml" "$out/rust/crates/$crate/"

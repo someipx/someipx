@@ -30,7 +30,7 @@ use someipx_wire::protocol::return_code;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -56,10 +56,70 @@ pub(crate) struct AdmissionState {
     pub(crate) in_flight_ops: FastMap<u64, InFlightOp>,
 }
 
+/// Per-local-session centralized admission quotas (anti-noisy-neighbor isolation).
+/// Shares one atomic [`ByteBudget`] with `SessionRecord::retained_payloads` so
+/// Field retention, centralized pending calls, and centralized event publications
+/// all contend on a single atomic byte ledger (zero TOCTOU across shards).
+pub(crate) struct SessionQuota {
+    memory: ByteBudget,
+    pending_calls_limit: usize,
+    pending_calls_used: AtomicUsize,
+}
+
+impl SessionQuota {
+    pub(crate) fn new(memory: ByteBudget, pending_calls_limit: usize) -> Self {
+        Self {
+            memory,
+            pending_calls_limit,
+            pending_calls_used: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn memory_used(&self) -> usize {
+        self.memory.used()
+    }
+
+    #[inline]
+    pub(crate) fn pending_calls_used(&self) -> usize {
+        self.pending_calls_used.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_acquire_pending_call(&self) -> Result<(), (usize, usize)> {
+        let mut current = self.pending_calls_used.load(Ordering::Relaxed);
+        loop {
+            if current >= self.pending_calls_limit {
+                return Err((current, self.pending_calls_limit));
+            }
+            match self.pending_calls_used.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(crate) fn release_pending_call(&self) {
+        self.pending_calls_used.fetch_sub(1, Ordering::Release);
+    }
+
+    pub(crate) fn try_reserve_memory(
+        &self,
+        bytes: usize,
+    ) -> Result<someipx_wire::Reservation, someipx_wire::ByteBudgetRejection> {
+        self.memory.try_reserve(bytes)
+    }
+}
+
 pub(crate) struct SessionRecord {
     pub(crate) role: AppRole,
     pub(crate) remote_interest: Option<(ServiceKey, u64)>,
     pub(crate) retained_payloads: ByteBudget,
+    pub(crate) session_quota: SessionQuota,
     pub(crate) session: Session,
     pub(crate) local_client_id: u16,
     pub(crate) e2e_client_ids: RwLock<BTreeMap<String, ClientIdLease>>,
@@ -343,12 +403,15 @@ impl Default for DiagnosticsState {
 }
 
 /// Construction parameters for [`crate::Runtime`]: domain shard count,
-/// hierarchical byte quotas, and optional monotonic clock source for
-/// deterministic virtual-time execution.
+/// session and hierarchical byte quotas, and optional monotonic clock source
+/// for deterministic virtual-time execution.
 pub struct RuntimeConfig {
     pub worker_count: usize,
+    pub max_sessions: usize,
     pub registry_quota_bytes: usize,
     pub calls_quota_bytes: usize,
+    pub max_session_memory_bytes: usize,
+    pub max_session_pending_calls: usize,
     pub quota_chunk_bytes: usize,
     pub clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
@@ -357,8 +420,11 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             worker_count: 1,
+            max_sessions: MAX_SESSIONS,
             registry_quota_bytes: REGISTRY_MEMORY_BYTES,
             calls_quota_bytes: CENTRALIZED_CALLS_MEMORY_BYTES,
+            max_session_memory_bytes: someipx_config::DEFAULT_MAX_SESSION_MEMORY_BYTES,
+            max_session_pending_calls: someipx_config::DEFAULT_MAX_SESSION_PENDING_CALLS,
             quota_chunk_bytes: QUOTA_CHUNK_BYTES,
             clock: None,
         }
@@ -367,6 +433,9 @@ impl Default for RuntimeConfig {
 
 pub(crate) struct GlobalState {
     pub(crate) boot: u64,
+    pub(crate) max_sessions: usize,
+    pub(crate) max_session_memory_bytes: usize,
+    pub(crate) max_session_pending_calls: usize,
     pub(crate) clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
     pub(crate) stopping: AtomicBool,
     pub(crate) sessions: RwLock<SessionTable>,
@@ -381,6 +450,9 @@ pub(crate) struct GlobalState {
     pub(crate) discovered_count: AtomicUsize,
     pub(crate) publish_remaining_rate: someipx_observability::RateLimiter,
     pub(crate) request_trace: request_trace::RequestTrace,
+    /// `u32::MAX` when no `--include-direct` trace pause is active; otherwise
+    /// holds the paused `service_id` (`u32::from(u16)`).
+    pub(crate) direct_trace_paused_service: AtomicU32,
     pub(crate) flight_recorder: Arc<flight_recorder::FlightRecorder>,
     pub(crate) health: Mutex<health::CoreHealth>,
     pub(crate) connections: connections::Monitor,
@@ -399,7 +471,11 @@ pub(crate) struct GlobalState {
 impl GlobalState {
     pub(crate) fn with_config(boot: u64, config: &RuntimeConfig) -> Self {
         assert!(
-            config.registry_quota_bytes > 0 && config.calls_quota_bytes > 0,
+            config.max_sessions > 0
+                && config.registry_quota_bytes > 0
+                && config.calls_quota_bytes > 0
+                && config.max_session_memory_bytes > 0
+                && config.max_session_pending_calls > 0,
             "quota limits must be positive"
         );
         assert!(
@@ -416,6 +492,9 @@ impl GlobalState {
         };
         Self {
             boot,
+            max_sessions: config.max_sessions,
+            max_session_memory_bytes: config.max_session_memory_bytes,
+            max_session_pending_calls: config.max_session_pending_calls,
             clock: config.clock.clone(),
             stopping: AtomicBool::new(false),
             sessions: RwLock::new(SessionTable::default()),
@@ -433,6 +512,7 @@ impl GlobalState {
             discovered_count: AtomicUsize::new(0),
             publish_remaining_rate: someipx_observability::RateLimiter::data_path(),
             request_trace: Default::default(),
+            direct_trace_paused_service: AtomicU32::new(u32::MAX),
             connections: connections::Monitor::with_flight_recorder(Arc::clone(&flight_recorder)),
             flight_recorder,
             health: Mutex::new(health::CoreHealth::default()),
@@ -460,6 +540,11 @@ impl GlobalState {
     #[inline]
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_direct_method_paused(&self, service_id: u16) -> bool {
+        self.direct_trace_paused_service.load(Ordering::Acquire) == u32::from(service_id)
     }
 
     pub(crate) fn err(code: ErrorCode, msg: &str) -> Error {
@@ -536,13 +621,13 @@ impl GlobalState {
             }
         } else {
             let application_sessions = table.apps.len().saturating_sub(table.network_sessions);
-            if application_sessions >= MAX_SESSIONS {
+            if application_sessions >= self.max_sessions {
                 table.rejections.record_rejection(
                     ResourceKind::DaemonSessions,
                     ResourceReason::ItemsExhausted,
                     format_args!(
-                        "boot={} app={name} stage=session_attach used={application_sessions} limit={MAX_SESSIONS} requested=1",
-                        self.boot
+                        "boot={} app={name} stage=session_attach used={application_sessions} limit={} requested=1",
+                        self.boot, self.max_sessions
                     ),
                 );
                 return Err(Self::err_resource(
@@ -672,10 +757,17 @@ impl GlobalState {
         if role == AppRole::NetworkIngress {
             table.network_sessions += 1;
         }
+        let session_memory_limit = if role == AppRole::Local {
+            self.max_session_memory_bytes
+        } else {
+            SESSION_QUEUE_BYTES
+        };
+        let session_memory = ByteBudget::new(session_memory_limit);
         let record = Arc::new(SessionRecord {
             role,
             remote_interest,
-            retained_payloads: ByteBudget::new(SESSION_QUEUE_BYTES),
+            retained_payloads: session_memory.clone(),
+            session_quota: SessionQuota::new(session_memory, self.max_session_pending_calls),
             session,
             local_client_id,
             e2e_client_ids: RwLock::new(e2e_client_ids),
@@ -729,6 +821,9 @@ impl GlobalState {
                 "application unavailable",
             ));
         }
+        // `retained_payloads` shares the exact same atomic `ByteBudget` with
+        // `session_quota`, so Field retention, centralized calls, and queued
+        // publications contend atomically on one ledger with zero TOCTOU.
         match application
             .retained_payloads
             .retain(payload.into_bytes(), 128)

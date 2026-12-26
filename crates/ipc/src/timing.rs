@@ -66,7 +66,7 @@ impl LocalDeadline {
 
     /// Verified cross-process clock used on this platform for local IPC deadlines.
     pub const fn current_clock() -> LocalClockKind {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             LocalClockKind::BootTime
         }
@@ -74,7 +74,7 @@ impl LocalDeadline {
         {
             LocalClockKind::Monotonic
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         {
             LocalClockKind::Unavailable
         }
@@ -82,10 +82,10 @@ impl LocalDeadline {
 
     /// Read the current timestamp in nanoseconds for `kind`, if supported on this host.
     pub fn now_ns(kind: LocalClockKind) -> Option<u64> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
             let clock_id = match kind {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 LocalClockKind::BootTime => libc::CLOCK_BOOTTIME,
                 #[cfg(target_os = "macos")]
                 LocalClockKind::Monotonic => libc::CLOCK_MONOTONIC,
@@ -105,7 +105,7 @@ impl LocalDeadline {
                 .checked_mul(1_000_000_000)?
                 .checked_add(t.tv_nsec as u64)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         {
             let _ = kind;
             None

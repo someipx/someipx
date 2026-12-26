@@ -70,6 +70,7 @@ struct Call {
     wire_prefix: Option<[u8; 8]>,
     payload: someipx_ipc::Payload,
     ff: bool,
+    tp_separation: Duration,
     deadline: Instant,
     result: oneshot::Sender<io::Result<Option<Message>>>,
     permit: Permit,
@@ -275,7 +276,6 @@ impl Outbound {
                     &self.inner.network_interface,
                 )?,
                 tp_timeout_ms: self.inner.tp_timeout_ms,
-                tp_separation_time_us: self.inner.tp_separation_time_us,
                 receive_return_code: self.inner.receive_return_code,
                 budget: self.inner.budget,
                 security: if matches!(transport, Transport::Tls | Transport::Dtls) {
@@ -303,6 +303,11 @@ impl Outbound {
             .is_some_and(|c| !c.protection.profile.method());
         let cancelled = Rc::new(Cell::new(false));
         let _cancellation = Cancellation(cancelled.clone());
+        let tp_separation = Duration::from_micros(u64::from(
+            self.inner
+                .service
+                .effective_tp_separation_time_us(method, self.inner.tp_separation_time_us),
+        ));
         let (tx, rx) = oneshot::channel();
         association
             .requests
@@ -316,6 +321,7 @@ impl Outbound {
                 wire_prefix,
                 payload,
                 ff,
+                tp_separation,
                 deadline,
                 result: tx,
                 permit,
@@ -466,7 +472,6 @@ fn same_physical(a: &Definition, b: &Definition) -> bool {
                 .as_ref()
                 .map(|context| context.context_generation)
         && a.tp_timeout_ms == b.tp_timeout_ms
-        && a.tp_separation_time_us == b.tp_separation_time_us
         && a.receive_return_code == b.receive_return_code
         && a.budget == b.budget
 }
@@ -637,7 +642,6 @@ impl Notifications {
                 &domain.interface,
             )?,
             tp_timeout_ms: domain.tp_reassembly_timeout_ms,
-            tp_separation_time_us: domain.tp_separation_time_us,
             receive_return_code: crate::host::receive_return_code(domain),
             budget: someipx_config::UDP_DATAGRAM_BUDGET,
             security,
@@ -782,7 +786,6 @@ struct Definition {
     target: SocketAddr,
     local: SocketAddr,
     tp_timeout_ms: u64,
-    tp_separation_time_us: u32,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     budget: usize,
     security: Option<crate::endpoint_pool::SecurityContexts>,
@@ -819,6 +822,7 @@ struct SendJob {
     /// Bytes of the 16-byte stream header + payload already written directly.
     stream_offset: usize,
     cfg: TpConfig,
+    tp_separation: Duration,
     deadline: Instant,
 }
 impl SendJob {
@@ -1421,27 +1425,59 @@ fn datagram_events(
     }
     saw_tp
 }
-async fn write_udp_request(
+struct PacedSendJob {
+    job: SendJob,
+    segments: Vec<someipx_wire::Segment>,
+    next_index: usize,
+    next_send: tokio::time::Instant,
+}
+
+async fn send_udp_segment(
     write: &tokio::net::UdpSocket,
     job: &SendJob,
+    segment: &someipx_wire::Segment,
     bytes: &mut Vec<u8>,
-    tp_separation: Duration,
 ) -> io::Result<()> {
-    let parts = segment_parts(&job.message, &job.cfg).map_err(protocol)?;
-    let pace_tp = parts.len() > 1 && !tp_separation.is_zero();
-    #[cfg(target_os = "linux")]
-    if parts.len() > 1 && !pace_tp {
-        let segments: Vec<_> = parts.collect();
-        let total = segments.len();
-        let mut index = 0;
-        while index < total {
-            if !job.binding.binding_current() {
-                return Err(failure(
-                    io::ErrorKind::ConnectionAborted,
-                    "association binding changed during I/O",
-                ));
-            }
-            remaining(job.deadline)?;
+    if !job.binding.binding_current() {
+        return Err(failure(
+            io::ErrorKind::ConnectionAborted,
+            "association binding changed during I/O",
+        ));
+    }
+    remaining(job.deadline)?;
+    segment.encode_into(bytes);
+    let sent = match write.try_send(bytes) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            tokio::time::timeout_at(job.deadline, while_bound(&job.binding, write.send(bytes)))
+                .await
+                .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??
+        }
+        other => other?,
+    };
+    if sent != bytes.len() {
+        return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
+    }
+    Ok(())
+}
+
+async fn write_udp_request_unpaced(
+    write: &tokio::net::UdpSocket,
+    job: &SendJob,
+    segments: &[someipx_wire::Segment],
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    let total = segments.len();
+    let mut index = 0;
+    while index < total {
+        if !job.binding.binding_current() {
+            return Err(failure(
+                io::ErrorKind::ConnectionAborted,
+                "association binding changed during I/O",
+            ));
+        }
+        remaining(job.deadline)?;
+        #[cfg(target_os = "linux")]
+        if total > 1 {
             let burst_end =
                 (((index / NETWORK_DATAGRAM_BURST) + 1) * NETWORK_DATAGRAM_BURST).min(total);
             if let Some(batch) = someipx_transport::datagram::try_send_segments(
@@ -1465,63 +1501,13 @@ async fn write_udp_request(
                     }
                 }
             }
-            segments[index].encode_into(bytes);
-            let sent = match write.try_send(bytes) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::timeout_at(
-                    job.deadline,
-                    while_bound(&job.binding, write.send(bytes)),
-                )
-                .await
-                .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??,
-                other => other?,
-            };
-            if sent != bytes.len() {
-                return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
-            }
-            index += 1;
-            if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
-                tokio::task::yield_now().await;
-            }
         }
-        return Ok(());
-    }
-    for (index, part) in parts.enumerate() {
-        if index != 0 {
-            if pace_tp {
-                // PRS_SOMEIP_00731: space consecutive TP segments by separation time.
-                tokio::time::timeout_at(
-                    job.deadline,
-                    while_bound(&job.binding, async {
-                        tokio::time::sleep(tp_separation).await;
-                        Ok(())
-                    }),
-                )
-                .await
-                .map_err(|_| failure(io::ErrorKind::TimedOut, "TP separation deadline"))??;
-            } else if index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
-                // Yield between bursts, never between the final send and
-                // its timestamp: a fast response is gated by that timestamp.
-                tokio::task::yield_now().await;
-            }
-        }
-        if !job.binding.binding_current() {
-            return Err(failure(
-                io::ErrorKind::ConnectionAborted,
-                "association binding changed during I/O",
-            ));
-        }
-        remaining(job.deadline)?;
-        part.encode_into(bytes);
-        let sent = match write.try_send(bytes) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                tokio::time::timeout_at(job.deadline, while_bound(&job.binding, write.send(bytes)))
-                    .await
-                    .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??
-            }
-            other => other?,
-        };
-        if sent != bytes.len() {
-            return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
+        send_udp_segment(write, job, &segments[index], bytes).await?;
+        index += 1;
+        if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+            // Yield between bursts, never between the final send and
+            // its timestamp: a fast response is gated by that timestamp.
+            tokio::task::yield_now().await;
         }
     }
     Ok(())
@@ -1531,7 +1517,6 @@ async fn datagram(
     budget: usize,
     members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
     tp_timeout_ms: u64,
-    tp_separation: Duration,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
 ) -> Connection {
@@ -1612,30 +1597,220 @@ async fn datagram(
     let busy = writer_busy.clone();
     tasks.spawn_local(async move {
         let mut bytes = Vec::new();
-        while let Some(job) = jobs.recv().await {
-            if job.cancelled.get() || Instant::now() >= job.deadline {
-                continue;
+        // PRS_SOMEIP_00731 + PRS_SOMEIP_00742/00750: pace multi-segment TP jobs
+        // per message without blocking distinct `(service_id, method_id)` streams,
+        // while keeping same-stream messages strictly FIFO so TP sessions never
+        // interleave or overtake each other on the wire.
+        let mut paced: Vec<PacedSendJob> = Vec::new();
+        let mut deferred: HashMap<(u16, u16), VecDeque<SendJob>> = HashMap::new();
+
+        macro_rules! dispatch_udp_job {
+            ($job:expr) => {{
+                let job: SendJob = $job;
+                if job.cancelled.get() || Instant::now() >= job.deadline {
+                    Ok(false)
+                } else {
+                    busy.set(true);
+                    let segments: Vec<_> =
+                        match segment_parts(&job.message, &job.cfg).map_err(protocol) {
+                            Ok(parts) => parts.collect(),
+                            Err(e) => {
+                                busy.set(!paced.is_empty() || !deferred.is_empty());
+                                writer_readiness.fail(e.kind(), &e.to_string());
+                                let _ = tx.send(Event::Failed(e)).await;
+                                return;
+                            }
+                        };
+                    if segments.len() <= 1 || job.tp_separation.is_zero() {
+                        let result =
+                            write_udp_request_unpaced(&write, &job, &segments, &mut bytes).await;
+                        busy.set(!paced.is_empty() || !deferred.is_empty());
+                        match result {
+                            Ok(()) => {
+                                job.mark_written();
+                                if job.ff
+                                    && tx
+                                        .send(Event::Sent(PendingKey::from_message(&job.message)))
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                                Ok(false)
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                                // Only this request missed its own deadline; keep shared socket alive.
+                                Ok(false)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        let result = send_udp_segment(&write, &job, &segments[0], &mut bytes).await;
+                        match result {
+                            Ok(()) => {
+                                let next_send = tokio::time::Instant::now() + job.tp_separation;
+                                paced.push(PacedSendJob {
+                                    job,
+                                    segments,
+                                    next_index: 1,
+                                    next_send,
+                                });
+                                busy.set(true);
+                                Ok(true)
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                                busy.set(!paced.is_empty() || !deferred.is_empty());
+                                Ok(false)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            }};
+        }
+
+        macro_rules! drain_deferred_udp {
+            ($key:expr) => {{
+                let key = $key;
+                loop {
+                    let next_job = deferred.get_mut(&key).and_then(VecDeque::pop_front);
+                    if deferred.get(&key).is_some_and(VecDeque::is_empty) {
+                        deferred.remove(&key);
+                    }
+                    let Some(job) = next_job else {
+                        break;
+                    };
+                    match dispatch_udp_job!(job) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => {
+                            busy.set(!paced.is_empty() || !deferred.is_empty());
+                            writer_readiness.fail(e.kind(), &e.to_string());
+                            let _ = tx.send(Event::Failed(e)).await;
+                            return;
+                        }
+                    }
+                }
+                busy.set(!paced.is_empty() || !deferred.is_empty());
+            }};
+        }
+
+        loop {
+            let earliest = paced.iter().map(|p| p.next_send).min();
+            enum Wake {
+                Incoming(Option<SendJob>),
+                PacedDue,
             }
-            busy.set(true);
-            let result = write_udp_request(&write, &job, &mut bytes, tp_separation).await;
-            busy.set(false);
-            match result {
-                Ok(()) => {
-                    // A TP request is complete only after its final datagram.
-                    job.mark_written();
-                    if job.ff
-                        && tx
-                            .send(Event::Sent(PendingKey::from_message(&job.message)))
-                            .await
-                            .is_err()
+            let wake = tokio::select! {
+                incoming = jobs.recv() => Wake::Incoming(incoming),
+                _ = async {
+                    match earliest {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if earliest.is_some() => Wake::PacedDue,
+            };
+            match wake {
+                Wake::Incoming(None) => break,
+                Wake::Incoming(Some(job)) => {
+                    if job.cancelled.get() || Instant::now() >= job.deadline {
+                        continue;
+                    }
+                    let key = (job.message.service_id, job.message.method_id);
+                    if paced
+                        .iter()
+                        .any(|p| (p.job.message.service_id, p.job.message.method_id) == key)
                     {
+                        deferred.entry(key).or_default().push_back(job);
+                        busy.set(true);
+                        continue;
+                    }
+                    if let Err(e) = dispatch_udp_job!(job) {
+                        busy.set(!paced.is_empty() || !deferred.is_empty());
+                        writer_readiness.fail(e.kind(), &e.to_string());
+                        let _ = tx.send(Event::Failed(e)).await;
                         break;
                     }
                 }
-                Err(e) => {
-                    writer_readiness.fail(e.kind(), &e.to_string());
-                    let _ = tx.send(Event::Failed(e)).await;
-                    break;
+                Wake::PacedDue => {
+                    let now = tokio::time::Instant::now();
+                    let mut i = 0;
+                    let mut completed_keys: Vec<(u16, u16)> = Vec::new();
+                    let mut fatal = false;
+                    while i < paced.len() {
+                        if paced[i].job.cancelled.get() || now >= paced[i].job.deadline {
+                            let removed = paced.swap_remove(i);
+                            completed_keys.push((
+                                removed.job.message.service_id,
+                                removed.job.message.method_id,
+                            ));
+                            continue;
+                        }
+                        if paced[i].next_send > now {
+                            i += 1;
+                            continue;
+                        }
+                        let idx = paced[i].next_index;
+                        let result = send_udp_segment(
+                            &write,
+                            &paced[i].job,
+                            &paced[i].segments[idx],
+                            &mut bytes,
+                        )
+                        .await;
+                        match result {
+                            Ok(()) => {
+                                if idx + 1 >= paced[i].segments.len() {
+                                    let finished = paced.swap_remove(i);
+                                    let key = (
+                                        finished.job.message.service_id,
+                                        finished.job.message.method_id,
+                                    );
+                                    // A TP request is complete only after its final datagram.
+                                    finished.job.mark_written();
+                                    if finished.job.ff
+                                        && tx
+                                            .send(Event::Sent(PendingKey::from_message(
+                                                &finished.job.message,
+                                            )))
+                                            .await
+                                            .is_err()
+                                    {
+                                        fatal = true;
+                                        break;
+                                    }
+                                    completed_keys.push(key);
+                                } else {
+                                    paced[i].next_index = idx + 1;
+                                    paced[i].next_send =
+                                        tokio::time::Instant::now() + paced[i].job.tp_separation;
+                                    i += 1;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                                // Only this paced request missed its own deadline; keep shared socket alive.
+                                let removed = paced.swap_remove(i);
+                                completed_keys.push((
+                                    removed.job.message.service_id,
+                                    removed.job.message.method_id,
+                                ));
+                            }
+                            Err(e) => {
+                                writer_readiness.fail(e.kind(), &e.to_string());
+                                let _ = tx.send(Event::Failed(e)).await;
+                                fatal = true;
+                                break;
+                            }
+                        }
+                    }
+                    if fatal {
+                        busy.set(!paced.is_empty() || !deferred.is_empty());
+                        break;
+                    }
+                    for key in completed_keys {
+                        drain_deferred_udp!(key);
+                    }
+                    busy.set(!paced.is_empty() || !deferred.is_empty());
                 }
             }
         }
@@ -1658,7 +1833,6 @@ async fn dtls(
     socket: someipx_platform::async_dtls::Session,
     members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
     tp_timeout_ms: u64,
-    tp_separation: Duration,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
 ) -> Connection {
@@ -1710,54 +1884,229 @@ async fn dtls(
     });
     let busy = writer_busy.clone();
     tasks.spawn_local(async move {
-        while let Some(job) = jobs.recv().await {
-            if job.cancelled.get() || Instant::now() >= job.deadline {
-                continue;
-            }
-            busy.set(true);
-            let result = async {
-                let parts = segment_parts(&job.message, &job.cfg).map_err(protocol)?;
-                let pace_tp = parts.len() > 1 && !tp_separation.is_zero();
-                for (index, part) in parts.enumerate() {
-                    if index != 0 && pace_tp {
-                        tokio::time::timeout_at(
-                            job.deadline,
-                            while_bound(&job.binding, async {
-                                tokio::time::sleep(tp_separation).await;
-                                Ok(())
-                            }),
-                        )
-                        .await
-                        .map_err(|_| {
-                            failure(io::ErrorKind::TimedOut, "TP separation deadline")
-                        })??;
+        // PRS_SOMEIP_00731 + PRS_SOMEIP_00742/00750: enforce per-(service, method)
+        // FIFO serialization for paced DTLS TP bursts while allowing distinct
+        // streams to proceed without head-of-line delay.
+        let mut paced: Vec<PacedSendJob> = Vec::new();
+        let mut deferred: HashMap<(u16, u16), VecDeque<SendJob>> = HashMap::new();
+
+        macro_rules! dispatch_dtls_job {
+            ($job:expr) => {{
+                let job: SendJob = $job;
+                if job.cancelled.get() || Instant::now() >= job.deadline {
+                    Ok(false)
+                } else {
+                    busy.set(true);
+                    let segments: Vec<_> =
+                        match segment_parts(&job.message, &job.cfg).map_err(protocol) {
+                            Ok(parts) => parts.collect(),
+                            Err(e) => {
+                                busy.set(!paced.is_empty() || !deferred.is_empty());
+                                writer_readiness.fail(e.kind(), &e.to_string());
+                                let _ = tx.send(Event::Failed(e)).await;
+                                return;
+                            }
+                        };
+                    if segments.len() <= 1 || job.tp_separation.is_zero() {
+                        let result = async {
+                            for part in &segments {
+                                let timeout = remaining(job.deadline)?;
+                                while_bound(&job.binding, socket.send(&part.encode(), timeout))
+                                    .await?;
+                            }
+                            Ok::<_, io::Error>(())
+                        }
+                        .await;
+                        busy.set(!paced.is_empty() || !deferred.is_empty());
+                        match result {
+                            Ok(()) => {
+                                job.mark_written();
+                                if job.ff
+                                    && tx
+                                        .send(Event::Sent(PendingKey::from_message(&job.message)))
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                                Ok(false)
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut && !socket.is_failed() => {
+                                // Only this request missed its own deadline before poisoning DTLS state.
+                                Ok(false)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        let result = async {
+                            let timeout = remaining(job.deadline)?;
+                            while_bound(&job.binding, socket.send(&segments[0].encode(), timeout))
+                                .await
+                        }
+                        .await;
+                        match result {
+                            Ok(_) => {
+                                let next_send = tokio::time::Instant::now() + job.tp_separation;
+                                paced.push(PacedSendJob {
+                                    job,
+                                    segments,
+                                    next_index: 1,
+                                    next_send,
+                                });
+                                busy.set(true);
+                                Ok(true)
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut && !socket.is_failed() => {
+                                busy.set(!paced.is_empty() || !deferred.is_empty());
+                                Ok(false)
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
-                    while_bound(
-                        &job.binding,
-                        socket.send(&part.encode(), remaining(job.deadline)?),
-                    )
-                    .await?;
                 }
-                Ok::<_, io::Error>(())
+            }};
+        }
+
+        macro_rules! drain_deferred_dtls {
+            ($key:expr) => {{
+                let key = $key;
+                loop {
+                    let next_job = deferred.get_mut(&key).and_then(VecDeque::pop_front);
+                    if deferred.get(&key).is_some_and(VecDeque::is_empty) {
+                        deferred.remove(&key);
+                    }
+                    let Some(job) = next_job else {
+                        break;
+                    };
+                    match dispatch_dtls_job!(job) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => {
+                            busy.set(!paced.is_empty() || !deferred.is_empty());
+                            writer_readiness.fail(e.kind(), &e.to_string());
+                            let _ = tx.send(Event::Failed(e)).await;
+                            return;
+                        }
+                    }
+                }
+                busy.set(!paced.is_empty() || !deferred.is_empty());
+            }};
+        }
+
+        loop {
+            let earliest = paced.iter().map(|p| p.next_send).min();
+            enum Wake {
+                Incoming(Option<SendJob>),
+                PacedDue,
             }
-            .await;
-            busy.set(false);
-            match result {
-                Ok(()) => {
-                    job.mark_written();
-                    if job.ff
-                        && tx
-                            .send(Event::Sent(PendingKey::from_message(&job.message)))
-                            .await
-                            .is_err()
+            let wake = tokio::select! {
+                incoming = jobs.recv() => Wake::Incoming(incoming),
+                _ = async {
+                    match earliest {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if earliest.is_some() => Wake::PacedDue,
+            };
+            match wake {
+                Wake::Incoming(None) => break,
+                Wake::Incoming(Some(job)) => {
+                    if job.cancelled.get() || Instant::now() >= job.deadline {
+                        continue;
+                    }
+                    let key = (job.message.service_id, job.message.method_id);
+                    if paced
+                        .iter()
+                        .any(|p| (p.job.message.service_id, p.job.message.method_id) == key)
                     {
+                        deferred.entry(key).or_default().push_back(job);
+                        busy.set(true);
+                        continue;
+                    }
+                    if let Err(e) = dispatch_dtls_job!(job) {
+                        busy.set(!paced.is_empty() || !deferred.is_empty());
+                        writer_readiness.fail(e.kind(), &e.to_string());
+                        let _ = tx.send(Event::Failed(e)).await;
                         break;
                     }
                 }
-                Err(e) => {
-                    writer_readiness.fail(e.kind(), &e.to_string());
-                    let _ = tx.send(Event::Failed(e)).await;
-                    break;
+                Wake::PacedDue => {
+                    let now = tokio::time::Instant::now();
+                    let mut i = 0;
+                    let mut completed_keys: Vec<(u16, u16)> = Vec::new();
+                    let mut fatal = false;
+                    while i < paced.len() {
+                        if paced[i].job.cancelled.get() || now >= paced[i].job.deadline {
+                            let removed = paced.swap_remove(i);
+                            completed_keys
+                                .push((removed.job.message.service_id, removed.job.message.method_id));
+                            continue;
+                        }
+                        if paced[i].next_send > now {
+                            i += 1;
+                            continue;
+                        }
+                        let idx = paced[i].next_index;
+                        let result = async {
+                            let timeout = remaining(paced[i].job.deadline)?;
+                            while_bound(
+                                &paced[i].job.binding,
+                                socket.send(&paced[i].segments[idx].encode(), timeout),
+                            )
+                            .await
+                        }
+                        .await;
+                        match result {
+                            Ok(_) => {
+                                if idx + 1 >= paced[i].segments.len() {
+                                    let finished = paced.swap_remove(i);
+                                    let key = (
+                                        finished.job.message.service_id,
+                                        finished.job.message.method_id,
+                                    );
+                                    finished.job.mark_written();
+                                    if finished.job.ff
+                                        && tx
+                                            .send(Event::Sent(PendingKey::from_message(
+                                                &finished.job.message,
+                                            )))
+                                            .await
+                                            .is_err()
+                                    {
+                                        fatal = true;
+                                        break;
+                                    }
+                                    completed_keys.push(key);
+                                } else {
+                                    paced[i].next_index = idx + 1;
+                                    paced[i].next_send =
+                                        tokio::time::Instant::now() + paced[i].job.tp_separation;
+                                    i += 1;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut && !socket.is_failed() => {
+                                let removed = paced.swap_remove(i);
+                                completed_keys.push((
+                                    removed.job.message.service_id,
+                                    removed.job.message.method_id,
+                                ));
+                            }
+                            Err(e) => {
+                                writer_readiness.fail(e.kind(), &e.to_string());
+                                let _ = tx.send(Event::Failed(e)).await;
+                                fatal = true;
+                                break;
+                            }
+                        }
+                    }
+                    if fatal {
+                        busy.set(!paced.is_empty() || !deferred.is_empty());
+                        break;
+                    }
+                    for key in completed_keys {
+                        drain_deferred_dtls!(key);
+                    }
+                    busy.set(!paced.is_empty() || !deferred.is_empty());
                 }
             }
         }
@@ -1856,7 +2205,6 @@ async fn connect_work(
     client_id: Rc<ClientId>,
 ) -> io::Result<Connection> {
     let target = d.target;
-    let tp_separation = Duration::from_micros(u64::from(d.tp_separation_time_us));
     match d.transport {
         Transport::Udp => {
             let socket = if d.local.port() != 0 {
@@ -1879,7 +2227,6 @@ async fn connect_work(
                 d.budget,
                 members,
                 d.tp_timeout_ms,
-                tp_separation,
                 d.receive_return_code,
                 diagnostic,
             )
@@ -1960,7 +2307,6 @@ async fn connect_work(
                     session,
                     members,
                     d.tp_timeout_ms,
-                    tp_separation,
                     d.receive_return_code,
                     diagnostic,
                 )
@@ -2749,6 +3095,7 @@ async fn submit(
         ff: call.ff,
         stream_offset,
         cfg,
+        tp_separation: call.tp_separation,
         deadline: call.deadline,
     }) {
         Ok(()) => {

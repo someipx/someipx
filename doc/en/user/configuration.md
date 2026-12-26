@@ -187,7 +187,7 @@ Omit this table to leave OS defaults untouched. Setting `user_timeout_ms` on non
 #### Multicast Hop Limit (`multicast_ttl`) and Outbound TP Pacing (`tp_separation_time_us`)
 
 - **`multicast_ttl`** (`1..=255`, optional): Applied to both SOME/IP-SD and UDP/DTLS business multicast sockets (`IP_MULTICAST_TTL` on IPv4, `IPV6_MULTICAST_HOPS` on IPv6). Set `1` to keep multicast on the local L2 segment or raise it when traversing L3 automotive gateways.
-- **`tp_separation_time_us`** (`0..=1_000_000`, default `0`): Enforces a minimum inter-segment spacing in microseconds (`PRS_SOMEIP_00731`) when sending multi-segment UDP/DTLS SOME/IP-TP payloads so fast ECUs do not overrun constrained receivers. Leaving it at `0` keeps full-rate transmission and Linux `sendmmsg` batching.
+- **`tp_separation_time_us`** (`0..=1_000_000`, default `0`): Enforces a minimum inter-segment spacing in microseconds (`PRS_SOMEIP_00731`) when sending multi-segment UDP/DTLS SOME/IP-TP payloads so fast ECUs do not overrun constrained receivers. Overrides follow `member > service > domain` across `[[domains]]`, `[[services]]` / `[[remote_services]]`, and UDP/DTLS `methods` / `events` (explicitly rejected on pure TCP/TLS services or members). Distinct services sharing a UDP/DTLS port or client association may configure different values without blocking `0 µs` unpaced messages on the same writer (`0` keeps full-rate transmission and Linux `sendmmsg` batching).
 
 #### `[domains.qos]` and Service-Level QoS
 
@@ -222,7 +222,7 @@ allowed_subscriber_addresses = ["192.0.2.42"] # Only when that address is legiti
 [domains.discovery.offer]
 initial_delay_min_ms = 0
 initial_delay_max_ms = 100     # Upper bound of random initial wait
-cyclic_offer_ms = 1000         # Main-phase cyclic Offer period (ms)
+cyclic_offer_ms = 1000         # Main-phase cyclic Offer period (ms, 0..=86400000; 0 = silent Main Phase, passive Find responder only)
 
 [domains.discovery.find]
 initial_delay_min_ms = 0
@@ -265,7 +265,8 @@ someip_receive_return_code = "full_byte"
 | `methods` | table array | Empty | Method declarations |
 | `events` | table array | Empty | Event declarations |
 | `fields` | table array | Empty | Field declarations |
-| `offer_timing` | table | Domain `discovery.offer` | Per-field overrides of the domain Offer schedule |
+| `offer_timing` | table | Domain `discovery.offer` | Per-field overrides of the domain Offer schedule (supports `cyclic_offer_ms = 0`) |
+| `tp_separation_time_us` | integer | Domain default | Optional service-level UDP/DTLS TP inter-segment spacing (`0..=1000000` µs; rejected on pure TCP/TLS services) |
 | `multicast_groups` | table array | Empty | Per-eventgroup multicast endpoint and subscriber threshold |
 | `static_subscribers` | table array | Empty | Per-eventgroup static notification targets |
 
@@ -278,13 +279,15 @@ To override only one service's cyclic announcement interval:
 cyclic_offer_ms = 1500
 ```
 
-Unspecified fields inherit from `[domains.discovery.offer]` and then built-in defaults. When SD is enabled, `ttl_seconds * 1000` must be at least the effective `cyclic_offer_ms`.
+Unspecified fields inherit from `[domains.discovery.offer]` and then built-in defaults. When SD is enabled:
+- For `cyclic_offer_ms > 0`, `ttl_seconds * 1000` must be at least the effective `cyclic_offer_ms` (`PRS_SOMEIPSD_00356`);
+- For `cyclic_offer_ms = 0` (`PRS_SOMEIPSD_00421` / `00422`, silent Main Phase with no periodic multicast Offers after Initial Wait and Repetition Phase, responding passively to incoming `FindService`), `ttl_seconds` must be infinite (`16777215` / `0xFFFFFF`) so consumer leases do not expire silently.
 
 #### Automatic SOME/IP-TP Segmentation
 All UDP/DTLS methods, events, and fields enable SOME/IP-TP automatically:
 - **Sender**: Payloads `<= 1400` bytes go as a single UDP datagram; larger payloads automatically segment into 1,392-byte TP segments.
 - **Receiver**: Automatically handles bounded out-of-order segments and delivers complete reassembled payloads to applications.
-- **Zero configuration by default, optional pacing**: No manual MTU, TP flag, or segment size tuning is required; when targeting receivers with tight buffers, set `tp_separation_time_us` on the owning `[[domains]]` entry to pace outbound segments.
+- **Zero configuration by default, fine-grained optional pacing**: No manual MTU, TP flag, or segment size tuning is required; when targeting receivers with tight buffers, set `tp_separation_time_us` at the domain, service, or UDP/DTLS member level (`member > service > domain`). Distinct services sharing a UDP/DTLS port may use different pacing intervals without leaking delay to `0 µs` services.
 
 #### `[[services.fields]]` Field Definitions
 ```toml
@@ -370,7 +373,21 @@ handshake_timeout_ms = 5000                           # Handshake timeout (ms)
 
 Consumers always verify certificate chain, validity dates, and hostname/IP identity. Setting `require_client_auth = true` requires server identity (`certificate_file` plus `private_key_file` or `private_key_uri`), and servers enforce the same chain, validity, optional CRL, and `allowed_client_names` checks for clients on both TLS and DTLS. `private_key_uri` loads private keys non-interactively (`UI_null()`) via OpenSSL 3 `OSSL_STORE` (for provider-managed or PKCS#11 HSM keys) and is mutually exclusive with `private_key_file`; `file:` URIs enforce the same regular-file check (rejecting FIFOs, devices, directories, and non-local authorities) and 4 MiB size limit as `private_key_file`. When `crl_file` is set, unreadable or malformed CRLs fail load or roll back reload. Rotate certificates, CAs, or CRLs online via `SIGHUP` or [`someipxctl security reload`](cli.md): a successful reload bumps `context_generation` and resets existing secure connections so they rebuild under the new context; only a failed reload rolls back without disturbing existing contexts or in-flight connections.
 
-### 5. SDK Thread Pool Sizing: `[sdk]`
+### 5. Daemon Deployment Resource Limits and Per-Session Isolation: `[runtime]`
+
+An optional top-level `[runtime]` table may be declared only in `someipxd` startup deployment configurations to bound node-wide centralized memory and isolate noisy local applications. **Any application submitting `[runtime]` during IPC `Attach` is rejected immediately**, regardless of `--lock-platform-config`.
+
+```toml
+[runtime]
+max_sessions = 128                     # Local application and proxy session ceiling (1..=1024, default 128)
+centralized_memory_bytes = 67108864    # Shared centralized path byte budget (65536..=1073741824, default 64 MiB)
+max_session_memory_bytes = 8388608     # Per-local-session centralized memory cap (4096..=centralized_memory_bytes, default 8 MiB)
+max_session_pending_calls = 4096       # Per-local-session pending centralized call cap (1..=65536, default 4096)
+```
+
+When one local application hits `max_session_memory_bytes` or `max_session_pending_calls`, only that application receives `ResourceExhausted` while sibling applications on the same domain shard continue operating normally. Releasing operations or disconnecting returns the session's accounted usage to zero. `someipxctl config check` prints the merged `[runtime]` settings offline.
+
+### 6. SDK Thread Pool Sizing: `[sdk]`
 
 Applications can tune per-instance worker pool sizes (each `1..=16`) in the `[sdk]` TOML table consistently across Rust and C SDKs:
 

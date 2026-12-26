@@ -178,6 +178,7 @@ async fn service_worker(
     let declaration = someipx_config::ConfigDocument {
         schema_version: 1,
         logging: None,
+        runtime: None,
         domains: vec![domain.clone()],
         services: vec![interface.clone().into()],
         remote_services: Vec::new(),

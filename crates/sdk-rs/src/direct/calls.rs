@@ -179,12 +179,14 @@ impl PendingDirectCall {
 }
 
 pub(super) struct ClaimedWaiter {
+    conn: Arc<DirectConnection>,
+    generation: u64,
     op_id: u64,
     call: Option<PendingDirectCall>,
 }
 
 impl ClaimedWaiter {
-    pub(super) fn take(mut self) -> Option<PendingDirectCall> {
+    pub(super) fn take(&mut self) -> Option<PendingDirectCall> {
         self.call.take()
     }
 }
@@ -195,6 +197,7 @@ impl Drop for ClaimedWaiter {
             call.deliver
                 .commit_error(self.op_id, DirectConnection::disconnected_err());
         }
+        self.conn.finish_claimed_reply(self.generation);
     }
 }
 
@@ -324,7 +327,11 @@ impl DirectConnection {
     /// untouched; legitimate sent replies pop it once so `handle_reply` never
     /// acquires `self.submit` a second time.
     #[inline]
-    pub(super) fn claim_reply_waiter(&self, generation: u64, op_id: u64) -> ClaimedReply {
+    pub(super) fn claim_reply_waiter(
+        self: &Arc<Self>,
+        generation: u64,
+        op_id: u64,
+    ) -> ClaimedReply {
         let mut submit = self.submit.lock();
         let Some(call) = submit.pending.get(&op_id) else {
             return ClaimedReply::Missing;
@@ -336,10 +343,15 @@ impl DirectConnection {
             return ClaimedReply::Early;
         }
         match submit.remove_call(op_id) {
-            Some(call) => ClaimedReply::Waiter(ClaimedWaiter {
-                op_id,
-                call: Some(call),
-            }),
+            Some(call) => {
+                *submit.in_flight_replies.entry(generation).or_insert(0) += 1;
+                ClaimedReply::Waiter(ClaimedWaiter {
+                    conn: Arc::clone(self),
+                    generation,
+                    op_id,
+                    call: Some(call),
+                })
+            }
             None => ClaimedReply::Missing,
         }
     }
@@ -454,8 +466,9 @@ impl DirectConnection {
         let Some(call) = removed else {
             return Err(err(ErrorCode::StaleHandle, "request is not pending"));
         };
+        let generation = call.generation;
         let _ = self.send_control(&DirectMessage::Cancel {
-            generation: call.generation,
+            generation,
             operation_id: op_id,
             deadline_elapsed: false,
         });
@@ -466,6 +479,7 @@ impl DirectConnection {
                 "direct request cancelled locally; remote execution may have occurred",
             ),
         );
+        self.try_complete_soft_drain(generation);
         Ok(())
     }
 
@@ -485,7 +499,7 @@ impl DirectConnection {
         claimed: ClaimedReply,
     ) {
         let confirm = flags & FLAG_CONFIRM != 0;
-        let call = match claimed {
+        let (call, _waiter_guard) = match claimed {
             ClaimedReply::Early => {
                 if confirm {
                     let _ = self.send_control(&DirectMessage::ReplyAck {
@@ -513,10 +527,15 @@ impl DirectConnection {
                 }
                 return;
             }
-            ClaimedReply::Waiter(waiter) => match waiter.take() {
-                Some(call) => call,
-                None => return,
-            },
+            ClaimedReply::Waiter(mut waiter) => {
+                // Keep `_waiter_guard` alive until `handle_reply` finishes so
+                // `in_flight_replies` only decrements after delivery + ReplyAck.
+                let call = match waiter.take() {
+                    Some(call) => call,
+                    None => return,
+                };
+                (call, Some(waiter))
+            }
         };
 
         if let Some(rejection) = rejection {
@@ -969,45 +988,51 @@ impl DirectManager {
         // the same protected method (both RR and FF) always enter the wire in
         // counter order while CRC calculation still runs outside `conn.submit`.
         let mut tx_guard = tx_stream.as_ref().map(|tx| tx.lock());
-        let (wire_prefix, protected_payload, reply_check) = if let (Some(cfg), Some(guard)) =
-            (e2e_cfg, tx_guard.as_mut())
-        {
-            // Check route availability before computing E2E CRC so closed
-            // routes return without advancing TX state, and keep CRC outside
-            // `conn.submit`.
-            {
-                let submit = route.conn.submit.lock();
-                let slot = submit.slots.get(&route.generation);
-                if submit.closed || route.conn.closed.load(Ordering::Acquire) || slot.is_none() {
-                    drop(submit);
-                    drop(tx_guard);
-                    return Err(DirectMiss::NoRoute(payload, completion));
-                }
-                if !slot
-                    .is_some_and(|s| s.active && s.key == route.key && s.methods.contains(&method))
+        let (wire_prefix, protected_payload, reply_check) =
+            if let (Some(cfg), Some(guard)) = (e2e_cfg, tx_guard.as_mut()) {
+                // Check route availability before computing E2E CRC so closed
+                // routes return without advancing TX state, and keep CRC outside
+                // `conn.submit`.
                 {
-                    return Err(DirectMiss::Err(err(
-                        ErrorCode::StaleHandle,
-                        "inactive method authorization",
-                    )));
+                    let submit = route.conn.submit.lock();
+                    let slot = submit.slots.get(&route.generation);
+                    if submit.closed
+                        || route.conn.closed.load(Ordering::Acquire)
+                        || slot.is_none_or(|s| s.draining)
+                    {
+                        drop(submit);
+                        drop(tx_guard);
+                        return Err(DirectMiss::NoRoute(payload, completion));
+                    }
+                    if !slot.is_some_and(|s| {
+                        s.active && s.key == route.key && s.methods.contains(&method)
+                    }) {
+                        return Err(DirectMiss::Err(err(
+                            ErrorCode::StaleHandle,
+                            "inactive method authorization",
+                        )));
+                    }
                 }
-            }
-            let is_ff = interface
-                .methods
-                .iter()
-                .any(|m| m.id == method && m.fire_and_forget);
-            guard
-                .prepare_request(token_handle, service, cfg, method, is_ff, payload)
-                .map_err(DirectMiss::Err)?
-        } else {
-            (None, payload, None)
-        };
+                let is_ff = interface
+                    .methods
+                    .iter()
+                    .any(|m| m.id == method && m.fire_and_forget);
+                guard
+                    .prepare_request(token_handle, service, cfg, method, is_ff, payload)
+                    .map_err(DirectMiss::Err)?
+            } else {
+                (None, payload, None)
+            };
         let has_e2e = e2e_cfg.is_some();
         // Retain ownership until the route is validated under the same lock as
         // admission. After this point no write error or overload can be replayed.
         let submit = route.conn.submit.lock();
         let slot = submit.slots.get(&route.generation);
-        if submit.closed || route.conn.closed.load(Ordering::Acquire) || slot.is_none() {
+        if submit.closed
+            || route.conn.closed.load(Ordering::Acquire)
+            || slot.is_none()
+            || (!has_e2e && slot.is_some_and(|s| s.draining))
+        {
             drop(submit);
             drop(tx_guard);
             if has_e2e {
@@ -1086,6 +1111,13 @@ impl DirectManager {
                 .values()
                 .filter(|g| g.role == DirectRole::Caller)
                 .map(|g| g.conn.clone())
+                .chain(
+                    state
+                        .soft_draining
+                        .iter()
+                        .filter(|c| c.role == DirectRole::Caller)
+                        .cloned(),
+                )
                 .collect()
         };
         for conn in conns {

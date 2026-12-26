@@ -74,6 +74,8 @@ pub struct NetworkPublication {
     pub wire_prefix: Option<[u8; 8]>,
     pub payload: Payload,
     pub validity: PublicationValidity,
+    pub(crate) global_charged_bytes: usize,
+    pub(crate) _session_memory: Option<someipx_wire::Reservation>,
 }
 
 #[derive(Default)]
@@ -94,6 +96,7 @@ pub(crate) struct PublicationQueue {
     pub(crate) domains: HashMap<String, DomainPublicationQueue>,
     pub(crate) items: usize,
     pub(crate) bytes: usize,
+    pub(crate) charged_bytes: usize,
 }
 
 impl PublicationQueue {
@@ -121,6 +124,9 @@ impl PublicationQueue {
         }
         self.items += 1;
         self.bytes += len;
+        self.charged_bytes = self
+            .charged_bytes
+            .saturating_add(publication.global_charged_bytes);
         let domain_queue = self
             .domains
             .entry(publication.service.domain.clone())
@@ -137,13 +143,17 @@ impl PublicationQueue {
         queue.bytes = queue.bytes.saturating_sub(len);
         self.items -= 1;
         self.bytes = self.bytes.saturating_sub(len);
+        self.charged_bytes = self
+            .charged_bytes
+            .saturating_sub(publication.global_charged_bytes);
         if queue.entries.is_empty() {
             self.domains.remove(domain);
         }
         Some(publication)
     }
 
-    pub(crate) fn retain(&mut self, mut valid: impl FnMut(&NetworkPublication) -> bool) {
+    pub(crate) fn retain(&mut self, mut valid: impl FnMut(&NetworkPublication) -> bool) -> usize {
+        let mut released_charged = 0usize;
         self.domains.retain(|_, queue| {
             queue.entries.retain(|publication| {
                 if valid(publication) {
@@ -153,17 +163,24 @@ impl PublicationQueue {
                     queue.bytes = queue.bytes.saturating_sub(len);
                     self.items -= 1;
                     self.bytes = self.bytes.saturating_sub(len);
+                    self.charged_bytes = self
+                        .charged_bytes
+                        .saturating_sub(publication.global_charged_bytes);
+                    released_charged =
+                        released_charged.saturating_add(publication.global_charged_bytes);
                     false
                 }
             });
             !queue.entries.is_empty()
         });
+        released_charged
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) -> usize {
         self.domains.clear();
         self.items = 0;
         self.bytes = 0;
+        std::mem::take(&mut self.charged_bytes)
     }
 }
 
@@ -928,8 +945,12 @@ impl DomainShard {
             .retain(|service| service.domain != domain);
         self.service_interests
             .retain(|service, _| service.domain != domain);
-        self.network_publications
+        let released = self
+            .network_publications
             .retain(|pub_item| pub_item.service.domain != domain);
+        if released > 0 {
+            self.calls_lease.release(&global.calls_quota, released);
+        }
     }
 
     pub(crate) fn subscription_intents(&self) -> Vec<(u64, ServiceKey, Vec<u16>)> {
@@ -1088,6 +1109,7 @@ impl DomainShard {
 
     pub(crate) fn take_network_publications(
         &mut self,
+        global: &GlobalState,
         domain: &str,
         limit: usize,
     ) -> Vec<NetworkPublication> {
@@ -1096,6 +1118,10 @@ impl DomainShard {
             let Some(publication) = self.network_publications.pop(domain) else {
                 break;
             };
+            if publication.global_charged_bytes > 0 {
+                self.calls_lease
+                    .release(&global.calls_quota, publication.global_charged_bytes);
+            }
             if self.publication_current(&publication) && self.local_available(&publication.service)
             {
                 taken.push(publication);
@@ -1134,6 +1160,8 @@ impl DomainShard {
                         wire_prefix: *value_wire_prefix,
                         payload: v.clone(),
                         validity: self.publication_validity(*handle, s),
+                        global_charged_bytes: 0,
+                        _session_memory: None,
                     })
                 }
                 _ => None,
@@ -1261,25 +1289,48 @@ impl DomainShard {
         payload: Payload,
         deliver_local: bool,
         delivered: &[u64],
+        global_charged_bytes: usize,
+        session_memory: Option<someipx_wire::Reservation>,
     ) {
         if !self.local_available(s) {
+            if global_charged_bytes > 0 {
+                self.calls_lease
+                    .release(&global.calls_quota, global_charged_bytes);
+            }
             return;
         }
         let shard_idx = self.shard_index();
         let has_sibling_domain = self.local_offers.keys().any(|k| k.domain != s.domain)
             || self.publication_wakeups.keys().any(|d| d != &s.domain);
         let validity = self.publication_validity(publisher, s);
-        let pushed = self.network_publications.push_isolated(
-            NetworkPublication {
-                service: s.clone(),
-                event,
-                wire_prefix,
-                payload: payload.clone(),
-                validity,
-            },
-            has_sibling_domain,
-        );
+        let (effective_global_bytes, quota_ok) = if global_charged_bytes > 0 {
+            (global_charged_bytes, true)
+        } else {
+            let need = payload.len().max(64);
+            if self.calls_lease.try_acquire(&global.calls_quota, need) {
+                (need, true)
+            } else {
+                (0, false)
+            }
+        };
+        let pushed = quota_ok
+            && self.network_publications.push_isolated(
+                NetworkPublication {
+                    service: s.clone(),
+                    event,
+                    wire_prefix,
+                    payload: payload.clone(),
+                    validity,
+                    global_charged_bytes: effective_global_bytes,
+                    _session_memory: session_memory,
+                },
+                has_sibling_domain,
+            );
         if !pushed {
+            if effective_global_bytes > 0 {
+                self.calls_lease
+                    .release(&global.calls_quota, effective_global_bytes);
+            }
             static PUB_QUEUE_RATE: someipx_observability::RateLimiter =
                 someipx_observability::RateLimiter::data_path();
             if let Some(suppressed) = PUB_QUEUE_RATE.check() {
@@ -1580,7 +1631,7 @@ impl Runtime {
         let shard_idx = self.shard_for_domain(domain);
         self.shards[shard_idx]
             .lock()
-            .take_network_publications(domain, limit)
+            .take_network_publications(&self.global, domain, limit)
     }
 
     pub fn field_initial_values(

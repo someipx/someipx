@@ -485,6 +485,7 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
         id: 32769,
         transport: someipx_config::Transport::Udp,
         groups: vec![1],
+        tp_separation_time_us: None,
     }];
     let policy = someipx_config::OfferTiming {
         initial_delay_min_ms: 0,

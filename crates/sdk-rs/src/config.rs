@@ -337,6 +337,7 @@ impl Config {
             doc: ConfigDocument {
                 schema_version: 1,
                 logging: None,
+                runtime: None,
                 domains: Vec::new(),
                 services: Vec::new(),
                 remote_services: Vec::new(),

@@ -3229,9 +3229,10 @@ impl Inner {
                 key,
                 generation,
                 reason,
+                drain,
             } => {
                 self.direct
-                    .handle_direct_revoke(key, generation, reason.into());
+                    .handle_direct_revoke(key, generation, reason.into(), drain);
             }
             Event::InspectCallback { token } => {
                 use handlers::ActiveCallback;

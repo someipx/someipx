@@ -132,4 +132,17 @@ c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_applic
   -o /tmp/cpp-app
 ```
 
-SDK 文件移动后，需重新链接或调整运行时库搜索路径。配置文件路径同样由启动时的工作目录决定；目标 ECU 部署建议使用绝对路径。
+#### 使用 CMake 与 `pkg-config` 接入
+
+交付包在 `lib/cmake/someipx/` 与 `lib/pkgconfig/` 下提供完全基于相对路径、可随解压目录自由迁移的构建描述文件：
+- **CMake**：通过 `-DCMAKE_PREFIX_PATH="$SDK_DIR"` 调用 `find_package(someipx CONFIG REQUIRED)`，即可直接链接动态库目标 `someipx::sdk_c` 或静态库目标 `someipx::sdk_c_static`（自动携带头文件路径与目标平台静态链接所需系统库）：
+
+```cmake
+find_package(someipx CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE someipx::sdk_c)
+# 静态链接时改用：target_link_libraries(my_app PRIVATE someipx::sdk_c_static)
+```
+
+- **`pkg-config`**：将 `PKG_CONFIG_PATH="$SDK_DIR/lib/pkgconfig"` 传入构建环境，使用 `pkg-config --cflags --libs someipx`（静态链接追加 `--static`）自动获取头文件与链接参数。
+
+SDK 文件移动后，CMake 与 `pkg-config` 描述文件无需修改；若使用硬编码 `-rpath` 链接，需重新链接或调整运行时库搜索路径。配置文件路径同样由启动时的工作目录决定；目标 ECU 部署建议使用绝对路径。

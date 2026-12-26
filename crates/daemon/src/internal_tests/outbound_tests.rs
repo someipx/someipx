@@ -32,7 +32,6 @@ fn definition(ctx: &Rc<WorkerContext>, port: u16) -> Definition {
         target: SocketAddr::from(([127, 0, 0, 1], port)),
         local: "127.0.0.1:0".parse().unwrap(),
         tp_timeout_ms: doc.domains[0].tp_reassembly_timeout_ms,
-        tp_separation_time_us: doc.domains[0].tp_separation_time_us,
         receive_return_code: crate::host::receive_return_code(&doc.domains[0]),
         budget: someipx_config::UDP_DATAGRAM_BUDGET,
         security: None,
@@ -427,7 +426,7 @@ async fn fixed_udp_ids_survive_wrap_and_owner_recreation_without_late_results() 
         ctx.endpoints().prepare(store.effective()).unwrap();
         let domain=&document.domains[0]; let route=crate::remote::Route::from_config(&document.remote_services[0]).unwrap();
         let outbound=Outbound::new(ctx.clone(),route.clone(),domain, None);
-        let def=Definition { ctx: ctx.clone(), socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), tcp_keepalive: domain.tcp_keepalive, multicast_ttl: domain.multicast_ttl, network_interface:domain.interface.clone(), network_generation:ctx.host().generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,tp_separation_time_us:domain.tp_separation_time_us,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
+        let def=Definition { ctx: ctx.clone(), socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), tcp_keepalive: domain.tcp_keepalive, multicast_ttl: domain.multicast_ttl, network_interface:domain.interface.clone(), network_generation:ctx.host().generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
         let association=new_association(def,65535).unwrap();
         association.shared.members.borrow_mut().push(Rc::downgrade(&outbound.inner.service));
         ctx.outbound().associations.borrow_mut().push(Rc::downgrade(&association));
@@ -902,7 +901,7 @@ async fn queued_datagram_prefix_cannot_restart_the_tail_tp_reception_clock() {
         let service=Rc::new(definition(&ctx, peer.local_addr().unwrap().port()).interface);
         let members=Rc::new(RefCell::new(vec![Rc::downgrade(&service)]));
         let diagnostic=ctx.connection(someipx_runtime::connections::Identity {domain:"tp-datagram-tail".into(),services:vec![],role:"outbound",transport:"udp",local:Some(local),peer:Some(peer.local_addr().unwrap()),recoverable:true});
-        let mut connection=datagram(Rc::new(socket),1416,members,40,Duration::ZERO,Default::default(),diagnostic).await;
+        let mut connection=datagram(Rc::new(socket),1416,members,40,Default::default(),diagnostic).await;
         let response=|session|Message {service_id:4660,method_id:1,client_id:1,session_id:session,interface_version:1,message_type:message_type::RESPONSE,return_code:0,payload:vec![7].into()};
         let mut bytes=Vec::new();
         for id in 1..=OUTBOUND_QUEUE_ITEMS+1 {bytes.extend(response(id as u16).encode().unwrap());}
@@ -1064,10 +1063,12 @@ async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
         cfg: TpConfig {
             datagram_budget: 36,
         },
+        tp_separation: Duration::ZERO,
         deadline: Instant::now() + Duration::from_secs(1),
     };
     let mut bytes = Vec::new();
-    let operation = write_udp_request(&socket, &job, &mut bytes, Duration::ZERO);
+    let segments: Vec<_> = segment_parts(&job.message, &job.cfg).unwrap().collect();
+    let operation = write_udp_request_unpaced(&socket, &job, &segments, &mut bytes);
     tokio::pin!(operation);
     assert!(matches!(
         operation
@@ -1154,6 +1155,7 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
                         cfg: TpConfig {
                             datagram_budget: usize::MAX
                         },
+                        tp_separation: Duration::ZERO,
                         deadline,
                     })
                     .await
@@ -1314,6 +1316,7 @@ async fn queued_and_pending_writes_retire_on_network_generation_change() {
                         cfg: TpConfig {
                             datagram_budget: usize::MAX,
                         },
+                        tp_separation: Duration::ZERO,
                         deadline: Instant::now() + Duration::from_secs(5),
                     })
                     .await
@@ -1386,6 +1389,7 @@ async fn send_completion_is_per_job_and_not_set_for_cancelled_or_failed_writes()
                 cfg: TpConfig {
                     datagram_budget: usize::MAX,
                 },
+                tp_separation: Duration::ZERO,
                 deadline: Instant::now() + Duration::from_secs(1),
             };
             let cancelled = make_job(1, true);
@@ -1642,6 +1646,7 @@ async fn cancelled_queued_call_does_not_transmit() {
                 ordinary_e2e: false,
                 payload: b"cancelled".to_vec().into(),
                 ff: false,
+                tp_separation: Duration::ZERO,
                 deadline: Instant::now() + Duration::from_secs(1),
                 result,
                 permit: Rc::new(Reservation {
@@ -2379,6 +2384,242 @@ async fn ordinary_e2e_tcp_session_wrap_rotates_connection() {
                 .unwrap();
             assert_eq!(r2.payload.as_ref(), b"tcp-wrap");
             server.await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_udp_association_isolates_slow_tp_pacing_from_fast_method() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let ctx = test_ctx();
+            let iface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_port = peer.local_addr().unwrap().port();
+            let text = format!(
+                "schema_version = 1\n\
+                [[domains]]\nname='d'\ninterface='{iface}'\naddress='127.0.0.1'\n\
+                [[remote_services]]\ndomain='d'\nservice_id=0x1234\ninstance_id=1\nmajor=1\naddress='127.0.0.1'\nudp_port={peer_port}\n\
+                [[remote_services.methods]]\nid=1\ntransport='udp'\nfire_and_forget=true\ntp_separation_time_us=35000\n\
+                [[remote_services.methods]]\nid=2\ntransport='udp'\nfire_and_forget=true\ntp_separation_time_us=0\n"
+            );
+            let doc = someipx_config::ConfigDocument::parse("tp-iso.toml", &text).unwrap();
+            let mut store = someipx_config::ConfigStore::new();
+            store.attach("tp-iso", vec![doc]).unwrap();
+            let domain = &store.effective().domains["d"];
+            let remote = store.effective().remote_services.values().next().unwrap();
+            let route = crate::remote::Route::from_config(remote).unwrap();
+            let outbound = Outbound::new(ctx.clone(), route, domain, None);
+
+            // Payload > 1400 bytes produces 4 TP segments at default 1416 UDP budget.
+            let payload = vec![0xab; 4500];
+            let start = tokio::time::Instant::now();
+            let receiver = tokio::task::spawn_local(async move {
+                let mut slow_times = Vec::new();
+                let mut fast_times = Vec::new();
+                let mut buf = [0u8; 2048];
+                while slow_times.len() < 4 || fast_times.len() < 4 {
+                    let (n, _) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer.recv_from(&mut buf),
+                    )
+                    .await
+                    .expect("expected TP datagram")
+                    .unwrap();
+                    assert!(n >= 20);
+                    let method_id = u16::from_be_bytes([buf[2], buf[3]]);
+                    let elapsed = start.elapsed();
+                    if method_id == 1 {
+                        slow_times.push(elapsed);
+                    } else if method_id == 2 {
+                        fast_times.push(elapsed);
+                    }
+                }
+                (slow_times, fast_times)
+            });
+
+            let slow_call = outbound.call(
+                None,
+                1,
+                payload.clone(),
+                None,
+                true,
+                Duration::from_secs(2),
+            );
+            let fast_call = async {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                outbound
+                    .call(None, 2, payload, None, true, Duration::from_secs(2))
+                    .await
+            };
+            let (slow_res, fast_res) = tokio::join!(slow_call, fast_call);
+            slow_res.unwrap();
+            fast_res.unwrap();
+            let (slow_times, fast_times) = receiver.await.unwrap();
+            assert_eq!(slow_times.len(), 4);
+            assert_eq!(fast_times.len(), 4);
+            assert!(
+                *fast_times.last().unwrap() < Duration::from_millis(30),
+                "fast method must not wait for slow method pacing: fast={fast_times:?} slow={slow_times:?}"
+            );
+            assert!(
+                *slow_times.last().unwrap() >= Duration::from_millis(90),
+                "slow method must honor 35ms inter-segment spacing: slow={slow_times:?}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn outbound_udp_paced_same_method_serializes_fifo_and_isolates_single_request_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let ctx = test_ctx();
+            let iface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_port = peer.local_addr().unwrap().port();
+            let text = format!(
+                "schema_version = 1\n\
+                [[domains]]\nname='d'\ninterface='{iface}'\naddress='127.0.0.1'\n\
+                [[remote_services]]\ndomain='d'\nservice_id=0x1235\ninstance_id=1\nmajor=1\naddress='127.0.0.1'\nudp_port={peer_port}\n\
+                [[remote_services.methods]]\nid=1\ntransport='udp'\nfire_and_forget=true\ntp_separation_time_us=15000\n\
+                [[remote_services.methods]]\nid=2\ntransport='udp'\nfire_and_forget=true\ntp_separation_time_us=0\n"
+            );
+            let doc = someipx_config::ConfigDocument::parse("tp-fifo.toml", &text).unwrap();
+            let mut store = someipx_config::ConfigStore::new();
+            store.attach("tp-fifo", vec![doc]).unwrap();
+            let domain = &store.effective().domains["d"];
+            let remote = store.effective().remote_services.values().next().unwrap();
+            let route = crate::remote::Route::from_config(remote).unwrap();
+            let outbound = Outbound::new(ctx.clone(), route, domain, None);
+
+            // 3 concurrent multi-segment TP calls (each 3 segments at 1416 UDP budget)
+            // on the SAME paced method 1, plus 1 fast 0us call on method 2.
+            let p1 = vec![0x11; 3200];
+            let p2 = vec![0x22; 3200];
+            let p3 = vec![0x33; 3200];
+            let p_fast = vec![0x77; 3200];
+
+            let start = tokio::time::Instant::now();
+            let superseded = std::sync::Arc::new(AtomicUsize::new(0));
+            let superseded_cb = superseded.clone();
+            let receiver = tokio::task::spawn_local(async move {
+                let mut reassembler = someipx_wire::Reassembler::with_budget(
+                    someipx_wire::ByteBudget::new(1024 * 1024),
+                    64,
+                    2000,
+                )
+                .observe_failures(move |_, _, failure| {
+                    if matches!(
+                        failure,
+                        someipx_wire::tp::ReassemblyFailure::SessionSuperseded { .. }
+                    ) {
+                        superseded_cb.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                let mut slow_msgs: Vec<Vec<u8>> = Vec::new();
+                let mut fast_done_at = None;
+                let mut buf = [0u8; 2048];
+                while slow_msgs.len() < 3 || fast_done_at.is_none() {
+                    let (n, _) = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        peer.recv_from(&mut buf),
+                    )
+                    .await
+                    .expect("expected UDP TP datagram")
+                    .unwrap();
+                    let decoded = someipx_wire::decode_datagram_owned(
+                        bytes::Bytes::copy_from_slice(&buf[..n]),
+                        usize::MAX,
+                        Default::default(),
+                    );
+                    for item in decoded {
+                        let msg = item.unwrap();
+                        let mid = msg.method_id;
+                        if let Some(full) = reassembler.push(0, msg, 0).unwrap() {
+                            if mid == 1 {
+                                slow_msgs.push(full.payload.to_vec());
+                            } else if mid == 2 {
+                                assert_eq!(full.payload.as_ref(), &[0x77; 3200]);
+                                fast_done_at = Some(start.elapsed());
+                            }
+                        }
+                    }
+                }
+                (peer, slow_msgs, fast_done_at.unwrap())
+            });
+
+            // Fire 3 concurrent paced TP calls on method 1 + 1 unpaced fast call on method 2.
+            let c1 = outbound.call(None, 1, p1.clone(), None, true, Duration::from_secs(3));
+            let c2 = outbound.call(None, 1, p2.clone(), None, true, Duration::from_secs(3));
+            let c3 = outbound.call(None, 1, p3.clone(), None, true, Duration::from_secs(3));
+            let c_fast = async {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                outbound
+                    .call(None, 2, p_fast, None, true, Duration::from_secs(3))
+                    .await
+            };
+            let (r1, r2, r3, rf) = tokio::join!(c1, c2, c3, c_fast);
+            r1.unwrap();
+            r2.unwrap();
+            r3.unwrap();
+            rf.unwrap();
+
+            let (peer, slow_msgs, fast_done_at) = receiver.await.unwrap();
+            assert_eq!(
+                superseded.load(Ordering::Relaxed),
+                0,
+                "concurrent paced calls on same (service, method) must not interleave or supersede TP sessions"
+            );
+            assert_eq!(slow_msgs, vec![p1, p2, p3]);
+            assert!(
+                fast_done_at < Duration::from_millis(40),
+                "0us fast method on shared UDP association must not wait for slow method FIFO: {fast_done_at:?}"
+            );
+
+            // Verify a single request timing out on its own deadline does NOT tear down the shared association.
+            let expired = outbound
+                .call(None, 1, vec![0x99; 3200], None, true, Duration::from_millis(5))
+                .await;
+            assert!(
+                matches!(expired, Err(ref e) if e.kind() == io::ErrorKind::TimedOut),
+                "expected single-request timeout, got {expired:?}"
+            );
+            // Subsequent call on the same shared association succeeds immediately.
+            let recv_after = tokio::task::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let msg = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                    if msg.method_id == 2 && msg.payload.as_ref() == b"still-alive" {
+                        return;
+                    }
+                }
+            });
+            outbound
+                .call(
+                    None,
+                    2,
+                    b"still-alive".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            recv_after.await.unwrap();
         })
         .await;
 }

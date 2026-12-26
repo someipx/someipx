@@ -59,6 +59,7 @@ pub struct WorkerPool {
     senders: Vec<tokio::sync::mpsc::Sender<Incoming>>,
     joins: Vec<std::thread::JoinHandle<()>>,
     next: usize,
+    max_ipc_connections: usize,
     admitted: Arc<tokio::sync::Semaphore>,
 }
 
@@ -197,7 +198,8 @@ impl WorkerPool {
             senders.push(sender);
             joins.push(join);
         }
-        let admitted = Arc::new(tokio::sync::Semaphore::new(MAX_IPC_CONNECTIONS));
+        let max_ipc_connections = daemon.runtime().max_sessions().saturating_mul(2);
+        let admitted = Arc::new(tokio::sync::Semaphore::new(max_ipc_connections));
         daemon.set_routers(Some(senders.clone()));
         publish_runtime_diagnostics(&daemon, count);
         Ok(Self {
@@ -206,6 +208,7 @@ impl WorkerPool {
             senders,
             joins,
             next: 0,
+            max_ipc_connections,
             admitted,
         })
     }
@@ -217,13 +220,15 @@ impl WorkerPool {
         stream: std::os::unix::net::UnixStream,
     ) -> Result<(), std::os::unix::net::UnixStream> {
         let Ok(permit) = self.admitted.clone().try_acquire_owned() else {
-            let used = MAX_IPC_CONNECTIONS.saturating_sub(self.admitted.available_permits()) as u64;
+            let used = self
+                .max_ipc_connections
+                .saturating_sub(self.admitted.available_permits()) as u64;
             self.daemon.ipc_conn_rejections().record_rejection(
                 someipx_observability::resource::ResourceKind::DaemonIpcConnections,
                 someipx_observability::resource::ResourceReason::ItemsExhausted,
                 format_args!(
-                    "boot={} stage=accept used={used} limit={MAX_IPC_CONNECTIONS} requested=1",
-                    self.boot
+                    "boot={} stage=accept used={used} limit={} requested=1",
+                    self.boot, self.max_ipc_connections
                 ),
             );
             return Err(stream);

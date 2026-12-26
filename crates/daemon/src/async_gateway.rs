@@ -13,7 +13,7 @@ use someipx_wire::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     net::SocketAddr,
     rc::Rc,
@@ -170,10 +170,29 @@ struct WriteJob {
     segments: Option<Rc<[someipx_wire::Segment]>>,
     stream_header: Option<[u8; 16]>,
     target: SocketAddr,
+    tp_separation: Duration,
     _reservation: Reservation,
     flushed: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl WriteJob {
+    /// Logical SOME/IP stream identity `(target, service_id, method_id)` used to
+    /// enforce FIFO serialization on paced TP streams (`PRS_SOMEIP_00742` /
+    /// `PRS_SOMEIP_00750`): concurrent messages for the same logical stream wait
+    /// behind an active paced TP burst instead of interleaving segments or
+    /// overtaking out of order, while distinct streams proceed without blocking.
+    fn stream_key(&self) -> Option<(SocketAddr, u16, u16)> {
+        let header = if let Some(segments) = &self.segments {
+            segments.first().map(|s| s.header())?
+        } else {
+            self.packets.first().map(|p| p.as_ref())?
+        };
+        if header.len() < 4 {
+            return None;
+        }
+        let service_id = u16::from_be_bytes([header[0], header[1]]);
+        let method_id = u16::from_be_bytes([header[2], header[3]]);
+        Some((self.target, service_id, method_id))
+    }
     #[cfg(test)]
     fn packet_count(&self) -> usize {
         self.segments
@@ -228,6 +247,7 @@ impl Writer {
             false,
             None,
             target,
+            Duration::ZERO,
             scope,
         )
     }
@@ -247,9 +267,11 @@ impl Writer {
             message.message_type == message_type::NOTIFICATION && !fixed_session,
             Some(header),
             target,
+            Duration::ZERO,
             scope,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
         size: usize,
@@ -257,6 +279,7 @@ impl Writer {
         notification: bool,
         stream_header: Option<[u8; 16]>,
         target: SocketAddr,
+        tp_separation: Duration,
         scope: WriteScope,
     ) -> io::Result<()> {
         if !self.ready() {
@@ -298,6 +321,7 @@ impl Writer {
             segments,
             stream_header,
             target,
+            tp_separation,
             flushed: None,
             _reservation: reservation,
         });
@@ -315,6 +339,7 @@ impl Writer {
                     segments: None,
                     stream_header: None,
                     target: "127.0.0.1:0".parse().unwrap(),
+                    tp_separation: Duration::ZERO,
                     _reservation: Reservation {
                         bytes: self.bytes.clone(),
                         size: 0,
@@ -508,11 +533,86 @@ impl DatagramWrite for someipx_platform::async_dtls::Session {
         true
     }
 }
+async fn send_single_datagram_part(
+    socket: &impl DatagramWrite,
+    job: &WriteJob,
+    session: Option<u16>,
+    index: usize,
+    scratch: &mut Vec<u8>,
+) -> io::Result<bool> {
+    if !job.binding.is_valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "endpoint binding ended",
+        ));
+    }
+    if !job.scope.valid() {
+        return Ok(false);
+    }
+    let bytes: &[u8] = if let Some(segments) = &job.segments {
+        segments[index].encode_notification_into(session, scratch);
+        scratch
+    } else if let Some(session) = session {
+        scratch.clear();
+        scratch.extend_from_slice(&job.packets[index]);
+        scratch[10..12].copy_from_slice(&session.to_be_bytes());
+        scratch
+    } else {
+        &job.packets[index]
+    };
+    let immediate = socket.try_send(bytes, job.target);
+    let sent = match immediate {
+        Some(Err(ref error)) if error.kind() == io::ErrorKind::WouldBlock => None,
+        Some(result) => Some(result),
+        None => None,
+    };
+    let sent = match sent {
+        Some(result) => result,
+        None => {
+            let binding_invalidated = job.binding.wait_invalidated();
+            let scope_invalidated = job.scope.invalidated();
+            tokio::select! {
+                biased;
+                _ = binding_invalidated => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "endpoint binding ended during write")),
+                _ = scope_invalidated => {
+                    if socket.cancellation_retires() {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "secure publication withdrawn during write"));
+                    }
+                    return Ok(false);
+                },
+                result = tokio::time::timeout(NETWORK_WRITE_TIMEOUT, socket.send(bytes, job.target)) => {
+                    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "datagram send deadline"))?
+                },
+            }
+        }
+    };
+    let sent = match sent {
+        Ok(sent) => sent,
+        Err(error) => {
+            job.scope.datagram_failed(&error);
+            return Err(error);
+        }
+    };
+    // An atomic record accepted by UDP/DTLS is one transmission. Consume
+    // once even if a later TP fragment fails or the publication is revoked.
+    if sent > 0
+        && let Some(notification) = &job.notification
+    {
+        notification.commit();
+    }
+    if sent != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "partial datagram send",
+        ));
+    }
+    Ok(true)
+}
+
 async fn write_datagram_job(
     socket: &impl DatagramWrite,
     job: &mut WriteJob,
     scratch: &mut Vec<u8>,
-    tp_separation: Duration,
 ) -> io::Result<()> {
     if !job.binding.is_valid() {
         return Err(io::Error::new(
@@ -528,6 +628,7 @@ async fn write_datagram_job(
         .segments
         .as_ref()
         .map_or(job.packets.len(), |segments| segments.len());
+    let tp_separation = job.tp_separation;
     let pace_tp = total > 1 && !tp_separation.is_zero();
     // These futures register watches lazily on the first blocked record, then
     // retain them across the job instead of subscribing again for each TP part.
@@ -616,8 +717,6 @@ async fn write_datagram_job(
                 return Err(error);
             }
         };
-        // An atomic record accepted by UDP/DTLS is one transmission. Consume
-        // once even if a later TP fragment fails or the publication is revoked.
         if sent > 0
             && let Some(notification) = &job.notification
         {
@@ -694,31 +793,287 @@ fn continue_after_datagram_error(target: SocketAddr, error: &io::Error) -> bool 
     continue_after_datagram_error_with(&UDP_SEND_RATE, target, error)
 }
 
+type DatagramStreamKey = (SocketAddr, u16, u16);
+
+struct PacedWriteJob {
+    seq: u64,
+    stream_key: Option<DatagramStreamKey>,
+    job: WriteJob,
+    session: Option<u16>,
+    index: usize,
+    total: usize,
+    next_send: tokio::time::Instant,
+}
+
 async fn datagram_writer(
     socket: &impl DatagramWrite,
     mut writes: mpsc::Receiver<WriteJob>,
     active: Rc<Cell<bool>>,
-    tp_separation: Duration,
+    binding: Binding,
+    fatal_on_any_error: bool,
 ) {
     let _association = AssociationGuard(active);
     let mut scratch = Vec::with_capacity(1416);
     let send_rate: someipx_observability::KeyedRateLimiter<8> =
         someipx_observability::KeyedRateLimiter::data_path();
-    while let Some(mut job) = writes.recv().await {
-        job.scope.writing();
-        if let Err(error) = write_datagram_job(socket, &mut job, &mut scratch, tp_separation).await
-        {
-            if !job.binding.is_valid() && error.kind() == io::ErrorKind::ConnectionAborted {
-                return;
-            }
-            if !continue_after_datagram_error_with(&send_rate, job.target, &error) {
-                return;
-            }
-        } else {
-            job.scope.sent();
+    // PRS_SOMEIP_00731 + PRS_SOMEIP_00742/00750: park paced multi-segment TP
+    // jobs between segments so distinct services/members/targets sharing this
+    // endpoint never inherit head-of-line delay, while strictly serializing
+    // subsequent messages on the SAME `(target, service_id, method_id)` stream
+    // in FIFO order so TP sessions never interleave or overtake each other.
+    let mut paced: Vec<PacedWriteJob> = Vec::new();
+    let mut deferred: HashMap<DatagramStreamKey, VecDeque<(u64, WriteJob)>> = HashMap::new();
+    let mut pending_flushes: Vec<(u64, tokio::sync::oneshot::Sender<()>)> = Vec::new();
+    let mut next_seq = 0u64;
+    let mut writes_closed = false;
+    let binding_invalidated = binding.wait_invalidated();
+    tokio::pin!(binding_invalidated);
+
+    let handle_error = |target: SocketAddr, error: &io::Error, job_binding: &Binding| -> bool {
+        if fatal_on_any_error {
+            return true;
         }
-        if let Some(flushed) = job.flushed {
-            let _ = flushed.send(());
+        if !job_binding.is_valid() && error.kind() == io::ErrorKind::ConnectionAborted {
+            return true;
+        }
+        !continue_after_datagram_error_with(&send_rate, target, error)
+    };
+
+    // Start sending `job` immediately (unpaced runs to completion; paced sends
+    // segment 0 and parks the remainder in `paced`). Returns `Ok(started_paced)`
+    // or `Err(())` when a fatal writer error requires shutting down the writer.
+    macro_rules! dispatch_datagram_job {
+        ($seq:expr, $job:expr, $stream_key:expr) => {{
+            let mut job: WriteJob = $job;
+            let seq: u64 = $seq;
+            let stream_key: Option<DatagramStreamKey> = $stream_key;
+            if !job.binding.is_valid() {
+                return;
+            }
+            let total = job
+                .segments
+                .as_ref()
+                .map_or(job.packets.len(), |segments| segments.len());
+            if total == 0 {
+                if let Some(flushed) = job.flushed.take() {
+                    if paced.is_empty() && deferred.is_empty() {
+                        let _ = flushed.send(());
+                    } else {
+                        pending_flushes.push((seq, flushed));
+                    }
+                }
+                false
+            } else {
+                job.scope.writing();
+                let pace_tp = total > 1 && !job.tp_separation.is_zero();
+                if !pace_tp {
+                    if let Err(error) = write_datagram_job(socket, &mut job, &mut scratch).await {
+                        if handle_error(job.target, &error, &job.binding) {
+                            return;
+                        }
+                    } else {
+                        job.scope.sent();
+                    }
+                    if let Some(flushed) = job.flushed {
+                        let _ = flushed.send(());
+                    }
+                    false
+                } else {
+                    let session = job.notification.as_ref().map(|n| n.next.get());
+                    match send_single_datagram_part(socket, &job, session, 0, &mut scratch).await {
+                        Ok(true) => {
+                            let next_send = tokio::time::Instant::now() + job.tp_separation;
+                            paced.push(PacedWriteJob {
+                                seq,
+                                stream_key,
+                                job,
+                                session,
+                                index: 1,
+                                total,
+                                next_send,
+                            });
+                            true
+                        }
+                        Ok(false) => {
+                            if let Some(flushed) = job.flushed {
+                                let _ = flushed.send(());
+                            }
+                            false
+                        }
+                        Err(error) => {
+                            if handle_error(job.target, &error, &job.binding) {
+                                return;
+                            }
+                            if let Some(flushed) = job.flushed {
+                                let _ = flushed.send(());
+                            }
+                            false
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
+    macro_rules! drain_deferred_stream {
+        ($key:expr) => {{
+            if let Some(key) = $key {
+                loop {
+                    let next_item = deferred.get_mut(&key).and_then(VecDeque::pop_front);
+                    if deferred.get(&key).is_some_and(VecDeque::is_empty) {
+                        deferred.remove(&key);
+                    }
+                    let Some((next_seq_item, next_job)) = next_item else {
+                        break;
+                    };
+                    let started_paced = dispatch_datagram_job!(next_seq_item, next_job, Some(key));
+                    if started_paced {
+                        break;
+                    }
+                }
+            }
+        }};
+    }
+
+    loop {
+        // Deliver flushes whose preceding paced and deferred jobs have all completed.
+        let mut ready_flushes = Vec::new();
+        let mut idx = 0;
+        while idx < pending_flushes.len() {
+            let fseq = pending_flushes[idx].0;
+            let has_older_paced = paced.iter().any(|p| p.seq < fseq);
+            let has_older_deferred = deferred.values().any(|q| q.iter().any(|(s, _)| *s < fseq));
+            if !has_older_paced && !has_older_deferred {
+                ready_flushes.push(pending_flushes.swap_remove(idx).1);
+            } else {
+                idx += 1;
+            }
+        }
+        for tx in ready_flushes {
+            let _ = tx.send(());
+        }
+        if writes_closed && paced.is_empty() && deferred.is_empty() {
+            break;
+        }
+        if !binding.is_valid() {
+            return;
+        }
+        let earliest = paced.iter().map(|p| p.next_send).min();
+        enum Wake {
+            BindingEnded,
+            Closed,
+            Incoming,
+            PacedDue,
+        }
+        let mut incoming_job = None;
+        let wake = tokio::select! {
+            _ = &mut binding_invalidated => Wake::BindingEnded,
+            incoming = writes.recv(), if !writes_closed => match incoming {
+                Some(job) => {
+                    incoming_job = Some(job);
+                    Wake::Incoming
+                }
+                None => Wake::Closed,
+            },
+            _ = async {
+                match earliest {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            }, if earliest.is_some() => Wake::PacedDue,
+        };
+        match wake {
+            Wake::BindingEnded => return,
+            Wake::Closed => {
+                writes_closed = true;
+            }
+            Wake::Incoming => {
+                let job = incoming_job.expect("incoming write job");
+                if !job.binding.is_valid() {
+                    return;
+                }
+                let seq = next_seq;
+                next_seq += 1;
+                let stream_key = job.stream_key();
+                if let Some(key) = stream_key
+                    && paced.iter().any(|p| p.stream_key == Some(key))
+                {
+                    deferred.entry(key).or_default().push_back((seq, job));
+                    continue;
+                }
+                let _ = dispatch_datagram_job!(seq, job, stream_key);
+            }
+            Wake::PacedDue => {
+                let now = tokio::time::Instant::now();
+                let mut i = 0;
+                let mut completed_streams: Vec<Option<DatagramStreamKey>> = Vec::new();
+                while i < paced.len() {
+                    if !paced[i].job.binding.is_valid() {
+                        return;
+                    }
+                    if !paced[i].job.scope.valid() {
+                        let cancelled = paced.swap_remove(i);
+                        if let Some(flushed) = cancelled.job.flushed {
+                            let _ = flushed.send(());
+                        }
+                        completed_streams.push(cancelled.stream_key);
+                        continue;
+                    }
+                    if paced[i].next_send > now {
+                        i += 1;
+                        continue;
+                    }
+                    let idx = paced[i].index;
+                    let session = paced[i].session;
+                    match send_single_datagram_part(
+                        socket,
+                        &paced[i].job,
+                        session,
+                        idx,
+                        &mut scratch,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            if idx + 1 >= paced[i].total {
+                                let finished = paced.swap_remove(i);
+                                finished.job.scope.sent();
+                                if let Some(flushed) = finished.job.flushed {
+                                    let _ = flushed.send(());
+                                }
+                                completed_streams.push(finished.stream_key);
+                            } else {
+                                paced[i].index = idx + 1;
+                                paced[i].next_send =
+                                    tokio::time::Instant::now() + paced[i].job.tp_separation;
+                                i += 1;
+                            }
+                        }
+                        Ok(false) => {
+                            let cancelled = paced.swap_remove(i);
+                            if let Some(flushed) = cancelled.job.flushed {
+                                let _ = flushed.send(());
+                            }
+                            completed_streams.push(cancelled.stream_key);
+                        }
+                        Err(error) => {
+                            let target = paced[i].job.target;
+                            let job_binding = paced[i].job.binding.clone();
+                            let failed = paced.swap_remove(i);
+                            if handle_error(target, &error, &job_binding) {
+                                return;
+                            }
+                            if let Some(flushed) = failed.job.flushed {
+                                let _ = flushed.send(());
+                            }
+                            completed_streams.push(failed.stream_key);
+                        }
+                    }
+                }
+                for key in completed_streams {
+                    drain_deferred_stream!(key);
+                }
+            }
         }
     }
 }
@@ -780,6 +1135,7 @@ struct Notification {
     writer: Writer,
     udp: Option<Rc<tokio::net::UdpSocket>>,
     service: EffectiveProvidedService,
+    domain_tp_separation_time_us: u32,
     budget: usize,
 }
 type TcpAcceptHook = Rc<dyn Fn(&ServiceKey)>;
@@ -945,6 +1301,14 @@ impl GatewayRegistry {
                 .any(|e| e.id == message.method_id && e.transport == *t)
         };
         let enqueue = |entry: &Notification, target: &NotificationTarget, datagram| {
+            let tp_separation = if datagram {
+                Duration::from_micros(u64::from(entry.service.effective_tp_separation_time_us(
+                    message.method_id,
+                    entry.domain_tp_separation_time_us,
+                )))
+            } else {
+                Duration::ZERO
+            };
             encode_send(
                 &entry.writer,
                 message,
@@ -954,6 +1318,7 @@ impl GatewayRegistry {
                 },
                 datagram,
                 fixed_session,
+                tp_separation,
                 WriteScope::Publication(validity.clone(), target.failures.clone()),
             )
         };
@@ -1129,6 +1494,11 @@ impl GatewayRegistry {
                 )
             };
             let (bytes, parts, shared) = &shared_parts;
+            let tp_separation =
+                Duration::from_micros(u64::from(entry.service.effective_tp_separation_time_us(
+                    message.method_id,
+                    entry.domain_tp_separation_time_us,
+                )));
             for target in targets[start..].iter().chain(&targets[..start]).skip(skip) {
                 let result = entry.writer.enqueue(
                     *bytes,
@@ -1140,6 +1510,7 @@ impl GatewayRegistry {
                     message.message_type == message_type::NOTIFICATION && !fixed_session,
                     None,
                     target.address,
+                    tp_separation,
                     WriteScope::Publication(validity.clone(), target.failures.clone()),
                 );
                 if let Err(error) = result {
@@ -1187,6 +1558,7 @@ impl GatewayRegistry {
         writer: &Writer,
         udp: Option<Rc<tokio::net::UdpSocket>>,
         budget: usize,
+        domain_tp_separation_time_us: u32,
         generation: u64,
     ) {
         let mut r = self.entries.borrow_mut();
@@ -1200,6 +1572,7 @@ impl GatewayRegistry {
                     writer: writer.clone(),
                     udp: udp.clone(),
                     service: s.clone(),
+                    domain_tp_separation_time_us,
                     budget,
                 },
             );
@@ -1355,6 +1728,7 @@ fn datagram_wire_bytes(parts: usize, payload_len: usize) -> io::Result<usize> {
         .ok_or_else(|| invalid("datagram byte count overflow"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_send(
     writer: &Writer,
     message: &Message,
@@ -1362,6 +1736,7 @@ fn encode_send(
     cfg: &TpConfig,
     datagram: bool,
     fixed_session: bool,
+    tp_separation: Duration,
     scope: WriteScope,
 ) -> io::Result<()> {
     if !datagram {
@@ -1377,6 +1752,7 @@ fn encode_send(
         message.message_type == message_type::NOTIFICATION && !fixed_session,
         None,
         peer,
+        tp_separation,
         scope,
     )
 }
@@ -1590,6 +1966,7 @@ struct ConnectionContext {
     peer: SocketAddr,
     budget: usize,
     tp_timeout_ms: u64,
+    domain_tp_separation_time_us: u32,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
 }
@@ -1611,6 +1988,7 @@ async fn connection_registered(
         peer,
         budget,
         tp_timeout_ms,
+        domain_tp_separation_time_us,
         receive_return_code,
         diagnostic,
     } = context;
@@ -1673,6 +2051,7 @@ async fn connection_registered(
         original: Message,
         target: SocketAddr,
         cfg: TpConfig,
+        tp_separation: Duration,
         sample: Option<u64>,
     }
     let routes: Rc<RefCell<HashMap<u64, ResponseRoute, someipx_runtime::FastBuildHasher>>> =
@@ -1698,6 +2077,7 @@ async fn connection_registered(
                 original,
                 target,
                 cfg,
+                tp_separation,
                 sample,
             }) = route
             {
@@ -1757,6 +2137,7 @@ async fn connection_registered(
                         &cfg,
                         datagram,
                         false,
+                        tp_separation,
                         scope,
                     )
                 {
@@ -1818,6 +2199,7 @@ async fn connection_registered(
                 &writer,
                 direct_udp.clone(),
                 budget,
+                domain_tp_separation_time_us,
                 generation,
             );
             registered = Some(services.clone());
@@ -2004,12 +2386,23 @@ async fn connection_registered(
                     let op = *operation;
                     let route = (m.message_type == message_type::REQUEST).then(|| header(&m));
                     if let Some(original) = route {
+                        let tp_separation = if datagram {
+                            Duration::from_micros(u64::from(
+                                service.unwrap().effective_tp_separation_time_us(
+                                    m.method_id,
+                                    domain_tp_separation_time_us,
+                                ),
+                            ))
+                        } else {
+                            Duration::ZERO
+                        };
                         routes.borrow_mut().insert(
                             op,
                             ResponseRoute {
                                 original,
                                 target: source,
                                 cfg,
+                                tp_separation,
                                 sample: None,
                             },
                         );
@@ -2329,6 +2722,7 @@ async fn tcp_connection(
             peer,
             budget: usize::MAX,
             tp_timeout_ms,
+            domain_tp_separation_time_us: 0,
             receive_return_code,
             diagnostic,
         },
@@ -2370,6 +2764,7 @@ async fn tls_connection(
         &writer,
         None,
         usize::MAX,
+        0,
         registry_guard.generation,
     );
     let mut tasks = JoinSet::new();
@@ -2384,6 +2779,7 @@ async fn tls_connection(
             peer,
             budget: usize::MAX,
             tp_timeout_ms,
+            domain_tp_separation_time_us: 0,
             receive_return_code,
             diagnostic,
         },
@@ -2405,35 +2801,22 @@ async fn dtls_connection(
     stop: watch::Receiver<bool>,
     settings: (
         u64,
-        Duration,
+        u32,
         someipx_wire::ReceiveReturnCode,
         someipx_runtime::connections::Connection,
         Binding,
     ),
 ) {
-    let (tp_timeout_ms, tp_separation, receive_return_code, diagnostic, binding) = settings;
+    let (tp_timeout_ms, domain_tp_separation_time_us, receive_return_code, diagnostic, binding) =
+        settings;
     diagnostic.ready(Some(session.local_addr().unwrap_or(peer)), Some(peer));
     let budget = session.plaintext_budget();
-    let (writer, mut writes) = Writer::channel(binding);
+    let (writer, writes) = Writer::channel(binding.clone());
     let mut tasks = JoinSet::new();
     let reader = session.clone();
     let write_active = writer.active.clone();
     tasks.spawn_local(async move {
-        let _association = AssociationGuard(write_active);
-        let mut scratch = Vec::with_capacity(1416);
-        while let Some(mut job) = writes.recv().await {
-            job.scope.writing();
-            if write_datagram_job(&session, &mut job, &mut scratch, tp_separation)
-                .await
-                .is_err()
-            {
-                return;
-            }
-            job.scope.sent();
-            if let Some(flushed) = job.flushed {
-                let _ = flushed.send(());
-            }
-        }
+        datagram_writer(&session, writes, write_active, binding, true).await;
     });
     connection_registered(
         ConnectionContext {
@@ -2444,6 +2827,7 @@ async fn dtls_connection(
             peer,
             budget,
             tp_timeout_ms,
+            domain_tp_separation_time_us,
             receive_return_code,
             diagnostic,
         },
@@ -2537,7 +2921,6 @@ async fn endpoint_work(
         tp_separation_time_us,
         receive_return_code,
     } = settings;
-    let tp_separation = Duration::from_micros(u64::from(tp_separation_time_us));
     let contexts = profile
         .as_ref()
         .map(|p| ctx.endpoints().security_profile(p))
@@ -2567,8 +2950,9 @@ async fn endpoint_work(
             let (writer, writes) = Writer::channel(binding.clone());
             let read = socket.clone();
             let write_active = writer.active.clone();
+            let writer_binding = binding.clone();
             children.spawn_local(async move {
-                datagram_writer(socket.as_ref(), writes, write_active, tp_separation).await;
+                datagram_writer(socket.as_ref(), writes, write_active, writer_binding, false).await;
             });
             connection_registered(
                 ConnectionContext {
@@ -2579,6 +2963,7 @@ async fn endpoint_work(
                     peer: addr,
                     budget,
                     tp_timeout_ms,
+                    domain_tp_separation_time_us: tp_separation_time_us,
                     receive_return_code,
                     diagnostic,
                 },
@@ -2663,6 +3048,7 @@ async fn endpoint_work(
                         &writer,
                         None,
                         usize::MAX,
+                        0,
                         registry_guard.generation,
                     );
                     let was_empty = shared_children.borrow().is_empty();
@@ -2887,7 +3273,7 @@ async fn endpoint_work(
                             connection.handshaking();
                             children.spawn_local(async move {
                                 match someipx_platform::async_dtls::Session::accept_verified(verified_client,raw,peer,timeout,budget as u32).await {
-                                    Ok(session)=>dtls_connection(session,peer,table,child_ctx,child_stop,(tp_timeout_ms,tp_separation,receive_return_code,connection.clone(),binding)).await,
+                                    Ok(session)=>dtls_connection(session,peer,table,child_ctx,child_stop,(tp_timeout_ms,tp_separation_time_us,receive_return_code,connection.clone(),binding)).await,
                                     Err(error)=>{
                                         connection.failed(error.kind());
                                         let dom = table.borrow().first().map(|s| s.domain.clone());

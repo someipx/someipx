@@ -92,6 +92,7 @@ fn borrowed_definitions_survive_only_their_active_dependents() {
         id: 1,
         transport: Transport::Dtls,
         fire_and_forget: false,
+        tp_separation_time_us: None,
     }];
     let a_key = a.services[0].key();
     let b_key = b.services[0].key();
@@ -342,6 +343,7 @@ fn static_sd_peer_validation_and_row_lifetimes_are_atomic_and_partitioned() {
         id: 32769,
         transport: Transport::Udp,
         groups: vec![1],
+        tp_separation_time_us: None,
     }];
     let row = StaticSubscriber {
         group: 1,
@@ -441,6 +443,7 @@ fn multicast_and_static_endpoints_follow_the_domain_address_family() {
             id: 0x8001,
             transport: Transport::Udp,
             groups: vec![1],
+            tp_separation_time_us: None,
         }];
         service.multicast_groups = vec![MulticastGroup {
             group: 1,
@@ -484,6 +487,7 @@ fn declared_eventgroup_must_contain_an_event() {
         id: 0x8001,
         transport: Transport::Udp,
         groups: vec![1],
+        tp_separation_time_us: None,
     }];
     let error = ConfigStore::new()
         .attach("invalid", vec![document.clone()])
@@ -777,6 +781,7 @@ fn omitted_groups_and_unnamed_fields_merge_like_their_explicit_contract() {
             id,
             transport: Transport::Udp,
             groups: vec![2, 1],
+            tp_separation_time_us: None,
         })
         .collect();
     s.fields = s
@@ -978,6 +983,7 @@ fn static_receiver_conflicts_report_both_file_sources() {
         id: 0x8001,
         transport: Transport::Udp,
         groups: vec![1],
+        tp_separation_time_us: None,
     }];
     let static_subscription = Some(StaticSubscription {
         groups: vec![1],
@@ -1101,12 +1107,14 @@ fn remote_order_does_not_create_a_conflict() {
             id: 2,
             transport: Transport::Udp,
             fire_and_forget: false,
+            tp_separation_time_us: None,
         },
         Method {
             e2e: None,
             id: 1,
             transport: Transport::Udp,
             fire_and_forget: false,
+            tp_separation_time_us: None,
         },
     ];
     a.remote_services.push(ConsumedServiceConfig {
@@ -1133,12 +1141,14 @@ fn all_service_member_orders_are_canonical_without_dropping_duplicates() {
             id: 2,
             transport: Transport::Udp,
             fire_and_forget: false,
+            tp_separation_time_us: None,
         },
         Method {
             e2e: None,
             id: 1,
             transport: Transport::Udp,
             fire_and_forget: false,
+            tp_separation_time_us: None,
         },
     ];
     service.events = vec![
@@ -1147,12 +1157,14 @@ fn all_service_member_orders_are_canonical_without_dropping_duplicates() {
             id: 0x8002,
             transport: Transport::Udp,
             groups: vec![2, 1],
+            tp_separation_time_us: None,
         },
         Event {
             e2e: None,
             id: 0x8001,
             transport: Transport::Udp,
             groups: vec![1, 2],
+            tp_separation_time_us: None,
         },
     ];
     service.fields = vec![
@@ -1216,6 +1228,7 @@ fn oversized_strings_and_collections_do_not_commit() {
             id: 1,
             transport: Transport::Udp,
             fire_and_forget: false,
+            tp_separation_time_us: None,
         };
         4097
     ];
@@ -1802,6 +1815,232 @@ user_timeout_ms = 20000
         assert!(
             ConfigDocument::parse("bad-tuning.toml", bad)
                 .and_then(|d| s.attach("bad", vec![d]).map(|_| ()))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_offer_zero_requires_infinite_ttl_in_sd_domains() {
+    let sd_domain = "schema_version = 1\n\
+        [[domains]]\nname='sd'\ninterface='lo'\naddress='127.0.0.1'\n\
+        [domains.discovery]\ntarget='239.255.1.1:30490'\n\
+        [domains.discovery.offer]\ncyclic_offer_ms = 0\n";
+
+    // Domain cyclic_offer_ms = 0 + infinite TTL succeeds.
+    let ok_doc = ConfigDocument::parse(
+        "ok-cyclic-zero.toml",
+        &format!(
+            "{sd_domain}[[services]]\ndomain='sd'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\nttl_seconds=16777215\n[[services.methods]]\nid=1\ntransport='udp'\n"
+        ),
+    )
+    .unwrap();
+    let mut store = ConfigStore::new();
+    store.attach("ok", vec![ok_doc]).unwrap();
+    assert_eq!(
+        store
+            .effective()
+            .services
+            .values()
+            .next()
+            .unwrap()
+            .offer_timing
+            .cyclic_offer_ms,
+        0
+    );
+
+    // Domain cyclic_offer_ms = 0 + finite TTL is rejected.
+    let bad_finite = ConfigDocument::parse(
+        "bad-finite.toml",
+        &format!(
+            "{sd_domain}[[services]]\ndomain='sd'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\nttl_seconds=3\n[[services.methods]]\nid=1\ntransport='udp'\n"
+        ),
+    )
+    .unwrap();
+    let err = ConfigStore::new()
+        .attach("bad-finite", vec![bad_finite])
+        .unwrap_err();
+    assert!(err.field.ends_with(".ttl_seconds"), "{err}");
+
+    // Service override cyclic_offer_ms = 0 + finite TTL is rejected, infinite TTL accepted.
+    let bad_override = ConfigDocument::parse(
+        "bad-override.toml",
+        "schema_version = 1\n\
+         [[domains]]\nname='sd'\ninterface='lo'\naddress='127.0.0.1'\n\
+         [domains.discovery]\ntarget='239.255.1.1:30490'\n\
+         [[services]]\ndomain='sd'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\nttl_seconds=16777214\n\
+         [services.offer_timing]\ncyclic_offer_ms = 0\n\
+         [[services.methods]]\nid=1\ntransport='udp'\n",
+    )
+    .unwrap();
+    assert!(
+        ConfigStore::new()
+            .attach("bad-override", vec![bad_override])
+            .unwrap_err()
+            .field
+            .ends_with(".ttl_seconds")
+    );
+
+    // Non-SD domain with cyclic_offer_ms = 0 and finite TTL still succeeds.
+    let static_doc = ConfigDocument::parse(
+        "static-cyclic-zero.toml",
+        "schema_version = 1\n\
+         [[domains]]\nname='st'\ninterface='lo'\naddress='127.0.0.1'\n\
+         [[services]]\ndomain='st'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\nttl_seconds=3\n\
+         [services.offer_timing]\ncyclic_offer_ms = 0\n\
+         [[services.methods]]\nid=1\ntransport='udp'\n",
+    )
+    .unwrap();
+    ConfigStore::new()
+        .attach("static", vec![static_doc])
+        .unwrap();
+}
+
+#[test]
+fn service_and_member_tp_separation_precedence_shared_port_and_validation() {
+    let text = "schema_version = 1\n\
+        [[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\ntp_separation_time_us = 500\n\
+        [[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\ntp_separation_time_us = 200\n\
+        [[services.methods]]\nid=1\ntransport='udp'\ntp_separation_time_us = 0\n\
+        [[services.methods]]\nid=2\ntransport='udp'\n\
+        [[services.events]]\nid=0x8001\ngroups=[1]\ntransport='udp'\ntp_separation_time_us = 1000\n\
+        [[services]]\ndomain='d'\nservice_id=2\ninstance_id=1\nmajor=1\nudp_port=30500\ntp_separation_time_us = 0\n\
+        [[services.methods]]\nid=1\ntransport='udp'\n\
+        [[remote_services]]\ndomain='d'\nservice_id=3\ninstance_id=1\nmajor=1\naddress='127.0.0.2'\nudp_port=30501\ntp_separation_time_us = 300\n\
+        [[remote_services.methods]]\nid=1\ntransport='udp'\ntp_separation_time_us = 50\n\
+        [[remote_services.methods]]\nid=2\ntransport='udp'\n";
+    let doc = ConfigDocument::parse("tp-overrides.toml", text).unwrap();
+    let mut store = ConfigStore::new();
+    store.attach("tp", vec![doc]).unwrap();
+    let eff = store.effective();
+    let domain_tp = eff.domains["d"].tp_separation_time_us;
+    assert_eq!(domain_tp, 500);
+    let svc1 = eff.services.values().find(|s| s.service_id == 1).unwrap();
+    // Precedence: member > service > domain (including explicit 0 override)
+    assert_eq!(svc1.effective_tp_separation_time_us(1, domain_tp), 0);
+    assert_eq!(svc1.effective_tp_separation_time_us(2, domain_tp), 200);
+    assert_eq!(
+        svc1.effective_tp_separation_time_us(0x8001, domain_tp),
+        1000
+    );
+    // Shared UDP port with distinct service tp_separation_time_us is allowed
+    let svc2 = eff.services.values().find(|s| s.service_id == 2).unwrap();
+    assert_eq!(svc2.effective_tp_separation_time_us(1, domain_tp), 0);
+    // Remote service overrides
+    let rem = eff.remote_services.values().next().unwrap();
+    assert_eq!(rem.effective_tp_separation_time_us(1, domain_tp), 50);
+    assert_eq!(rem.effective_tp_separation_time_us(2, domain_tp), 300);
+
+    // Reject pure TCP service / TCP member / out-of-range values
+    for bad in [
+        // Pure TCP service with service-level tp_separation_time_us
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\ntcp_port=30500\ntp_separation_time_us=100\n[[services.methods]]\nid=1\ntransport='tcp'\n",
+        // TCP method on mixed service with member-level tp_separation_time_us
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\ntcp_port=30501\n[[services.methods]]\nid=1\ntransport='udp'\n[[services.methods]]\nid=2\ntransport='tcp'\ntp_separation_time_us=100\n",
+        // TCP event with member-level tp_separation_time_us
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\ntcp_port=30501\n[[services.events]]\nid=0x8001\ngroups=[1]\ntransport='tcp'\ntp_separation_time_us=100\n",
+        // Out of range (> 1_000_000) on service
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\ntp_separation_time_us=1000001\n[[services.methods]]\nid=1\ntransport='udp'\n",
+        // Out of range (> 1_000_000) on remote method
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[[remote_services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\naddress='127.0.0.2'\nudp_port=30500\n[[remote_services.methods]]\nid=1\ntransport='udp'\ntp_separation_time_us=1000001\n",
+    ] {
+        let mut s = ConfigStore::new();
+        assert!(
+            ConfigDocument::parse("bad-tp.toml", bad)
+                .and_then(|d| s.attach("bad", vec![d]).map(|_| ()))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+
+    // Multi-file merge conflict on differing member tp_separation_time_us
+    let f1 = ConfigDocument::parse(
+        "f1.toml",
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\n[[services.methods]]\nid=1\ntransport='udp'\ntp_separation_time_us=100\n",
+    )
+    .unwrap();
+    let f2 = ConfigDocument::parse(
+        "f2.toml",
+        "schema_version = 1\n[[domains]]\nname='d'\ninterface='lo'\naddress='127.0.0.1'\n[[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=30500\n[[services.methods]]\nid=1\ntransport='udp'\ntp_separation_time_us=200\n",
+    )
+    .unwrap();
+    let mut s = ConfigStore::new();
+    assert!(s.attach("conflict", vec![f1, f2]).is_err());
+}
+
+#[test]
+fn runtime_limits_deployment_only_validation_and_conflict() {
+    let valid = "schema_version = 1\n\
+        [runtime]\n\
+        max_sessions = 64\n\
+        centralized_memory_bytes = 262144\n\
+        max_session_memory_bytes = 65536\n\
+        max_session_pending_calls = 32\n";
+    let doc = ConfigDocument::parse("deploy.toml", valid).unwrap();
+    let mut deploy_store = ConfigStore::new();
+    deploy_store
+        .attach(ConfigOwner::Deployment, vec![doc.clone()])
+        .unwrap();
+    let rt = deploy_store.effective().runtime;
+    assert_eq!(rt.max_sessions, 64);
+    assert_eq!(rt.centralized_memory_bytes, 262_144);
+    assert_eq!(rt.max_session_memory_bytes, 65_536);
+    assert_eq!(rt.max_session_pending_calls, 32);
+
+    // Attaching applications MUST be rejected if they declare [runtime],
+    // even when platform_config_locked is false!
+    for locked in [false, true] {
+        let mut store = ConfigStore::new();
+        store.set_platform_config_locked(locked);
+        let err = store
+            .attach(ConfigOwner::Application("app-1".into()), vec![doc.clone()])
+            .unwrap_err();
+        assert_eq!(err.field, "runtime", "locked={locked}: {err}");
+    }
+
+    // Omitting max_session_memory_bytes caps default to centralized_memory_bytes.
+    let small_global = ConfigDocument::parse(
+        "small-global.toml",
+        "schema_version = 1\n[runtime]\ncentralized_memory_bytes = 131072\n",
+    )
+    .unwrap();
+    let mut small_store = ConfigStore::new();
+    small_store
+        .attach(ConfigOwner::Deployment, vec![small_global])
+        .unwrap();
+    assert_eq!(
+        small_store.effective().runtime.max_session_memory_bytes,
+        131_072
+    );
+
+    // Conflicting [runtime] across two deployment files is rejected.
+    let other = ConfigDocument::parse(
+        "deploy-b.toml",
+        "schema_version = 1\n[runtime]\nmax_sessions = 32\n",
+    )
+    .unwrap();
+    let mut conflict = ConfigStore::new();
+    assert!(
+        conflict
+            .attach(ConfigOwner::Deployment, vec![doc, other])
+            .is_err()
+    );
+
+    // Invalid bounds rejected.
+    for bad in [
+        "schema_version = 1\n[runtime]\nmax_sessions = 0\n",
+        "schema_version = 1\n[runtime]\nmax_sessions = 1025\n",
+        "schema_version = 1\n[runtime]\ncentralized_memory_bytes = 1024\n",
+        "schema_version = 1\n[runtime]\ncentralized_memory_bytes = 65536\nmax_session_memory_bytes = 131072\n",
+        "schema_version = 1\n[runtime]\nmax_session_memory_bytes = 1024\n",
+        "schema_version = 1\n[runtime]\nmax_session_pending_calls = 0\n",
+        "schema_version = 1\n[runtime]\nmax_session_pending_calls = 65537\n",
+    ] {
+        let mut s = ConfigStore::new();
+        assert!(
+            ConfigDocument::parse("bad-rt.toml", bad)
+                .and_then(|d| s.attach(ConfigOwner::Deployment, vec![d]).map(|_| ()))
                 .is_err(),
             "expected error for {bad}"
         );

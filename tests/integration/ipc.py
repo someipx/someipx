@@ -103,6 +103,7 @@ class Encoder:
         elif name=='CallbackObservation': self.number('Q',fields['token']); self.number('B',fields['state'])
         elif name=='TraceRequests':
             for field in ('service_id','method','seconds'): self.number('H',fields[field])
+            self.number('B',fields.get('include_direct',False))
         elif name=='Cancel': self.number('Q',fields['operation']); self.number('B',fields.get('deadline_elapsed',False))
         elif name=='DirectDetach':
             self.grant_key(fields['key']); self.number('Q',fields['generation']); self.error(fields['reason'])
@@ -224,7 +225,7 @@ class Decoder:
         if tag==6: return {'Gap':dict(dropped=self.number('Q'))}
         if tag==7: return {'Closed':dict(reason=self.error())}
         if tag==11: return {'DirectAttach':dict(grant=self.direct_grant())}
-        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),generation=self.number('Q'),reason=self.error())}
+        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),generation=self.number('Q'),reason=self.error(),drain=self.bool())}
         raise AssertionError(('event tag',tag))
 
 def read(stream):

@@ -115,8 +115,10 @@ impl DirectManager {
                     generation,
                     CallerSlot {
                         key,
+                        token_handle,
                         methods: methods.clone(),
                         active: true,
+                        draining: false,
                     },
                 );
             }
@@ -179,12 +181,14 @@ impl DirectManager {
         key: GrantKey,
         generation: u64,
         reason: Error,
+        drain: bool,
     ) {
         self.detach_matching(
             |k, g, _| k == key && g == generation,
             "daemon_detach",
             reason,
             false,
+            drain,
         );
     }
 
@@ -194,6 +198,7 @@ impl DirectManager {
         stage: &str,
         reason: Error,
         notify_daemon: bool,
+        soft_drain: bool,
     ) {
         let mut removed = Vec::new();
         let mut route_keys = Vec::new();
@@ -266,6 +271,30 @@ impl DirectManager {
                 ErrorCode::StaleHandle | ErrorCode::Disconnected
             );
         for (key, generation, role, conn) in removed {
+            if soft_drain {
+                {
+                    let mut state = self.state.lock();
+                    state.draining.retain(|w| {
+                        w.upgrade()
+                            .is_some_and(|c| !c.closed.load(Ordering::Acquire))
+                    });
+                    state.draining.push(Arc::downgrade(&conn));
+                    state
+                        .soft_draining
+                        .retain(|c| !c.closed.load(Ordering::Acquire));
+                    if !state.soft_draining.iter().any(|c| Arc::ptr_eq(c, &conn)) {
+                        state.soft_draining.push(conn.clone());
+                    }
+                }
+                if role == DirectRole::Caller {
+                    conn.begin_caller_soft_drain(generation, reason.clone());
+                }
+                // Provider keeps its slot open while draining so already-submitted
+                // RR/FF frames on the socketpair complete normally; once the caller
+                // finishes draining and closes the socketpair (or if service/control
+                // drops), provider cleans up via EOF or `state.draining` revocation.
+                continue;
+            }
             if caller_normal_close
                 && role == DirectRole::Provider
                 && let Some(acks) = conn.begin_caller_detach_drain(generation)
@@ -344,6 +373,9 @@ impl DirectManager {
         let mut event_route_keys = Vec::new();
         let client = {
             let mut state = self.state.lock();
+            state
+                .soft_draining
+                .retain(|c| !Arc::ptr_eq(c, conn) && !c.closed.load(Ordering::Acquire));
             for (generation, key) in caller_keys.into_iter().chain(provider_keys) {
                 if let Some(grant) = state.grants.remove(&(key, generation)) {
                     if grant.role == DirectRole::Caller {
@@ -414,6 +446,11 @@ impl DirectManager {
                     list.push(conn);
                 }
             }
+            for conn in state.soft_draining.drain(..) {
+                if seen.insert(Arc::as_ptr(&conn) as usize) {
+                    list.push(conn);
+                }
+            }
             list
         };
         for conn in conns {
@@ -421,26 +458,51 @@ impl DirectManager {
         }
     }
 
+    pub(super) fn release_soft_draining(&self, conn: &Arc<DirectConnection>) {
+        let mut state = self.state.lock();
+        state
+            .soft_draining
+            .retain(|c| !Arc::ptr_eq(c, conn) && !c.closed.load(Ordering::Acquire));
+    }
+
     fn drain_conns(&self) -> Vec<Arc<DirectConnection>> {
         let mut state = self.state.lock();
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         state.draining.retain(|w| match w.upgrade() {
             Some(c) if !c.closed.load(Ordering::Acquire) => {
-                out.push(c);
+                if seen.insert(Arc::as_ptr(&c) as usize) {
+                    out.push(c);
+                }
                 true
             }
             _ => false,
+        });
+        state.soft_draining.retain(|c| {
+            if c.closed.load(Ordering::Acquire) {
+                false
+            } else {
+                if seen.insert(Arc::as_ptr(c) as usize) {
+                    out.push(c.clone());
+                }
+                true
+            }
         });
         out
     }
 
     pub(in crate::engine::application) fn revoke_token_grants(&self, handle: u64) {
+        let reason = err(ErrorCode::StaleHandle, "direct grant released");
         self.detach_matching(
             |_, _, g| g.role == DirectRole::Caller && g.token_handle == handle,
             "local_detach",
-            err(ErrorCode::StaleHandle, "direct grant released"),
+            reason.clone(),
             true,
+            false,
         );
+        for conn in self.drain_conns() {
+            conn.revoke_draining_caller_token(handle, &reason);
+        }
     }
 
     pub(in crate::engine::application) fn revoke_subscription_grants(&self, subscription: u64) {
@@ -449,6 +511,7 @@ impl DirectManager {
             "local_detach",
             err(ErrorCode::StaleHandle, "direct grant released"),
             true,
+            false,
         );
     }
 
@@ -467,6 +530,7 @@ impl DirectManager {
             "local_detach",
             reason.clone(),
             true,
+            false,
         );
         for conn in self.drain_conns() {
             conn.revoke_draining_provider(service, Some(methods), &reason);
@@ -480,6 +544,7 @@ impl DirectManager {
             "local_detach",
             reason.clone(),
             true,
+            false,
         );
         for conn in self.drain_conns() {
             conn.revoke_draining_provider(service, None, &reason);

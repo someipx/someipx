@@ -527,6 +527,24 @@ fn every_variant_roundtrip_and_truncation() {
         ),
         (
             93,
+            Command::TraceRequests {
+                service_id: 0x1234,
+                method: 1,
+                seconds: 5,
+                include_direct: false,
+            },
+        ),
+        (
+            94,
+            Command::TraceRequests {
+                service_id: 0x1234,
+                method: 1,
+                seconds: 5,
+                include_direct: true,
+            },
+        ),
+        (
+            93,
             Command::SetLogFilter {
                 spec: None,
                 rate_limit: Some("off".into()),
@@ -573,6 +591,13 @@ fn every_variant_roundtrip_and_truncation() {
             key: grant_key,
             generation: 2,
             reason: Error::new(ErrorCode::Unavailable, "revoked"),
+            drain: false,
+        },
+        Event::DirectDetach {
+            key: grant_key,
+            generation: 3,
+            reason: Error::new(ErrorCode::Cancelled, "trace --include-direct"),
+            drain: true,
         },
     ] {
         check(ServerMessage::Event(event));

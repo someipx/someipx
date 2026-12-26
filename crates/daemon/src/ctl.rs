@@ -261,7 +261,7 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
                 let get = |i| {
                     args.get(cursor + i)
                         .map(String::as_str)
-                        .ok_or("trace requires SERVICE METHOD SECONDS")
+                        .ok_or("trace requires SERVICE METHOD SECONDS [--include-direct]")
                 };
                 let id = |s: &str| {
                     if let Some(hex) = s.strip_prefix("0x") {
@@ -279,12 +279,18 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
                 {
                     return Err("invalid service, method or duration (1..60 seconds)".into());
                 }
+                cursor += 3;
+                let mut include_direct = false;
+                if args.get(cursor + 1).map(String::as_str) == Some("--include-direct") {
+                    include_direct = true;
+                    cursor += 1;
+                }
                 command = Some(Command::TraceRequests {
                     service_id,
                     method,
                     seconds,
+                    include_direct,
                 });
-                cursor += 3;
             }
             other => return Err(format!("unexpected argument: {other}; use --help")),
         }
@@ -296,7 +302,9 @@ fn arguments(args: &[String]) -> Result<Option<(String, someipx_ipc::Command)>, 
     )))
 }
 fn check_config(paths: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use someipx_config::{AttachedDocument, ConfigStore, MAX_OWNER_DOCUMENTS, read_config_file};
+    use someipx_config::{
+        AttachedDocument, ConfigOwner, ConfigStore, MAX_OWNER_DOCUMENTS, read_config_file,
+    };
     if paths.is_empty() || paths.len() > MAX_OWNER_DOCUMENTS {
         return Err(
             format!("config check requires 1..={MAX_OWNER_DOCUMENTS} configuration files").into(),
@@ -309,7 +317,7 @@ fn check_config(paths: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut store = ConfigStore::new();
     store
-        .attach("config check", documents)
+        .attach(ConfigOwner::Deployment, documents)
         .map_err(|e| e.to_string())?;
     println!(
         "{}",
@@ -339,6 +347,7 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
             },
             "discovery": domain.discovery.as_ref().map(|sd| json!({
                 "local_port": sd.bind_port(), "target": sd.target,
+                "offer": sd.offer,
                 "find": sd.find, "subscription": sd.subscription
             }))})
         })
@@ -355,13 +364,40 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
                 let clients: Vec<_> = config
                     .e2e_clients
                     .range((key.clone(), id, 0)..=(key.clone(), id, u32::MAX))
+                    .chain(
+                        config
+                            .deployment_e2e_clients
+                            .range((key.clone(), id, 0)..=(key.clone(), id, u32::MAX)),
+                    )
                     .map(|((_, _, source), file)| json!({"source_id":source,"configuration":file}))
                     .collect();
                 let region = if declaration.protection.profile.method() {"payload"} else {"message[8..]"};
                 Some(json!({"member":id,"protected_region":region,"protection":declaration,"client_sources":clients}))
             })
             .collect();
-        let domain_qos = &config.domains[&s.domain].qos;
+        let domain = &config.domains[&s.domain];
+        let domain_qos = &domain.qos;
+        let domain_tp = domain.tp_separation_time_us;
+        let member_tp: Vec<_> = s
+            .methods
+            .iter()
+            .filter(|m| matches!(m.transport, someipx_config::Transport::Udp | someipx_config::Transport::Dtls))
+            .map(|m| json!({
+                "member": m.id,
+                "kind": "method",
+                "tp_separation_time_us": s.effective_tp_separation_time_us(m.id, domain_tp),
+            }))
+            .chain(
+                s.events
+                    .iter()
+                    .filter(|e| matches!(e.transport, someipx_config::Transport::Udp | someipx_config::Transport::Dtls))
+                    .map(|e| json!({
+                        "member": e.id,
+                        "kind": "event",
+                        "tp_separation_time_us": s.effective_tp_separation_time_us(e.id, domain_tp),
+                    })),
+            )
+            .collect();
         json!({
             "domain": s.domain, "service_id": s.service_id, "instance_id": s.instance_id,
             "e2e": protection,
@@ -369,6 +405,8 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
                 "udp": domain_qos.udp().merge_override(s.qos),
                 "tcp": domain_qos.tcp().merge_override(s.qos),
             },
+            "tp_separation_time_us": s.tp_separation_time_us.unwrap_or(domain_tp),
+            "member_tp_separation_time_us": member_tp,
             "major": s.major, "minor": s.minor, "groups": s.groups, "ttl_seconds": s.ttl_seconds
         })
     };
@@ -432,7 +470,14 @@ fn config_report(config: &someipx_config::EffectiveConfig) -> serde_json::Value 
             })
         })
         .collect();
-    let mut report = json!({"domains": domains, "services": providers, "remote_services": consumers, "security_profiles": security_profiles, "warnings": warnings});
+    let mut report = json!({
+        "runtime": config.runtime,
+        "domains": domains,
+        "services": providers,
+        "remote_services": consumers,
+        "security_profiles": security_profiles,
+        "warnings": warnings,
+    });
     if let Some(logging) = &config.logging {
         report["logging"] = json!(logging);
     }
@@ -457,7 +502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((path, command)) => run(&path, command),
         None => {
             println!(
-                "someipxctl [--socket PATH] [status | events [--domain DOMAIN] [--category CAT] [--limit 1..1024] | trace SERVICE METHOD SECONDS | security reload | domain pause DOMAIN | domain resume DOMAIN | log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600] | log rate-limit SPEC [--duration 1..3600] | log reset]\nsomeipxctl config check FILE..."
+                "someipxctl [--socket PATH] [status | events [--domain DOMAIN] [--category CAT] [--limit 1..1024] | trace SERVICE METHOD SECONDS [--include-direct] | security reload | domain pause DOMAIN | domain resume DOMAIN | log level SPEC [--filter TARGET=LEVEL ...] [--duration 1..3600] | log rate-limit SPEC [--duration 1..3600] | log reset]\nsomeipxctl config check FILE..."
             );
             Ok(())
         }
@@ -545,6 +590,36 @@ mod tests {
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
+        assert!(matches!(
+            arguments(&["trace".into(), "0x1234".into(), "1".into(), "5".into(),])
+                .unwrap()
+                .unwrap()
+                .1,
+            someipx_ipc::Command::TraceRequests {
+                service_id: 0x1234,
+                method: 1,
+                seconds: 5,
+                include_direct: false,
+            }
+        ));
+        assert!(matches!(
+            arguments(&[
+                "trace".into(),
+                "0x1234".into(),
+                "1".into(),
+                "5".into(),
+                "--include-direct".into(),
+            ])
+            .unwrap()
+            .unwrap()
+            .1,
+            someipx_ipc::Command::TraceRequests {
+                service_id: 0x1234,
+                method: 1,
+                seconds: 5,
+                include_direct: true,
+            }
+        ));
         assert!(matches!(
             arguments(&["security".into(), "reload".into()])
                 .unwrap()
@@ -704,5 +779,43 @@ mod tests {
         assert_eq!(report["domains"][0]["qos"]["udp"]["so_priority"], 3);
         assert_eq!(report["services"][0]["qos"]["udp"]["dscp"], 46);
         assert_eq!(report["services"][0]["qos"]["udp"]["so_priority"], 3);
+    }
+
+    #[test]
+    fn config_report_includes_cyclic_offer_zero_and_member_tp_separation() {
+        use someipx_config::{ConfigDocument, ConfigStore};
+        let text = "schema_version=1\n\
+            [[domains]]\nname='d'\ninterface='lo0'\naddress='127.0.0.1'\ntp_separation_time_us=400\n\
+            [domains.discovery]\ntarget='239.255.1.1:30490'\n\
+            [domains.discovery.offer]\ncyclic_offer_ms=0\n\
+            [[services]]\ndomain='d'\nservice_id=1\ninstance_id=1\nmajor=1\nudp_port=31100\nttl_seconds=16777215\ntp_separation_time_us=150\n\
+            [[services.methods]]\nid=1\ntransport='udp'\ntp_separation_time_us=0\n\
+            [[services.methods]]\nid=2\ntransport='udp'\n\
+            [[services.events]]\nid=0x8001\ngroups=[1]\ntransport='udp'\ntp_separation_time_us=900\n";
+        let mut store = ConfigStore::new();
+        store
+            .attach(
+                "check",
+                vec![ConfigDocument::parse("tp.toml", text).unwrap()],
+            )
+            .unwrap();
+        let report = config_report(store.effective());
+        assert_eq!(report["domains"][0]["tp_separation_time_us"], 400);
+        assert_eq!(
+            report["domains"][0]["discovery"]["offer"]["cyclic_offer_ms"],
+            0
+        );
+        assert_eq!(report["services"][0]["offer_timing"]["cyclic_offer_ms"], 0);
+        assert_eq!(report["services"][0]["tp_separation_time_us"], 150);
+        let members = report["services"][0]["member_tp_separation_time_us"]
+            .as_array()
+            .unwrap();
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0]["member"], 1);
+        assert_eq!(members[0]["tp_separation_time_us"], 0);
+        assert_eq!(members[1]["member"], 2);
+        assert_eq!(members[1]["tp_separation_time_us"], 150);
+        assert_eq!(members[2]["member"], 0x8001);
+        assert_eq!(members[2]["tp_separation_time_us"], 900);
     }
 }

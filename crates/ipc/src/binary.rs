@@ -748,11 +748,13 @@ fn encode_command(v: &Command, e: &mut Encoder) {
             service_id,
             method,
             seconds,
+            include_direct,
         } => {
             e.u8(&23);
             e.u16(service_id);
             e.u16(method);
             e.u16(seconds);
+            e.bool(include_direct);
         }
         Command::Cancel {
             operation,
@@ -991,6 +993,7 @@ fn decode_command(d: &mut Decoder<'_>) -> io::Result<Command> {
             service_id: d.u16()?,
             method: d.u16()?,
             seconds: d.u16()?,
+            include_direct: d.bool()?,
         },
         15 => Command::Cancel {
             operation: d.u64()?,
@@ -1223,11 +1226,13 @@ fn encode_event(v: &Event, e: &mut Encoder) {
             key,
             generation,
             reason,
+            drain,
         } => {
             e.u8(&13);
             e.grant_key(key);
             e.u64(generation);
             e.error(reason);
+            e.bool(drain);
         }
     }
 }
@@ -1289,6 +1294,7 @@ fn decode_event(d: &mut Decoder<'_>) -> io::Result<Event> {
             key: d.grant_key()?,
             generation: d.u64()?,
             reason: d.error()?,
+            drain: d.bool()?,
         },
         _ => return Err(bad()),
     })

@@ -1,7 +1,7 @@
 //! Route notifications are wakeups, not truth: enumerate addresses after a
 //! change or receive-buffer overflow. A periodic check covers missed events.
 use std::io;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 use {
     socket2::{Domain, Socket, Type},
     std::os::fd::AsRawFd,
@@ -9,15 +9,15 @@ use {
 };
 
 pub struct InterfaceEvents {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     socket: AsyncFd<Socket>,
 }
 impl InterfaceEvents {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     pub fn open() -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         let socket = Socket::new(Domain::from(libc::PF_ROUTE), Type::RAW, None)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let socket = {
             let s = Socket::new(
                 Domain::from(libc::AF_NETLINK),
@@ -47,7 +47,7 @@ impl InterfaceEvents {
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     pub async fn changed(&self) -> io::Result<()> {
         loop {
             let relevant = self
@@ -78,7 +78,7 @@ impl InterfaceEvents {
                                 | libc::RTM_IFINFO
                                 | libc::RTM_IFINFO2
                         ));
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     Ok(true)
                 })
                 .await?;
@@ -88,11 +88,11 @@ impl InterfaceEvents {
             tokio::task::yield_now().await;
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     pub fn open() -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     pub async fn changed(&self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }

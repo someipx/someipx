@@ -208,3 +208,36 @@ class PackageContents(unittest.TestCase):
             (root / 'include/someipx.h').write_text('header')
             (root / 'doc/user/README.md').write_text('`include/someipx.h`\n')
             self.assertEqual(package.usage_documentation(root), [])
+
+    def test_build_descriptors_are_relocatable_across_targets_and_reject_absolute_paths(self):
+        script = (ROOT / 'scripts/package.sh').read_text()
+        generator = script.split("<<'BUILD_DESCRIPTORS'\n", 1)[1].split('\nBUILD_DESCRIPTORS', 1)[0]
+        for triple, expected_lib in (
+            ('aarch64-apple-darwin', 'libsomeipx_sdk_c.dylib'),
+            ('aarch64-unknown-linux-gnu', 'libsomeipx_sdk_c.so'),
+            ('aarch64-linux-android', 'libsomeipx_sdk_c.so'),
+            ('x86_64-pc-windows-gnu', 'someipx_sdk_c.dll'),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / 'pkg'
+                (out / 'lib/pkgconfig').mkdir(parents=True)
+                (out / 'lib/cmake/someipx').mkdir(parents=True)
+                subprocess.run([sys.executable, '-', str(out), triple], input=generator,
+                               text=True, cwd=ROOT, check=True)
+                self.assertEqual(package.check_build_descriptors(out, triple), [])
+                pc_text = (out / 'lib/pkgconfig/someipx.pc').read_text()
+                cmake_text = (out / 'lib/cmake/someipx/someipxConfig.cmake').read_text()
+                self.assertIn(expected_lib, cmake_text)
+                self.assertIn('someipx::sdk_c', cmake_text)
+                self.assertIn('someipx::sdk_c_static', cmake_text)
+                if '-android' in triple:
+                    self.assertIn('Libs.private: -ldl -lm', pc_text)
+                    self.assertNotIn('pthread', pc_text)
+                    self.assertIn('INTERFACE_LINK_LIBRARIES "dl;m"', cmake_text)
+                    self.assertNotIn('pthread', cmake_text)
+                # Injecting a host absolute path must fail validation.
+                (out / 'lib/pkgconfig/someipx.pc').write_text(
+                    (out / 'lib/pkgconfig/someipx.pc').read_text() + '\n# /Users/builder/leak\n'
+                )
+                errors = package.check_build_descriptors(out, triple)
+                self.assertTrue(any('Host absolute path leaked' in e for e in errors), errors)

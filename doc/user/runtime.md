@@ -52,7 +52,7 @@ macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。�
 控制连接断开时，SDK 关闭直连并结束未完成的调用。恢复连接后，请重新发现服务并取得新令牌。对可能已执行的请求，应先核实业务结果再决定是否重试。
 
 ### 进程停止与退出机制
-- **就绪通知（`NOTIFY_SOCKET`）**：在 Unix 平台上，当环境变量 `NOTIFY_SOCKET` 指向有效的本地数据报套接字（支持文件系统路径及 Linux 抽象命名空间 `@name`）时，`someipxd` 会在配置加载、端口绑定与 IPC 监听就绪后自动发送 `READY=1`，并在进入优雅退出前发送 `STOPPING=1`，无需链接外部 `libsystemd`，可直接配合 `systemd` `Type=notify` 或上层执行管理器使用。
+- **就绪与活性喂狗通知（`NOTIFY_SOCKET` / `WATCHDOG_USEC`）**：在 Unix 平台上，当环境变量 `NOTIFY_SOCKET` 指向有效的本地数据报套接字（支持文件系统路径及 Linux/Android 抽象命名空间 `@name`）时，`someipxd` 会在配置加载、端口绑定与 IPC 监听就绪后自动发送 `READY=1`，并在进入优雅退出前发送 `STOPPING=1`，无需链接外部 `libsystemd`，可直接配合 `systemd` `Type=notify` 或上层执行管理器使用。当同时配置了 `WATCHDOG_USEC > 0`（且未设置 `WATCHDOG_PID` 或与当前进程 PID 一致）或嵌入式宿主通过 `DaemonBuilder::watchdog_interval` 指定周期时，守护进程按 `max(WATCHDOG_USEC / 2, 10 ms)` 周期检查 `!stopping && CoreHealth::ready()`，仅在所有关键组件处于 `Running` 且所有 Reactor 线程未超期（`HEALTH_STALE_AFTER`）时发送 `WATCHDOG=1`；一旦任一关键任务变为 `Failed` 或 Reactor 超期，立即停止喂狗。嵌入式 Rust 宿主也可直接轮询 `DaemonHandle::core_ready()`。
 - **正常停止**：在前台运行时按 `Ctrl-C`，或向进程发送 `SIGINT` / `SIGTERM` 信号。守护进程会依序完成以下收尾动作：
   1. 停止接受新的网络与 IPC 连接；
   2. 向外部网络广播服务的 StopOffer 通告；

@@ -32,9 +32,9 @@ fn receive(socket: &UnixStream, buf: &mut [u8]) -> io::Result<(usize, Option<Own
         msg.msg_iovlen = 1;
         msg.msg_control = storage.as_mut_ptr().cast();
         msg.msg_controllen = std::mem::size_of_val(&storage) as _;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let flags = libc::MSG_CMSG_CLOEXEC;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let flags = 0;
         let n = libc::recvmsg(socket.as_raw_fd(), &mut msg, flags);
         if n < 0 {
@@ -61,7 +61,7 @@ fn receive(socket: &UnixStream, buf: &mut [u8]) -> io::Result<(usize, Option<Own
         if bad {
             return Err(invalid());
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if let Some(fd) = &right {
             crate::local_auth::ensure_cloexec(fd)?;
         }

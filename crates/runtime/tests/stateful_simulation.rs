@@ -420,6 +420,7 @@ impl SimWorld {
                 clock: Some(Arc::new(move || {
                     base + Duration::from_millis(clock_reader.load(Ordering::Acquire))
                 })),
+                ..RuntimeConfig::default()
             },
         );
         runtime.set_authorizer(Box::new(ToggleAuthorizer {

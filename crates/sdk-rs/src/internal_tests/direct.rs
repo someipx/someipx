@@ -1546,6 +1546,7 @@ fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_ali
         test_grant_key(1),
         1,
         err(ErrorCode::Cancelled, "method 1 released"),
+        false,
     );
     assert!(rx1.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
     assert!(rx2.try_recv().is_err());
@@ -1559,6 +1560,7 @@ fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_ali
         test_grant_key(2),
         2,
         err(ErrorCode::Cancelled, "method 2 released"),
+        false,
     );
     assert!(rx2.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
     assert!(conn1.is_closed_for_test());
@@ -1913,6 +1915,7 @@ fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions
         test_grant_key(91),
         91,
         err(ErrorCode::Cancelled, "direct policy revoked"),
+        false,
     );
     assert_eq!(
         app.event_path(&tok, 32769),
@@ -2195,7 +2198,7 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
         assert_eq!(manager.grant_count(), 1);
 
         // Deliver DirectDetach on control plane BEFORE the reader sees the FF frame + EOF.
-        manager.handle_direct_revoke(key, 1, reason);
+        manager.handle_direct_revoke(key, 1, reason, false);
         assert_eq!(manager.grant_count(), 0);
 
         let frame_msg = DirectMessage::Request {

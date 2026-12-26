@@ -63,8 +63,10 @@ impl DirectQueued {
 
 pub(super) struct CallerSlot {
     pub(super) key: GrantKey,
+    pub(super) token_handle: u64,
     pub(super) methods: HashSet<u16>,
     pub(super) active: bool,
+    pub(super) draining: bool,
 }
 
 pub(super) const DETACHED_GRANTS_CAPACITY: usize = 4096;
@@ -107,6 +109,8 @@ pub(super) struct DirectSubmit {
     pub(super) detached: DetachedGrants,
     pub(super) closed: bool,
     pub(super) slots: HashMap<u64, CallerSlot>,
+    pub(super) soft_draining: HashMap<u64, Error>,
+    pub(super) in_flight_replies: HashMap<u64, usize>,
     pub(super) pending: HashMap<u64, PendingDirectCall>,
     pub(super) pending_acks: HashMap<u64, PendingDirectAck>,
     pub(super) client: Weak<Client>,
@@ -120,6 +124,8 @@ impl DirectSubmit {
             detached: DetachedGrants::default(),
             closed: false,
             slots: HashMap::new(),
+            soft_draining: HashMap::new(),
+            in_flight_replies: HashMap::new(),
             pending: HashMap::new(),
             pending_acks: HashMap::new(),
             client: Weak::new(),
@@ -178,6 +184,7 @@ impl DirectSubmit {
         }
         self.pending_bytes = 0;
         self.slots.clear();
+        self.soft_draining.clear();
         self.grants.clear();
         let calls = self.pending.drain().collect();
         let acks = self.pending_acks.drain().map(|(_, ack)| ack).collect();
@@ -189,14 +196,134 @@ impl DirectConnection {
     pub(in crate::engine) fn expire_call(self: &Arc<Self>, op_id: u64) {
         let call = self.submit.lock().remove_call(op_id);
         if let Some(call) = call {
+            let generation = call.generation;
             let _ = self.send_control(&DirectMessage::Cancel {
-                generation: call.generation,
+                generation,
                 operation_id: op_id,
                 deadline_elapsed: true,
             });
             let timeout = call
                 .timeout_error("application request deadline elapsed; execution may have occurred");
             call.deliver.commit_error(op_id, timeout);
+            self.try_complete_soft_drain(generation);
+        }
+    }
+
+    /// Enter soft-drain for a caller grant (`trace --include-direct`): stop
+    /// accepting new method submissions while letting already-submitted RR/FF
+    /// calls finish cleanly on the existing `socketpair`.
+    pub(super) fn begin_caller_soft_drain(self: &Arc<Self>, generation: u64, reason: Error) {
+        {
+            let mut submit = self.submit.lock();
+            if submit.closed || self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(slot) = submit.slots.get_mut(&generation) {
+                slot.draining = true;
+            }
+            submit.soft_draining.insert(generation, reason);
+        }
+        self.try_complete_soft_drain(generation);
+    }
+
+    pub(super) fn finish_claimed_reply(self: &Arc<Self>, generation: u64) {
+        {
+            let mut submit = self.submit.lock();
+            if let Some(count) = submit.in_flight_replies.get_mut(&generation) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    submit.in_flight_replies.remove(&generation);
+                }
+            }
+        }
+        self.try_complete_soft_drain(generation);
+    }
+
+    pub(super) fn try_complete_soft_drain(self: &Arc<Self>, generation: u64) {
+        let close_reason = {
+            let mut submit = self.submit.lock();
+            if submit.closed
+                || self.closed.load(Ordering::Acquire)
+                || !submit.soft_draining.contains_key(&generation)
+            {
+                return;
+            }
+            if self.outstanding.load(Ordering::Acquire) > 0
+                || submit
+                    .in_flight_replies
+                    .get(&generation)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+                || submit.pending.values().any(|c| c.generation == generation)
+                || submit
+                    .pending_acks
+                    .values()
+                    .any(|a| a.generation == generation)
+            {
+                return;
+            }
+            let Some(reason) = submit.soft_draining.remove(&generation) else {
+                return;
+            };
+            submit.detached.record(generation);
+            submit.slots.remove(&generation);
+            submit.grants.remove(&generation);
+            let still_draining = !submit.soft_draining.is_empty();
+            let submit_empty = submit.grants.is_empty() && submit.slots.is_empty();
+            (submit_empty, still_draining, reason)
+        };
+        let (submit_empty, still_draining, reason) = close_reason;
+        if submit_empty {
+            let provider_empty = self.provider.lock().slots.is_empty();
+            if provider_empty {
+                self.fail_all("soft_drain_complete", reason);
+                return;
+            }
+        }
+        if !still_draining && let Some(manager) = self.manager.upgrade() {
+            manager.release_soft_draining(self);
+        }
+    }
+
+    pub(super) fn try_complete_all_soft_drains(self: &Arc<Self>) {
+        let gens: Vec<u64> = {
+            let submit = self.submit.lock();
+            if submit.soft_draining.is_empty() {
+                return;
+            }
+            submit.soft_draining.keys().copied().collect()
+        };
+        for generation in gens {
+            self.try_complete_soft_drain(generation);
+        }
+    }
+
+    pub(super) fn revoke_draining_caller_token(
+        self: &Arc<Self>,
+        token_handle: u64,
+        reason: &Error,
+    ) {
+        let gens: Vec<u64> = {
+            let submit = self.submit.lock();
+            submit
+                .slots
+                .iter()
+                .filter(|(_, s)| s.token_handle == token_handle)
+                .map(|(&generation, _)| generation)
+                .collect()
+        };
+        for generation in gens {
+            let (is_empty, calls, acks) = self.detach_grant(generation);
+            if is_empty {
+                self.fail_all("local_detach", reason.clone());
+            }
+            for (id, call) in calls {
+                call.deliver.commit_error(id, reason.clone());
+            }
+            for ack in acks {
+                ack.completion.finish(Err(reason.clone()));
+            }
         }
     }
 }
@@ -544,6 +671,7 @@ impl DirectConnection {
     ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
         let (submit_empty, calls, acks) = {
             let mut submit = self.submit.lock();
+            submit.soft_draining.remove(&generation);
             submit.grants.remove(&generation);
             submit.slots.remove(&generation);
             submit.detached.record(generation);
@@ -718,7 +846,8 @@ impl DirectConnection {
                 self,
                 caller_keys,
                 provider_keys,
-                (stage != "daemon_detach").then_some(reason.clone()),
+                (stage != "daemon_detach" && stage != "soft_drain_complete")
+                    .then_some(reason.clone()),
             );
         }
         for (id, call) in calls {
@@ -769,7 +898,9 @@ impl DirectConnection {
                     );
                     break;
                 }
-                conn.outstanding.fetch_sub(1, Ordering::Release);
+                if conn.outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    conn.try_complete_all_soft_drains();
+                }
             }
         });
 
@@ -1020,7 +1151,7 @@ impl DirectConnection {
 // Never wait to fill a batch. Stop at the first RR/control frame so its
 // cancellation and sent transition still run under the submit lock.
 async fn drain_backlog(
-    conn: &DirectConnection,
+    conn: &Arc<DirectConnection>,
     output: &local_transport::Output,
     first: DirectQueued,
     queue: &mut tokio::sync::mpsc::Receiver<DirectQueued>,
@@ -1075,7 +1206,7 @@ async fn drain_backlog(
 /// cancelled or expired requests are dropped before touching the socket; partial
 /// writes complete to preserve framing or return an error closing the link.
 pub(super) async fn drain_direct_frame(
-    conn: &DirectConnection,
+    conn: &Arc<DirectConnection>,
     output: &local_transport::Output,
     mut job: DirectQueued,
 ) -> io::Result<()> {
@@ -1114,11 +1245,13 @@ pub(super) async fn drain_direct_frame(
                         });
                         if expired {
                             if let Some(call) = submit.remove_call(op_id) {
+                                let generation = call.generation;
                                 drop(submit);
                                 let timeout = call.timeout_error(
                                     "application request deadline elapsed before send",
                                 );
                                 call.deliver.commit_error(op_id, timeout);
+                                conn.try_complete_soft_drain(generation);
                             }
                             return Ok(());
                         }

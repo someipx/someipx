@@ -44,18 +44,18 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 | 需求 | 状态 | 现状与已测范围 | 还缺什么 |
 | --- | --- | --- | --- |
-| PR-001 二期目标平台支持 | 部分实现 | macOS 与 Linux 已有本机回归；Mac 交叉包已在 [Linux ARM64 与 x86_64 物理主机](validation/local.md#物理有线双机验证)之间双向通信，Windows GNU 已链接 C SDK 和程序，详见[交叉构建实测](validation/local.md#从-macos-检查跨目标交付包) | Windows 本地通信后端、QNX 厂商 SDP 构建，以及车载目标设备的网络上下线与资源测量 |
+| PR-001 二期目标平台支持 | 部分实现 | macOS 与 Linux 已有本机回归；Mac 交叉包已在 [Linux ARM64 与 x86_64 物理主机](validation/local.md#物理有线双机验证)之间双向通信，Windows GNU 已链接 C SDK 和程序，详见[交叉构建实测](validation/local.md#从-macos-检查跨目标交付包)；已完成 Android 平台层条件编译对齐（`SO_PEERCRED`、`/proc` 实例令牌、`SO_BINDTODEVICE`、`IP(V6)_MULTICAST_ALL`、`SO_PRIORITY`、`TCP_USER_TIMEOUT`、`AF_NETLINK` 及 `@abstract` `sd_notify`），待 Android 目标环境实机验收 | Windows 本地通信后端、QNX 厂商 SDP 构建、Android 目标环境实机验收，以及车载目标设备的网络上下线与资源测量 |
 | PR-002 应用独立接入 | 已实现 | 多应用独立接入完成 RR/FF、Event 与 Field 通信已通过本机验证 | 复杂实网多拓扑测试 |
-| PR-003 SDK 交付与使用资料 | 已实现 | Rust/C SDK、C99 与零依赖 C++17 RAII 头文件（`someipx.hpp`）、示例与手册齐全；两种 Linux 交付包已在目标机运行，交付包内容、离线测试及 macOS 解压目录中的手册命令与 C/C++ ASAN/UBSAN 验证通过，范围见[本机验证](validation/local.md#23-c-sdk-与发布交付包验证) | Windows 仍待目标机验证 |
+| PR-003 SDK 交付与使用资料 | 已实现 | Rust/C SDK、C99 与零依赖 C++17 RAII 头文件（`someipx.hpp`）、可重定位 CMake（`someipxConfig.cmake` / `someipxConfigVersion.cmake`，导出 `someipx::sdk_c` 与 `someipx::sdk_c_static`）与 `pkg-config`（`someipx.pc`）描述文件、示例与手册齐全；两种 Linux 交付包已在目标机运行，交付包内容、离线测试、解压目录内 CMake/`pkg-config` 编译链接验证与 C/C++ ASAN/UBSAN 验证通过，范围见[本机验证](validation/local.md#23-c-sdk-与发布交付包验证) | Windows 仍待目标机验证 |
 | PR-004 独立配置组合 | 已实现 | 多文件合并无序一致；冲突配置明确拒绝并定位双方来源已测 | 更多端点失败组合 |
-| PR-005 配置检查 | 已实现 | 分别校验提供与消费声明，支持事件组推导、SD 动态端点、保留 ID、业务套接字缓冲区、`tcp_keepalive`、`multicast_ttl` 与 `tp_separation_time_us` 检查 | 其余特殊参数边界组合 |
-| PR-006 有效配置查询 | 已实现 | `someipxctl config check` 可离线查看合并后的端口、事件组、继承时序、业务套接字缓冲区、`tcp_keepalive`、`multicast_ttl`、`tp_separation_time_us` 与告警 | 更多默认与特殊值组合 |
+| PR-005 配置检查 | 已实现 | 分别校验提供与消费声明，支持事件组推导、SD 动态端点、保留 ID、业务套接字缓冲区、`tcp_keepalive`、`multicast_ttl`、`cyclic_offer_ms = 0`（强制 `ttl_seconds = 0xFFFFFF`）、域/服务/成员级 `tp_separation_time_us`（拒绝纯 TCP/TLS）及仅部署期允许的 `[runtime]` 资源上限校验 | 其余特殊参数边界组合 |
+| PR-006 有效配置查询 | 已实现 | `someipxctl config check` 可离线查看合并后的端口、事件组、继承时序（含 `cyclic_offer_ms = 0`）、业务套接字缓冲区、`tcp_keepalive`、`multicast_ttl`、域/服务/成员级 `tp_separation_time_us`、`[runtime]` 配额与告警 | 更多默认与特殊值组合 |
 | PR-007 运行中接入 | 已实现 | 运行期并发接入与配置冲突拒绝不影响已有应用通信已测 | 并发接入与端口预留失败交错 |
 | PR-008 应用间协作 | 已实现 | 多应用协同提供同一服务，整体就绪（All-or-Nothing）与退出退化已测 | 实网多节点协同场景 |
 | PR-009 服务操作所有权 | 已实现 | 提供、使用、订阅及注册归属明确；重复申请/释放与失败隔离已测 | 更多部分失败场景 |
 | PR-010 Method 独占注册 | 已实现 | 守护进程在当前会话及跨重启重连时均强制校验 Method 独占处理权；`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs` 与 `tests/integration/lifecycle_closure.py` 已验证守护进程被强制终止（`SIGKILL`）并重启后多提供端并发竞争同一 `(domain, service_id, instance_id, major, method_id)` 的唯一获胜仲裁、落败端确定性返回 `Conflict` / `Offline` 且不污染其余已注册能力、旧代令牌/直连授权失效及重启前延迟回复与新调用严格隔离 | 复杂实网多节点拓扑测试 |
 | PR-011 应用退出、控制中断与本机直连 | 已实现 | 已验证授权直连、集中回退、控制断开撤销、独立单向发送、单提供端同时向本机 `socketpair` 直连订阅者、本机集中订阅者与远端 SOME/IP-SD 动态发现的 UDP/TCP 网络订阅者混合发布（覆盖 E2E `P04` 与多段 UDP SOME/IP-TP 精确一次投递）、跨进程并发 `unsubscribe` / `revoke_direct_grants` / 强制终止（`SIGKILL`）与守护进程重启恢复及退出后 `someipxctl status` 全部资源归零（`tests/integration/lifecycle_closure.py`）；Linux x86_64 与 ARM64 已完成本机直连与集中路径基准测量 | Windows/QNX 直连后端与目标 ECU 验收 |
-| PR-012 启动与停止 | 已实现 | 已验证并发关闭、等待超时后继续通知线程退出、关闭排空串行回调、C/C++17 SDK 回调关闭与并发释放令牌防护、嵌入式 `DaemonBuilder` 与 `NOTIFY_SOCKET`（`sd_notify` `READY=1`/`STOPPING=1`）、守护进程重启收紧 `Authorizer`（含 `authorize_direct`、`Provide`、`RegisterMethod`）时的 SDK 失败关闭对账、提供端先恢复/消费端先恢复/双端并发恢复/仅守护进程重启（保留 Field 最新缓存值与 Getter/Setter/Notifier）、离线退出后全新进程接入及运行期配置冲突拒绝（`tests/integration/lifecycle_closure.py`） | 目标 ECU 部署生命周期验收 |
+| PR-012 启动与停止 | 已实现 | 已验证并发关闭、等待超时后继续通知线程退出、关闭排空串行回调、C/C++17 SDK 回调关闭与并发释放令牌防护、嵌入式 `DaemonBuilder`（含 `watchdog_interval` 与 `DaemonHandle::core_ready()`）与 `NOTIFY_SOCKET`（`sd_notify` `READY=1`/`STOPPING=1` 及与 `CoreHealth` 严格联动的 `WATCHDOG=1`，任务失败或 Reactor 活性超时立即停止喂狗）、守护进程重启收紧 `Authorizer`（含 `authorize_direct`、`Provide`、`RegisterMethod`）时的 SDK 失败关闭对账、提供端先恢复/消费端先恢复/双端并发恢复/仅守护进程重启（保留 Field 最新缓存值与 Getter/Setter/Notifier）、离线退出后全新进程接入及运行期配置冲突拒绝（`tests/integration/lifecycle_closure.py`） | 目标 ECU 部署生命周期验收 |
 
 ### 3.2 服务发现、事件与订阅
 
@@ -64,7 +64,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-013 提供与撤销 | 已实现 | Offer/StopOffer、整体就绪触发及撤销提供时的状态隔离已通过本机与互操作测试 | 复杂配置与物理网络交错 |
 | PR-014 查找与版本匹配 | 已实现 | 精确与通配查找、版本筛选、多主版本共存及容量满表替换策略已测 | 多域物理网络场景 |
 | PR-015 有效期与可用状态 | 已实现 | 发现、续期、TTL 到期停用及状态通知顺序已通过受控时间与双机测试 | 更多 TTL 与重启交错组合 |
-| PR-016 发现时序 | 已实现 | 初始等待、重复间隔、Main Phase 半周期单播/组播回复与非对称测试端口已测 | 其余随机时序与物理链路组合 |
+| PR-016 发现时序 | 已实现 | 初始等待、重复间隔、Main Phase 半周期单播/组播回复、`cyclic_offer_ms = 0` 静默主阶段（`PRS_SOMEIPSD_00421` / `00422` / `00356`，完成后零周期组播并单播响应 Find，拒绝有限 TTL）与非对称测试端口已测 | 其余随机时序与物理链路组合 |
 | PR-018 对端重启与恢复 | 已实现 | 基于 Session/Reboot 识别重启、清理旧端点、停止主动 Find 与重建订阅已测 | 更多重启与在途调用交错 |
 | PR-019 静态通信配置 | 已实现 | 静态 RR/FF/Field 及与动态 SD 关联切换已测 | 复杂组合与物理网络验证 |
 | PR-020 事件与事件组 | 已实现 | 单/多事件组映射、17 组并发组播发送与退订重订已通过独立对端测试 | 多事件组混合传输场景 |
@@ -105,10 +105,10 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-040 服务实例端点 | 已实现 | 跨服务与通知共享物理端点、多实例端口隔离及退出释放已测 | 真实多网卡与 VLAN |
 | PR-041 IP 配置与通信 | 已实现 | IPv4/IPv6 单播与组播、域级 `multicast_ttl`（`IP_MULTICAST_TTL` / `IPV6_MULTICAST_HOPS`）、接口绑定与路由更新已通过本机及跨虚拟机验证；Linux 除 `lo` 外的域套接字与组播接收套接字按网卡绑定（`SO_BINDTODEVICE`，旧内核无权限时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`，已在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过双命名空间 802.1Q VLAN 隔离实测（IPv4/IPv6 共享组播零串收，跨网卡单播不串到错误接口）；业务套接字缓冲区支持按域设置，见[本机验证](validation/local.md#业务套接字缓冲区) | 车载实机多物理网卡/VLAN 切换与二期平台；在其他目标平台验证显式缓冲区设置 |
 | PR-042 网络上下线 | 已实现 | 路由事件监控、按域独立离线/恢复及接口下线通知已测 | 物理断链端到端实测 |
-| PR-043 大消息传输 | 已实现 | 自动 SOME/IP-TP 分片与重组（覆盖 0 B 至数百 KiB 载荷）与可选域级 `tp_separation_time_us` 片间节流已测；物理双机六小时负载覆盖 64 KiB UDP TP | 高并发大包持续承载与目标 ECU 验收 |
+| PR-043 大消息传输 | 已实现 | 自动 SOME/IP-TP 分片与重组（覆盖 0 B 至数百 KiB 载荷）与域/服务/成员级 `tp_separation_time_us`（`member > service > domain`，共享端口/关联下慢速节流不阻塞 `0 µs` 全速报文）已测；物理双机六小时负载覆盖 64 KiB UDP TP | 高并发大包持续承载与目标 ECU 验收 |
 | PR-044 分片重组 | 已实现 | 双向乱序、重复、缺片及多来源并行重组已测（有限乱序为已知偏离） | 安全、组播与压力组合测试 |
 | PR-045 重组超时 | 已实现 | 域级可配置超时回收及交付阻塞期间继续回收已测；物理双机六小时负载覆盖缺片超时及同源恢复 | 二期目标平台 |
-| PR-046 容量与资源 | 已实现 | 已验证载荷切片持有期间禁止复用、截断读取释放空间、满表对端隔离、C SDK 按应用实例隔离 8 MiB 输入暂存上限及四目标回环交付 | 多对端混合负载对标 |
+| PR-046 容量与资源 | 已实现 | 已验证载荷切片持有期间禁止复用、截断读取释放空间、满表对端隔离、部署期 `[runtime]` 配额与单会话防饿死隔离（`max_session_memory_bytes`、`max_session_pending_calls`，单会话触顶仅自身返回 `ResourceExhausted` 且释放/断开后精确归零，应用 `Attach` 提交 `[runtime]` 明确拒绝）、C SDK 按应用实例隔离 8 MiB 输入暂存上限及四目标回环交付 | 多对端混合负载对标 |
 | PR-047 第一阶段字节流 | 已实现 | 字节流 IPC/API 及四类通信场景全部验证通过 | 更多传输组合覆盖 |
 | PR-048 协议校验与互通 | 已实现 | 独立对端与离线测试覆盖 SD 选项边界、TP 重叠重组、嵌套载荷、位域和 12 种 E2E Profile 的确定性变异与恢复；`crates/runtime/tests/stateful_simulation.rs` 与 `crates/transport/tests/sd_stateful_simulation.rs` 完成虚拟单调时钟下的多分片 `Runtime` 与 SOME/IP-SD 状态机不变量仿真；`fuzz/` 下全部 8 个 `cargo-fuzz` 目标（含新增有状态目标 `runtime_stateful` 与 `sd_stateful`）均已通过覆盖率引导 + LLVM ASAN 实跑零崩溃 | 持续多小时/CI 覆盖率语料探索 |
 
@@ -121,7 +121,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-051 TLS 与 DTLS | 已实现 | TLS/DTLS 证书与 mTLS 校验、RFC 6347 无状态 DTLS Cookie 交换（含伪造源地址洪泛单测）、慢握手取消、弱加密套件排除、在线证书更新，以及 Linux ARM64 上 SoftHSMv2 + OpenSSL 3.5 `pkcs11-provider` 实时 TLS/DTLS 双向握手与重载已通过；[物理双机](validation/local.md#物理有线双机验证)已完成双向通信及过期、非信任、名称不符证书拒收 | 物理硬件 HSM、二期目标平台与第三方加密互通 |
 | PR-052 诊断数据保护 | 已实现 | 状态导出脱敏、内存事件记录器不保存载荷与密钥、日志不输出载荷/密钥及写入失败不影响主业务已测 | 真实文件系统满盘恢复复测 |
 | PR-053 日志与问题定位 | 部分实现 | 已验证统一可插拔日志管线（默认 `stderr`、显式轮转文件、Rust/C 外部回调、双时间戳、十六进制协议 ID、可配置无锁令牌桶限流与运行期动态调级）、零磁盘 I/O 内存事件记录器（`someipxctl events`）及集中调用关联 | 目标 ECU 实测与日志存储压力验收 |
-| PR-054 状态与诊断 | 已实现 | `status`、`events` 与 `trace` 只读诊断在 128 满会话时仍可用，退出资源归零已测 | 目标平台并发验收 |
+| PR-054 状态与诊断 | 已实现 | `status`、`events` 与 `trace` 只读诊断在 128 满会话时仍可用，退出资源归零已测；`someipxctl trace ... --include-direct` 已验证 `AdminPolicy` 权限校验（满会话保留槽可用）、采样期临时撤销并暂停目标服务的方法直连以采集 `local` 分段统计，以及到期或诊断进程中途断开时的 RAII 自动恢复 `DirectOnline` 与 Flight Recorder 记录 | 目标平台并发验收 |
 | PR-055 运行指标 | 已实现 | 调用结果、无法投递、恢复次数与分片错误按进程累计已测 | 目标负载容量与长时间运行开销 |
 | PR-056 运行状态与就绪 | 已实现 | 集中控制连接状态（`control_state`）、对称的每方法与每已订阅事件数据路径状态查询（Rust `Application::method_path` / `Application::event_path`、C99 `sx_app_method_path` / `sx_app_event_path`、C++17 `ServiceToken::method_path` / `ServiceToken::event_path`，区分 `Centralized`、`DirectOnline` 与带 `UnavailableReason` 的 `Unavailable`）、局部降级、日志与回调阻塞隔离，以及单线程业务/订阅回调池满载阻塞期间物理/虚拟网卡反复上下线与域暂停/恢复交错（`crates/daemon/src/host_latency_test.rs`、`tests/integration/lifecycle_closure.py`）均已验证毫秒级状态通知且零死锁 | 目标 ECU 物理链路验收 |
 
@@ -148,7 +148,8 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 ### 4.1 第二阶段目标平台
 1. **Windows**：本地 IPC（命名管道）、目的地址信息、DTLS 后端、daemon 端口与本地身份绑定及本机 Rust/C 应用验收。
 2. **QNX（Tier 3）**：需用厂商 SDP 为对应系统版本构建，尚待目标机验证接口枚举、目的地址信息、UDP/TCP/组播、安全通信与退出清理。
-3. **Linux/macOS 目标部署与 aarch64 受限环境**：安装部署、核心通信、资源占用及退出验收。
+3. **Android Automotive（`target_os = "android"`）**：已完成平台层条件编译对齐，待在配置 Android NDK 的环境与真实 Android Automotive 设备上完成交叉编译与实机验收。
+4. **Linux/macOS 目标部署与 aarch64 受限环境**：安装部署、核心通信、资源占用及退出验收。
 
 ### 4.2 待扩大的验证范围
 1. **物理双机链路扩展**：继续覆盖多拓扑与车载 ECU；Linux ARM64 与 x86_64 物理双机的基础通信、E2E 和安全通信结果见[双机验证](validation/local.md#物理有线双机验证)。

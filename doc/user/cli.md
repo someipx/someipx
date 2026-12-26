@@ -95,8 +95,11 @@ bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
 排查性能或高延迟问题时，不用修改应用代码或开启 Debug 日志，可以直接在服务端启动限时采样：
 
 ```sh
-# 对服务 0x6a61 的方法 1 开启 10 秒的耗时追踪
+# 对服务 0x6a61 的方法 1 开启 10 秒的耗时追踪（默认只读，不改动直连路由）
 bin/someipxctl --socket /tmp/someipxd.sock trace 0x6a61 1 10 > trace.json
+
+# 限时暂停目标服务的本机方法直连，将其纳入 local 分段耗时采样（需要管理权限；若配置了 --admin-socket 须连接该套接字）
+bin/someipxctl --socket /tmp/someipxd-admin.sock trace 0x6a61 1 10 --include-direct > trace.json
 ```
 
 参数支持十进制或 `0x` 前缀的十六进制。采样期间不改动应用代码即可计时。到期后，工具将输出包含分位数及最慢请求详情的统计结果：
@@ -112,11 +115,12 @@ jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' tr
 
 顶层统计表示网络入站请求；`local` 另报同一守护进程内**经守护进程集中数据通道转发**并由本机 SDK 提供者处理的调用。两类各有独立采样上限。本机计时从 daemon 开始处理请求到结果进入调用方 IPC 队列，不包含调用方收到结果或运行回调的时间；不能把这个数当成应用测到的端到端延迟。
 
-> [!NOTE] 本机直连调用不在 `trace` 采样范围内
-> 走本机直连（`socketpair`）的方法调用不经过 `someipxd` 守护进程，因此不会被 `someipxctl trace` 采样，也不会计入 `local` 统计。如果某个本机方法在 `trace` 中始终显示为 `0`，请先排查它是否已启用本机直连：
-> - 用 `someipxctl status` 查看 `direct.active_grants` 与 `direct.centralized_calls_forwarded`，或在应用中调用 `method_path`（C 为 `sx_app_method_path`）确认该方法当前走的是直连还是集中通道；
-> - 排查直连故障时，直接查看调用端与提供端应用日志中的 `sdk.direct` / `sdk.call` 记录，按 `boot`、`session`、`peer`、`grant_id`、`generation` 与 `operation`（对应提供端请求上下文中的 `trace_id`）关联两端；
-> - 测量直连路径的延迟与业务耗时时，请在应用调用前后或提供端业务回调中自行计时。
+> [!NOTE] 本机直连调用与 `--include-direct` 限时采样
+> 默认情况下，走本机直连（`socketpair`）的方法调用不经过 `someipxd` 守护进程，不会计入 `local` 统计。如果需要在不修改、不重编应用的前提下临时采样这类调用的分段耗时，可追加 `--include-direct`：
+> - `--include-direct` 会临时改变运行期直连路由，因此受 `--admin-uid`、可选 `--admin-socket` 及 `Authorizer` 校验约束，未授权调用返回 `NotOwner`，并在主连接满载时仍可通过保留槽或 `--admin-socket` 执行；
+> - 采样窗口开启时，守护进程暂停目标 `service_id` 的新方法直连签发并撤销其活跃方法直连授权（不影响事件直连），使新发起的本机调用平滑切回集中通道并进入 `local` 分段统计；
+> - 无论窗口正常到期还是 `someipxctl` 提前断开（如 `SIGINT`/`SIGKILL`），守护进程均在窗口销毁时自动解除暂停并重新下发直连授权，使应用自动恢复 `DirectOnline`，并在内存事件记录器（`events --category direct`）中记录 `trace_pause` / `trace_resume` 事件；
+> - 若不启用 `--include-direct`，仍可通过 `someipxctl status` 查看 `direct.active_grants`，或在应用日志 `sdk.direct` / `sdk.call` 中排查直连路径。
 
 - `stages_us`：对完整请求统计的 P50、P95、P99 分段耗时（单位：微秒）。
 - `slowest`：总耗时最长的前 8 个请求明细，包含各分段的具体耗时。

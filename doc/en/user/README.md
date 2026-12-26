@@ -135,4 +135,17 @@ c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_applic
   -o /tmp/cpp-app
 ```
 
-If you move the SDK directory later, relink or update the runtime library search path. Relative configuration file paths are resolved against the process working directory; use absolute paths on target deployments.
+#### Integrating with CMake and `pkg-config`
+
+The SDK package ships fully relocatable build descriptors under `lib/cmake/someipx/` and `lib/pkgconfig/` (computed from relative paths with no build-host paths embedded):
+- **CMake**: Pass `-DCMAKE_PREFIX_PATH="$SDK_DIR"` and call `find_package(someipx CONFIG REQUIRED)` to link the shared target `someipx::sdk_c` or the static target `someipx::sdk_c_static` (with include paths and platform static link libraries configured automatically):
+
+```cmake
+find_package(someipx CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE someipx::sdk_c)
+# For static linking: target_link_libraries(my_app PRIVATE someipx::sdk_c_static)
+```
+
+- **`pkg-config`**: Set `PKG_CONFIG_PATH="$SDK_DIR/lib/pkgconfig"` and query `pkg-config --cflags --libs someipx` (add `--static` for static linking with `Libs.private`).
+
+Because the CMake and `pkg-config` descriptors are relocatable, moving the unpacked SDK directory requires no edits to those files; if you embedded an absolute `-rpath` manually, relink or update the runtime library search path. Relative configuration file paths are resolved against the process working directory; use absolute paths on target deployments.

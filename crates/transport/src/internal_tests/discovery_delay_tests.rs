@@ -536,3 +536,119 @@ fn simulated_engine_virtual_clock_drives_exact_deadlines_and_validity() {
         "subscription TTL expiry must not reset peer outbound Session ID"
     );
 }
+
+#[test]
+fn cyclic_zero_stops_after_repetitions_and_replies_unicast_to_find() {
+    let local: SocketAddr = "10.10.0.1:30490".parse().unwrap();
+    let multicast: SocketAddr = "239.255.43.91:30490".parse().unwrap();
+    let finder: SocketAddr = "10.10.0.2:41234".parse().unwrap();
+    let mut engine = DiscoveryEngine::simulated(local, multicast, 64, 0x51a1).unwrap();
+    let endpoints = vec![OptionValue::ipv4([10, 10, 0, 1], 30500, false, false)];
+    let make_config = || OfferConfig {
+        schedule: OfferTiming {
+            initial_ms: 10,
+            repetition_base_ms: 20,
+            repetitions: 1,
+            cyclic_ms: 0,
+        },
+        response_min_ms: 0,
+        response_max_ms: 0,
+    };
+    let decode_pkt = |raw: &[u8]| {
+        Packet::decode(
+            &Message::decode(raw, 1400, Default::default()).unwrap(),
+            16,
+            16,
+        )
+        .unwrap()
+    };
+
+    // Finite TTL with cyclic_ms = 0 must be rejected.
+    assert!(
+        engine
+            .provide(key(), 0, 3, endpoints.clone(), vec![], make_config())
+            .is_err()
+    );
+
+    // MAX_TTL with cyclic_ms = 0 is accepted.
+    engine
+        .provide(
+            key(),
+            0,
+            someipx_wire::sd::MAX_TTL,
+            endpoints.clone(),
+            vec![],
+            make_config(),
+        )
+        .unwrap();
+
+    // Initial Wait (t=10): first Offer sent.
+    engine.advance_clock(10).unwrap();
+    let (target0, raw0) = engine.pop_outbound().expect("initial Offer");
+    assert_eq!(target0, multicast);
+    let pkt0 = decode_pkt(&raw0);
+    assert_eq!(pkt0.entries[0].kind, entry_type::OFFER_SERVICE);
+    assert_eq!(pkt0.entries[0].ttl, someipx_wire::sd::MAX_TTL);
+
+    // Repetition 1 (t=30): second Offer sent, entering silent Main Phase.
+    engine.advance_clock(20).unwrap();
+    let (target1, raw1) = engine.pop_outbound().expect("repetition Offer");
+    assert_eq!(target1, multicast);
+    let pkt1 = decode_pkt(&raw1);
+    assert_eq!(pkt1.entries[0].kind, entry_type::OFFER_SERVICE);
+
+    // Advance far into Main Phase: zero periodic multicast Offers emitted.
+    engine.advance_clock(600_000).unwrap();
+    assert!(
+        engine.pop_outbound().is_none(),
+        "cyclic_ms = 0 must emit zero periodic Offers in Main Phase"
+    );
+
+    // Unicast-flagged FindService receives a unicast Offer to the finder,
+    // without restarting any periodic Offer timer.
+    let find = packet(Entry::service(
+        entry_type::FIND_SERVICE,
+        key().service,
+        key().instance,
+        key().major,
+        0xffff_ffff,
+        3,
+    ));
+    engine
+        .inject_datagram(crate::datagram::Datagram {
+            bytes: find.encode(1).unwrap().encode().unwrap(),
+            source: finder,
+            destination: multicast.ip(),
+            interface: 0,
+        })
+        .unwrap();
+    engine.tick().unwrap();
+    let (reply_target, reply_raw) = engine.pop_outbound().expect("unicast Find reply");
+    assert_eq!(reply_target, finder);
+    let reply_pkt = decode_pkt(&reply_raw);
+    assert_eq!(reply_pkt.entries[0].kind, entry_type::OFFER_SERVICE);
+    assert_eq!(reply_pkt.entries[0].ttl, someipx_wire::sd::MAX_TTL);
+
+    // Still zero periodic Offers afterwards.
+    engine.advance_clock(600_000).unwrap();
+    assert!(engine.pop_outbound().is_none());
+
+    // Withdraw emits StopOffer and re-provide restarts Initial Wait cleanly.
+    engine.withdraw(key()).unwrap();
+    let (stop_target, stop_raw) = engine.pop_outbound().expect("StopOffer");
+    assert_eq!(stop_target, multicast);
+    assert_eq!(decode_pkt(&stop_raw).entries[0].ttl, 0);
+
+    engine
+        .provide(
+            key(),
+            0,
+            someipx_wire::sd::MAX_TTL,
+            endpoints,
+            vec![],
+            make_config(),
+        )
+        .unwrap();
+    engine.advance_clock(10).unwrap();
+    assert!(engine.pop_outbound().is_some());
+}

@@ -127,14 +127,45 @@ pub fn send_sd_notify(target: &std::ffi::OsStr, state: &str) -> io::Result<bool>
         socket.send_to(state.as_bytes(), Path::new(target))?;
         return Ok(true);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if raw[0] == b'@' && raw.len() > 1 {
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
         use std::os::linux::net::SocketAddrExt;
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(&raw[1..])?;
         socket.send_to_addr(state.as_bytes(), &addr)?;
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Minimum interval between `sd_notify("WATCHDOG=1")` checks/datagrams.
+const MIN_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn resolve_watchdog_interval(
+    explicit: Option<std::time::Duration>,
+    notify_systemd: bool,
+) -> Option<std::time::Duration> {
+    if !notify_systemd {
+        return None;
+    }
+    if let Some(interval) = explicit {
+        return Some(interval.max(MIN_WATCHDOG_INTERVAL));
+    }
+    if let Some(pid_raw) = std::env::var_os("WATCHDOG_PID") {
+        let pid_ok = pid_raw
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|pid| pid == std::process::id());
+        if !pid_ok {
+            return None;
+        }
+    }
+    let usec = std::env::var_os("WATCHDOG_USEC")
+        .and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok()))
+        .filter(|&v| v > 0)?;
+    Some(std::time::Duration::from_micros(usec / 2).max(MIN_WATCHDOG_INTERVAL))
 }
 
 /// Send a `sd_notify`-compatible state update to the process `NOTIFY_SOCKET`
@@ -152,6 +183,10 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
     #[cfg(target_os = "linux")]
     unsafe {
         libc::__errno_location()
+    }
+    #[cfg(target_os = "android")]
+    unsafe {
+        libc::__errno()
     }
     #[cfg(any(
         target_os = "macos",
@@ -256,6 +291,8 @@ pub struct DaemonBuilder {
     configure_logging: bool,
     notify_systemd: bool,
     notify_socket_override: Option<std::ffi::OsString>,
+    watchdog_interval: Option<std::time::Duration>,
+    runtime_limits: Option<someipx_config::EffectiveRuntimeLimits>,
     on_ready: Option<ReadyHook>,
 }
 
@@ -286,6 +323,8 @@ impl DaemonBuilder {
             configure_logging: false,
             notify_systemd: false,
             notify_socket_override: None,
+            watchdog_interval: None,
+            runtime_limits: None,
             on_ready: None,
         }
     }
@@ -376,6 +415,20 @@ impl DaemonBuilder {
     pub fn notify_socket(mut self, path: impl Into<std::ffi::OsString>) -> Self {
         self.notify_socket_override = Some(path.into());
         self.notify_systemd = true;
+        self
+    }
+
+    /// Explicitly configure the `sd_notify("WATCHDOG=1")` check/feed interval
+    /// (clamped to a minimum of 10 ms), overriding `WATCHDOG_USEC` / `WATCHDOG_PID`.
+    pub fn watchdog_interval(mut self, interval: std::time::Duration) -> Self {
+        self.watchdog_interval = Some(interval.max(MIN_WATCHDOG_INTERVAL));
+        self
+    }
+
+    /// Explicitly configure daemon runtime admission and per-session isolation
+    /// ceilings, overriding any `[runtime]` table in startup deployment files.
+    pub fn runtime_limits(mut self, limits: someipx_config::EffectiveRuntimeLimits) -> Self {
+        self.runtime_limits = Some(limits);
         self
     }
 
@@ -498,11 +551,6 @@ impl DaemonBuilder {
             admin_uids.insert(unsafe { libc::geteuid() });
         }
         let boot = generate_boot_id()?;
-        let runtime = Arc::new(someipx_runtime::Runtime::with_shards(boot, worker_count));
-        if let Some(authorizer) = self.authorizer.take() {
-            runtime.set_authorizer(authorizer);
-        }
-        let daemon = DaemonContext::new(Arc::clone(&runtime));
         let mut initial = someipx_config::ConfigStore::new();
         let mut startup_docs = std::mem::take(&mut self.config_documents);
         for file_path in &self.config_files {
@@ -522,6 +570,31 @@ impl DaemonBuilder {
                 .map_err(report_config_error)
                 .map_err(io::Error::other)?;
         }
+        let runtime_limits = match self.runtime_limits {
+            Some(limits) => {
+                limits
+                    .validate("DaemonBuilder::runtime_limits")
+                    .map_err(report_config_error)
+                    .map_err(io::Error::other)?;
+                limits
+            }
+            None => initial.effective().runtime,
+        };
+        let runtime = Arc::new(someipx_runtime::Runtime::with_config(
+            boot,
+            someipx_runtime::RuntimeConfig {
+                worker_count,
+                max_sessions: runtime_limits.max_sessions,
+                calls_quota_bytes: runtime_limits.centralized_memory_bytes,
+                max_session_memory_bytes: runtime_limits.max_session_memory_bytes,
+                max_session_pending_calls: runtime_limits.max_session_pending_calls,
+                ..someipx_runtime::RuntimeConfig::default()
+            },
+        ));
+        if let Some(authorizer) = self.authorizer.take() {
+            runtime.set_authorizer(authorizer);
+        }
+        let daemon = DaemonContext::new(Arc::clone(&runtime));
         let file_logging = initial.effective().logging.clone();
         let has_env_filter = std::env::var(logging::LOG_ENV)
             .ok()
@@ -706,6 +779,17 @@ impl DaemonBuilder {
             if *external_stop.borrow() {
                 return Ok::<(), io::Error>(());
             }
+            let mut watchdog =
+                resolve_watchdog_interval(self.watchdog_interval, self.notify_systemd).map(
+                    |period| {
+                        let mut interval = tokio::time::interval_at(
+                            tokio::time::Instant::now() + period,
+                            period,
+                        );
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        interval
+                    },
+                );
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
@@ -713,6 +797,28 @@ impl DaemonBuilder {
                     _ = external_stop.changed() => {
                         if *external_stop.borrow() {
                             break;
+                        }
+                    }
+                    _ = async {
+                        match watchdog.as_mut() {
+                            Some(interval) => {
+                                interval.tick().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        if runtime.core_ready() {
+                            self.emit_notify("WATCHDOG=1\n");
+                        } else {
+                            static WATCHDOG_SUPPRESSED_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = WATCHDOG_SUPPRESSED_RATE.check() {
+                                log::warn!(
+                                    target: "runtime.lifecycle",
+                                    "sd_notify WATCHDOG=1 suppressed: core_ready=false{}",
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
                         }
                     }
                     read = async {
@@ -899,6 +1005,11 @@ impl DaemonHandle {
 
     pub fn runtime(&self) -> &Arc<someipx_runtime::Runtime> {
         &self.runtime
+    }
+
+    /// Returns whether the daemon core is healthy (`!stopping && CoreHealth::ready()`).
+    pub fn core_ready(&self) -> bool {
+        self.runtime.core_ready()
     }
 
     /// Trigger graceful shutdown, wait for workers and socket cleanup, and
@@ -1093,9 +1204,664 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn watchdog_emits_only_while_core_ready_and_stops_on_stale_or_failed_task() {
+        use someipx_runtime::health::TaskState;
+        use someipx_runtime::limits::HEALTH_STALE_AFTER;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            resolve_watchdog_interval(Some(Duration::from_millis(1)), true),
+            Some(MIN_WATCHDOG_INTERVAL)
+        );
+        assert_eq!(
+            resolve_watchdog_interval(Some(Duration::from_millis(40)), false),
+            None
+        );
+
+        let dir = PathBuf::from(format!(
+            "/tmp/sx-wd-{}-{}",
+            std::process::id(),
+            generate_boot_id().unwrap() & 0xffff_ffff
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let sock_path = dir.join("d.sock");
+        let notify_path = dir.join("n.sock");
+        let notify_rx = UnixDatagram::bind(&notify_path).unwrap();
+        notify_rx
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let handle = DaemonBuilder::new()
+            .socket_path(&sock_path)
+            .workers(1)
+            .allow_unconfigured(true)
+            .notify_socket(&notify_path)
+            .watchdog_interval(Duration::from_millis(25))
+            .spawn()
+            .unwrap();
+
+        let mut buf = [0u8; 256];
+        // First datagram is READY=1.
+        let n = notify_rx.recv(&mut buf).unwrap();
+        assert!(std::str::from_utf8(&buf[..n]).unwrap().contains("READY=1"));
+
+        // Wait briefly until workers report Running and WATCHDOG=1 fires.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut watchdog_count = 0usize;
+        while Instant::now() < deadline && watchdog_count < 2 {
+            if let Ok(n) = notify_rx.recv(&mut buf)
+                && std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .contains("WATCHDOG=1")
+            {
+                watchdog_count += 1;
+            }
+        }
+        assert!(handle.core_ready(), "healthy daemon must report core_ready");
+        assert!(
+            watchdog_count >= 2,
+            "expected at least 2 WATCHDOG=1 datagrams while core_ready"
+        );
+
+        // Register a synthetic timed reactor task and let its heartbeat go stale.
+        handle.runtime().expect_task(1, "synthetic_reactor", true);
+        handle
+            .runtime()
+            .task_state(1, "synthetic_reactor", TaskState::Running);
+        assert!(handle.core_ready());
+
+        std::thread::sleep(HEALTH_STALE_AFTER + Duration::from_millis(80));
+        assert!(
+            !handle.core_ready(),
+            "stale timed reactor must make core_ready() false"
+        );
+        // Drain any datagrams emitted before staleness took effect.
+        notify_rx.set_nonblocking(true).unwrap();
+        while notify_rx.recv(&mut buf).is_ok() {}
+        notify_rx.set_nonblocking(false).unwrap();
+        notify_rx
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        assert!(
+            notify_rx.recv(&mut buf).is_err(),
+            "WATCHDOG=1 must stop immediately when a timed reactor heartbeat is stale"
+        );
+
+        // Refreshing the stale reactor heartbeat restores core_ready() and WATCHDOG=1.
+        handle
+            .runtime()
+            .task_state(1, "synthetic_reactor", TaskState::Running);
+        assert!(handle.core_ready());
+        notify_rx
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let n = notify_rx.recv(&mut buf).unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .contains("WATCHDOG=1"),
+            "WATCHDOG=1 should resume once stale heartbeat recovers"
+        );
+
+        // Permanent task failure stops WATCHDOG=1 immediately.
+        handle
+            .runtime()
+            .task_state(1, "synthetic_reactor", TaskState::Failed);
+        assert!(!handle.core_ready());
+        notify_rx.set_nonblocking(true).unwrap();
+        while notify_rx.recv(&mut buf).is_ok() {}
+        notify_rx.set_nonblocking(false).unwrap();
+        notify_rx
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        assert!(
+            notify_rx.recv(&mut buf).is_err(),
+            "WATCHDOG=1 must stop immediately when any critical task fails"
+        );
+
+        handle.shutdown().unwrap();
+        notify_rx
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let n = notify_rx.recv(&mut buf).unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .contains("STOPPING=1")
+        );
+        let _ = std::fs::remove_file(&notify_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn trace_include_direct_enforces_admin_policy_captures_local_direct_calls_and_recovers_on_disconnect()
+     {
+        use std::time::{Duration, Instant};
+
+        let dir = PathBuf::from(format!(
+            "/tmp/sx-trd-{}-{}",
+            std::process::id(),
+            generate_boot_id().unwrap() & 0xffff_ffff
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let sock_path = dir.join("d.sock");
+        let admin_path = dir.join("a.sock");
+        let iface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let cfg_text = format!(
+            "schema_version = 1\n\
+             [[domains]]\nname = 'local'\ninterface = '{iface}'\naddress = '127.0.0.1'\n\
+             [[services]]\ndomain = 'local'\nservice_id = 0x2200\ninstance_id = 1\nmajor = 1\nudp_port = 33200\n\
+             [[services.methods]]\nid = 1\ntransport = 'udp'\n\
+             [[remote_services]]\ndomain = 'local'\nservice_id = 0x2200\ninstance_id = 1\nmajor = 1\naddress = '127.0.0.1'\nudp_port = 33200\n\
+             [[remote_services.methods]]\nid = 1\ntransport = 'udp'\n"
+        );
+        let handle = DaemonBuilder::new()
+            .socket_path(&sock_path)
+            .admin_socket_path(&admin_path)
+            .workers(1)
+            .config_document(
+                someipx_config::AttachedDocument::parse("trd.toml", &cfg_text).unwrap(),
+            )
+            .spawn()
+            .unwrap();
+
+        let service = someipx_sdk::ServiceId {
+            service_id: 0x2200,
+            instance_id: 1,
+            major: 1,
+            minor: 0,
+        };
+        let provider = someipx_sdk::Application::connect_blocking(
+            &sock_path,
+            "trd-provider",
+            someipx_sdk::Config::from_toml(&cfg_text).unwrap(),
+        )
+        .unwrap();
+        provider
+            .register_request_handler(service, 1, |req| {
+                someipx_sdk::MethodResponse::response(someipx_sdk::ReturnCode::Ok, req.payload)
+            })
+            .unwrap();
+        provider.offer_service(service).unwrap();
+
+        let consumer = someipx_sdk::Application::connect_blocking(
+            &sock_path,
+            "trd-consumer",
+            someipx_sdk::Config::from_toml(&cfg_text).unwrap(),
+        )
+        .unwrap();
+        let (tok_tx, tok_rx) = std::sync::mpsc::channel();
+        let _watch = consumer
+            .watch_service(
+                someipx_sdk::ServiceMatch {
+                    service_id: 0x2200,
+                    instance: someipx_sdk::Instance::Exact(1),
+                    major: 1,
+                    minor: someipx_sdk::MinorMatch::Exact(0),
+                    domain: Some("local".into()),
+                },
+                move |avail| {
+                    if let someipx_sdk::ServiceAvailability::Available(token) = avail {
+                        let _ = tok_tx.send(token);
+                    }
+                },
+            )
+            .unwrap();
+        let token = tok_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let active_grants = || {
+            handle
+                .runtime()
+                .capture_observer_snapshot(0, None)
+                .unwrap()
+                .into_value()["direct"]["active_grants"]
+                .as_u64()
+                .unwrap_or(0)
+        };
+        let wait_grants = |want: u64| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if active_grants() == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            false
+        };
+        assert!(
+            wait_grants(1),
+            "expected local direct grant to come online before trace"
+        );
+
+        // 1) Unauthorized path: --include-direct on regular socket must be rejected (NotOwner)
+        //    when --admin-socket is configured, leaving direct grant untouched.
+        {
+            let mut reg = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+            reg.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            someipx_ipc::write_frame(
+                &mut reg,
+                &Request {
+                    id: 1,
+                    session: None,
+                    command: Command::TraceRequests {
+                        service_id: 0x2200,
+                        method: 1,
+                        seconds: 1,
+                        include_direct: true,
+                    },
+                },
+                someipx_ipc::MAX_FRAME,
+            )
+            .unwrap();
+            let reply: ServerMessage =
+                someipx_ipc::read_frame(&mut reg, someipx_ipc::MAX_FRAME).unwrap();
+            match reply {
+                ServerMessage::Result {
+                    id: 1,
+                    result: Err(err),
+                } => assert_eq!(err.code, ErrorCode::NotOwner),
+                other => panic!("expected NotOwner on non-admin socket, got {other:?}"),
+            }
+            assert_eq!(active_grants(), 1);
+        }
+
+        // 2) Authorized path on --admin-socket: DirectOnline -> Centralized -> DirectOnline
+        //    captures previously-direct local RR calls in `local` stage stats.
+        {
+            let mut admin = std::os::unix::net::UnixStream::connect(&admin_path).unwrap();
+            admin
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            someipx_ipc::write_frame(
+                &mut admin,
+                &Request {
+                    id: 2,
+                    session: None,
+                    command: Command::TraceRequests {
+                        service_id: 0x2200,
+                        method: 1,
+                        seconds: 1,
+                        include_direct: true,
+                    },
+                },
+                someipx_ipc::MAX_FRAME,
+            )
+            .unwrap();
+            assert!(
+                wait_grants(0),
+                "expected direct grant to pause during trace --include-direct"
+            );
+            // Allow SDK control reader to process DirectDetach and switch to centralized path.
+            std::thread::sleep(Duration::from_millis(50));
+            for i in 0u8..5 {
+                let (res_tx, res_rx) = std::sync::mpsc::channel();
+                consumer
+                    .call_with(
+                        &token,
+                        1,
+                        vec![i; 16].into(),
+                        Duration::from_secs(2),
+                        u64::from(i),
+                        Some(move |result: someipx_sdk::MethodResult| {
+                            let _ = res_tx.send(result);
+                        }),
+                    )
+                    .unwrap();
+                let res = res_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                match res.outcome {
+                    someipx_sdk::RequestOutcome::Response(resp) => {
+                        assert_eq!(resp.payload.as_slice(), vec![i; 16].as_slice());
+                    }
+                    other => panic!("unexpected call outcome during --include-direct: {other:?}"),
+                }
+            }
+            let reply: ServerMessage =
+                someipx_ipc::read_frame(&mut admin, someipx_ipc::MAX_FRAME).unwrap();
+            let snapshot = match reply {
+                ServerMessage::Result {
+                    id: 2,
+                    result: Ok(someipx_ipc::Reply::Snapshot { value }),
+                } => value,
+                other => panic!("expected trace snapshot, got {other:?}"),
+            };
+            let local_complete = snapshot["local"]["complete"].as_u64().unwrap_or(0);
+            assert!(
+                local_complete >= 1,
+                "expected local calls captured during --include-direct, got {snapshot}"
+            );
+            assert!(
+                wait_grants(1),
+                "expected direct grant to automatically recover after trace finished"
+            );
+        }
+
+        // 3) Early client disconnect (simulating SIGKILL of someipxctl):
+        //    RAII Drop must immediately restore direct grants without waiting 30s.
+        {
+            let mut admin = std::os::unix::net::UnixStream::connect(&admin_path).unwrap();
+            someipx_ipc::write_frame(
+                &mut admin,
+                &Request {
+                    id: 3,
+                    session: None,
+                    command: Command::TraceRequests {
+                        service_id: 0x2200,
+                        method: 1,
+                        seconds: 30,
+                        include_direct: true,
+                    },
+                },
+                someipx_ipc::MAX_FRAME,
+            )
+            .unwrap();
+            assert!(
+                wait_grants(0),
+                "expected direct grant to pause during 30s trace"
+            );
+            drop(admin);
+            assert!(
+                wait_grants(1),
+                "expected direct grant to automatically recover immediately after client disconnect"
+            );
+        }
+
+        drop(token);
+        consumer.shutdown_blocking().unwrap();
+        provider.shutdown_blocking().unwrap();
+        handle.shutdown().unwrap();
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn trace_include_direct_zero_errors_under_continuous_concurrent_direct_rr() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "sx-trd-stress-{}-{}",
+            std::process::id(),
+            generate_boot_id().unwrap() & 0xffff_ffff
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("d.sock");
+        let admin_path = dir.join("a.sock");
+        let iface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let cfg_text = format!(
+            "schema_version = 1\n\
+             [[domains]]\nname = 'local'\ninterface = '{iface}'\naddress = '127.0.0.1'\n\
+             [[services]]\ndomain = 'local'\nservice_id = 0x2201\ninstance_id = 1\nmajor = 1\nudp_port = 33201\n\
+             [[services.methods]]\nid = 1\ntransport = 'udp'\n\
+             [[remote_services]]\ndomain = 'local'\nservice_id = 0x2201\ninstance_id = 1\nmajor = 1\naddress = '127.0.0.1'\nudp_port = 33201\n\
+             [[remote_services.methods]]\nid = 1\ntransport = 'udp'\n"
+        );
+        let handle = DaemonBuilder::new()
+            .socket_path(&sock_path)
+            .admin_socket_path(&admin_path)
+            .workers(2)
+            .config_document(
+                someipx_config::AttachedDocument::parse("trd-stress.toml", &cfg_text).unwrap(),
+            )
+            .spawn()
+            .unwrap();
+
+        let service = someipx_sdk::ServiceId {
+            service_id: 0x2201,
+            instance_id: 1,
+            major: 1,
+            minor: 0,
+        };
+        let provider = someipx_sdk::Application::connect_blocking(
+            &sock_path,
+            "trd-stress-provider",
+            someipx_sdk::Config::from_toml(&cfg_text).unwrap(),
+        )
+        .unwrap();
+        provider
+            .register_request_handler(service, 1, |req| {
+                // Brief handler work guarantees multiple RR calls are genuinely
+                // in flight on the direct socketpair when trace --include-direct starts.
+                std::thread::sleep(Duration::from_millis(2));
+                someipx_sdk::MethodResponse::response(someipx_sdk::ReturnCode::Ok, req.payload)
+            })
+            .unwrap();
+        provider.offer_service(service).unwrap();
+
+        let consumer = Arc::new(
+            someipx_sdk::Application::connect_blocking(
+                &sock_path,
+                "trd-stress-consumer",
+                someipx_sdk::Config::from_toml(&cfg_text).unwrap(),
+            )
+            .unwrap(),
+        );
+        let (tok_tx, tok_rx) = std::sync::mpsc::channel();
+        let _watch = consumer
+            .watch_service(
+                someipx_sdk::ServiceMatch {
+                    service_id: 0x2201,
+                    instance: someipx_sdk::Instance::Exact(1),
+                    major: 1,
+                    minor: someipx_sdk::MinorMatch::Exact(0),
+                    domain: Some("local".into()),
+                },
+                move |avail| {
+                    if let someipx_sdk::ServiceAvailability::Available(token) = avail {
+                        let _ = tok_tx.send(token);
+                    }
+                },
+            )
+            .unwrap();
+        let token = Arc::new(tok_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+
+        let wait_path = |want_direct: bool| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                let status = consumer.method_path(&token, 1);
+                let ok = if want_direct {
+                    matches!(status.route, someipx_sdk::MethodRoute::DirectOnline)
+                } else {
+                    matches!(status.route, someipx_sdk::MethodRoute::Centralized)
+                };
+                if ok {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(wait_path(true), "expected initial DirectOnline path");
+
+        // Launch 4 concurrent caller threads hammering RR continuously with zero idle sleeps.
+        let stop = Arc::new(AtomicBool::new(false));
+        let ok_count = Arc::new(AtomicU64::new(0));
+        let err_count = Arc::new(AtomicU64::new(0));
+        let first_err: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mut workers = Vec::new();
+        for worker_id in 0..4u8 {
+            let consumer = Arc::clone(&consumer);
+            let token = Arc::clone(&token);
+            let stop = Arc::clone(&stop);
+            let ok_count = Arc::clone(&ok_count);
+            let err_count = Arc::clone(&err_count);
+            let first_err = Arc::clone(&first_err);
+            workers.push(std::thread::spawn(move || {
+                let mut seq = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    seq += 1;
+                    let mut payload = [0u8; 16];
+                    payload[0] = worker_id;
+                    payload[8..16].copy_from_slice(&seq.to_le_bytes());
+                    let expected = payload;
+                    let (res_tx, res_rx) = std::sync::mpsc::channel();
+                    if let Err(e) = consumer.call_with(
+                        &token,
+                        1,
+                        payload.to_vec().into(),
+                        Duration::from_secs(4),
+                        seq,
+                        Some(move |result: someipx_sdk::MethodResult| {
+                            let _ = res_tx.send(result);
+                        }),
+                    ) {
+                        err_count.fetch_add(1, Ordering::Relaxed);
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(format!("submit error: {e:?}"));
+                        }
+                        continue;
+                    }
+                    match res_rx.recv_timeout(Duration::from_secs(4)) {
+                        Ok(res) => match res.outcome {
+                            someipx_sdk::RequestOutcome::Response(resp)
+                                if resp.payload.as_slice() == expected =>
+                            {
+                                ok_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            other => {
+                                err_count.fetch_add(1, Ordering::Relaxed);
+                                let mut slot = first_err.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(format!("unexpected outcome: {other:?}"));
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            err_count.fetch_add(1, Ordering::Relaxed);
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(format!("recv timeout: {e:?}"));
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // Wait until direct RR traffic is actively flowing.
+        let warm_deadline = Instant::now() + Duration::from_secs(3);
+        while ok_count.load(Ordering::Relaxed) < 40 && Instant::now() < warm_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ok_count.load(Ordering::Relaxed) >= 40);
+
+        // Phase 1: Full 1-second trace --include-direct under live concurrent RR load.
+        {
+            let mut admin = std::os::unix::net::UnixStream::connect(&admin_path).unwrap();
+            admin
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            someipx_ipc::write_frame(
+                &mut admin,
+                &Request {
+                    id: 10,
+                    session: None,
+                    command: Command::TraceRequests {
+                        service_id: 0x2201,
+                        method: 1,
+                        seconds: 1,
+                        include_direct: true,
+                    },
+                },
+                someipx_ipc::MAX_FRAME,
+            )
+            .unwrap();
+            let reply: ServerMessage =
+                someipx_ipc::read_frame(&mut admin, someipx_ipc::MAX_FRAME).unwrap();
+            let snapshot = match reply {
+                ServerMessage::Result {
+                    id: 10,
+                    result: Ok(someipx_ipc::Reply::Snapshot { value }),
+                } => value,
+                other => panic!("expected trace snapshot, got {other:?}"),
+            };
+            let local_complete = snapshot["local"]["complete"].as_u64().unwrap_or(0);
+            assert!(
+                local_complete > 0,
+                "expected local.complete > 0 during live --include-direct trace, got {snapshot}"
+            );
+            assert!(
+                wait_path(true),
+                "expected DirectOnline recovery after live trace finished"
+            );
+        }
+
+        // Phase 2: Mid-flight abrupt disconnect of diagnostic client while traffic keeps flowing.
+        {
+            let mut admin = std::os::unix::net::UnixStream::connect(&admin_path).unwrap();
+            someipx_ipc::write_frame(
+                &mut admin,
+                &Request {
+                    id: 11,
+                    session: None,
+                    command: Command::TraceRequests {
+                        service_id: 0x2201,
+                        method: 1,
+                        seconds: 30,
+                        include_direct: true,
+                    },
+                },
+                someipx_ipc::MAX_FRAME,
+            )
+            .unwrap();
+            assert!(
+                wait_path(false),
+                "expected Centralized path while second --include-direct trace is active"
+            );
+            // Keep hammering centralized path briefly, then abruptly drop admin connection.
+            std::thread::sleep(Duration::from_millis(120));
+            drop(admin);
+            assert!(
+                wait_path(true),
+                "expected DirectOnline recovery immediately after abrupt diagnostic disconnect"
+            );
+            // Keep hammering restored DirectOnline path briefly.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(
+            err_count.load(Ordering::Relaxed),
+            0,
+            "trace --include-direct must cause ZERO errors on concurrent live direct RR calls (ok={}, first_err={:?})",
+            ok_count.load(Ordering::Relaxed),
+            *first_err.lock().unwrap()
+        );
+        assert!(
+            ok_count.load(Ordering::Relaxed) > 100,
+            "expected substantial concurrent RR throughput, got {}",
+            ok_count.load(Ordering::Relaxed)
+        );
+
+        drop(token);
+        Arc::try_unwrap(consumer)
+            .ok()
+            .expect("unique consumer")
+            .shutdown_blocking()
+            .unwrap();
+        provider.shutdown_blocking().unwrap();
+        handle.shutdown().unwrap();
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn linux_abstract_notify_socket_delivers_sd_notify_state() {
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::SocketAddr;
         let abstract_name = format!(

@@ -47,13 +47,13 @@ mod unix_impl {
     use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::fd::{AsFd, AsRawFd};
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::net::UnixStream;
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     fn unsupported(msg: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::Unsupported, msg)
     }
@@ -169,7 +169,7 @@ mod unix_impl {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn parse_proc_stat_starttime(content: &str, expected_pid: u32) -> Option<u64> {
         let trimmed = content.trim();
         let (pid_str, rest) = trimmed.split_once(' ')?;
@@ -182,7 +182,7 @@ mod unix_impl {
         after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn platform_peer_identity(raw_fd: libc::c_int) -> io::Result<PeerIdentity> {
         let mut cred = libc::ucred {
             pid: 0,
@@ -246,7 +246,7 @@ mod unix_impl {
         })
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     fn platform_peer_identity(_raw_fd: libc::c_int) -> io::Result<PeerIdentity> {
         Err(unsupported(
             "peer identity verification is not implemented on this platform",

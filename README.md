@@ -35,7 +35,7 @@ The current release is `v0.2.0`. Core functionality, interoperability, TC8 confo
   - **Transparent SOME/IP-TP Segmentation**: Automatic UDP fragmentation, optional inter-segment pacing (`tp_separation_time_us`, `PRS_SOMEIP_00731`), and out-of-order reassembly for large payloads, hiding network MTU details from applications.
 - **Automotive Network Security**: TLS over TCP and DTLS over UDP with mandatory certificate/identity/CRL verification, RFC 6347 stateless DTLS Cookie exchange (`DTLSv1_listen`) against spoofed UDP floods, OpenSSL 3 `OSSL_STORE` / PKCS#11 URI key loading, online certificate reload (`SIGHUP` / `someipxctl security reload`), and fail-closed handshakes ([security profiles](doc/en/user/configuration.md#4-security-profiles-security_profiles)).
 - **Multi-Application Collaborative Services**: Multiple independent local processes can cooperatively implement different methods and fields of the same service instance, presented externally as a single service provider.
-- **Runtime Diagnostics & Logging**: Read-only runtime state snapshots, zero-disk-I/O in-memory protocol flight recorder (`someipxctl events`), native `NOTIFY_SOCKET` (`sd_notify`) readiness reporting, rotating structured logs, and microsecond-level stage latency sampling via `someipxctl`.
+- **Runtime Diagnostics & Logging**: Read-only runtime state snapshots, zero-disk-I/O in-memory protocol flight recorder (`someipxctl events`), native `NOTIFY_SOCKET` (`sd_notify` `READY=1`/`STOPPING=1` and `CoreHealth`-coupled `WATCHDOG=1`) reporting, rotating structured logs, and microsecond-level stage latency sampling (`someipxctl trace`, with optional authorized `--include-direct`).
 
 ---
 
@@ -48,7 +48,7 @@ bin/someipxctl config check examples/sdk-example.toml
 (cd rust && cargo build --locked --offline -p someipx-sdk --example application_provider --example application_consumer)
 ```
 
-The daemon, CLI diagnostic tool, and code generator are prebuilt under `bin/`. The Rust SDK workspace lives under `rust/`; run Cargo commands from inside `rust/` so Cargo picks up the bundled offline vendor configuration. C headers and libraries live under `include/` and `lib/`. See [Build & Installation](doc/en/user/README.md#build-and-installation) for full directory layout and integration instructions.
+The daemon, CLI diagnostic tool, and code generator are prebuilt under `bin/`. The Rust SDK workspace lives under `rust/`; run Cargo commands from inside `rust/` so Cargo picks up the bundled offline vendor configuration. C/C++ headers, libraries, and relocatable CMake (`lib/cmake/someipx/someipxConfig.cmake`) / `pkg-config` (`lib/pkgconfig/someipx.pc`) descriptors live under `include/` and `lib/`. See [Build & Installation](doc/en/user/README.md#build-and-installation) for full directory layout and integration instructions.
 
 ---
 

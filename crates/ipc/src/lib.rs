@@ -439,6 +439,8 @@ pub enum Command {
         service_id: u16,
         method: u16,
         seconds: u16,
+        #[serde(default)]
+        include_direct: bool,
     },
     CallbackObservation {
         token: u64,
@@ -613,6 +615,8 @@ pub enum Event {
         key: GrantKey,
         generation: u64,
         reason: Error,
+        #[serde(default)]
+        drain: bool,
     },
 }
 impl std::fmt::Debug for Event {
@@ -690,11 +694,13 @@ impl std::fmt::Debug for Event {
                 key,
                 generation,
                 reason,
+                drain,
             } => f
                 .debug_struct("DirectDetach")
                 .field("key", key)
                 .field("generation", generation)
                 .field("reason", reason)
+                .field("drain", drain)
                 .finish(),
         }
     }

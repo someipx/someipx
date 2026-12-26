@@ -22,7 +22,7 @@ fn peer_identity_matches_current_process_and_rejects_mismatches() {
     let my_gid = unsafe { libc::getegid() };
     assert_eq!(actual.uid, my_uid);
     assert_eq!(actual.gid, my_gid);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     {
         assert_eq!(actual.pid, Some(std::process::id()));
         assert!(actual.instance_token.is_some());
@@ -44,7 +44,7 @@ fn peer_identity_matches_current_process_and_rejects_mismatches() {
     assert!(!verify_peer_identity(&wrong_uid, &actual));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn linux_proc_stat_parser_handles_spaces_and_parens_in_comm() {
     let sample =

@@ -30,7 +30,14 @@ trap 'rm -rf "$check"' EXIT
 tar -xzf "$archive" -C "$check"
 python3 scripts/check-package.py "$check/$name" --target "$target"
 if [ "$mode" = --fast ]; then
- echo "PASS: fast package check (staging, archive, extracted layout/docs/links) for $target"
+ if [ "$triple" = "$host" ]; then
+  if [ "${SOMEIPX_REQUIRE_DESCRIPTOR_TOOLS:-0}" = 1 ]; then
+   python3 scripts/test-package-usage.py --descriptors-only --require-tools "$check/$name"
+  else
+   python3 scripts/test-package-usage.py --descriptors-only "$check/$name"
+  fi
+ fi
+ echo "PASS: fast package check (staging, archive, extracted layout/docs/links/descriptors) for $target"
  exit 0
 fi
 if [ "$triple" != "$host" ]; then

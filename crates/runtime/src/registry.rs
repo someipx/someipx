@@ -598,8 +598,12 @@ impl DomainShard {
             .filter(|p| p.validity.is_valid())
             .map(|p| p.validity.identity())
             .collect();
-        self.network_publications
+        let released = self
+            .network_publications
             .retain(|publication| valid_ids.contains(&publication.validity.identity()));
+        if released > 0 {
+            self.calls_lease.release(&global.calls_quota, released);
+        }
         self.suspended_services.retain(|service| {
             self.resources
                 .values()

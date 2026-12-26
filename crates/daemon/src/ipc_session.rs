@@ -488,7 +488,12 @@ fn is_observer(frame: &Frame<Request>) -> bool {
         && frame.value.id != 0
         && matches!(
             frame.value.command,
-            Command::Snapshot | Command::TraceRequests { .. } | Command::FlightEvents { .. }
+            Command::Snapshot
+                | Command::TraceRequests {
+                    include_direct: false,
+                    ..
+                }
+                | Command::FlightEvents { .. }
         )
 }
 
@@ -502,7 +507,40 @@ fn is_admin(frame: &Frame<Request>) -> bool {
                 | Command::PauseDomain { .. }
                 | Command::ResumeDomain { .. }
                 | Command::SetLogFilter { .. }
+                | Command::TraceRequests {
+                    include_direct: true,
+                    ..
+                }
         )
+}
+
+async fn run_trace_window(
+    stream: &mut UnixStream,
+    runtime: &Arc<Runtime>,
+    service_id: u16,
+    method: u16,
+    seconds: u16,
+    include_direct: bool,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<Result<Reply, Error>> {
+    match runtime.start_request_trace(service_id, method, seconds, include_direct) {
+        Ok(trace) => {
+            // Trace connections are one-shot. EOF or shutdown drops `trace`
+            // immediately, disarming capture and restoring direct channels.
+            use tokio::io::AsyncReadExt;
+            let mut byte = [0];
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(seconds.into())) => {
+                    Some(Ok(Reply::Snapshot {
+                        value: trace.finish(),
+                    }))
+                }
+                _ = stop.changed() => None,
+                _ = stream.read(&mut byte) => None,
+            }
+        }
+        Err(e) => Some(Err(e)),
+    }
 }
 
 async fn reply_admin(
@@ -515,7 +553,7 @@ async fn reply_admin(
     mut stop: watch::Receiver<bool>,
 ) {
     let id = frame.value.id;
-    let result = async {
+    let auth = (|| -> Result<(), Error> {
         if !from_admin_socket && admin_policy.require_admin_socket {
             return Err(error(
                 ErrorCode::NotOwner,
@@ -534,7 +572,49 @@ async fn reply_admin(
                 "caller UID is not authorized for administrative commands",
             ));
         }
-        runtime.authorize_admin(id, &frame.value.command, &peer)?;
+        runtime.authorize_admin(id, &frame.value.command, &peer)
+    })();
+    if let Err(err) = auth {
+        let _ = send(
+            &mut stream,
+            &ServerMessage::Result {
+                id,
+                result: Err(err),
+            },
+            Lane::Control,
+        )
+        .await;
+        return;
+    }
+    if let Command::TraceRequests {
+        service_id,
+        method,
+        seconds,
+        include_direct: true,
+    } = frame.value.command
+    {
+        let Some(result) = run_trace_window(
+            &mut stream,
+            &runtime,
+            service_id,
+            method,
+            seconds,
+            true,
+            &mut stop,
+        )
+        .await
+        else {
+            return;
+        };
+        let _ = send(
+            &mut stream,
+            &ServerMessage::Result { id, result },
+            Lane::Control,
+        )
+        .await;
+        return;
+    }
+    let result = async {
         match frame.value.command {
             Command::ReloadSecurity => {
                 config
@@ -660,26 +740,33 @@ async fn reply_observer(
         service_id,
         method,
         seconds,
+        include_direct: false,
     } = frame.value.command
     {
-        let capture = runtime
-            .authorize_observer(id, &frame.value.command, peer.as_ref())
-            .and_then(|()| runtime.request_trace().start(service_id, method, seconds));
-        let result = match capture {
-            Ok(trace) => {
-                // Trace connections are one-shot. EOF releases the window immediately.
-                use tokio::io::AsyncReadExt;
-                let mut byte = [0];
-                tokio::select! {
-                    _=tokio::time::sleep(std::time::Duration::from_secs(seconds.into()))=>{},
-                    _=stop.changed()=>return,
-                    _=stream.read(&mut byte)=>return,
-                }
-                Ok(Reply::Snapshot {
-                    value: trace.finish(),
-                })
-            }
-            Err(e) => Err(e),
+        if let Err(err) = runtime.authorize_observer(id, &frame.value.command, peer.as_ref()) {
+            let _ = send(
+                &mut stream,
+                &ServerMessage::Result {
+                    id,
+                    result: Err(err),
+                },
+                Lane::Control,
+            )
+            .await;
+            return;
+        }
+        let Some(result) = run_trace_window(
+            &mut stream,
+            &runtime,
+            service_id,
+            method,
+            seconds,
+            false,
+            &mut stop,
+        )
+        .await
+        else {
+            return;
         };
         let _ = send(
             &mut stream,
