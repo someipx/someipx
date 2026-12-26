@@ -171,9 +171,9 @@ def main():
         return
 
     url = f"https://github.com/{repo}"
-    notes = f"""Rust and C99 SOME/IP SDK for Linux x86-64 and ARM64 (glibc 2.31 baseline) with a separate macOS build for Apple silicon.
+    notes = f"""Rust, C99, and header-only C++17 SOME/IP SDK for Linux x86-64 and ARM64 (glibc 2.31 baseline) with a separate macOS build for Apple silicon.
 The macOS archive is added after it passes offline tests. Verify each archive against its matching `.sha256` file before extraction.
-The SDK includes the daemon, CLI, code generator, C libraries and an offline Rust workspace.
+The SDK includes the daemon, CLI, code generator, C99/C++17 headers, C libraries, relocatable CMake/pkg-config descriptors, and an offline Rust workspace.
 
 [Quick start]({url}/blob/{tag}/doc/en/user/quickstart.md) · [Known limitations]({url}/blob/{tag}/doc/en/progress.md)
 

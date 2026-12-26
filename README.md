@@ -6,7 +6,7 @@ someipx is a high-performance automotive Ethernet SOME/IP communication protocol
 
 Applications connect to the daemon over lightweight local IPC. The daemon centrally manages host network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on application logic rather than raw socket handling or wire encoding.
 
-The current release is `v0.2.0`. Core functionality, interoperability, TC8 conformance, and dual-host physical Ethernet tests have been validated on Linux (`x86_64` / `aarch64`) and macOS. Windows daemon local IPC, QNX, and target automotive ECU qualification are out of scope for this release.
+The current release is `v0.3.0`. Core functionality, interoperability, TC8 conformance, and dual-host physical Ethernet tests have been validated on Linux (`x86_64` / `aarch64`) and macOS. Windows daemon local IPC, QNX, and target automotive ECU qualification are out of scope for this release.
 
 ---
 
