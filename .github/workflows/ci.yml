@@ -28,7 +28,7 @@ jobs:
       - name: Linux native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config iproute2 util-linux apparmor
+          sudo apt-get install -y libssl-dev pkg-config cmake iproute2 util-linux apparmor
           # Allow the IPv6 test fixture to create its own user/network namespace.
           sudo apparmor_parser -r <<'PROFILE'
           abi <abi/4.0>,
@@ -39,12 +39,24 @@ jobs:
       - name: Rust tools
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - name: Android portable crates check (aarch64-linux-android)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add aarch64-linux-android
+          cargo check --locked --lib --target aarch64-linux-android \
+            -p someipx-wire -p someipx-config -p someipx-observability \
+            -p someipx-ipc -p someipx-runtime -p someipx-sdk -p someipx-sdk-c
       - name: Typed SDK, tests, clippy, independent daemon peers (PR, no release)
         if: github.event_name == 'pull_request'
         run: sh scripts/test.sh --no-release
       - name: Typed SDK, tests, clippy, release, independent daemon peers
         if: github.event_name != 'pull_request'
         run: sh scripts/test.sh
+      - name: Package layout, pkg-config, and CMake verification
+        if: github.event_name != 'pull_request'
+        env:
+          SOMEIPX_REQUIRE_DESCRIPTOR_TOOLS: "1"
+        run: sh scripts/package.sh --fast
   windows-core:
     runs-on: windows-latest
     timeout-minutes: 30

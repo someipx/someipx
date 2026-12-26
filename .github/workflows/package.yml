@@ -86,7 +86,14 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           merge-multiple: true
           path: packages
+      - name: Linux build descriptor tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config
       - name: Test the extracted SDK offline
+        env:
+          SOMEIPX_REQUIRE_DESCRIPTOR_TOOLS: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
