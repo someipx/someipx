@@ -42,7 +42,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 -m venv "$RUNNER_TEMP/zig-tools"
-          "$RUNNER_TEMP/zig-tools/bin/pip" install --only-binary=:all: ziglang==0.15.2 cargo-zigbuild==0.24.1
+          "$RUNNER_TEMP/zig-tools/bin/pip" install --only-binary=:all: ziglang==0.15.2 cargo-zigbuild==0.25.1
           echo "$RUNNER_TEMP/zig-tools/bin" >> "$GITHUB_PATH"
       - name: Build the SDK archive
         env:
