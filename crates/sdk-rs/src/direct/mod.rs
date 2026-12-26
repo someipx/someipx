@@ -61,6 +61,7 @@ mod stub {
             _key: GrantKey,
             _generation: u64,
             _reason: Error,
+            _drain: bool,
         ) {
         }
 

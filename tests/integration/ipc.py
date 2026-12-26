@@ -225,7 +225,7 @@ class Decoder:
         if tag==6: return {'Gap':dict(dropped=self.number('Q'))}
         if tag==7: return {'Closed':dict(reason=self.error())}
         if tag==11: return {'DirectAttach':dict(grant=self.direct_grant())}
-        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),generation=self.number('Q'),reason=self.error(),drain=self.bool())}
+        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),generation=self.number('Q'),reason=self.error(),drain=bool(self.number('B')))}
         raise AssertionError(('event tag',tag))
 
 def read(stream):
