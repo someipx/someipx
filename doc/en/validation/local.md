@@ -44,6 +44,36 @@ The script runs these stages in order (aborting on the first failure):
 - **`crates/transport`, `crates/runtime` & `crates/daemon`**: Domain-sharded runtime concurrency (`multi_shard_tests`), deterministic virtual-clock stateful simulations (`crates/runtime/tests/stateful_simulation.rs` verifying 4-shard `Runtime` collaborative providing, direct grants/revocations, cross-shard calls, and exact `ShardedQuota` byte conservation; `crates/transport/tests/sd_stateful_simulation.rs` verifying SOME/IP-SD phases, `1..=65535 -> 1` Session ID wraparound vs. reboot recovery, and 1,024-peer capacity protection), embedded `DaemonBuilder` lifecycle & `Authorizer` policy-tightening tests (`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs`), session cleanup, late-reply isolation, and single-outcome method call semantics.
 - **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, symmetric method and subscribed-event route inspection (`method_path` / `event_path`, `sx_app_method_path` / `sx_app_event_path`, `ServiceToken::event_path`), 40-symbol C99 ABI/header parity, callback lane isolation, and clean shutdown.
 
+For TP budgets and connected UDP readiness, run these tests locally.
+
+```sh
+cargo test --locked -p someipx-wire --lib tp::resource_tests
+cargo test --locked -p someipx-daemon --lib udp_registration
+```
+
+With a 128 KiB budget, complete a 64 KiB message and start four more assemblies on separate peers. The first reserves 65,536 bytes and the other three reserve 1,392 bytes each. Including four 128-byte charges, usage is 70,224 bytes. Check capacity against the live buffers and verify zero usage after expiry. On Unix, reject the worker handoff and use a stopped I/O driver to force local registration failure. Check that the connection reports failure, then retry on a live driver and receive a loopback response. Additional cases cover worker rejection, lost confirmation and timeout.
+
+#### Outbound UDP Offloaded Send Paths and Local Comparison
+
+```sh
+cargo test --locked -p someipx-transport --lib datagram
+cargo test --locked -p someipx-daemon --lib outbound::tests
+RUSTFLAGS="-D warnings" cargo zigbuild --locked --target aarch64-unknown-linux-gnu.2.31 --features someipx-daemon/vendored-openssl -p someipx-transport -p someipx-daemon --tests
+```
+
+Using test-only path counters (compiled out of release builds) to distinguish direct sends, queued sends, and batch sends, the unit tests verified on macOS ARM64: local and offloaded small-packet direct sends, post-registration expired RR/FF direct-send suppression (`offloaded_udp_expired_request_after_registration_does_not_direct_send`, returning `TimedOut` with zero wire packets while keeping the established association on direct send for subsequent fresh requests), post-writable-wait expired RR/FF suppression on both local and offloaded write handles (`udp_expired_while_waiting_writable_does_not_transmit_and_keeps_connection_alive`, verifying zero wire packets and continued reuse of the shared connection), backlog FIFO ordering, `WouldBlock` fallback with lazy write-only `AsyncFd` registration and zero-duplicate recovery, partial batch sends with `WouldBlock` / error / 24-segment burst yield handling, fast cross-core RR timestamp safety, offloaded `tp_separation_time_us` pacing, and clean teardown/rebuild plus Session ID wrap quarantine (verifying port unbindability after releasing test-side handles and automatic idle port release at `UDP_RETIRED_LIFETIME` expiry without any new traffic). The Linux-only `sendmmsg(2)` tests (`linux_try_send_segments_batches_connected_std_udp_socket` and `linux_offloaded_udp_large_tp_request_uses_real_sendmmsg_batch`) and offloaded send-path unit tests cross-compiled cleanly for `aarch64-unknown-linux-gnu.2.31` with `-D warnings` and passed on both Linux ARM64 and Linux x86_64 physical nodes.
+
+Local macOS ARM64 comparison (Release build, `someipxd --workers 4`, loopback `lo0`, medians across 5 alternating before/after rounds, C SDK client against native UDP peers; zero packet loss and zero timeouts; macOS lacks `sendmmsg(2)`, so each 64 KiB TP request issues 48 `send(2)` syscalls):
+
+| Workload | Before P50 / P99 / P99.9 (µs) | After P50 / P99 / P99.9 (µs) | Before (calls/s) | After (calls/s) | Datagrams/round |
+| --- | --- | --- | --- | --- | --- |
+| Local 64 B UDP RR (5,000 calls) | 64.0 / 141.0 / 173.0 | 65.0 / 144.0 / 193.0 | 13,764 | 13,630 | 5,000 |
+| Offloaded 64 B UDP RR (5,000 calls) | 70.0 / 149.0 / 193.0 | 71.0 / 158.0 / 212.0 | 12,664 | 12,516 | 5,000 |
+| Offloaded 64 KiB UDP TP RR (400 calls) | 326.0 / 498.0 / 558.0 | 315.0 / 482.0 / 514.0 | 3,050 | 3,113 | 19,200 |
+| Offloaded 64 B RR + 100 Hz × 64 KiB Events (3,000 calls) | 71.0 / 166.0 / 247.0 | 70.0 / 162.0 / 205.0 | 12,378 | 12,577 | 3,000 (150/150 events, 0 loss) |
+
+Median daemon CPU time for the suite went from 0.601 s (44.4%) to 0.598 s (44.1%), and P99.9 under concurrent event traffic fell from 247.0 to 205.0 µs. For Linux syscall counts and wired RR latency under 16 concurrent subscriptions, see the [physical UDP comparison](performance.md#udp-send-mixed).
+
 Offline decoder and 12-profile E2E mutation tests (8,192 rounds each by default; stress-testable via env var), virtual-clock stateful protocol simulations (scalable via `SOMEIPX_SIM_SEEDS` / `SOMEIPX_SIM_STEPS`), plus 8 coverage-guided `cargo-fuzz` (libFuzzer) targets in the isolated `fuzz/` package (excluded from root workspace `Cargo.lock`):
 
 ```sh

@@ -441,17 +441,36 @@ impl DatagramSocket {
     }
 }
 
+/// Non-blocking UDP descriptor capable of Linux `sendmmsg(2)` batch writes.
+#[cfg(target_os = "linux")]
+pub trait NonblockingUdpFd: std::os::fd::AsRawFd {
+    fn try_write_io<R>(&self, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R>;
+}
+
+#[cfg(target_os = "linux")]
+impl NonblockingUdpFd for tokio::net::UdpSocket {
+    fn try_write_io<R>(&self, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R> {
+        self.try_io(tokio::io::Interest::WRITABLE, f)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl NonblockingUdpFd for std::net::UdpSocket {
+    fn try_write_io<R>(&self, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R> {
+        f()
+    }
+}
+
 /// Batch-send TP segments on Linux using `sendmmsg` with two scatter-gather
 /// segments per datagram (SOME/IP header + payload). Pass `target = None` for
 /// a connected UDP socket.
 #[cfg(target_os = "linux")]
-pub fn try_send_segments(
-    socket: &tokio::net::UdpSocket,
+pub fn try_send_segments<S: NonblockingUdpFd>(
+    socket: &S,
     target: Option<SocketAddr>,
     segments: &[someipx_wire::Segment],
     session: Option<u16>,
 ) -> Option<std::io::Result<usize>> {
-    use std::os::fd::AsRawFd;
     const MAX_BATCH: usize = 24;
     if segments.len() <= 1 {
         return None;
@@ -488,14 +507,27 @@ pub fn try_send_segments(
         msgs[idx].msg_hdr.msg_iovlen = 2 as _;
         expected_lengths[idx] = hlen + segment.payload.len();
     }
-    Some(socket.try_io(tokio::io::Interest::WRITABLE, || {
-        let sent = unsafe { libc::sendmmsg(socket.as_raw_fd(), msgs.as_mut_ptr(), count as _, 0) };
-        if sent < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let sent = sent as usize;
-        for idx in 0..sent {
-            if msgs[idx].msg_len as usize != expected_lengths[idx] {
+    Some(socket.try_write_io(|| {
+        let sent = loop {
+            let sent = unsafe {
+                libc::sendmmsg(
+                    socket.as_raw_fd(),
+                    msgs.as_mut_ptr(),
+                    count as _,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if sent < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break sent as usize;
+        };
+        for (idx, msg) in msgs[..sent].iter().enumerate() {
+            if msg.msg_len as usize != expected_lengths[idx] {
                 return if idx == 0 {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,

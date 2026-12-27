@@ -386,6 +386,8 @@ struct Shared {
     notifications: RefCell<HashMap<(u16, u8), NotificationSink>>,
     wake: tokio::sync::Notify,
     diagnostic: RefCell<Option<someipx_runtime::connections::Connection>>,
+    #[cfg(test)]
+    last_udp: RefCell<Option<UdpSocketHandle>>,
 }
 impl Shared {
     fn new() -> Self {
@@ -399,6 +401,8 @@ impl Shared {
             notifications: RefCell::new(HashMap::new()),
             wake: tokio::sync::Notify::new(),
             diagnostic: RefCell::new(None),
+            #[cfg(test)]
+            last_udp: RefCell::new(None),
         }
     }
     fn bump_members(&self) {
@@ -873,7 +877,7 @@ struct Connection {
     writer_busy: Rc<Cell<bool>>,
     events: mpsc::Receiver<Event>,
     tasks: JoinSet<()>,
-    udp: Option<Rc<tokio::net::UdpSocket>>,
+    udp: Option<UdpSocketHandle>,
     tcp: Option<Rc<tokio::net::TcpStream>>,
     client: Option<Rc<ClientId>>,
     budget: usize,
@@ -1486,52 +1490,258 @@ struct PacedSendJob {
     next_send: tokio::time::Instant,
 }
 
-enum UdpWriteHandle {
-    Local(Rc<tokio::net::UdpSocket>),
-    #[cfg(unix)]
-    Offloaded {
-        raw: std::net::UdpSocket,
-        // Registered with WRITABLE interest only on first WouldBlock so the
-        // domain reactor never receives EPOLLIN wakeups for offloaded sockets.
-        writable: Option<tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>>,
-    },
+#[cfg(test)]
+#[derive(Default)]
+struct UdpSendStats {
+    direct_sends: Cell<usize>,
+    direct_would_block: Cell<usize>,
+    queued_jobs: Cell<usize>,
+    batch_calls: Cell<usize>,
+    batch_segments: Cell<usize>,
+    batch_would_block: Cell<usize>,
+    single_segment_sends: Cell<usize>,
+    async_writable_waits: Cell<usize>,
+    writable_fd_registrations: Cell<usize>,
+    yields: Cell<usize>,
 }
 
-impl UdpWriteHandle {
-    fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Local(socket) => socket.try_send(buf),
-            #[cfg(unix)]
-            Self::Offloaded { raw, .. } => raw.send(buf),
+#[cfg(test)]
+#[derive(Default)]
+struct UdpTestFaults {
+    try_send_would_block: usize,
+    try_send_error: Option<io::ErrorKind>,
+    batch_plan: VecDeque<io::Result<usize>>,
+}
+
+#[derive(Clone)]
+enum UdpSocketKind {
+    Local(Rc<tokio::net::UdpSocket>),
+    #[cfg(unix)]
+    Offloaded(Rc<std::net::UdpSocket>),
+}
+
+#[derive(Clone)]
+struct UdpSocketHandle {
+    kind: UdpSocketKind,
+    #[cfg(test)]
+    stats: Rc<UdpSendStats>,
+    #[cfg(test)]
+    faults: Rc<RefCell<UdpTestFaults>>,
+}
+
+impl UdpSocketHandle {
+    fn local(socket: Rc<tokio::net::UdpSocket>) -> Self {
+        Self {
+            kind: UdpSocketKind::Local(socket),
+            #[cfg(test)]
+            stats: Rc::new(UdpSendStats::default()),
+            #[cfg(test)]
+            faults: Rc::new(RefCell::new(UdpTestFaults::default())),
         }
     }
 
-    async fn send(&mut self, buf: &[u8]) -> io::Result<(Instant, usize)> {
-        match self {
-            Self::Local(socket) => loop {
+    #[cfg(unix)]
+    fn offloaded(socket: Rc<std::net::UdpSocket>) -> Self {
+        Self {
+            kind: UdpSocketKind::Offloaded(socket),
+            #[cfg(test)]
+            stats: Rc::new(UdpSendStats::default()),
+            #[cfg(test)]
+            faults: Rc::new(RefCell::new(UdpTestFaults::default())),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_local(&self) -> bool {
+        matches!(self.kind, UdpSocketKind::Local(_))
+    }
+
+    fn local_socket(&self) -> Option<&Rc<tokio::net::UdpSocket>> {
+        match &self.kind {
+            UdpSocketKind::Local(socket) => Some(socket),
+            #[cfg(unix)]
+            UdpSocketKind::Offloaded(_) => None,
+        }
+    }
+
+    fn raw_try_send(&self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            let result = match &self.kind {
+                UdpSocketKind::Local(socket) => socket.try_send(buf),
+                #[cfg(unix)]
+                UdpSocketKind::Offloaded(raw) => raw.send(buf),
+            };
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        {
+            let mut faults = self.faults.borrow_mut();
+            if let Some(kind) = faults.try_send_error.take() {
+                return Err(io::Error::new(kind, "injected udp try_send error"));
+            }
+            if faults.try_send_would_block > 0 {
+                faults.try_send_would_block -= 1;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+        }
+        self.raw_try_send(buf)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn try_send_segments(&self, segments: &[someipx_wire::Segment]) -> Option<io::Result<usize>> {
+        if segments.len() <= 1 {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(scripted) = self.faults.borrow_mut().batch_plan.pop_front() {
+            return Some(match scripted {
+                Err(e) => Err(e),
+                Ok(0) => Ok(0),
+                Ok(cap) => {
+                    let count = cap.min(segments.len());
+                    #[cfg(target_os = "linux")]
+                    if count >= 2 {
+                        return match &self.kind {
+                            UdpSocketKind::Local(socket) => {
+                                someipx_transport::datagram::try_send_segments(
+                                    socket.as_ref(),
+                                    None,
+                                    &segments[..count],
+                                    None,
+                                )
+                            }
+                            UdpSocketKind::Offloaded(raw) => {
+                                someipx_transport::datagram::try_send_segments(
+                                    raw.as_ref(),
+                                    None,
+                                    &segments[..count],
+                                    None,
+                                )
+                            }
+                        };
+                    }
+                    let mut scratch = Vec::new();
+                    let mut sent = 0;
+                    for segment in &segments[..count] {
+                        segment.encode_into(&mut scratch);
+                        match self.raw_try_send(&scratch) {
+                            Ok(n) if n == scratch.len() => sent += 1,
+                            Ok(_) => {
+                                return Some(if sent == 0 {
+                                    Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"))
+                                } else {
+                                    Ok(sent)
+                                });
+                            }
+                            Err(e) => {
+                                return Some(if sent == 0 { Err(e) } else { Ok(sent) });
+                            }
+                        }
+                    }
+                    Ok(sent)
+                }
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match &self.kind {
+                UdpSocketKind::Local(socket) => someipx_transport::datagram::try_send_segments(
+                    socket.as_ref(),
+                    None,
+                    segments,
+                    None,
+                ),
+                UdpSocketKind::Offloaded(raw) => someipx_transport::datagram::try_send_segments(
+                    raw.as_ref(),
+                    None,
+                    segments,
+                    None,
+                ),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+}
+
+struct UdpWriteHandle {
+    socket: UdpSocketHandle,
+    // Registered with WRITABLE interest only on first WouldBlock so the
+    // domain reactor never receives EPOLLIN wakeups for offloaded sockets.
+    #[cfg(unix)]
+    writable: Option<tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>>,
+}
+
+impl UdpWriteHandle {
+    fn new(socket: UdpSocketHandle) -> Self {
+        Self {
+            socket,
+            #[cfg(unix)]
+            writable: None,
+        }
+    }
+
+    fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
+        self.socket.try_send(buf)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn try_send_segments(&self, segments: &[someipx_wire::Segment]) -> Option<io::Result<usize>> {
+        self.socket.try_send_segments(segments)
+    }
+
+    async fn send(&mut self, buf: &[u8], deadline: Instant) -> io::Result<(Instant, usize)> {
+        #[cfg(test)]
+        self.socket
+            .stats
+            .async_writable_waits
+            .set(self.socket.stats.async_writable_waits.get() + 1);
+        match &self.socket.kind {
+            UdpSocketKind::Local(socket) => loop {
                 socket.writable().await?;
                 let before_send = Instant::now();
+                if before_send >= deadline {
+                    return Err(failure(io::ErrorKind::TimedOut, "UDP send deadline"));
+                }
                 match socket.try_send(buf) {
                     Ok(n) => return Ok((before_send, n)),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(e) => return Err(e),
                 }
             },
             #[cfg(unix)]
-            Self::Offloaded { raw, writable } => {
-                if writable.is_none() {
+            UdpSocketKind::Offloaded(raw) => {
+                if self.writable.is_none() {
                     let dup = raw.try_clone()?;
-                    *writable = Some(tokio::io::unix::AsyncFd::with_interest(
+                    self.writable = Some(tokio::io::unix::AsyncFd::with_interest(
                         std::os::unix::io::OwnedFd::from(dup),
                         tokio::io::Interest::WRITABLE,
                     )?);
+                    #[cfg(test)]
+                    self.socket
+                        .stats
+                        .writable_fd_registrations
+                        .set(self.socket.stats.writable_fd_registrations.get() + 1);
                 }
-                let fd = writable.as_ref().unwrap();
+                let fd = self.writable.as_ref().unwrap();
                 loop {
                     let mut guard = fd.writable().await?;
                     let before_send = Instant::now();
+                    if before_send >= deadline {
+                        return Err(failure(io::ErrorKind::TimedOut, "UDP send deadline"));
+                    }
                     match raw.send(buf) {
                         Ok(n) => return Ok((before_send, n)),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
                         }
@@ -1539,15 +1749,6 @@ impl UdpWriteHandle {
                     }
                 }
             }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn local_socket(&self) -> Option<&tokio::net::UdpSocket> {
-        match self {
-            Self::Local(socket) => Some(socket),
-            #[cfg(unix)]
-            Self::Offloaded { .. } => None,
         }
     }
 }
@@ -1570,17 +1771,27 @@ async fn send_udp_segment(
     // syscall so an offloaded receiver on another CPU core cannot observe the
     // peer's reply with a monotonic timestamp earlier than `pending.sent`.
     let before_send = Instant::now();
+    if before_send >= job.deadline {
+        return Err(failure(io::ErrorKind::TimedOut, "UDP send deadline"));
+    }
     let (sent_at, sent) = match write.try_send(bytes) {
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            tokio::time::timeout_at(job.deadline, while_bound(&job.binding, write.send(bytes)))
-                .await
-                .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??
-        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::timeout_at(
+            job.deadline,
+            while_bound(&job.binding, write.send(bytes, job.deadline)),
+        )
+        .await
+        .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??,
         other => (before_send, other?),
     };
     if sent != bytes.len() {
         return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
     }
+    #[cfg(test)]
+    write
+        .socket
+        .stats
+        .single_segment_sends
+        .set(write.socket.stats.single_segment_sends.get() + 1);
     Ok(sent_at)
 }
 
@@ -1601,31 +1812,50 @@ async fn write_udp_request_unpaced(
             ));
         }
         remaining(job.deadline)?;
-        #[cfg(target_os = "linux")]
-        if total > 1
-            && let Some(local_write) = write.local_socket()
-        {
+        #[cfg(any(target_os = "linux", test))]
+        if total > 1 {
             let burst_end =
                 (((index / NETWORK_DATAGRAM_BURST) + 1) * NETWORK_DATAGRAM_BURST).min(total);
             let before_batch = Instant::now();
-            if let Some(batch) = someipx_transport::datagram::try_send_segments(
-                local_write,
-                None,
-                &segments[index..burst_end],
-                None,
-            ) {
+            if let Some(batch) = write.try_send_segments(&segments[index..burst_end]) {
                 match batch {
                     Ok(sent) if sent > 0 => {
+                        #[cfg(test)]
+                        {
+                            write
+                                .socket
+                                .stats
+                                .batch_calls
+                                .set(write.socket.stats.batch_calls.get() + 1);
+                            write
+                                .socket
+                                .stats
+                                .batch_segments
+                                .set(write.socket.stats.batch_segments.get() + sent);
+                        }
                         index += sent;
                         if index == total {
                             last_sent_at = before_batch;
                         }
                         if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+                            #[cfg(test)]
+                            write
+                                .socket
+                                .stats
+                                .yields
+                                .set(write.socket.stats.yields.get() + 1);
                             tokio::task::yield_now().await;
                         }
                         continue;
                     }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        #[cfg(test)]
+                        write
+                            .socket
+                            .stats
+                            .batch_would_block
+                            .set(write.socket.stats.batch_would_block.get() + 1);
+                    }
                     Err(e) => return Err(e),
                     Ok(_) => {
                         return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
@@ -1638,6 +1868,12 @@ async fn write_udp_request_unpaced(
         if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
             // Yield between bursts, never between the final send and
             // its timestamp: a fast response is gated by that timestamp.
+            #[cfg(test)]
+            write
+                .socket
+                .stats
+                .yields
+                .set(write.socket.stats.yields.get() + 1);
             tokio::task::yield_now().await;
         }
     }
@@ -1645,6 +1881,7 @@ async fn write_udp_request_unpaced(
 }
 #[cfg(unix)]
 pub(crate) struct UdpReceiverTask {
+    registered: oneshot::Sender<io::Result<()>>,
     socket: std::net::UdpSocket,
     members: SharedMembers,
     tp_timeout_ms: u64,
@@ -1658,13 +1895,19 @@ pub(crate) async fn run_udp_receiver(
     task: UdpReceiverTask,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
+    if task.registered.is_closed() || *stop.borrow() {
+        return;
+    }
     let socket = match tokio::net::UdpSocket::from_std(task.socket) {
         Ok(socket) => socket,
         Err(e) => {
-            let _ = task.reader_tx.send(Event::Failed(e)).await;
+            let _ = task.registered.send(Err(e));
             return;
         }
     };
+    if task.registered.send(Ok(())).is_err() {
+        return;
+    }
     tokio::select! {
         _ = stop.changed() => {},
         _ = datagram_receive_loop(
@@ -1763,76 +2006,71 @@ async fn datagram_receive_loop(
 }
 
 async fn datagram(
-    socket: Rc<tokio::net::UdpSocket>,
+    socket: std::net::UdpSocket,
     budget: usize,
     members: SharedMembers,
     tp_timeout_ms: u64,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
-) -> Connection {
-    let local_addr = socket.local_addr().ok();
-    datagram_with_writer(
-        local_addr,
-        Some(socket.clone()),
-        UdpWriteHandle::Local(socket.clone()),
-        Some(socket),
-        budget,
-        members,
-        tp_timeout_ms,
-        receive_return_code,
-        diagnostic,
-        #[cfg(unix)]
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn datagram_with_writer(
-    local_addr: Option<SocketAddr>,
-    direct_udp: Option<Rc<tokio::net::UdpSocket>>,
-    mut write: UdpWriteHandle,
-    local_read: Option<Rc<tokio::net::UdpSocket>>,
-    budget: usize,
-    members: SharedMembers,
-    tp_timeout_ms: u64,
-    receive_return_code: someipx_wire::ReceiveReturnCode,
-    diagnostic: someipx_runtime::connections::Connection,
-    #[cfg(unix)] offload: Option<(&crate::context::DaemonContext, usize, std::net::UdpSocket)>,
-) -> Connection {
+    #[cfg(unix)] offload: Option<(&crate::context::DaemonContext, usize, Instant)>,
+) -> io::Result<Connection> {
+    let local_addr = socket.local_addr()?;
     let (tx, events) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
+    let local =
+        |raw| tokio::net::UdpSocket::from_std(raw).map(|s| UdpSocketHandle::local(Rc::new(s)));
+    #[cfg(unix)]
+    let udp = if let Some((daemon, target_worker, deadline)) = offload
+        && let Ok(raw) = socket.try_clone()
+    {
+        let (registered, registration) = oneshot::channel();
+        let task = UdpReceiverTask {
+            registered,
+            socket,
+            members: Arc::clone(&members),
+            tp_timeout_ms,
+            receive_return_code,
+            diagnostic: diagnostic.clone(),
+            reader_tx: tx.clone(),
+        };
+        match daemon.spawn_udp_receiver(target_worker, task) {
+            Ok(()) => {
+                // Queue admission only transfers ownership. Do not publish a
+                // writable association until its reader is registered.
+                tokio::time::timeout_at(deadline, registration)
+                    .await
+                    .map_err(|_| {
+                        failure(
+                            io::ErrorKind::TimedOut,
+                            "UDP receiver registration deadline",
+                        )
+                    })?
+                    .map_err(|_| {
+                        failure(
+                            io::ErrorKind::ConnectionAborted,
+                            "UDP receiver stopped before registration",
+                        )
+                    })??;
+                UdpSocketHandle::offloaded(Rc::new(raw))
+            }
+            Err(task) => local(task.socket)?,
+        }
+    } else {
+        local(socket)?
+    };
+    #[cfg(not(unix))]
+    let udp = local(socket)?;
+    let mut write = UdpWriteHandle::new(udp.clone());
     let (writer, mut jobs) = mpsc::channel::<SendJob>(OUTBOUND_QUEUE_ITEMS);
     let writer_busy = Rc::new(Cell::new(false));
     let mut tasks = JoinSet::new();
     let readiness = Readiness::new();
-    readiness.local.set(local_addr);
+    readiness.local.set(Some(local_addr));
     readiness.active.set(true);
-    let reader_readiness = readiness.clone();
     let writer_readiness = readiness.clone();
-    let reader_tx = tx.clone();
-    let receiver = diagnostic.clone();
-    #[cfg(unix)]
-    let fallback_read = if let Some((daemon, target_worker, read_socket)) = offload {
-        let task = UdpReceiverTask {
-            socket: read_socket,
-            members: Arc::clone(&members),
-            tp_timeout_ms,
-            receive_return_code,
-            diagnostic: receiver.clone(),
-            reader_tx: reader_tx.clone(),
-        };
-        match daemon.spawn_udp_receiver(target_worker, task) {
-            Ok(()) => None,
-            Err(task) => tokio::net::UdpSocket::from_std(task.socket)
-                .ok()
-                .map(Rc::new),
-        }
-    } else {
-        local_read
-    };
-    #[cfg(not(unix))]
-    let fallback_read = local_read;
-    if let Some(read) = fallback_read {
+    if let Some(read) = udp.local_socket().cloned() {
+        let reader_readiness = readiness.clone();
+        let reader_tx = tx.clone();
+        let receiver = diagnostic.clone();
         tasks.spawn_local(async move {
             datagram_receive_loop(
                 &read,
@@ -2069,18 +2307,18 @@ async fn datagram_with_writer(
             }
         }
     });
-    Connection {
+    Ok(Connection {
         writer,
         writer_busy,
         events,
         tasks,
-        udp: direct_udp,
+        udp: Some(udp),
         tcp: None,
         client: None,
         budget,
         diagnostic,
         readiness,
-    }
+    })
 }
 #[cfg(unix)]
 async fn dtls(
@@ -2424,6 +2662,10 @@ async fn connect(d: &Definition, deadline: Instant, shared: &Shared) -> io::Resu
             ));
         }
         connection.client = Some(lease);
+        #[cfg(test)]
+        {
+            *shared.last_udp.borrow_mut() = connection.udp.clone();
+        }
         diagnostic.ready(connection.readiness.local.get(), Some(d.target));
         Ok(connection)
     });
@@ -2490,7 +2732,7 @@ async fn connect_work(
             raw.set_nonblocking(true)?;
             raw.connect(target)?;
             #[cfg(unix)]
-            {
+            let offload = {
                 let workers = d.ctx.daemon().worker_count();
                 let active_udp = d
                     .ctx
@@ -2509,37 +2751,22 @@ async fn connect_work(
                     // writers.
                     let target_worker =
                         (d.ctx.worker_index() + 1 + (slot % (workers - 1))) % workers;
-                    if let Ok(write_raw) = raw.try_clone() {
-                        let local_addr = raw.local_addr().ok();
-                        return Ok(datagram_with_writer(
-                            local_addr,
-                            None,
-                            UdpWriteHandle::Offloaded {
-                                raw: write_raw,
-                                writable: None,
-                            },
-                            None,
-                            d.budget,
-                            members,
-                            d.tp_timeout_ms,
-                            d.receive_return_code,
-                            diagnostic,
-                            Some((d.ctx.daemon().as_ref(), target_worker, raw)),
-                        )
-                        .await);
-                    }
+                    Some((d.ctx.daemon().as_ref(), target_worker, deadline))
+                } else {
+                    None
                 }
-            }
-            let socket = tokio::net::UdpSocket::from_std(raw)?;
-            Ok(datagram(
-                Rc::new(socket),
+            };
+            datagram(
+                raw,
                 d.budget,
                 members,
                 d.tp_timeout_ms,
                 d.receive_return_code,
                 diagnostic,
+                #[cfg(unix)]
+                offload,
             )
-            .await)
+            .await
         }
         Transport::Tcp => {
             let tuning = someipx_config::SocketTuning::new(d.socket_buffers.tcp(), d.socket_qos)
@@ -2646,7 +2873,7 @@ struct RequestIds {
     ordinary_e2e_highest: HashMap<OrdinaryE2eStreamKey, u16>,
     retired: VecDeque<(
         Instant,
-        Rc<tokio::net::UdpSocket>,
+        UdpSocketHandle,
         someipx_runtime::connections::Connection,
     )>,
 }
@@ -2851,13 +3078,19 @@ async fn actor_at(
             earliest_deadline =
                 Some(earliest_deadline.map_or(call.deadline, |d| d.min(call.deadline)));
         }
-        let desired_target = earliest_deadline
+        let retired_deadline = ids.retired.front().map(|(until, _, _)| *until);
+        let timer_deadline = match (earliest_deadline, retired_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let desired_target = timer_deadline
             .unwrap_or_else(|| *now.get_or_insert_with(Instant::now) + IDLE_CONNECTION_TIMEOUT);
         let needs_reset = match sleep_target {
             None => true,
-            Some(current_target) => match earliest_deadline {
+            Some(current_target) => match timer_deadline {
                 Some(d) => d != current_target,
-                // Idle fallback only needs updating when a real pending deadline cleared
+                // Idle fallback only needs updating when a real deadline cleared
                 // or the idle timer actually elapsed.
                 None => current_target <= *now.get_or_insert_with(Instant::now),
             },
@@ -3221,6 +3454,12 @@ async fn submit(
     if call.result.is_closed() {
         return;
     }
+    if remaining(call.deadline).is_err() {
+        let _ = call
+            .result
+            .send(Err(failure(io::ErrorKind::TimedOut, "request deadline")));
+        return;
+    }
     let c = connection.as_ref().unwrap();
     if let Some(lease) = &c.client {
         lease.observe_deadline(call.deadline.into_std());
@@ -3299,9 +3538,21 @@ async fn submit(
         let total = 16 + message.payload.len();
         packet[..16].copy_from_slice(&encoded_header);
         packet[16..total].copy_from_slice(&message.payload);
+        // Capture the send timestamp immediately before the non-blocking transmit
+        // syscall so an offloaded receiver on another CPU core cannot observe the
+        // peer's reply with a monotonic timestamp earlier than `pending.sent`.
+        let before_send = Instant::now();
+        if before_send >= call.deadline {
+            let _ = call
+                .result
+                .send(Err(failure(io::ErrorKind::TimedOut, "request deadline")));
+            return;
+        }
         match udp.try_send(&packet[..total]) {
             Ok(n) if n == total => {
-                sent.set(Some(Instant::now()));
+                #[cfg(test)]
+                udp.stats.direct_sends.set(udp.stats.direct_sends.get() + 1);
+                sent.set(Some(before_send));
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
@@ -3324,7 +3575,12 @@ async fn submit(
                 }
                 return;
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                #[cfg(test)]
+                udp.stats
+                    .direct_would_block
+                    .set(udp.stats.direct_would_block.get() + 1);
+            }
             Ok(_) => {
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
@@ -3340,6 +3596,10 @@ async fn submit(
                 let _ = call.result.send(Err(err));
                 *connection = None;
                 ids.ordinary_e2e_highest.clear();
+                shared.wake_consumers();
+                if !shared.notifications.borrow().is_empty() {
+                    shared.wake.notify_one();
+                }
                 return;
             }
             Err(e) => {
@@ -3356,6 +3616,10 @@ async fn submit(
                 let _ = call.result.send(Err(e));
                 *connection = None;
                 ids.ordinary_e2e_highest.clear();
+                shared.wake_consumers();
+                if !shared.notifications.borrow().is_empty() {
+                    shared.wake.notify_one();
+                }
                 return;
             }
         }
@@ -3457,6 +3721,10 @@ async fn submit(
         deadline: call.deadline,
     }) {
         Ok(()) => {
+            #[cfg(test)]
+            if let Some(udp) = &c.udp {
+                udp.stats.queued_jobs.set(udp.stats.queued_jobs.get() + 1);
+            }
             pending.insert(
                 id,
                 PendingRequest {

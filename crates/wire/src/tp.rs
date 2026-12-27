@@ -232,7 +232,7 @@ struct Assembly {
     message: Message,
     session: u16,
     /// Single budget reservation covering this assembly's buffered bytes and
-    /// bookkeeping overhead. For in-order arrivals this covers `in_order_buf`
+    /// bookkeeping overhead. For in-order arrivals this covers the full capacity of `in_order_buf`
     /// plus `ASSEMBLY_OVERHEAD`; for out-of-order arrivals it covers all
     /// retained fragments plus per-fragment `ASSEMBLY_OVERHEAD`. On completion,
     /// the reservation is shrunk directly to `end` and attached to the output
@@ -253,11 +253,45 @@ struct Assembly {
     time: u64,
 }
 impl Assembly {
+    // PRS_SOMEIP_00743: charge spare capacity before allocating it. An
+    // optional growth step must never cause a fitting segment to be rejected.
+    fn reserve_contiguous(&mut self, end: usize, more: bool) -> Result<(), Error> {
+        let capacity = self.in_order_buf.capacity();
+        if end <= capacity {
+            return Ok(());
+        }
+        let preferred = if more {
+            capacity.saturating_mul(2).max(end)
+        } else {
+            end
+        };
+        let target = if preferred > end && self.reservation.try_grow(preferred - capacity).is_ok() {
+            preferred
+        } else {
+            self.reservation
+                .try_grow(end - capacity)
+                .map_err(|_| Error::ResourceExhausted)?;
+            end
+        };
+        if self
+            .in_order_buf
+            .try_reserve_exact(target - self.in_order_buf.len())
+            .is_err()
+        {
+            self.reservation.shrink_to(capacity + ASSEMBLY_OVERHEAD);
+            return Err(Error::ResourceExhausted);
+        }
+        Ok(())
+    }
+
     fn spill_in_order(&mut self) {
         if !self.in_order {
             return;
         }
         if !self.in_order_buf.is_empty() {
+            self.in_order_buf.shrink_to_fit();
+            self.reservation
+                .shrink_to(self.in_order_buf.capacity() + ASSEMBLY_OVERHEAD);
             let buf = std::mem::take(&mut self.in_order_buf);
             self.data.push((0, Bytes::from(buf)));
         }
@@ -507,13 +541,11 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
             end = next;
             count += 1;
         }
-        let added = end - a.end;
         // PRS_SOMEIP_00743: if the batch does not fit, retry individually so
         // rejection still occurs on the first segment exceeding the byte budget.
-        if count == 0 || a.reservation.try_grow(added).is_err() {
+        if count == 0 || a.reserve_contiguous(end, true).is_err() {
             return 0;
         }
-        a.in_order_buf.reserve(added);
         for payload in &payloads[..count] {
             a.in_order_buf.extend_from_slice(&payload[4..]);
         }
@@ -534,20 +566,27 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
         let charge = data_len
             .checked_add(ASSEMBLY_OVERHEAD)
             .ok_or(Error::ResourceExhausted)?;
-        let reservation = budget
-            .try_reserve(charge)
-            .map_err(|_| Error::ResourceExhausted)?;
+        let hint = capacity_hint.min(128 * 1024);
+        let (reservation, initial_capacity) = if start == 0
+            && more
+            && hint > data_len
+            && let Ok(reservation) = budget.try_reserve(hint + ASSEMBLY_OVERHEAD)
+        {
+            (reservation, hint)
+        } else {
+            (
+                budget
+                    .try_reserve(charge)
+                    .map_err(|_| Error::ResourceExhausted)?,
+                data_len,
+            )
+        };
         if start == 0 {
             let data = &payload.as_slice()[4..];
-            let initial_capacity = if more {
-                capacity_hint
-                    .min(budget.capacity())
-                    .min(128 * 1024)
-                    .max(data.len().saturating_mul(2))
-            } else {
-                data.len()
-            };
-            let mut in_order_buf = Vec::with_capacity(initial_capacity);
+            let mut in_order_buf = Vec::new();
+            in_order_buf
+                .try_reserve_exact(initial_capacity)
+                .map_err(|_| Error::ResourceExhausted)?;
             in_order_buf.extend_from_slice(data);
             Ok(Assembly {
                 message: header,
@@ -687,7 +726,7 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                     }
                     if a.in_order && start == a.contiguous_end {
                         let data = &payload.as_slice()[4..];
-                        if a.reservation.try_grow(data.len()).is_err() {
+                        if a.reserve_contiguous(end, more).is_err() {
                             occupied.remove();
                             self.clear_expiry_if_empty();
                             return Err(Error::ResourceExhausted);
@@ -706,12 +745,13 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                             self.clear_expiry_if_empty();
                             return Err(Error::ResourceExhausted);
                         };
+                        // Release unused contiguous space before admitting a gap or overlap.
+                        a.spill_in_order();
                         if a.reservation.try_grow(charge).is_err() {
                             occupied.remove();
                             self.clear_expiry_if_empty();
                             return Err(Error::ResourceExhausted);
                         }
-                        a.spill_in_order();
                         // PRS_SOMEIP_00752: keep arrival order; completion overwrites older bytes.
                         // PRS_SOMEIP_00753: optional cancellation on changed bytes is not selected.
                         a.data.push((start, payload.into_payload_bytes()));
@@ -761,7 +801,8 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
             a.message.return_code = return_code;
             if a.in_order {
                 self.last_in_order_len = a.end;
-                a.reservation.shrink_to(a.end);
+                a.in_order_buf.shrink_to_fit();
+                a.reservation.shrink_to(a.in_order_buf.capacity());
                 a.message.payload = a.reservation.attach_vec(a.in_order_buf);
             } else {
                 let mut payload = vec![0; a.end];

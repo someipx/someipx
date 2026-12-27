@@ -194,6 +194,40 @@ Each run warmed up with five publications at 50 Hz, then sent 300 publications o
 
 Every round recorded zero duplicates and zero payload errors, remaining zero-loss even in rounds where `someipx-io-1` ran on `cpu0` alongside NIC softirqs. All 10 rounds were 3-second bursts; multi-minute or multi-hour continuous near-gigabit endurance remains unmeasured.
 
+#### Offloaded UDP sends and mixed traffic (2026-12-27)
+<a id="udp-send-mixed"></a>
+
+Both physical Linux nodes above used Release builds with `--workers 2`. We cross-compiled the same source with `cargo zigbuild --locked --release`, glibc 2.31 targets and `vendored-openssl`. The baseline disabled only idle direct sends and TP batching on associations with offloaded reception. It queued small requests and sent TP segments individually. Both builds shared the same receive, reassembly, deadline and port quarantine logic. Tables show baseline → optimized.
+
+**Send cost.** On each node's loopback interface, a C SDK client kept one UDP association open and used a second association for sequential requests with offloaded reception. A separate native UDP peer validated each complete request and returned 64 B. TP separation was zero. A separate `strace -f -e trace=sendto,sendmsg,sendmmsg` run tracked the daemon, filtering by service, method and message type to exclude warmup. On each architecture, 20 requests of 64 KiB took 960 `sendto` calls before and 40 `sendmmsg` calls after, each accepting 24 segments. Send syscalls fell from 48 to 2 per request (−95.8%). The datagram count stayed at 48.
+
+Timing runs used no tracing. Values are medians of five pairs with alternating execution order. Each round measured 700 requests of 64 KiB after 50 warmups and 5,000 requests of 64 B after 100 warmups. CPU is the change in daemon process CPU time across all threads divided by completed calls. Latency runs from just before SDK submission to entry into the result callback.
+
+| Node | Request | CPU (µs/call) | Calls/s | P50 (µs) | P99 (µs) |
+|---|---|---:|---:|---:|---:|
+| ARM64 | 64 KiB | 1,458.68 → 1,427.30 | 826 → 844 | 1,183 → 1,152 | 1,451 → 1,439 |
+| x86_64 | 64 KiB | 1,054.56 → 503.69 | 1,547 → 2,973 | 629 → 316 | 715 → 422 |
+| ARM64 | 64 B | 177.90 → 179.06 | 4,445 → 4,512 | 204 → 200 | 333 → 366 |
+| x86_64 | 64 B | 113.77 → 104.09 | 8,125 → 9,135 | 113 → 100 | 145 → 135 |
+
+The 64 KiB requests used less CPU in every pair. The same reduction in syscall count yielded a 2.2% CPU saving on ARM64 and 52.2% on x86_64.
+
+**Wired mixed traffic.** The x86_64 publisher kept the current build throughout. Each round warmed up with five publications at 50 Hz, then published 300 times at 100 Hz, unicasting 64 KiB to each of 16 ARM64 SDK subscribers per publication. Four instances shared each application session. All 16 ARM64 sockets requested 4 MiB of receive space and reported 8 MiB. After subscriptions became active, a 17th UDP association in the same domain carried 64 B requests from the ARM64 C SDK to an x86_64 C SDK echo service returning 64 B. The RR and event applications shared each node's daemon.
+
+We used the pacing criteria in `tests/acceptance/physical_load.py`, the sequence and payload checks in `performance-server`, and a separate temporary RR client. After 96 warmup calls, the client kept one request outstanding, sending the next immediately after each reply. A pilot took 3.80 s for 1,200 calls and exceeded the publication window, so we excluded it. Timed runs issued calls for 2 s and waited for the last response. All started 0.19–0.36 s after publication began and finished before publication ended. Only the ARM64 daemon varied, in the order AB, BA, AB, BA, AB (A is the baseline).
+
+| Pair | Completed calls A → B | RR P99 (ms) A → B | Notifications delivered A → B |
+|---|---:|---:|---:|
+| 1 | 288 → 345 | 16.39 → 15.20 | 4,800 → 4,800 |
+| 2 | 252 → 456 | 16.70 → 8.56 | 4,800 → 4,800 |
+| 3 | 230 → 406 | 17.05 → 14.07 | 4,800 → 4,800 |
+| 4 | 294 → 299 | 15.98 → 16.05 | 4,800 → 4,800 |
+| 5 | 322 → 393 | 15.11 → 14.94 | 4,800 → 4,800 |
+
+Medians across the five pairs: completed 2 s calls rose from 288 to 393 (143.5 → 195.4 calls/s), P50 fell from 6.76 to 4.11 ms, P99 fell from 16.39 to 14.94 ms (improved in 4 of 5 pairs, with noticeable run-to-run spread), and max fell from 19.20 to 16.66 ms. As a no-event control on the same wired link with the 16 subscription sockets idle (five 2 s rounds per build, A → B medians): completed calls 1,095 → 1,069 (547.1 → 534.5 calls/s), P50 1.70 → 1.68 ms, P99 3.31 → 3.30 ms, P99.9 3.70 → 3.51 ms, and max 4.75 → 3.91 ms.
+
+All ten rounds met the pacing criteria. Maximum enqueue lateness was 4.85 ms. Each build delivered 24,000/24,000 notifications, with 300 per subscriber per round and receive spans of 2.996–2.998 s. No duplicates, payload errors or RR timeouts occurred. Neither node recorded any increase in UDP receive or send buffer errors, session queue failures, TP timeouts, superseded sessions, resource rejections or invalid segments. These separate 3 s windows do not establish loss-free sustained operation.
+
 ### 2.3 Connected UDP batch reassembly replay
 <a id="tp-batch"></a>
 

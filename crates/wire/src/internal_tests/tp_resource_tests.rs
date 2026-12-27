@@ -352,3 +352,93 @@ fn in_order_capacity_hint_preserves_budget_accounting_and_adapts() {
     drop(completed_small);
     assert_eq!(r.usage(), (0, 0));
 }
+
+#[test]
+fn capacity_hint_charges_each_live_buffer_and_falls_back_for_other_peers() {
+    let mut r = Reassembler::new(128 * 1024, 4, 100);
+    let large = Message {
+        payload: vec![5; 65536].into(),
+        ..message()
+    };
+    let parts = fragments(
+        &large,
+        &TpConfig {
+            datagram_budget: 1416,
+        },
+    )
+    .unwrap();
+    for part in &parts {
+        drop(r.push(1, part.clone(), 0).unwrap());
+    }
+    assert_eq!(r.last_in_order_len, 65536);
+    assert_eq!(r.usage(), (0, 0));
+
+    for peer in 2..=5 {
+        assert_eq!(r.push(peer, parts[0].clone(), 1), Ok(None));
+        let retained: usize = r
+            .entries
+            .values()
+            .map(|a| a.in_order_buf.capacity() + ASSEMBLY_OVERHEAD)
+            .sum();
+        assert_eq!(r.usage().1, retained);
+        assert!(retained <= 128 * 1024);
+    }
+    // Only the first peer could reserve the hint. Its next batch uses
+    // already charged capacity, while the other peers can still progress.
+    let charged = 65536 + ASSEMBLY_OVERHEAD + 3 * (1392 + ASSEMBLY_OVERHEAD);
+    assert_eq!(r.usage(), (4, charged));
+    assert_eq!(
+        r.extend_contiguous(2, &parts[0], &[&parts[1].payload, &parts[2].payload], 1),
+        2
+    );
+    assert_eq!(r.usage(), (4, charged));
+    r.push(3, parts[1].clone(), 2).unwrap();
+    assert_eq!(r.usage(), (4, charged + 1392));
+    r.expire(102);
+    assert_eq!(r.usage(), (0, 0));
+}
+
+#[test]
+fn spare_capacity_is_reclaimed_on_completion_and_before_spilling() {
+    let mut r = Reassembler::new(4096 + ASSEMBLY_OVERHEAD, 1, 100);
+    let parts = fragments(
+        &message(),
+        &TpConfig {
+            datagram_budget: 1416,
+        },
+    )
+    .unwrap();
+    r.last_in_order_len = 4096;
+    r.push(1, parts[0].clone(), 0).unwrap();
+    assert_eq!(r.usage(), (1, 4096 + ASSEMBLY_OVERHEAD));
+    let completed = r.push(1, parts[1].clone(), 1).unwrap().unwrap();
+    let slice = completed.payload.slice(..1);
+    drop(completed);
+    assert_eq!(r.usage(), (0, 2000));
+    drop(slice);
+    assert_eq!(r.usage(), (0, 0));
+
+    r.last_in_order_len = 4096;
+    r.push(1, parts[0].clone(), 2).unwrap();
+    // A repeat switches to the overlap path. It fits only after trimming.
+    r.push(1, parts[0].clone(), 3).unwrap();
+    assert_eq!(r.usage(), (1, 2 * (1392 + ASSEMBLY_OVERHEAD)));
+    assert_eq!(r.push(1, parts[1].clone(), 4).unwrap(), Some(message()));
+    assert_eq!(r.usage(), (0, 0));
+}
+
+#[test]
+fn contiguous_growth_uses_exact_remaining_budget_if_doubling_would_fail() {
+    let mut r = Reassembler::new(ASSEMBLY_OVERHEAD + 49, 1, 100);
+    let mut part = small_fragment(1, false);
+    for offset in [0u32, 16, 32] {
+        part.payload = [&(offset | 1).to_be_bytes()[..], &[1; 16]].concat().into();
+        assert_eq!(r.push(1, part.clone(), 0), Ok(None));
+        assert_eq!(r.usage().1, ASSEMBLY_OVERHEAD + offset as usize + 16);
+    }
+    part.payload = vec![0, 0, 0, 48, 1].into();
+    let complete = r.push(1, part, 0).unwrap().unwrap();
+    assert_eq!(complete.payload.as_ref(), &[1; 49]);
+    drop(complete);
+    assert_eq!(r.usage(), (0, 0));
+}

@@ -35,6 +35,7 @@ path = "src/ctl.rs"
 [dev-dependencies]
 openssl = "0.10"
 someipx-sdk = { path = "../sdk-rs" }
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 vendored-openssl = ["someipx-platform/vendored-openssl"]

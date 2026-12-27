@@ -901,7 +901,7 @@ async fn queued_datagram_prefix_cannot_restart_the_tail_tp_reception_clock() {
         let service=Arc::new(definition(&ctx, peer.local_addr().unwrap().port()).interface);
         let members=Arc::new(parking_lot::RwLock::new(vec![Arc::downgrade(&service)]));
         let diagnostic=ctx.connection(someipx_runtime::connections::Identity {domain:"tp-datagram-tail".into(),services:vec![],role:"outbound",transport:"udp",local:Some(local),peer:Some(peer.local_addr().unwrap()),recoverable:true});
-        let mut connection=datagram(Rc::new(socket),1416,members,40,Default::default(),diagnostic).await;
+        let mut connection=datagram(socket.into_std().unwrap(),1416,members,40,Default::default(),diagnostic,#[cfg(unix)] None).await.unwrap();
         let response=|session|Message {service_id:4660,method_id:1,client_id:1,session_id:session,interface_version:1,message_type:message_type::RESPONSE,return_code:0,payload:vec![7].into()};
         let mut bytes=Vec::new();
         for id in 1..=OUTBOUND_QUEUE_ITEMS+1 {bytes.extend(response(id as u16).encode().unwrap());}
@@ -1068,7 +1068,7 @@ async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
     };
     let mut bytes = Vec::new();
     let segments: Vec<_> = segment_parts(&job.message, &job.cfg).unwrap().collect();
-    let mut write = UdpWriteHandle::Local(Rc::new(socket));
+    let mut write = UdpWriteHandle::new(UdpSocketHandle::local(Rc::new(socket)));
     let operation = write_udp_request_unpaced(&mut write, &job, &segments, &mut bytes);
     tokio::pin!(operation);
     assert!(matches!(
@@ -2835,18 +2835,19 @@ async fn tp_batch_connected_udp_receives_full_bursts_and_a_small_tail() {
             )
             .unwrap();
             raw.set_nonblocking(true).unwrap();
-            let socket = tokio::net::UdpSocket::from_std(raw).unwrap();
-            socket.connect(peer.local_addr().unwrap()).await.unwrap();
-            peer.connect(socket.local_addr().unwrap()).unwrap();
+            raw.connect(peer.local_addr().unwrap()).unwrap();
+            peer.connect(raw.local_addr().unwrap()).unwrap();
             let mut connection = datagram(
-                Rc::new(socket),
+                raw,
                 1416,
                 members,
                 1000,
                 Default::default(),
                 diagnostic,
+                None,
             )
-            .await;
+            .await
+            .unwrap();
             // Queue the full burst before the single-threaded receiver task can run.
             for part in segment_parts(
                 &message,
@@ -2928,27 +2929,23 @@ async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
             raw.set_nonblocking(true).unwrap();
             raw.connect(peer.local_addr().unwrap()).unwrap();
             peer.connect(raw.local_addr().unwrap()).unwrap();
-            let write_raw = raw.try_clone().unwrap();
-            let local_addr = raw.local_addr().ok();
-            let mut connection = datagram_with_writer(
-                local_addr,
-                None,
-                UdpWriteHandle::Offloaded {
-                    raw: write_raw,
-                    writable: None,
-                },
-                None,
+            let mut connection = datagram(
+                raw,
                 1416,
                 members,
                 1000,
                 Default::default(),
                 diagnostic,
-                Some((daemon.as_ref(), 1, raw)),
+                Some((daemon.as_ref(), 1, Instant::now() + Duration::from_secs(2))),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(
-                connection.udp.is_none(),
-                "offloaded socket must not register a tokio UdpSocket on the domain reactor"
+                connection
+                    .udp
+                    .as_ref()
+                    .is_some_and(|udp| !udp.is_local() && udp.local_socket().is_none()),
+                "offloaded socket must keep direct write handle without registering a tokio UdpSocket on the domain reactor"
             );
             for part in segment_parts(
                 &message,
@@ -2974,11 +2971,16 @@ async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
             write_raw_probe
                 .connect(write_peer.local_addr().unwrap())
                 .unwrap();
-            let mut write_probe = UdpWriteHandle::Offloaded {
-                raw: write_raw_probe,
-                writable: None,
-            };
-            assert_eq!(write_probe.send(ping).await.unwrap().1, ping.len());
+            let mut write_probe =
+                UdpWriteHandle::new(UdpSocketHandle::offloaded(Rc::new(write_raw_probe)));
+            assert_eq!(
+                write_probe
+                    .send(ping, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap()
+                    .1,
+                ping.len()
+            );
             let mut buf = [0u8; 32];
             write_peer
                 .set_read_timeout(Some(Duration::from_secs(1)))
@@ -3046,7 +3048,6 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
             let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             raw.set_nonblocking(true).unwrap();
             raw.connect(peer_addr).unwrap();
-            let write_raw = raw.try_clone().unwrap();
             let local_addr = raw.local_addr().ok();
             let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
                 domain: "offload-rr".into(),
@@ -3057,22 +3058,17 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
                 peer: Some(peer_addr),
                 recoverable: true,
             });
-            let mut connection = datagram_with_writer(
-                local_addr,
-                None,
-                UdpWriteHandle::Offloaded {
-                    raw: write_raw,
-                    writable: None,
-                },
-                None,
+            let mut connection = datagram(
+                raw,
                 1416,
                 members,
                 1000,
                 Default::default(),
                 diagnostic,
-                Some((daemon.as_ref(), 1, raw)),
+                Some((daemon.as_ref(), 1, Instant::now() + Duration::from_secs(2))),
             )
-            .await;
+            .await
+            .unwrap();
 
             for session_id in 1..=200u16 {
                 let sent = Rc::new(Cell::new(None));
@@ -3144,6 +3140,1594 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
             pool.join().unwrap();
             drop(configuration);
             config_worker.join().unwrap();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[test]
+fn udp_registration_failure_is_visible_and_local_retry_receives() {
+    // A closed router rejects the handoff. Enter a stopped I/O driver to
+    // fail the subsequent real from_std registration without exhausting FDs.
+    let stopped = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap()
+        .handle()
+        .clone();
+    let live = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio::task::LocalSet::new().block_on(&live, async {
+        let ctx = test_ctx();
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        ctx.daemon().set_routers(Some(vec![tx.clone(), tx]));
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let other = definition(&ctx, if port == 12345 { 12346 } else { 12345 });
+        let _first = acquire(other.clone(), Arc::new(other.interface)).unwrap();
+        let d = definition(&ctx, port);
+        let service = Arc::new(d.interface.clone());
+        let association = acquire(d.clone(), service.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let error = {
+            let _guard = stopped.enter();
+            connect(&d, deadline, &association.shared)
+                .await
+                .err()
+                .expect("registration must fail")
+        };
+        let failed = ctx.connections().snapshot();
+        assert_eq!(failed["active"][0]["state"], "failed");
+        assert_eq!(
+            failed["active"][0]["error_kind"],
+            format!("{:?}", error.kind())
+        );
+        assert_eq!(failed["health"]["unresolved"], 1);
+        assert!(association.shared.readiness.borrow().local_addr().is_none());
+
+        let mut connection = connect(&d, deadline, &association.shared).await.unwrap();
+        assert!(
+            connection
+                .udp
+                .as_ref()
+                .is_some_and(UdpSocketHandle::is_local)
+        );
+        let ready = ctx.connections().snapshot();
+        assert_eq!(ready["health"]["unresolved"], 0);
+        assert_eq!(ready["metrics"]["recoveries"], 1);
+        let local = connection.readiness.local_addr().unwrap();
+        let response = Message {
+            service_id: 4660,
+            method_id: 1,
+            client_id: 1,
+            session_id: 1,
+            interface_version: 1,
+            message_type: message_type::RESPONSE,
+            return_code: 0,
+            payload: vec![7].into(),
+        };
+        peer.send_to(&response.encode().unwrap(), local).unwrap();
+        let event = tokio::time::timeout_at(deadline, connection.events.recv())
+            .await
+            .unwrap();
+        assert!(matches!(event,Some(Event::Message(m,_)) if m==response));
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn udp_registration_waits_for_worker_and_obeys_connect_deadline() {
+    use crate::execution::Incoming;
+    let ctx = test_ctx();
+    let (tx, mut inbox) = mpsc::channel(1);
+    ctx.daemon().set_routers(Some(vec![tx]));
+    let open = |deadline| {
+        let (_, diagnostic, _) = tp_notification_fixture();
+        let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        raw.set_nonblocking(true).unwrap();
+        datagram(
+            raw,
+            1416,
+            Default::default(),
+            1000,
+            Default::default(),
+            diagnostic,
+            Some((ctx.daemon(), 0, deadline)),
+        )
+    };
+    for rejected in [true, false] {
+        let mut pending = std::pin::pin!(open(Instant::now() + Duration::from_secs(2)));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("connection completed before worker registration"),
+            incoming = inbox.recv() => {
+                let Some(Incoming::UdpReceiver(task)) = incoming else { panic!("missing receiver") };
+                if rejected {
+                    task.registered.send(Err(io::ErrorKind::PermissionDenied.into())).unwrap();
+                }
+            }
+        }
+        let error = pending.await.err().expect("reader did not register");
+        assert_eq!(
+            error.kind(),
+            if rejected {
+                io::ErrorKind::PermissionDenied
+            } else {
+                io::ErrorKind::ConnectionAborted
+            }
+        );
+    }
+    let error = open(Instant::now() + Duration::from_millis(10))
+        .await
+        .err()
+        .expect("stalled worker");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let Some(Incoming::UdpReceiver(task)) = inbox.try_recv().ok() else {
+        panic!("missing receiver")
+    };
+    assert!(task.registered.is_closed());
+    assert!(task.reader_tx.is_closed());
+}
+
+#[cfg(unix)]
+struct OffloadTestHarness {
+    ctx: Rc<WorkerContext>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    pool: Option<crate::execution::WorkerPool>,
+    configuration: Option<crate::Configuration>,
+    config_worker: Option<crate::ConfigWorker>,
+}
+
+#[cfg(unix)]
+impl OffloadTestHarness {
+    fn start(workers: usize) -> Self {
+        let runtime = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+        let daemon = crate::context::DaemonContext::new(std::sync::Arc::clone(&runtime));
+        let (configuration, config_worker) = crate::Configuration::new(
+            someipx_config::ConfigStore::new(),
+            std::sync::Arc::clone(&daemon),
+        )
+        .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let pool = crate::execution::WorkerPool::start(
+            workers,
+            std::sync::Arc::clone(&daemon),
+            configuration.clone(),
+            crate::ipc_session::AdminPolicy::for_current_user(),
+            true,
+            stop_rx,
+        )
+        .unwrap();
+        let ctx = crate::context::WorkerContext::new(0, std::sync::Arc::clone(&daemon));
+        ctx.host().sample_interfaces().unwrap();
+        Self {
+            ctx,
+            stop_tx,
+            pool: Some(pool),
+            configuration: Some(configuration),
+            config_worker: Some(config_worker),
+        }
+    }
+
+    fn outbound_for(&self, service_id: u16, port: u16, tp_separation_m1_us: u32) -> Outbound {
+        let iface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let text = format!(
+            r#"
+schema_version = 1
+[[domains]]
+name = "d"
+interface = "{iface}"
+address = "127.0.0.1"
+[[remote_services]]
+domain = "d"
+service_id = {service_id}
+instance_id = 1
+major = 1
+address = "127.0.0.1"
+udp_port = {port}
+[[remote_services.methods]]
+id = 1
+transport = "udp"
+tp_separation_time_us = {tp_separation_m1_us}
+[[remote_services.methods]]
+id = 2
+transport = "udp"
+fire_and_forget = true
+tp_separation_time_us = {tp_separation_m1_us}
+[[remote_services.methods]]
+id = 3
+transport = "udp"
+fire_and_forget = true
+tp_separation_time_us = 0
+"#
+        );
+        let doc = someipx_config::ConfigDocument::parse("offload-test", &text).unwrap();
+        let domain = &doc.domains[0];
+        let route = crate::remote::Route::from_config(&doc.remote_services[0]).unwrap();
+        Outbound::new(self.ctx.clone(), route, domain, None)
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(pool) = self.pool.take() {
+            pool.join().unwrap();
+        }
+        drop(self.configuration.take());
+        if let Some(worker) = self.config_worker.take() {
+            worker.join().unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn udp_handle_of(outbound: &Outbound) -> UdpSocketHandle {
+    outbound.inner.actors.borrow()[&Transport::Udp]
+        .shared
+        .last_udp
+        .borrow()
+        .clone()
+        .expect("UDP handle recorded after connect")
+}
+
+#[cfg(unix)]
+fn spawn_udp_echo_thread(
+    socket: std::net::UdpSocket,
+) -> (
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let count_bg = Arc::clone(&count);
+    socket
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok((n, from)) = socket.recv_from(&mut buf)
+                && n >= 16
+            {
+                count_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if buf[14] == message_type::REQUEST {
+                    buf[14] = message_type::RESPONSE;
+                    buf[15] = return_code::OK;
+                    let _ = socket.send_to(&buf[..n], from);
+                }
+            }
+        }
+    });
+    (stop, count, handle)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn local_and_offloaded_udp_small_packets_use_direct_send_path() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let peer1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port1 = peer1.local_addr().unwrap().port();
+            let peer2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port2 = peer2.local_addr().unwrap().port();
+            let (stop1, count1, t1) = spawn_udp_echo_thread(peer1);
+            let (stop2, count2, t2) = spawn_udp_echo_thread(peer2);
+
+            let first = harness.outbound_for(0x1111, port1, 0);
+            let second = harness.outbound_for(0x2222, port2, 0);
+
+            // First UDP association stays local; second offloads reception to worker 1.
+            // Prime the local tokio socket so its initial reactor WRITABLE readiness is populated.
+            let prime = first
+                .call(
+                    None,
+                    1,
+                    b"prime".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(prime.payload.as_ref(), b"prime");
+            let local_udp = udp_handle_of(&first);
+            let local_direct_base = local_udp.stats.direct_sends.get();
+            let local_queued_base = local_udp.stats.queued_jobs.get();
+
+            for idx in 0..3u8 {
+                let r1 = first
+                    .call(None, 1, vec![idx; 16], None, false, Duration::from_secs(2))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(r1.payload.as_ref(), &[idx; 16]);
+            }
+            first
+                .call(None, 2, vec![0xAA; 12], None, true, Duration::from_secs(2))
+                .await
+                .unwrap();
+
+            for idx in 0..3u8 {
+                let r2 = second
+                    .call(
+                        None,
+                        1,
+                        vec![idx + 10; 16],
+                        None,
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(r2.payload.as_ref(), &[idx + 10; 16]);
+            }
+            second
+                .call(None, 2, vec![0xBB; 12], None, true, Duration::from_secs(2))
+                .await
+                .unwrap();
+
+            let offloaded_udp = udp_handle_of(&second);
+            assert!(
+                local_udp.is_local(),
+                "first UDP association must remain local"
+            );
+            assert!(
+                !offloaded_udp.is_local() && offloaded_udp.local_socket().is_none(),
+                "second UDP association must offload reception without domain reactor registration"
+            );
+            assert_eq!(local_udp.stats.direct_sends.get() - local_direct_base, 4);
+            assert_eq!(local_udp.stats.queued_jobs.get() - local_queued_base, 0);
+
+            assert_eq!(offloaded_udp.stats.direct_sends.get(), 4);
+            assert_eq!(offloaded_udp.stats.queued_jobs.get(), 0);
+            assert_eq!(offloaded_udp.stats.single_segment_sends.get(), 0);
+            assert_eq!(offloaded_udp.stats.writable_fd_registrations.get(), 0);
+
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while count1.load(std::sync::atomic::Ordering::Relaxed) < 5
+                    || count2.load(std::sync::atomic::Ordering::Relaxed) < 4
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            drop((first, second));
+            stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+            stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+            t1.join().unwrap();
+            t2.join().unwrap();
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_direct_send_respects_backlog_order() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let first = harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+            first
+                .call(
+                    None,
+                    2,
+                    b"anchor".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let offloaded = harness.outbound_for(0x2222, port, 10_000);
+
+            // Warm up connection via direct send, then verify backlog forces FIFO queueing.
+            offloaded
+                .call(
+                    None,
+                    2,
+                    b"warmup".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            let udp = udp_handle_of(&offloaded);
+            assert!(!udp.is_local());
+            assert_eq!(udp.stats.direct_sends.get(), 1);
+
+            let receiver = tokio::task::spawn_local(async move {
+                let mut reassembler = someipx_wire::Reassembler::new(128 * 1024, 16, 2000);
+                let mut received = Vec::new();
+                let mut buf = [0u8; 2048];
+                while received.len() < 6 {
+                    let (n, _) =
+                        tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let msg = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                    if let Some(full) = reassembler.push(1, msg, 0).unwrap() {
+                        received.push(full.payload.to_vec());
+                    }
+                }
+                (peer, received)
+            });
+
+            // Start a 3-segment paced TP job on method 2 (sets writer_busy = true),
+            // then immediately submit 3 small FF messages on the same method 2.
+            let large = vec![0x55; 3200];
+            let c_large =
+                offloaded.call(None, 2, large.clone(), None, true, Duration::from_secs(3));
+            let c_s1 = offloaded.call(
+                None,
+                2,
+                b"small-1".to_vec(),
+                None,
+                true,
+                Duration::from_secs(3),
+            );
+            let c_s2 = offloaded.call(
+                None,
+                2,
+                b"small-2".to_vec(),
+                None,
+                true,
+                Duration::from_secs(3),
+            );
+            let c_s3 = offloaded.call(
+                None,
+                2,
+                b"small-3".to_vec(),
+                None,
+                true,
+                Duration::from_secs(3),
+            );
+            let (rl, r1, r2, r3) = tokio::join!(c_large, c_s1, c_s2, c_s3);
+            rl.unwrap();
+            r1.unwrap();
+            r2.unwrap();
+            r3.unwrap();
+
+            assert_eq!(
+                udp.stats.direct_sends.get(),
+                1,
+                "small packets must not bypass an active backlog via direct send"
+            );
+            assert_eq!(udp.stats.queued_jobs.get(), 4);
+
+            // Once backlog drains and writer becomes idle, direct send resumes.
+            offloaded
+                .call(
+                    None,
+                    2,
+                    b"after-idle".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            assert_eq!(udp.stats.direct_sends.get(), 2);
+            assert_eq!(udp.stats.queued_jobs.get(), 4);
+
+            let (_peer, received) = receiver.await.unwrap();
+            assert_eq!(received[0], b"warmup");
+            assert_eq!(received[1], large);
+            assert_eq!(received[2], b"small-1");
+            assert_eq!(received[3], b"small-2");
+            assert_eq!(received[4], b"small-3");
+            assert_eq!(received[5], b"after-idle");
+
+            drop((first, offloaded));
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_would_block_waits_writable_and_recovers_without_duplicates() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let first = harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+            first
+                .call(
+                    None,
+                    2,
+                    b"anchor".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let (stop, recv_count, echo_thread) = spawn_udp_echo_thread(peer);
+            let offloaded = harness.outbound_for(0x2222, port, 0);
+
+            // Warm-up call takes the direct send path without registering any WRITABLE fd.
+            let warm = offloaded
+                .call(
+                    None,
+                    1,
+                    b"warm".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(warm.payload.as_ref(), b"warm");
+            let udp = udp_handle_of(&offloaded);
+            assert!(!udp.is_local());
+            assert_eq!(udp.stats.direct_sends.get(), 1);
+            assert_eq!(udp.stats.writable_fd_registrations.get(), 0);
+
+            // First WouldBlock: direct try_send -> queue -> writer try_send -> AsyncFd::writable.
+            udp.faults.borrow_mut().try_send_would_block = 2;
+            let r1 = offloaded
+                .call(
+                    None,
+                    1,
+                    b"blocked-1".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r1.payload.as_ref(), b"blocked-1");
+            assert_eq!(udp.stats.direct_sends.get(), 1);
+            assert_eq!(udp.stats.direct_would_block.get(), 1);
+            assert_eq!(udp.stats.queued_jobs.get(), 1);
+            assert_eq!(udp.stats.writable_fd_registrations.get(), 1);
+            assert_eq!(udp.stats.async_writable_waits.get(), 1);
+            assert_eq!(udp.stats.single_segment_sends.get(), 1);
+            assert_eq!(
+                recv_count.load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "blocked datagram must be transmitted exactly once"
+            );
+
+            // Second WouldBlock must reuse the already-registered WRITABLE AsyncFd.
+            udp.faults.borrow_mut().try_send_would_block = 2;
+            let r2 = offloaded
+                .call(
+                    None,
+                    1,
+                    b"blocked-2".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r2.payload.as_ref(), b"blocked-2");
+            assert_eq!(udp.stats.writable_fd_registrations.get(), 1);
+            assert_eq!(udp.stats.async_writable_waits.get(), 2);
+            assert_eq!(udp.stats.queued_jobs.get(), 2);
+
+            // Once writable again, idle small packets recover back to direct send.
+            let r3 = offloaded
+                .call(
+                    None,
+                    1,
+                    b"recovered".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r3.payload.as_ref(), b"recovered");
+            assert_eq!(udp.stats.direct_sends.get(), 2);
+            assert_eq!(udp.stats.queued_jobs.get(), 2);
+            assert_eq!(
+                recv_count.load(std::sync::atomic::Ordering::Relaxed),
+                4,
+                "zero duplicate datagrams across direct/blocked/recovered sends"
+            );
+
+            drop((first, offloaded));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            echo_thread.join().unwrap();
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_tp_partial_batch_would_block_and_errors_preserve_segments() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let first = harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+            first
+                .call(
+                    None,
+                    2,
+                    b"anchor".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let offloaded = harness.outbound_for(0x2222, port, 0);
+
+            // Warm up connection so we can script partial batch behavior.
+            let warm_peer = tokio::task::spawn_local(async move {
+                let mut buf = [0u8; 2048];
+                let (n, from) =
+                    tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                buf[14] = message_type::RESPONSE;
+                buf[15] = return_code::OK;
+                peer.send_to(&buf[..n], from).await.unwrap();
+                peer
+            });
+            offloaded
+                .call(
+                    None,
+                    1,
+                    b"warm".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            let peer = warm_peer.await.unwrap();
+            let udp = udp_handle_of(&offloaded);
+            assert!(!udp.is_local());
+
+            // Script partial batch send across a 64 KiB (48-segment) TP request:
+            // - 0..5 via partial batch (5)
+            // - 5..24 batch WouldBlock -> fallback send_udp_segment hits WouldBlock -> AsyncFd::writable sends seg 5
+            // - 6..16 via partial batch (10)
+            // - 16..24 via burst-clamped batch (8) -> yield at 24
+            // - 24..48 via full batch (24) -> completes with no trailing yield
+            {
+                let mut faults = udp.faults.borrow_mut();
+                faults.batch_plan.push_back(Ok(5));
+                faults
+                    .batch_plan
+                    .push_back(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+                faults.batch_plan.push_back(Ok(10));
+                faults.batch_plan.push_back(Ok(24));
+                faults.batch_plan.push_back(Ok(24));
+                faults.try_send_would_block = 1;
+            }
+            let payload: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
+            let expected_payload = payload.clone();
+            let server = tokio::task::spawn_local(async move {
+                let mut reassembler = someipx_wire::Reassembler::new(128 * 1024, 4, 2000);
+                let mut offsets = Vec::with_capacity(48);
+                let mut completed = None;
+                let mut buf = [0u8; 2048];
+                for _ in 0..48 {
+                    let (n, from) =
+                        tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let tp_header = u32::from_be_bytes(buf[16..20].try_into().unwrap());
+                    offsets.push(tp_header & !0x0f);
+                    let part = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                    if let Some(full) = reassembler.push(from, part, 0).unwrap() {
+                        let reply = Message {
+                            message_type: message_type::RESPONSE,
+                            payload: b"tp-ok".to_vec().into(),
+                            ..full.clone()
+                        };
+                        peer.send_to(&reply.encode().unwrap(), from).await.unwrap();
+                        completed = Some(full);
+                    }
+                }
+                // Confirm no extra duplicate datagram was transmitted.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), peer.recv_from(&mut buf))
+                        .await
+                        .is_err(),
+                    "must not transmit duplicate TP segments"
+                );
+                let expected_offsets: Vec<u32> = (0..48u32).map(|i| i * 1392).collect();
+                assert_eq!(offsets, expected_offsets, "TP segment order must be exact");
+                let full = completed.expect("64 KiB TP request must reassemble");
+                assert_eq!(full.payload.as_ref(), expected_payload.as_slice());
+            });
+
+            let reply = offloaded
+                .call(None, 1, payload, None, false, Duration::from_secs(3))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.payload.as_ref(), b"tp-ok");
+            server.await.unwrap();
+
+            assert_eq!(udp.stats.batch_calls.get(), 4);
+            assert_eq!(udp.stats.batch_segments.get(), 47);
+            assert_eq!(udp.stats.batch_would_block.get(), 1);
+            assert_eq!(udp.stats.single_segment_sends.get(), 1);
+            assert_eq!(udp.stats.async_writable_waits.get(), 1);
+            assert_eq!(udp.stats.writable_fd_registrations.get(), 1);
+            assert_eq!(udp.stats.yields.get(), 1);
+
+            // Verify Ok(0) -> WriteZero and non-WouldBlock batch error propagation directly.
+            let raw_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            raw.set_nonblocking(true).unwrap();
+            raw.connect(raw_peer.local_addr().unwrap()).unwrap();
+            let err_handle = UdpSocketHandle::offloaded(Rc::new(raw));
+            let err_job = SendJob {
+                runtime_call: None,
+                binding: Rc::new(definition(
+                    &harness.ctx,
+                    raw_peer.local_addr().unwrap().port(),
+                )),
+                _permit: Rc::new(Reservation {
+                    used: Rc::new(Cell::new(3000)),
+                    bytes: 3000,
+                }),
+                cancelled: Rc::new(Cell::new(false)),
+                sent: Rc::new(Cell::new(None)),
+                message: Message {
+                    service_id: 4660,
+                    method_id: 1,
+                    client_id: 1,
+                    session_id: 1,
+                    interface_version: 1,
+                    message_type: message_type::REQUEST,
+                    return_code: return_code::OK,
+                    payload: vec![1; 3000].into(),
+                },
+                ff: false,
+                stream_offset: 0,
+                cfg: TpConfig {
+                    datagram_budget: 1416,
+                },
+                tp_separation: Duration::ZERO,
+                deadline: Instant::now() + Duration::from_secs(2),
+            };
+            let segments: Vec<_> = segment_parts(&err_job.message, &err_job.cfg)
+                .unwrap()
+                .collect();
+            let mut scratch = Vec::new();
+            let mut err_write = UdpWriteHandle::new(err_handle.clone());
+            err_handle.faults.borrow_mut().batch_plan.push_back(Ok(0));
+            let zero_err =
+                write_udp_request_unpaced(&mut err_write, &err_job, &segments, &mut scratch)
+                    .await
+                    .unwrap_err();
+            assert_eq!(zero_err.kind(), io::ErrorKind::WriteZero);
+
+            err_handle
+                .faults
+                .borrow_mut()
+                .batch_plan
+                .push_back(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+            let fatal_err =
+                write_udp_request_unpaced(&mut err_write, &err_job, &segments, &mut scratch)
+                    .await
+                    .unwrap_err();
+            assert_eq!(fatal_err.kind(), io::ErrorKind::PermissionDenied);
+
+            drop((first, offloaded));
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn linux_offloaded_udp_large_tp_request_uses_real_sendmmsg_batch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let first = harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+            first
+                .call(
+                    None,
+                    2,
+                    b"anchor".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let payload: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
+            let expected = payload.clone();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let server = std::thread::spawn(move || {
+                let mut reassembler = someipx_wire::Reassembler::new(128 * 1024, 4, 2000);
+                let mut buf = [0u8; 2048];
+                for _ in 0..48 {
+                    let (n, from) = peer.recv_from(&mut buf).unwrap();
+                    let part = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                    if let Some(full) = reassembler.push(from, part, 0).unwrap() {
+                        assert_eq!(full.payload.as_ref(), expected.as_slice());
+                        let reply = Message {
+                            message_type: message_type::RESPONSE,
+                            payload: b"linux-batch-ok".to_vec().into(),
+                            ..full
+                        };
+                        peer.send_to(&reply.encode().unwrap(), from).unwrap();
+                        return;
+                    }
+                }
+                panic!("did not reassemble 64 KiB TP request");
+            });
+
+            let offloaded = harness.outbound_for(0x2222, port, 0);
+            let reply = offloaded
+                .call(None, 1, payload, None, false, Duration::from_secs(3))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.payload.as_ref(), b"linux-batch-ok");
+            server.join().unwrap();
+
+            let udp = udp_handle_of(&offloaded);
+            assert!(!udp.is_local() && udp.local_socket().is_none());
+            assert!(
+                udp.stats.batch_calls.get() >= 2,
+                "expected real Linux sendmmsg batches for 48 segments, got {}",
+                udp.stats.batch_calls.get()
+            );
+            assert_eq!(udp.stats.batch_segments.get(), 48);
+            assert_eq!(udp.stats.single_segment_sends.get(), 0);
+            assert_eq!(udp.stats.yields.get(), 1);
+            assert_eq!(udp.stats.writable_fd_registrations.get(), 0);
+
+            drop((first, offloaded));
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_direct_send_fast_cross_core_rr_accepts_every_response() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let first = harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+            first
+                .call(
+                    None,
+                    2,
+                    b"anchor".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let (stop, count, echo_thread) = spawn_udp_echo_thread(peer);
+            let offloaded = harness.outbound_for(0x2222, port, 0);
+
+            const ROUNDS: usize = 300;
+            for i in 0..ROUNDS {
+                let req = (i as u32).to_be_bytes().to_vec();
+                let resp = offloaded
+                    .call(None, 1, req.clone(), None, false, Duration::from_secs(2))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resp.payload.as_ref(), req.as_slice());
+            }
+
+            let udp = udp_handle_of(&offloaded);
+            assert!(!udp.is_local());
+            assert_eq!(udp.stats.direct_sends.get(), ROUNDS);
+            assert_eq!(udp.stats.queued_jobs.get(), 0);
+            assert_eq!(udp.stats.writable_fd_registrations.get(), 0);
+            assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), ROUNDS);
+
+            drop((first, offloaded));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            echo_thread.join().unwrap();
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_tp_separation_time_us_remains_enforced() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let first = harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+            first
+                .call(None, 2, b"anchor".to_vec(), None, true, Duration::from_secs(2))
+                .await
+                .unwrap();
+
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let offloaded = harness.outbound_for(0x2222, port, 10_000);
+
+            let start = Instant::now();
+            let receiver = tokio::task::spawn_local(async move {
+                let mut reassembler = someipx_wire::Reassembler::new(128 * 1024, 8, 2000);
+                let mut paced_done = None;
+                let mut fast_done = None;
+                let mut buf = [0u8; 2048];
+                while paced_done.is_none() || fast_done.is_none() {
+                    let (n, _) =
+                        tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let msg =
+                        Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+                    let method_id = msg.method_id;
+                    if let Some(full) = reassembler.push(1, msg, 0).unwrap() {
+                        if method_id == 2 {
+                            assert_eq!(full.payload.as_ref(), &[0x44; 3200]);
+                            paced_done = Some(start.elapsed());
+                        } else if method_id == 3 {
+                            assert_eq!(full.payload.as_ref(), b"fast");
+                            fast_done = Some(start.elapsed());
+                        }
+                    }
+                }
+                (paced_done.unwrap(), fast_done.unwrap())
+            });
+
+            // 3 segments with 10 ms separation on method 2 + 0 us fast message on method 3.
+            let c_paced = offloaded.call(None, 2, vec![0x44; 3200], None, true, Duration::from_secs(3));
+            let c_fast = async {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                offloaded
+                    .call(None, 3, b"fast".to_vec(), None, true, Duration::from_secs(3))
+                    .await
+            };
+            let (rp, rf) = tokio::join!(c_paced, c_fast);
+            rp.unwrap();
+            rf.unwrap();
+            let (paced_elapsed, fast_elapsed) = receiver.await.unwrap();
+            assert!(
+                paced_elapsed >= Duration::from_millis(18),
+                "expected >= 18 ms for 3 paced segments at 10 ms separation, got {paced_elapsed:?}"
+            );
+            assert!(
+                fast_elapsed < paced_elapsed,
+                "0 us method must not stall behind paced method ({fast_elapsed:?} vs {paced_elapsed:?})"
+            );
+
+            let udp = udp_handle_of(&offloaded);
+            assert!(!udp.is_local());
+            assert_eq!(
+                udp.stats.batch_calls.get(),
+                0,
+                "paced TP send must not use batch send"
+            );
+            assert_eq!(udp.stats.single_segment_sends.get(), 4);
+
+            drop((first, offloaded));
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_error_rebuild_and_session_wrap_rotate_cleanly() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let first = harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+            first
+                .call(
+                    None,
+                    2,
+                    b"anchor".to_vec(),
+                    None,
+                    true,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            // Part 1: Fatal direct-send error tears down cleanly and rebuilds on next call.
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let (stop, _count, echo_thread) = spawn_udp_echo_thread(peer);
+            let offloaded = harness.outbound_for(0x2222, port, 0);
+
+            let ok1 = offloaded
+                .call(
+                    None,
+                    1,
+                    b"before-err".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ok1.payload.as_ref(), b"before-err");
+            let old_udp = udp_handle_of(&offloaded);
+            assert!(!old_udp.is_local());
+            let old_local = offloaded.inner.actors.borrow()[&Transport::Udp]
+                .shared
+                .readiness
+                .borrow()
+                .local_addr()
+                .unwrap();
+
+            old_udp.faults.borrow_mut().try_send_error = Some(io::ErrorKind::ConnectionRefused);
+            let err = offloaded
+                .call(
+                    None,
+                    1,
+                    b"fail".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+            let ok2 = offloaded
+                .call(
+                    None,
+                    1,
+                    b"rebuilt".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ok2.payload.as_ref(), b"rebuilt");
+            let new_udp = udp_handle_of(&offloaded);
+            assert!(!new_udp.is_local());
+            assert_eq!(new_udp.stats.direct_sends.get(), 1);
+            let new_local = offloaded.inner.actors.borrow()[&Transport::Udp]
+                .shared
+                .readiness
+                .borrow()
+                .local_addr()
+                .unwrap();
+            assert_ne!(old_local, new_local);
+            drop(offloaded);
+
+            // Part 2: Session ID wrap (65535 -> 1) rotates offloaded ephemeral UDP socket
+            // and quarantines the retired socket without reactor registration.
+            let wrap_peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let wrap_port = wrap_peer.local_addr().unwrap().port();
+            let wrap_def = definition(&harness.ctx, wrap_port);
+            let wrap_client = client(&harness.ctx, wrap_def, 65535);
+            harness
+                .ctx
+                .outbound()
+                .associations
+                .borrow_mut()
+                .push(Rc::downgrade(
+                    &wrap_client.inner.actors.borrow()[&Transport::Udp],
+                ));
+            let wrap_server = tokio::task::spawn_local(async move {
+                let mut buf = [0u8; 512];
+                let (n1, src1) =
+                    tokio::time::timeout(Duration::from_secs(2), wrap_peer.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let m1 = Message::decode(&buf[..n1], 512, Default::default()).unwrap();
+                assert_eq!(m1.session_id, 65535);
+                let r1 = Message {
+                    message_type: message_type::RESPONSE,
+                    ..m1
+                };
+                wrap_peer
+                    .send_to(&r1.encode().unwrap(), src1)
+                    .await
+                    .unwrap();
+
+                let (n2, src2) =
+                    tokio::time::timeout(Duration::from_secs(2), wrap_peer.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_ne!(
+                    src1, src2,
+                    "session wrap must rotate offloaded ephemeral UDP port"
+                );
+                let m2 = Message::decode(&buf[..n2], 512, Default::default()).unwrap();
+                assert_eq!(m2.session_id, 1);
+                let r2 = Message {
+                    message_type: message_type::RESPONSE,
+                    ..m2
+                };
+                wrap_peer
+                    .send_to(&r2.encode().unwrap(), src2)
+                    .await
+                    .unwrap();
+                src1
+            });
+
+            let w1 = wrap_client
+                .call(
+                    None,
+                    1,
+                    b"wrap-1".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(w1.payload.as_ref(), b"wrap-1");
+            {
+                let wrap_udp_1 = udp_handle_of(&wrap_client);
+                assert!(!wrap_udp_1.is_local());
+                assert_eq!(wrap_udp_1.stats.direct_sends.get(), 1);
+            }
+
+            let w2 = wrap_client
+                .call(
+                    None,
+                    1,
+                    b"wrap-2".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(w2.payload.as_ref(), b"wrap-2");
+            {
+                let wrap_udp_2 = udp_handle_of(&wrap_client);
+                assert!(!wrap_udp_2.is_local());
+                assert_eq!(wrap_udp_2.stats.direct_sends.get(), 1);
+            }
+
+            let retired_addr = wrap_server.await.unwrap();
+            // Let the offloaded receiver task on the peer worker observe `reader_tx.closed()`
+            // and drop its duplicated descriptor so only `ids.retired` holds the old port.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                std::net::UdpSocket::bind(retired_addr).is_err(),
+                "retired offloaded ephemeral UDP port must stay quarantined"
+            );
+
+            // Pause the domain runtime clock while the association is completely idle and
+            // verify the retired port stays quarantined until expiry, then releases automatically
+            // without any new call or traffic.
+            tokio::time::pause();
+            tokio::time::advance(UDP_RETIRED_LIFETIME - Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                std::net::UdpSocket::bind(retired_addr).is_err(),
+                "retired offloaded ephemeral UDP port must stay quarantined until lifetime expires"
+            );
+
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let rebound = std::net::UdpSocket::bind(retired_addr).expect(
+                "retired offloaded ephemeral UDP port must release on timer expiry while idle",
+            );
+            drop(rebound);
+            tokio::time::resume();
+
+            drop((first, wrap_client));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            echo_thread.join().unwrap();
+            harness.shutdown();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_expired_request_after_registration_does_not_direct_send() {
+    use crate::execution::Incoming;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for ff in [false, true] {
+                let ctx = test_ctx();
+                let (tx, mut inbox) = mpsc::channel(4);
+                ctx.daemon().set_routers(Some(vec![tx.clone(), tx]));
+
+                let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let dummy_def = definition(&ctx, dummy_peer.local_addr().unwrap().port());
+                let _first = acquire(dummy_def.clone(), Arc::new(dummy_def.interface)).unwrap();
+
+                let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let peer_port = peer.local_addr().unwrap().port();
+                let mut def = definition(&ctx, peer_port);
+                def.interface.service_id = if ff { 0x3334 } else { 0x3333 };
+                def.interface.methods[0].fire_and_forget = ff;
+                let service = Arc::new(def.interface.clone());
+                let association = acquire(def, service).unwrap();
+
+                // Submit a small UDP request directly so `result_rx` stays open even after
+                // the deadline passes, exercising `submit()`'s post-connect deadline check.
+                let (result_tx, result_rx) = oneshot::channel();
+                let deadline = Instant::now() + Duration::from_millis(40);
+                association
+                    .requests
+                    .try_send(Call {
+                        runtime_call: None,
+                        cancelled: Rc::new(Cell::new(false)),
+                        service_id: association.definition.interface.service_id,
+                        major: association.definition.interface.major,
+                        method: 1,
+                        ordinary_e2e: false,
+                        wire_prefix: None,
+                        payload: b"expired-direct".to_vec().into(),
+                        ff,
+                        tp_separation: Duration::ZERO,
+                        deadline,
+                        result: result_tx,
+                        permit: Rc::new(Reservation {
+                            used: Rc::new(Cell::new(14)),
+                            bytes: 14,
+                        }),
+                    })
+                    .unwrap();
+
+                // Receiver worker registers the offloaded socket BEFORE the deadline.
+                let Some(Incoming::UdpReceiver(task)) =
+                    tokio::time::timeout(Duration::from_secs(1), inbox.recv())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected offloaded UDP receiver task");
+                };
+                let UdpReceiverTask {
+                    registered,
+                    socket: raw_rx,
+                    members,
+                    tp_timeout_ms,
+                    receive_return_code,
+                    diagnostic,
+                    reader_tx,
+                } = *task;
+                let rx_socket = tokio::net::UdpSocket::from_std(raw_rx).unwrap();
+                registered.send(Ok(())).unwrap();
+
+                // Simulate sender thread preemption past the request deadline before `submit()`
+                // resumes from `connect()`.
+                std::thread::sleep(Duration::from_millis(60));
+
+                let outcome = tokio::time::timeout(Duration::from_secs(1), result_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    outcome.unwrap_err().kind(),
+                    io::ErrorKind::TimedOut,
+                    "expired request (ff={ff}) must time out after connect instead of direct sending"
+                );
+
+                // Peer must receive zero datagrams for the expired request.
+                let mut buf = [0u8; 256];
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(30), peer.recv_from(&mut buf))
+                        .await
+                        .is_err(),
+                    "peer must not receive an expired request (ff={ff})"
+                );
+
+                let udp = association
+                    .shared
+                    .last_udp
+                    .borrow()
+                    .clone()
+                    .expect("offloaded UDP handle recorded");
+                assert!(!udp.is_local() && udp.local_socket().is_none());
+                assert_eq!(udp.stats.direct_sends.get(), 0);
+                assert_eq!(udp.stats.queued_jobs.get(), 0);
+
+                // Verify the established offloaded association still uses direct send for a
+                // subsequent non-expired request.
+                let rx_task = tokio::task::spawn_local(async move {
+                    datagram_receive_loop(
+                        &rx_socket,
+                        members,
+                        tp_timeout_ms,
+                        receive_return_code,
+                        diagnostic,
+                        reader_tx,
+                        None,
+                    )
+                    .await;
+                });
+                let (fresh_tx, fresh_rx) = oneshot::channel();
+                association
+                    .requests
+                    .try_send(Call {
+                        runtime_call: None,
+                        cancelled: Rc::new(Cell::new(false)),
+                        service_id: association.definition.interface.service_id,
+                        major: association.definition.interface.major,
+                        method: 1,
+                        ordinary_e2e: false,
+                        wire_prefix: None,
+                        payload: b"fresh-direct".to_vec().into(),
+                        ff,
+                        tp_separation: Duration::ZERO,
+                        deadline: Instant::now() + Duration::from_secs(2),
+                        result: fresh_tx,
+                        permit: Rc::new(Reservation {
+                            used: Rc::new(Cell::new(12)),
+                            bytes: 12,
+                        }),
+                    })
+                    .unwrap();
+
+                let (n, src) =
+                    tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let req = Message::decode(&buf[..n], 256, Default::default()).unwrap();
+                assert_eq!(req.payload.as_ref(), b"fresh-direct");
+                if !ff {
+                    let reply = Message {
+                        message_type: message_type::RESPONSE,
+                        ..req
+                    };
+                    peer.send_to(&reply.encode().unwrap(), src).await.unwrap();
+                }
+                let fresh_out = tokio::time::timeout(Duration::from_secs(1), fresh_rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if ff {
+                    assert!(fresh_out.is_none());
+                } else {
+                    assert_eq!(fresh_out.unwrap().payload.as_ref(), b"fresh-direct");
+                }
+                assert_eq!(udp.stats.direct_sends.get(), 1);
+                assert_eq!(udp.stats.queued_jobs.get(), 0);
+
+                drop(association);
+                rx_task.await.unwrap();
+            }
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn udp_expired_while_waiting_writable_does_not_transmit_and_keeps_connection_alive() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // Part 1: Direct unit check of both Local and Offloaded `UdpWriteHandle::send`
+            // branches: expired deadline after `writable().await` must not transmit, and the
+            // same handle must continue sending valid subsequent packets.
+            for offloaded in [false, true] {
+                let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                peer.set_nonblocking(true).unwrap();
+                let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                raw.set_nonblocking(true).unwrap();
+                raw.connect(peer.local_addr().unwrap()).unwrap();
+                let mut write = if offloaded {
+                    UdpWriteHandle::new(UdpSocketHandle::offloaded(Rc::new(raw)))
+                } else {
+                    let tokio_sock = tokio::net::UdpSocket::from_std(raw).unwrap();
+                    UdpWriteHandle::new(UdpSocketHandle::local(Rc::new(tokio_sock)))
+                };
+                let expired = Instant::now() + Duration::from_millis(20);
+                std::thread::sleep(Duration::from_millis(35));
+                let err = write
+                    .send(&[0xEE; 48], expired)
+                    .await
+                    .expect_err("expired write.send must return TimedOut");
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                let mut buf = [0u8; 64];
+                assert_eq!(
+                    peer.recv_from(&mut buf).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "expired write.send (offloaded={offloaded}) must not transmit any datagram"
+                );
+                // Subsequent non-expired send on the same handle must succeed.
+                let (_, sent) = write
+                    .send(&[0x42; 48], Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                assert_eq!(sent, 48);
+                peer.set_nonblocking(false).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let (n, _) = peer.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[..n], &[0x42; 48]);
+            }
+
+            // Part 2: End-to-end RR and FF reproduction on an offloaded UDP association:
+            // 60 ms timeout, 2 injected WouldBlocks so the writer enters `writable().await`,
+            // then 125 ms scheduling pause before resuming. Both RR and FF must time out with
+            // zero datagrams reaching the peer, and the shared connection must stay alive for
+            // subsequent normal requests.
+            for ff in [false, true] {
+                let harness = OffloadTestHarness::start(2);
+                let dummy_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let first =
+                    harness.outbound_for(0x1111, dummy_peer.local_addr().unwrap().port(), 0);
+                first
+                    .call(
+                        None,
+                        2,
+                        b"anchor".to_vec(),
+                        None,
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap();
+
+                let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let port = peer.local_addr().unwrap().port();
+                let (stop, recv_count, echo_thread) = spawn_udp_echo_thread(peer);
+                let offloaded = harness.outbound_for(0x2222, port, 0);
+
+                // Warm up connection and capture the shared offloaded UDP handle.
+                let warm = offloaded
+                    .call(
+                        None,
+                        1,
+                        b"warm".to_vec(),
+                        None,
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(warm.payload.as_ref(), b"warm");
+                let udp = udp_handle_of(&offloaded);
+                assert!(!udp.is_local() && udp.local_socket().is_none());
+                assert_eq!(udp.stats.direct_sends.get(), 1);
+                assert_eq!(recv_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+                // Inject 2 WouldBlocks (direct try_send + writer try_send) so the writer
+                // registers AsyncFd(WRITABLE) and parks in `writable().await`.
+                udp.faults.borrow_mut().try_send_would_block = 2;
+                let method = if ff { 2 } else { 1 };
+                {
+                    let call = offloaded.call(
+                        None,
+                        method,
+                        vec![0xAB; 32],
+                        None,
+                        ff,
+                        Duration::from_millis(60),
+                    );
+                    tokio::pin!(call);
+
+                    // Drive the local executor until the writer task enters `write.send()`.
+                    let mut early_result = None;
+                    for _ in 0..32 {
+                        if udp.stats.async_writable_waits.get() >= 1 {
+                            break;
+                        }
+                        let mut cx = Context::from_waker(std::task::Waker::noop());
+                        if let Poll::Ready(res) = call.as_mut().poll(&mut cx) {
+                            early_result = Some(res);
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(
+                        early_result.is_none(),
+                        "call (ff={ff}) should still be waiting in write.send before pause"
+                    );
+                    assert_eq!(udp.stats.async_writable_waits.get(), 1);
+                    assert_eq!(udp.stats.writable_fd_registrations.get(), 1);
+
+                    // Pause scheduling past the 60 ms deadline so `writable().await` wakes after expiry.
+                    std::thread::sleep(Duration::from_millis(125));
+
+                    let err = call.await.expect_err(
+                        "request expiring while awaiting writable must return TimedOut",
+                    );
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                }
+
+                // Give the peer thread a brief window and verify ZERO packets were transmitted.
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                assert_eq!(
+                    recv_count.load(std::sync::atomic::Ordering::Relaxed),
+                    1,
+                    "expired request (ff={ff}) must not transmit any datagram after writable wakes"
+                );
+                assert_eq!(udp.stats.single_segment_sends.get(), 0);
+
+                // Shared connection must remain alive (same handle) and serve subsequent calls
+                // via direct send.
+                let next_method = if ff { 2 } else { 1 };
+                let follow = offloaded
+                    .call(
+                        None,
+                        next_method,
+                        b"after-timeout".to_vec(),
+                        None,
+                        ff,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap();
+                if ff {
+                    assert!(follow.is_none());
+                } else {
+                    assert_eq!(follow.unwrap().payload.as_ref(), b"after-timeout");
+                }
+                let same_udp = udp_handle_of(&offloaded);
+                assert!(
+                    Rc::ptr_eq(&udp.stats, &same_udp.stats),
+                    "single-request send timeout (ff={ff}) must not tear down shared connection"
+                );
+                assert_eq!(udp.stats.direct_sends.get(), 2);
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while recv_count.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+
+                drop((first, offloaded));
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                echo_thread.join().unwrap();
+                harness.shutdown();
+            }
         })
         .await;
 }

@@ -82,7 +82,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-027 请求响应调用 | 已实现 | 本机与跨节点 RR 调用、乱序响应及延迟回复句柄已测。远端代理不再请求成功确认，已验证并发调用遇到乱序和重复响应后的结果归属及后续调用 | 其余错误场景 |
 | PR-028 单向调用 | 已实现 | FF 无业务回复、本地队列拒绝及发送结果区分已测 | 网络发送故障注入 |
 | PR-029 请求关联 | 已实现 | 可配置 Client ID 前缀、标识分配归还及提前/重用响应隔离已测 | 跨所有传输的长循环 |
-| PR-030 超时与取消 | 已实现 | 已验证提前到期的请求可唤醒计时任务，覆盖取消、迟到响应、连接断开和 E2E 超时状态等待；异步调用者不再轮询时也能排空令牌上的回调 | 跨传输完整组合 |
+| PR-030 超时与取消 | 已实现 | 已验证提前到期的请求可唤醒计时任务，覆盖取消、迟到响应、连接断开、出站 UDP 建连后与等待可写恢复后的超时零发包拦截（RR 与 FF 均不发包且不关闭共享连接）和 E2E 超时状态等待；异步调用者不再轮询时也能排空令牌上的回调 | 跨传输完整组合 |
 | PR-031 方法错误 | 已实现 | Rust/C 显式区分 `Response` 与 `Error`、拦截内部码及处理者退出处理已测 | 其余标准错误码组合 |
 
 ### 3.4 Field
@@ -105,10 +105,10 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-040 服务实例端点 | 已实现 | 跨服务与通知共享物理端点、多实例端口隔离及退出释放已测 | 真实多网卡与 VLAN |
 | PR-041 IP 配置与通信 | 已实现 | IPv4/IPv6 单播与组播、域级 `multicast_ttl`（`IP_MULTICAST_TTL` / `IPV6_MULTICAST_HOPS`）、接口绑定与路由更新已通过本机及跨虚拟机验证；Linux 除 `lo` 外的域套接字与组播接收套接字按网卡绑定（`SO_BINDTODEVICE`，旧内核无权限时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`，已在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过双命名空间 802.1Q VLAN 隔离实测（IPv4/IPv6 共享组播零串收，跨网卡单播不串到错误接口）；业务套接字缓冲区支持按域设置，已接入 UDP/DTLS 缓冲区回读、受限告警和 Linux 套接字丢包计数，见[本机验证](validation/local.md#业务套接字缓冲区) | 车载实机多物理网卡/VLAN 切换与二期平台；在其他目标平台验证显式缓冲区设置 |
 | PR-042 网络上下线 | 已实现 | 路由事件监控、按域独立离线/恢复及接口下线通知已测 | 物理断链端到端实测 |
-| PR-043 大消息传输 | 已实现 | 自动 SOME/IP-TP 分片与重组（覆盖 0 B 至数百 KiB 载荷）与域/服务/成员级 `tp_separation_time_us`（`member > service > domain`，共享端口/关联下慢速节流不阻塞 `0 µs` 全速报文）已测；物理双机六小时负载覆盖 64 KiB UDP TP。已在 Linux ARM64 虚拟机验证[已连接 UDP 的批量重组](validation/performance.md#tp-batch)。 | 高并发大包持续承载与目标 ECU 验收 |
+| PR-043 大消息传输 | 已实现 | 自动 SOME/IP-TP 分片与重组（覆盖 0 B 至数百 KiB 载荷）与域/服务/成员级 `tp_separation_time_us`（`member > service > domain`，共享端口/关联下慢速节流不阻塞 `0 µs` 全速报文）已测；本地接收与分流接收的出站 UDP 关联现已共用空闲小包直接发送与 Linux `sendmmsg` TP 批量发送（见[本机验证](validation/local.md#21-协议与核心运行时单元测试)和 [Linux ARM64 与 x86_64 物理节点实测](validation/performance.md#udp-send-mixed)）；物理双机六小时负载覆盖 64 KiB UDP TP。已在 Linux ARM64 虚拟机验证[已连接 UDP 的批量重组](validation/performance.md#tp-batch)。 | 高并发大包持续承载与目标 ECU 验收 |
 | PR-044 分片重组 | 已实现 | 双向乱序、重复、缺片及多来源并行重组已测（有限乱序为已知偏离） | 安全、组播与压力组合测试 |
 | PR-045 重组超时 | 已实现 | 域级可配置超时回收及交付阻塞期间继续回收已测；物理双机六小时负载覆盖缺片超时及同源恢复 | 二期目标平台 |
-| PR-046 容量与资源 | 已实现 | 已验证载荷切片持有期间禁止复用、截断读取释放空间、满表对端隔离、部署期 `[runtime]` 配额与单会话防饿死隔离（`max_session_memory_bytes`、`max_session_pending_calls`，单会话触顶仅自身返回 `ResourceExhausted` 且释放/断开后精确归零，应用 `Attach` 提交 `[runtime]` 明确拒绝）、C SDK 按应用实例隔离 8 MiB 输入暂存上限及四目标回环交付 | 多对端混合负载对标 |
+| PR-046 容量与资源 | 已实现 | 已验证多对端 TP 预分配、批量扩容、转乱序及超时回收时的容量计费。已验证载荷切片持有期间禁止复用、截断读取释放空间、满表对端隔离、部署期 `[runtime]` 配额与单会话防饿死隔离（`max_session_memory_bytes`、`max_session_pending_calls`，单会话触顶仅自身返回 `ResourceExhausted` 且释放/断开后精确归零，应用 `Attach` 提交 `[runtime]` 明确拒绝）、C SDK 按应用实例隔离 8 MiB 输入暂存上限及四目标回环交付 | 多对端混合负载对标 |
 | PR-047 第一阶段字节流 | 已实现 | 字节流 IPC/API 及四类通信场景全部验证通过 | 更多传输组合覆盖 |
 | PR-048 协议校验与互通 | 已实现 | 独立对端与离线测试覆盖 SD 选项边界、TP 重叠重组、嵌套载荷、位域和 12 种 E2E Profile 的确定性变异与恢复；`crates/runtime/tests/stateful_simulation.rs` 与 `crates/transport/tests/sd_stateful_simulation.rs` 完成虚拟单调时钟下的多分片 `Runtime` 与 SOME/IP-SD 状态机不变量仿真；`fuzz/` 下全部 8 个 `cargo-fuzz` 目标（含新增有状态目标 `runtime_stateful` 与 `sd_stateful`）均已通过覆盖率引导 + LLVM ASAN 实跑零崩溃 | 持续多小时/CI 覆盖率语料探索 |
 
@@ -123,14 +123,14 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-053 日志与问题定位 | 部分实现 | 已验证统一可插拔日志管线（默认 `stderr`、显式轮转文件、Rust/C 外部回调与阻塞/C 连接 `[sdk.logging]` 生效、双时间戳、十六进制协议 ID、可配置无锁令牌桶限流与运行期动态调级）、零磁盘 I/O 内存事件记录器（`someipxctl events`）、集中调用关联（含入站/出站 `peer`/`cli`/`ses` 与更新后的 `call_reason` 映射），以及安全重载脱敏分段报错、本机直连、入站连接上限、非 TP 字节预算、组播解码/任务故障、SD 坏 Option/重试耗尽、管理与观察者鉴权拒绝、SDK 后台断链及热路径限流 | 目标 ECU 实测与日志存储压力验收 |
 | PR-054 状态与诊断 | 已实现 | `status`、`events` 与 `trace` 只读诊断在 128 满会话时仍可用，退出资源归零已测；`someipxctl trace ... --include-direct` 已验证 `AdminPolicy` 权限校验（满会话保留槽可用）、采样期临时撤销并暂停目标服务的方法直连以采集 `local` 分段统计，以及到期或诊断进程中途断开时的 RAII 自动恢复 `DirectOnline` 与 Flight Recorder 记录 | 目标平台并发验收 |
 | PR-055 运行指标 | 已实现 | 调用结果、无法投递、恢复次数与分片错误按进程累计已测 | 目标负载容量与长时间运行开销 |
-| PR-056 运行状态与就绪 | 已实现 | 集中控制连接状态（`control_state`）、对称的每方法与每已订阅事件数据路径状态查询（Rust `Application::method_path` / `Application::event_path`、C99 `sx_app_method_path` / `sx_app_event_path`、C++17 `ServiceToken::method_path` / `ServiceToken::event_path`，区分 `Centralized`、`DirectOnline` 与带 `UnavailableReason` 的 `Unavailable`）、局部降级、日志与回调阻塞隔离，以及单线程业务/订阅回调池满载阻塞期间物理/虚拟网卡反复上下线与域暂停/恢复交错（`crates/daemon/src/host_latency_test.rs`、`tests/integration/lifecycle_closure.py`）均已验证毫秒级状态通知且零死锁 | 目标 ECU 物理链路验收 |
+| PR-056 运行状态与就绪 | 已实现 | 已验证 UDP 接收注册失败、重试就绪及注册超时。集中控制连接状态（`control_state`）、对称的每方法与每已订阅事件数据路径状态查询（Rust `Application::method_path` / `Application::event_path`、C99 `sx_app_method_path` / `sx_app_event_path`、C++17 `ServiceToken::method_path` / `ServiceToken::event_path`，区分 `Centralized`、`DirectOnline` 与带 `UnavailableReason` 的 `Unavailable`）、局部降级、日志与回调阻塞隔离，以及单线程业务/订阅回调池满载阻塞期间物理/虚拟网卡反复上下线与域暂停/恢复交错（`crates/daemon/src/host_latency_test.rs`、`tests/integration/lifecycle_closure.py`）均已验证毫秒级状态通知且零死锁 | 目标 ECU 物理链路验收 |
 
 ### 3.7 质量目标与验收
 
 | 需求 | 状态 | 现状与已测范围 | 还缺什么 |
 | --- | --- | --- | --- |
 | PR-057 性能测量与对标 | 部分实现 | [IPC 性能回退自动检测](validation/performance.md#ipc-regression)覆盖 PR 配对构建和 ARM64 本机 Q01 阈值。已完成 Linux x86_64 与 ARM64 的[本机跨进程基线](validation/performance.md#1-本机跨进程调用基线)、[跨机网络基线](validation/performance.md#2-跨机网络基线)及[按域分片多域并发实测](validation/performance.md#14-多网络域集中路径按域分片前后对照)（ARM64 本机直连 6 档领先 vSomeIP 3.8.0；4 域 8 客户端 `--workers 4` 在 x86_64 与 ARM64 单机及物理有线双机上均将运行时锁争用降至 0，x86_64 多域集中 RR 吞吐提升 36.9%～39.4%；64 KiB UDP 并发 4 / 16 / 32 与[物理有线大 UDP 分档](validation/performance.md#物理双机分档结果)零丢包通过） | 在目标车载 ECU 上验证最终性能指标（Q01～Q03） |
-| PR-058 容量与资源测量 | 部分实现 | 分档测量应用、服务、在途调用与重组容量拒绝及释放恢复；[16 端点事件测量](validation/performance.md#物理双机分档结果)通过 50 Hz 基线与 200 Hz 恢复，ARM64 节点 100 Hz 发送 4800/4800，[100 Hz SDK 接收](validation/performance.md#arm64-100hz-reception)连续 10/10 轮 4800/4800 零丢包 | 目标环境组合负载与 Q02 数值 |
+| PR-058 容量与资源测量 | 部分实现 | 分档测量应用、服务、在途调用与重组容量拒绝及释放恢复；[16 端点事件测量](validation/performance.md#物理双机分档结果)通过 50 Hz 基线与 200 Hz 恢复，ARM64 节点 100 Hz 发送 4800/4800，[100 Hz SDK 接收](validation/performance.md#arm64-100hz-reception)连续 10/10 轮 4800/4800 零丢包。已补测 100 Hz 事件与 [64 B RR 并发](validation/performance.md#udp-send-mixed)时的交付率和尾延迟。 | 目标环境组合负载与 Q02 数值 |
 | PR-059 标准过载行为 | 已实现 | 容量内保留 SD 回复、成功才推进 Session/Reboot 及过载 `E_NOT_READY` 恢复已测 | 其余过载组合 |
 | PR-060 混合负载测量 | 部分实现 | 完成 300 秒本机混合压力测试、8 路大 TP 与 4 目标事件并发；物理双机六小时双向小/大 UDP/TCP、FF、事件、Field 与异常输入并发通过 | 目标硬件部署验收 |
 | PR-061 长期稳定性 | 部分实现 | 完成[物理双机六小时持续运行测试](validation/performance.md#六小时物理双机实测)，双向 78 轮应用恢复、正向 19 轮守护进程重启；常驻进程 RSS 后半程趋平，退出资源归零 | 8 小时以上及多日稳定性测试、单应用进程全程持续运行与目标 ECU 的 Q03 数值 |

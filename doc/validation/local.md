@@ -44,6 +44,36 @@ sh scripts/test.sh
 - **`crates/transport`、`crates/runtime` & `crates/daemon`**：按域状态分片（`multi_shard_tests`）、虚拟单调时钟有状态状态机不变量仿真（`crates/runtime/tests/stateful_simulation.rs` 覆盖 4 分片 `Runtime` 协同提供、直连授权/撤销、跨分片调用与 `ShardedQuota` 精确字节守恒；`crates/transport/tests/sd_stateful_simulation.rs` 覆盖 SOME/IP-SD 三阶段时序、`Session ID` `1..=65535 -> 1` 回绕与重启恢复及 1024 逻辑对端容量上限保护）、嵌入式 `DaemonBuilder` 生命周期与 `Authorizer` 权限收紧测试（`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs`）、会话清理、迟到响应隔离与请求唯一结果。
 - **`crates/sdk-rs` & `crates/sdk-c`**：异步/阻塞 API、对称的方法与已订阅事件路径查询（`method_path` / `event_path`、`sx_app_method_path` / `sx_app_event_path`、`ServiceToken::event_path`）、C99 ABI 40 个导出符号与头文件一致性、回调通道隔离及退出清理。
 
+在本机执行以下测试，检查 TP 容量计费与已连接 UDP 的就绪条件。
+
+```sh
+cargo test --locked -p someipx-wire --lib tp::resource_tests
+cargo test --locked -p someipx-daemon --lib udp_registration
+```
+
+在 128 KiB 预算下先完成一条 64 KiB 消息，再让四个对端各发送一个首片。第一个缓冲区预留 65,536 字节，其余三个各预留 1,392 字节。加上四份 128 字节管理开销，合计 70,224 字节。逐个核对缓冲区容量与计费，确认超时后归零。Unix 测试先让工作线程拒绝接收任务，再用已停止的 I/O 驱动触发本地注册失败。确认连接报告失败后，在可用驱动上重试并接收回环响应。其他用例覆盖接收线程返回错误、确认通道关闭和等待超时。
+
+#### 出站 UDP 分流发送路径与本机对比
+
+```sh
+cargo test --locked -p someipx-transport --lib datagram
+cargo test --locked -p someipx-daemon --lib outbound::tests
+RUSTFLAGS="-D warnings" cargo zigbuild --locked --target aarch64-unknown-linux-gnu.2.31 --features someipx-daemon/vendored-openssl -p someipx-transport -p someipx-daemon --tests
+```
+
+上述单元测试（通过仅在测试构建启用的路径计数区分直接发送、排队发送与批量发送，不增加正式版本开销）在 macOS ARM64 上验证了本地关联与分流关联的小包直接发送、建连注册成功后因发送线程延后恢复导致请求过期的 RR/FF 零发包超时拦截（`offloaded_udp_expired_request_after_registration_does_not_direct_send`，且后续未过期请求继续走直接发送）、等待套接字可写期间请求过期的本地/分流句柄与 RR/FF 端到端零发包超时拦截（`udp_expired_while_waiting_writable_does_not_transmit_and_keeps_connection_alive`，且共享连接保持存活并继续服务后续请求）、队列积压 FIFO 保序、套接字 `WouldBlock` 延迟注册仅可写 `AsyncFd` 及无重复恢复、部分批量发送与 `WouldBlock` / 错误 / 24 片边界让出、跨线程快速请求响应不误弃、分流关联 `tp_separation_time_us` 节流、以及故障重建与 Session ID 回绕隔离（释放测试侧旧句柄后验证隔离期间端口不可绑定、完全空闲下隔离期满无需新通信即可自动释放并重新绑定）；Linux 专属 `sendmmsg(2)` 测试（`linux_try_send_segments_batches_connected_std_udp_socket` 与 `linux_offloaded_udp_large_tp_request_uses_real_sendmmsg_batch`）以及分流发送路径单测已通过 `aarch64-unknown-linux-gnu.2.31` 零告警交叉编译，并在 Linux ARM64 与 Linux x86_64 物理节点实跑通过。
+
+在 macOS ARM64（Release 构建、`someipxd --workers 4`、回环 `lo0`、优化前后交替 5 轮取中位数，单客户端 C SDK 驱动独立原生 UDP 对端）测得结果如下（零丢包、零超时；macOS 无 `sendmmsg(2)`，64 KiB TP 每条仍执行 48 次 `send(2)` 系统调用）：
+
+| 场景 | 优化前 P50 / P99 / P99.9 (µs) | 优化后 P50 / P99 / P99.9 (µs) | 优化前吞吐 (calls/s) | 优化后吞吐 (calls/s) | 发送数据报/轮 |
+| --- | --- | --- | --- | --- | --- |
+| 本地关联 64 B UDP RR（5,000 次） | 64.0 / 141.0 / 173.0 | 65.0 / 144.0 / 193.0 | 13,764 | 13,630 | 5,000 |
+| 分流关联 64 B UDP RR（5,000 次） | 70.0 / 149.0 / 193.0 | 71.0 / 158.0 / 212.0 | 12,664 | 12,516 | 5,000 |
+| 分流关联 64 KiB UDP TP RR（400 次） | 326.0 / 498.0 / 558.0 | 315.0 / 482.0 / 514.0 | 3,050 | 3,113 | 19,200 |
+| 100 Hz × 64 KiB Event 并发分流 64 B RR（3,000 次） | 71.0 / 166.0 / 247.0 | 70.0 / 162.0 / 205.0 | 12,378 | 12,577 | 3,000（事件 150/150 零丢失） |
+
+整轮守护进程 CPU 时间中位数由 0.601 s（44.4%）降至 0.598 s（44.1%），并发事件场景的 P99.9 由 247.0 µs 降至 205.0 µs。Linux 系统调用次数及 16 路订阅并发时的有线 RR 延迟见[物理节点 UDP 对比](performance.md#udp-send-mixed)。
+
 离线解码器与 12 种 E2E Profile 变异测试（默认各 8,192 轮，可通过环境变量加压）、虚拟单调时钟有状态协议仿真（支持 `SOMEIPX_SIM_SEEDS` / `SOMEIPX_SIM_STEPS` 扩展规模），以及基于 `cargo-fuzz`（libFuzzer）的 8 个覆盖率引导模糊测试目标（位于独立 `fuzz/` 工程，不污染根工作区 `Cargo.lock`）：
 
 ```sh

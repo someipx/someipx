@@ -266,6 +266,79 @@ async fn linux_try_send_segments_batches_tp_fragments_and_patches_session_id() {
     assert_eq!(full.payload.as_ref(), payload.as_slice());
 }
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_try_send_segments_batches_connected_std_udp_socket() {
+    let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = receiver.local_addr().unwrap();
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.set_nonblocking(true).unwrap();
+    sender.connect(dst).unwrap();
+    let payload: Vec<u8> = (0..65_536).map(|i| (i % 251) as u8).collect();
+    let message = someipx_wire::Message {
+        service_id: 0x6a61,
+        method_id: 1,
+        client_id: 7,
+        session_id: 9,
+        interface_version: 1,
+        message_type: someipx_wire::protocol::message_type::REQUEST,
+        return_code: 0,
+        payload: payload.clone().into(),
+    };
+    let segments: Vec<_> = someipx_wire::segment_parts(
+        &message,
+        &someipx_wire::TpConfig {
+            datagram_budget: 1416,
+        },
+    )
+    .unwrap()
+    .collect();
+    assert_eq!(segments.len(), 48);
+    assert!(try_send_segments(&sender, None, &segments[..1], None).is_none());
+
+    let mut sent = 0;
+    let mut batches = 0;
+    while sent < segments.len() {
+        if let Some(result) = try_send_segments(&sender, None, &segments[sent..], None) {
+            match result {
+                Ok(n) => {
+                    assert!((1..=24).contains(&n));
+                    sent += n;
+                    batches += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::task::yield_now().await;
+                }
+                Err(e) => panic!("unexpected connected std batch send error: {e}"),
+            }
+        } else {
+            let mut buf = Vec::new();
+            segments[sent].encode_into(&mut buf);
+            sender.send(&buf).unwrap();
+            sent += 1;
+        }
+    }
+    assert!(batches >= 2);
+
+    let mut reassembler = someipx_wire::Reassembler::new(128 * 1024, 4, 1000);
+    let mut buf = [0u8; 2048];
+    let mut completed = None;
+    for _ in 0..segments.len() {
+        let (len, peer) =
+            tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let part =
+            someipx_wire::Message::decode(&buf[..len], usize::MAX, Default::default()).unwrap();
+        if let Some(full) = reassembler.push(peer, part, 0).unwrap() {
+            completed = Some(full);
+        }
+    }
+    let full = completed.expect("reassembled request");
+    assert_eq!(full.session_id, 9);
+    assert_eq!(full.payload.as_ref(), payload.as_slice());
+}
+#[cfg(target_os = "linux")]
 #[test]
 fn linux_datagram_multicast_socket_disables_multicast_all() {
     let group: IpAddr = "239.255.67.91".parse().unwrap();
