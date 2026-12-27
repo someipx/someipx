@@ -9,7 +9,7 @@ from two_host import Host
 from remote_run import Run
 import physical  # Makes the existing performance helpers available to the physical runner.
 from physical_load import (FANOUT_RATES, FLOW_WARMUP_PACKETS, fanout_status, rr_status,
-                           sdk_consumer_enabled, sdk_fanout_configs, tp_metric_deltas, udp_socket)
+                           sdk_consumer_enabled, sdk_fanout_configs, session_queue_failures, tp_metric_deltas, udp_socket)
 from vm_soak import healthy, restart_interruptions
 from soak_results import slope, write_summary
 
@@ -34,6 +34,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(fanout_status('overload', dict(row, lost=1), sent), 'overload_observed')
         self.assertEqual(fanout_status('overload', dict(row, errors=1), sent), 'failed')
         self.assertEqual(fanout_status('in_link', row, dict(sent, max_lateness_us=8000)), 'invalid_pacing')
+
+    def test_session_queue_failures_are_per_run(self):
+        empty = {'metrics': {}}
+        failed = {'metrics': {'session_queue_failure': 14}}
+        self.assertEqual(session_queue_failures(empty, empty), 0)
+        self.assertEqual(session_queue_failures(empty, failed), 14)
+        self.assertEqual(session_queue_failures(failed, failed), 0)
+        self.assertEqual(session_queue_failures(failed, {'metrics': {'session_queue_failure': 16}}), 2)
 
     def test_sdk_fanout_config_and_tp_metric_deltas(self):
         prov, cons = sdk_fanout_configs('192.0.2.10', 'eth0', '192.0.2.20', 'eth1',

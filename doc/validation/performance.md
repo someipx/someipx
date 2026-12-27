@@ -175,8 +175,46 @@
 |---|---|---|
 | 10 / 25 / 50 Hz（约 84 / 210 / 419 Mbit/s） | 4800/4800，零丢包 | 4800/4800，零丢包 |
 | 50 Hz（16 实例真实 SDK 接收端） | 4800/4800，零内核丢包 | 4800/4800，零内核丢包 |
-| 100 Hz（约 892 Mbit/s 线速，4 MiB 缓冲） | Python 接收端 4800/4800 | 16 实例 SDK 接收端 4690/4800（受 ARM64 单核入向重组限制） |
+| 100 Hz（约 892 Mbit/s 线速，4 MiB 缓冲） | Python 接收端 4800/4800 | 16 实例 SDK 接收端 10/10 轮 4800/4800，零丢包（详见[ARM64 100 Hz 物理节点接收实测](#arm64-100hz-reception)） |
 | 200 Hz 超载（约 1.68 Gbit/s） | 预期丢包，回落 10 Hz 后立即恢复 1600/1600 | 预期丢包，回落 10 Hz 后立即恢复 1600/1600 |
+
+#### ARM64 100 Hz 物理节点接收实测（2026-12-27）
+<a id="arm64-100hz-reception"></a>
+
+Linux x86_64（6 核，内核 7.2.15）通过千兆有线链路向 Linux ARM64（4 核 Cortex-A72，内核 6.18.60，performance 调频策略）发送 16 订阅端 64 KiB 单播事件，MTU 为 1500。守护进程均使用 Release 构建与 `--workers 2`，16 个接收套接字各请求 4 MiB，Linux 各回读 8 MiB（均未受内核上限限制）。
+
+每次启动先以 50 Hz 预热 5 次，随后每档发布 300 次、每次向 16 个订阅端各发送 64 KiB，应交付 4,800 条（100 Hz 每轮持续 3 秒）。连续执行 1 轮 50 Hz 与 10 轮 100 Hz：
+
+| 负载档位 | 轮次 | 累计交付 | 单轮接收跨度 | 内核丢包 / 会话队列断开 / TP 异常 | 接收端守护进程工作线程 CPU（每轮） |
+|---|---:|---:|---:|---|---|
+| 50 Hz | 1/1 零丢包 | 4,800/4,800 | 5.988 s | 全部为 0 | `someipx-io-0`: 2.46 s；`someipx-io-1`: 2.28 s |
+| 100 Hz | 10/10 零丢包 | 48,000/48,000 | 2.993–2.999 s | `RcvbufErrors=0`、`session_queue_failure=0`、`tp_session_superseded=0`、`tp_timeouts=0` | `someipx-io-0`: 2.42–2.52 s（15 路分流 UDP/TP 接收）；`someipx-io-1`: 2.27–2.71 s（1 路本地 UDP/TP 接收、事件桥与 4 路 IPC 写） |
+
+所有轮次均无重复与载荷错误；在 `someipx-io-1` 调度到承载网卡中断的 `cpu0` 的轮次中仍保持零丢包。上述 10 轮均为单轮 3 秒短窗口测量，分钟至小时级持续近线速运行仍待实测。
+
+### 2.3 已连接 UDP 批量重组回放
+<a id="tp-batch"></a>
+
+在 Linux ARM64 虚拟机（4 个虚拟 CPU，内核 7.0.14，Release）上，单线程处理 4,800 条通知，每次向解码器输入一个数据报的耗时中位数为 **25.49 ms**，每次最多输入 16 个为 **18.64 ms**，降低 26.9%。同一测试程序按 1、16、16、1 的顺序切换批宽，执行 6 轮，每种批宽各取 12 个样本。
+
+16 个独立重组器各接收 300 条顺序到达的 64 KiB 通知，每条 48 片。每 24 片为一次突发，逐片输入或按 16 片、8 片分两批输入。计时包括解码、成员检查、重组、载荷比对和额度释放，不含套接字收发、IPC 和应用回调。独立的 Linux 回环测试将 48 片通知和一条小通知连续放入接收队列，验证实际收包及交付顺序。
+
+端到端交付率见[ARM64 100 Hz 物理节点接收实测](#arm64-100hz-reception)。26.9% 的降幅仅适用于回放耗时。
+
+在开发机交叉编译：
+
+```sh
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.31 \
+  -p someipx-daemon --features vendored-openssl --tests
+```
+
+将 `target/aarch64-unknown-linux-gnu/release/deps/` 下生成的 `someipx_daemon-<hash>` 可执行文件复制到 Linux ARM64 测试节点，命名为 `daemon-tests` 后执行：
+
+```sh
+for i in 1 2 3 4 5 6; do
+  SOMEIPX_TP_EVENTS=300 ./daemon-tests tp_batch --nocapture --test-threads=1 || exit 1
+done
+```
 
 ---
 
@@ -200,7 +238,7 @@
 - **跨机单并发固定开销**：64 B 与 1400 B 单并发 P50 比 vSomeIP 3.8.0 高约 29～32 µs，提供端 CPU 差距集中在路由守护进程（Tokio 异步任务调度、单分片状态锁、队列与字节上限控制及单写任务转发），回显业务进程 CPU 已基本持平。
 - **同域多应用共享单分片锁**：运行时状态按网络域分片后，不同网络域之间的集中调用与协作事件发布已消除跨线程锁争用（4 域 8 客户端 `--workers 4` 下 `lock_contended == 0`）；归属同一网络域的多个本地会话默认绑定在同一工作线程与同一 `DomainShard` 内顺序执行，仅在多域应用跨工作线程访问同一网络域时才会竞争该域的分片锁。
 - **跨进程 UDS 排队**：单客户端跨节点集中调用中，双端 UDS 单写任务排队合计约 22 µs；已评估在释放运行时锁后由数据通道空闲直写（带部分写入接管与顺序保证），但并发协调复杂度过高、边际收益有限，决定不保留并维持单一写任务。
-- **接近千兆线速的入向重组**：4 核 Cortex-A72 ARM64 节点在 100 Hz × 16 订阅端 64 KiB UDP 事件下受单工作线程入向重组能力限制。
+- **接近千兆线速的持续承载**：4 核 Cortex-A72 在 `--workers 2` 下已完成 10 轮连续 3 秒窗口的 100 Hz × 16 × 64 KiB 零丢包验证（见[ARM64 100 Hz 物理节点接收实测](#arm64-100hz-reception)）；分钟至小时级持续近线速运行仍待实机验证。
 - **未合入的试验**：方法模式索引、含域名的成员索引、首个转发请求内联进代理任务、`WouldBlock` 后立即重试矢量写入、直接取走已完成发布结果、UDS 空闲直写、TCP 独立读端、复用关闭通知等待状态、报文栈缓冲 `MaybeUninit` 与 TCP 空缓冲整帧快路径，均已评估放弃（省去代理成功确认已合入）。
 
 ---
@@ -217,6 +255,42 @@ python3 tests/integration/loopback_business.py --burst --duration 3
 python3 tests/integration/loopback_business.py --network-check --duration 3
 python3 tests/integration/full_sessions.py
 ```
+
+### 本机 IPC 性能回退自动检测
+<a id="ipc-regression"></a>
+
+**同环境相对比较。** PR 任务使用同一份测试驱动，在同一 Linux 节点上测量目标分支基准提交和预合并提交。开发机复现时，在两份源码目录中分别执行 `cargo fetch --locked` 和 `python3 scripts/performance.py --build-only --output "$DIR"`，使用不同的绝对输出目录。将基准目录赋给 `BASE_DIR`，候选目录赋给 `BUILD_DIR`。两次构建应使用相同的 Rust 工具链、驱动源码和构建选项。
+
+```sh
+python3 scripts/performance.py --scenario ipc-reference \
+  --build "$BASE_DIR" "$BUILD_DIR" --output target/ipc-pair.json
+python3 scripts/summarize-performance.py --check relative target/ipc-pair.json \
+  > target/ipc-summary.json
+```
+
+单客户端分别使用异步等待和常驻回调，采用默认工作线程数、控制台错误日志，不限发送速率。每档预热 50 次，64 B 和 1400 B 各测 30,000 次，64 KiB 测 3,000 次。默认测 5 轮，每轮交换两个构建和两种完成方式的先后顺序。
+
+对每个档位的每项指标，先计算各轮候选相对基准的变化百分比，再取中位数。变化超过下表阈值且至少 80% 的配对轮次变差，才判定回退。这些相对阈值用于 CI，产品绝对指标单独验收。
+
+| 指标 | 回退判定阈值 |
+| --- | --- |
+| 每秒调用次数 | 下降超过 10% |
+| P50 / P99 | 分别增加超过 10% / 20% |
+| 守护进程与应用合计 CPU 时间/次 | 增加超过 10% |
+| 守护进程或提供端 RSS | 该进程增加超过 10%，且两组中位数之差超过 1024 KiB |
+
+**本机 Q01 绝对指标。** 在开发机交叉编译 Release，将 `someipxd`、`someipxctl`、`performance` 示例程序和 `driver.sha256`（仅含 `tests/performance/driver.rs` 的十六进制 SHA-256 值）复制到参考节点的 `BUILD_DIR`，在该节点用两个 Python 脚本执行以下命令。检查要求 Linux aarch64、四核 Cortex-A72 和 `ondemand` 调频策略。内核与背景负载应和[本机基线](#1-本机跨进程调用基线)保持一致。
+
+```sh
+python3 scripts/performance.py --scenario ipc-reference \
+  --build "$BUILD_DIR" --output target/ipc-arm64.json
+python3 scripts/summarize-performance.py --check arm64-q01 target/ipc-arm64.json \
+  > target/ipc-arm64-summary.json
+```
+
+两种完成方式分别按 [Q01 本机指标](../requirements.md)判定。P50 与吞吐取多轮中位数，提供端 RSS 检查每轮结束时的采样值。跨 ECU 吞吐和 RSS 峰值需另行测量。
+
+退出码 0 表示通过，1 表示回退，2 表示输入无效，例如缺轮、集中回退、错误、超时、丢包或工作负载不匹配。查看 `check.failures` 定位失败项，在 `paired_ipc` 中核对各指标的变异系数和变差轮数。CI 将已生成的原始与汇总 JSON 存入 `ipc-performance` 构件。波动较大时在空闲节点复测。省略 `--check` 时只汇总数据。
 
 ### 本机方法调用、多域分片基准与 vSomeIP 配对
 
@@ -254,7 +328,8 @@ python3 tests/performance/run_capacity_vm.py \
   --output "${run}-sdk"
 python3 tests/performance/summarize.py "$run/results.json" --output "$run/summary.json"
 
-python3 tests/acceptance/physical.py --topic udp-load --samples 200 --events 100 --repeats 3 --overload \
+python3 tests/acceptance/physical.py --topic udp-load --samples 200 --events 300 --repeats 3 --overload \
+  --target-100hz --sdk-consumer local --udp-receive-bytes 4194304 \
   --local-ssh <arm64-host> --local-root "$ARM64_BUILD" --local-ip <arm64-ip> --local-interface <arm64-iface> \
   --ssh <x86-host> --remote-root "$X86_BUILD" --remote-ip <x86-ip> --remote-interface <x86-iface> \
   --output target/udp-load

@@ -100,12 +100,14 @@ When the control connection drops, the SDK closes direct channels and fails in-f
 - **Check `server_name`**: Must match the peer certificate's CN or SAN exactly.
 - **Check file permissions**: Certificate and key files must be readable by the daemon user. Note: **handshake failures abort the connection and never fall back to plaintext**.
 
+<a id="udp-socket-diagnostics"></a>
 ### 6. Small UDP Works, but Large Payloads or Concurrent Calls Time Out
 
 A 64 KiB payload splits into ~48 SOME/IP-TP segments; losing any single segment prevents delivery of the entire message. Check daemon TP stats and kernel UDP drop counters first instead of only raising timeouts:
 
 ```sh
 # 1. Inspect cumulative TP reassembly failure counters and recent failures
+bin/someipxctl status | jq '.Ok.Snapshot.value.connections.active[] | select(has("udp_buffers")) | {id, domain, role, local, peer, udp_buffers, udp_socket_drops}'
 bin/someipxctl status | jq '.Ok.Snapshot.value.connections | {tp: {tp_timeouts: .metrics.tp_timeouts, tp_session_superseded: .metrics.tp_session_superseded, tp_resource_rejections: .metrics.tp_resource_rejections, tp_invalid_segments: .metrics.tp_invalid_segments}, recent_tp_failures}'
 
 # 2. On Linux, check kernel UDP receive/send buffer drops and per-socket queues
@@ -113,12 +115,18 @@ nstat -az UdpRcvbufErrors UdpSndbufErrors
 ss -u -a -m -p
 ```
 
+For UDP/DTLS application sockets, `udp_buffers` contains the requested sizes (`receive_requested_bytes`, `send_requested_bytes`) and raw kernel readings (`receive_actual_bytes`, `send_actual_bytes`). Linux doubles the accepted request for accounting, so a 2 MiB reading satisfies a 1 MiB request. If `receive_limited` or `send_limited` is true, the daemon logs a rate-limited `network.udp` warning with `event=buffer_limited`. Check `net.core.rmem_max` or `net.core.wmem_max` respectively. Readback failure leaves `udp_buffers` null and allows communication to continue.
+
+On Linux, `udp_socket_drops` counts kernel receive drops over the socket lifetime. Compare samples from the same socket. The 32-bit counter can wrap and starts over on socket creation. Avoid summing entries sharing a socket. Unsupported or unreadable counters return `null`. An increase alone cannot establish queue overflow or count lost TP messages.
+
 Combine these with `network.tp` warnings in `someipxd.log` across four categories:
 
 1. **Kernel receive buffer drops**: Growing `UdpRcvbufErrors` means short bursts exceed socket queue capacity. The daemon requests 1 MiB send/receive buffers for UDP endpoints by default (clamped by OS limits). On Linux, check `net.core.rmem_max` and raise `udp_receive_bytes` under `[domains.socket_buffers]` (e.g., `4194304` for 4 MiB under heavy concurrent bursts; see the [Configuration Reference](configuration.md)).
 2. **Cross-session segment overlap (`tp_session_superseded`)**: No kernel drops, but `network.tp` logs adjacent `session_id` values superseding one another on the same peer and method. Per `PRS_SOMEIP_00742` and `PRS_SOMEIP_00750`, only the latest active reassembly session is retained per source/client/method. This typically occurs when one client sends overlapping concurrent large UDP calls to the same method or when multi-path switching reorders high-rate large events. Reduce per-method large-UDP concurrency, inspect network devices, or switch to TCP.
 3. **Reassembly timeouts (`tp_timeouts`)**: Partial segments arrived without completing before expiry (sender stopped mid-message or silent link drop). Check packet loss and `[domains].tp_reassembly_timeout_ms`.
 4. **Reassembly budget rejections (`tp_resource_rejections`)**: Concurrent in-flight large messages or retained bytes hit the reassembly limit.
+
+If several subscriptions on the same SDK session stop together, compare `metrics.session_queue_failure` before and after the incident. Match `daemon.session_queue` and `runtime.delivery` logs by session. A disconnect with `queue_bytes_exhausted` means the daemon could not enqueue another delivery for that session. Check IPC and application consumption. The counter counts failed enqueue attempts, not missing notifications.
 
 Larger buffers absorb short bursts only; when sustained load exceeds link or CPU capacity, lower publish rate, concurrency, or fan-out, or use TCP for reliable large-payload delivery.
 

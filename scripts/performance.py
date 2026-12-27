@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Benchmark the public SDK and daemon. Alternate saved builds each round."""
 import argparse
+import collections
 import contextlib
 import hashlib
 import json
@@ -16,6 +17,28 @@ import time
 
 Path = pathlib.Path
 ROOT = Path(__file__).resolve().parents[1]
+
+
+REFERENCE_SAMPLES = {64: 30000, 1400: 30000, 65536: 3000}
+REFERENCE_COMPLETIONS = ('async', 'registered')
+
+
+def host_info():
+    info = dict(system=platform.system(), machine=platform.machine(), cpu=platform.processor())
+    if info['system'] == 'Darwin':
+        info['cpu'] = subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'],
+                                              text=True).strip()
+    elif info['system'] == 'Linux':
+        # platform.processor() can be empty on Linux, particularly on ARM.
+        fields = collections.defaultdict(set)
+        for line in Path('/proc/cpuinfo').read_text().splitlines():
+            key, _, value = line.partition(':')
+            if key.strip() in ('model name', 'CPU implementer', 'CPU part'):
+                fields[key.strip()].add(value.strip())
+        info['cpu'] = {k: sorted(v) for k, v in fields.items()}
+        info['governors'] = sorted({p.read_text().strip() for p in
+            Path('/sys/devices/system/cpu').glob('cpu[0-9]*/cpufreq/scaling_governor')})
+    return info
 
 
 def digest(path):
@@ -206,27 +229,42 @@ def measure(directory, case, workers, completion, log_mode='console-error'):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--workers', type=int)
-    parser.add_argument('--rounds', type=int, default=3)
+    parser.add_argument('--rounds', type=int)
     parser.add_argument('--output', type=Path, required=True,
                         help='JSON result, or directory for --build-only')
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--build', type=Path, nargs='+', help='saved build directories, in first-round order')
-    parser.add_argument('--scenario', choices=['local', 'ipc', 'hol', 'fanout', 'network',
+    parser.add_argument('--scenario', choices=['local', 'ipc', 'ipc-reference', 'hol', 'fanout', 'network',
                                                'multi-domain-rr', 'multi-domain-events'])
     parser.add_argument('--ipc-completion', choices=['async', 'registered', 'once'],
-                        nargs='+', default=['once'])
+                        nargs='+')
     parser.add_argument('--samples', type=int)
     parser.add_argument('--payload-bytes', type=int)
     parser.add_argument('--clients', type=int)
     parser.add_argument('--log-mode', choices=['console-error', 'default-file'], default='console-error',
                         help='daemon logging mode for measuring default diagnostics overhead')
     args = parser.parse_args()
+    if args.scenario == 'ipc-reference':
+        if (args.build_only or args.samples is not None or args.clients is not None
+                or args.payload_bytes is not None or args.ipc_completion or args.workers is not None
+                or args.log_mode != 'console-error' or 'SX_IPC_MAX_RPS' in os.environ):
+            parser.error('ipc-reference requires unpaced defaults without case overrides')
+        args.ipc_completion = REFERENCE_COMPLETIONS
+        cases = [('ipc', size, 1, samples) for size, samples in REFERENCE_SAMPLES.items()]
+        if args.rounds is None:
+            args.rounds = 5
+        if args.rounds < 5 or (args.build and len(args.build) > 2):
+            parser.error('ipc-reference requires at least five rounds and one or two builds')
+    else:
+        args.ipc_completion = args.ipc_completion or ['once']
+        cases = [case for case in scenarios(args.scenario, args.samples)
+                 if args.payload_bytes in (None, case[1]) and args.clients in (None, case[2])]
+        if args.rounds is None:
+            args.rounds = 3
     if args.rounds <= 0 or (args.samples is not None and args.samples <= 0):
         parser.error('samples and rounds must be positive')
     if args.build_only and args.build:
         parser.error('choose either --build or --build-only')
-    cases = [case for case in scenarios(args.scenario, args.samples)
-             if args.payload_bytes in (None, case[1]) and args.clients in (None, case[2])]
     if not cases:
         parser.error('no matching benchmark cases')
     if not args.build:
@@ -238,8 +276,7 @@ def main():
     if len(set(p.resolve() for p in args.build)) != len(args.build):
         parser.error('build directories must be distinct')
     reports = {}
-    cpu = (subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
-           if platform.system() == 'Darwin' else platform.processor())
+    host = host_info()
     for directory in args.build:
         metadata = directory / 'build.json'
         reports[directory] = dict(build=str(directory), workers=args.workers,
@@ -247,7 +284,7 @@ def main():
             metadata=json.loads(metadata.read_text()) if metadata.exists() else None,
             daemon_sha256=digest(directory / 'someipxd'), driver_sha256=digest(directory / 'performance'),
             driver_source_sha256=(directory / 'driver.sha256').read_text().strip(),
-            os=platform.platform(), cpu=cpu, logical_cpus=os.cpu_count(), rows=[],
+            os=platform.platform(), **host, logical_cpus=os.cpu_count(), rows=[],
             timestamp_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
     if len({r['driver_source_sha256'] for r in reports.values()}) != 1:
         parser.error('rebuild all variants with the same benchmark driver source')

@@ -208,3 +208,147 @@ fn reassembly_session_exhaustion_timeout_and_completed_output_are_accounted() {
     drop(complete);
     assert_eq!(reassembly.usage(), (0, 0));
 }
+
+#[test]
+fn tp_batch_preserves_admission_boundary_and_releases_exactly_once() {
+    let first = small_fragment(1, false);
+    let header = Message {
+        payload: Bytes::new(),
+        ..first.clone()
+    };
+    let next = |offset: u32| {
+        let mut body = first.payload.to_vec();
+        body[..4].copy_from_slice(&(offset | 1).to_be_bytes());
+        body
+    };
+    let second = next(16);
+    let third = next(32);
+    let mut last = next(48);
+    last[3] &= !1;
+    let mut r = Reassembler::new(ASSEMBLY_OVERHEAD + 32, 1, 100);
+    r.push(1, first.clone(), 0).unwrap();
+    assert_eq!(r.extend_contiguous(1, &header, &[&second, &third], 0), 0);
+    assert_eq!(r.usage(), (1, ASSEMBLY_OVERHEAD + 16));
+    assert_eq!(r.push_borrowed(1, header.clone(), &second, 0), Ok(None));
+    assert_eq!(
+        r.push_borrowed(1, header.clone(), &third, 0),
+        Err(Error::ResourceExhausted)
+    );
+    assert_eq!(r.usage(), (0, 0));
+
+    let mut r = Reassembler::new(ASSEMBLY_OVERHEAD + 64, 1, 100);
+    r.push(1, first, 0).unwrap();
+    assert_eq!(
+        r.extend_contiguous(1, &header, &[&second, &third, &last], 0),
+        2
+    );
+    assert_eq!(r.usage(), (1, ASSEMBLY_OVERHEAD + 48));
+    let completed = r.push_borrowed(1, header, &last, 0).unwrap().unwrap();
+    assert_eq!(completed.payload.as_ref(), &[1; 64]);
+    let slice = completed.payload.slice(0..1);
+    drop(completed);
+    assert_eq!(r.usage(), (0, 64));
+    drop(slice);
+    assert_eq!(r.usage(), (0, 0));
+}
+
+#[test]
+fn tp_batch_stops_at_gaps_overlaps_invalid_segments_and_expiry() {
+    let first = small_fragment(1, false);
+    let header = Message {
+        payload: Bytes::new(),
+        ..first.clone()
+    };
+    let mut second = first.payload.to_vec();
+    second[3] = 0x1f; // PRS_SOMEIP_00726 ignores reserved bits.
+    let mut gap = second.clone();
+    gap[3] = 0x31;
+    let mut r = Reassembler::new(4096, 2, 10);
+    r.push(1, first.clone(), 4).unwrap();
+    assert_eq!(r.extend_contiguous(2, &header, &[&second], 4), 0);
+    assert_eq!(
+        r.extend_contiguous(
+            1,
+            &Message {
+                session_id: 2,
+                ..header.clone()
+            },
+            &[&second],
+            4
+        ),
+        0
+    );
+    assert_eq!(r.extend_contiguous(1, &header, &[&second], 5), 0);
+    for invalid in [
+        &gap[..],
+        &first.payload,
+        &second[..3],
+        &second[..4],
+        &second[..19],
+    ] {
+        assert_eq!(r.extend_contiguous(1, &header, &[invalid, &second], 4), 0);
+    }
+    assert_eq!(r.extend_contiguous(1, &header, &[&second, &second], 4), 1);
+    r.push_borrowed(1, header.clone(), &gap, 4).unwrap();
+    let mut missing = second.clone();
+    missing[3] = 0x21;
+    assert_eq!(r.extend_contiguous(1, &header, &[&missing], 4), 0);
+    r.expire(14);
+    assert_eq!(r.usage(), (0, 0));
+    let mut immediate = Reassembler::new(4096, 1, 0);
+    immediate.push(1, first, 0).unwrap();
+    assert_eq!(immediate.extend_contiguous(1, &header, &[&second], 0), 0);
+}
+
+#[test]
+fn in_order_capacity_hint_preserves_budget_accounting_and_adapts() {
+    let mut r = Reassembler::new(128 * 1024, 2, 100);
+    let large = Message {
+        service_id: 0x6a61,
+        method_id: 0x8001,
+        client_id: 0,
+        session_id: 1,
+        interface_version: 1,
+        message_type: message_type::NOTIFICATION,
+        return_code: 0,
+        payload: Bytes::from(vec![0x5a; 65536]),
+    };
+    let tp = TpConfig {
+        datagram_budget: 1416,
+    };
+    let mut completed = None;
+    for part in segment_parts(&large, &tp).unwrap() {
+        let raw = part.encode();
+        let (header, payload) =
+            Message::decode_borrowed(&raw, usize::MAX, Default::default()).unwrap();
+        if let Some(msg) = r.push_borrowed(1, header, payload, 1).unwrap() {
+            completed = Some(msg);
+        }
+    }
+    let completed = completed.expect("64 KiB message completes");
+    assert_eq!(completed.payload, large.payload);
+    assert_eq!(r.last_in_order_len, 65536);
+    drop(completed);
+    assert_eq!(r.usage(), (0, 0));
+
+    // A smaller multi-segment message updates the hint downward and releases all budget.
+    let small = Message {
+        session_id: 2,
+        payload: Bytes::from(vec![0x33; 4096]),
+        ..large
+    };
+    let mut completed_small = None;
+    for part in segment_parts(&small, &tp).unwrap() {
+        let raw = part.encode();
+        let (header, payload) =
+            Message::decode_borrowed(&raw, usize::MAX, Default::default()).unwrap();
+        if let Some(msg) = r.push_borrowed(1, header, payload, 2).unwrap() {
+            completed_small = Some(msg);
+        }
+    }
+    let completed_small = completed_small.expect("4 KiB message completes");
+    assert_eq!(completed_small.payload, small.payload);
+    assert_eq!(r.last_in_order_len, 4096);
+    drop(completed_small);
+    assert_eq!(r.usage(), (0, 0));
+}

@@ -177,8 +177,46 @@ Tested on the ARM64 ↔ `x86_64` Gigabit link with `tests/acceptance/physical.py
 | --- | --- | --- |
 | 10 / 25 / 50 Hz (~84 / 210 / 419 Mbit/s) | 4800/4800, 0 drops | 4800/4800, 0 drops |
 | 50 Hz (16 real SDK receivers) | 4800/4800, 0 kernel drops | 4800/4800, 0 kernel drops |
-| 100 Hz (~892 Mbit/s line rate, 4 MiB buffers) | Python receiver 4800/4800 | 16 SDK receivers 4690/4800 (ARM64 single-core inbound reassembly bound) |
+| 100 Hz (~892 Mbit/s line rate, 4 MiB buffers) | Python receiver 4800/4800 | 16 SDK receivers 10/10 rounds 4800/4800, 0 drops (see [ARM64 100 Hz physical reception](#arm64-100hz-reception)) |
 | 200 Hz overload (~1.68 Gbit/s) | Expected drops; recovers immediately to 1600/1600 at 10 Hz | Expected drops; recovers immediately to 1600/1600 at 10 Hz |
+
+#### ARM64 100 Hz Physical Reception (2026-12-27)
+<a id="arm64-100hz-reception"></a>
+
+Linux `x86_64` (6 cores, kernel 7.2.15) sent 16-subscriber 64 KiB unicast events to Linux ARM64 (4 Cortex-A72 cores, kernel 6.18.60, `performance` governor) over wired GbE with MTU 1500. Both daemons used Release builds with `--workers 2`; all 16 receive sockets requested 4 MiB each and Linux reported 8 MiB each (none clamped by kernel limits).
+
+Each run warmed up with five publications at 50 Hz, then sent 300 publications of 64 KiB to 16 subscribers per tier (4,800 expected deliveries per round; 3 s per 100 Hz round) across one 50 Hz round and 10 consecutive 100 Hz rounds:
+
+| Rate Tier | Zero-Loss Rounds | Total Delivered | Per-Round Receive Span | Kernel Drops / Session Queue / TP Faults | Consumer Daemon Worker CPU (per round) |
+|---|---:|---:|---:|---|---|
+| 50 Hz | 1/1 | 4,800/4,800 | 5.988 s | All 0 | `someipx-io-0`: 2.46 s; `someipx-io-1`: 2.28 s |
+| 100 Hz | 10/10 | 48,000/48,000 | 2.993–2.999 s | `RcvbufErrors=0`, `session_queue_failure=0`, `tp_session_superseded=0`, `tp_timeouts=0` | `someipx-io-0`: 2.42–2.52 s (15 offloaded UDP/TP receivers); `someipx-io-1`: 2.27–2.71 s (1 local UDP/TP receiver, event bridge, 4 IPC writers) |
+
+Every round recorded zero duplicates and zero payload errors, remaining zero-loss even in rounds where `someipx-io-1` ran on `cpu0` alongside NIC softirqs. All 10 rounds were 3-second bursts; multi-minute or multi-hour continuous near-gigabit endurance remains unmeasured.
+
+### 2.3 Connected UDP batch reassembly replay
+<a id="tp-batch"></a>
+
+In a Linux ARM64 VM (4 vCPUs, kernel 7.0.14, Release), the single-threaded replay took **25.49 ms per 4,800 messages** with one datagram per decoder call and **18.64 ms** with up to 16, a 26.9% reduction in median elapsed time. Each run used the same binary in the order 1, 16, 16, 1. Six runs yielded 12 observations per width.
+
+The input consists of 16 independent reassemblers, each receiving 300 sequential 64 KiB notifications of 48 segments. Each burst contains 24 segments, processed individually or in groups of 16 then 8. Timing includes decoding, membership checks, reassembly, payload comparison and budget release. It excludes socket I/O, IPC and application callbacks. A separate Linux loopback test queues a 48-segment notification followed by a small notification and checks delivery order.
+
+See [ARM64 100 Hz physical reception](#arm64-100hz-reception) for end-to-end delivery. The 26.9% reduction applies only to replay time.
+
+Cross-compile on the development machine:
+
+```sh
+cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.31 \
+  -p someipx-daemon --features vendored-openssl --tests
+```
+
+Copy the executable `someipx_daemon-<hash>` from `target/aarch64-unknown-linux-gnu/release/deps/` to the Linux ARM64 test node as `daemon-tests`. Run there:
+
+```sh
+for i in 1 2 3 4 5 6; do
+  SOMEIPX_TP_EVENTS=300 ./daemon-tests tp_batch --nocapture --test-threads=1 || exit 1
+done
+```
 
 ---
 
@@ -202,7 +240,7 @@ Run on 2026-11-18 for 6 hours on the ARM64 ↔ `x86_64` physical link with bidir
 - **Cross-host single-call fixed overhead**: +29–32 µs P50 vs. vSomeIP 3.8.0 at 64 B / 1400 B stems from daemon-side Tokio task scheduling, per-shard state lock, byte-budget accounting, and single-writer forwarding; echo app CPU is on par.
 - **Same-domain multi-client shard serialization**: Partitioning runtime state by network domain eliminates cross-domain lock contention (`lock_contended == 0` under 4 domains × 8 clients at `--workers 4`); multiple local sessions attached to the *same* network domain share that domain's worker and `DomainShard` sequentially by design, contending on the shard lock only when multi-domain applications access that domain from other workers.
 - **Cross-process UDS queueing**: Single-writer UDS queueing adds ~22 µs across both hops; idle direct UDS writes were prototyped and rejected due to coordination complexity vs. marginal gain.
-- **Near-gigabit inbound reassembly**: The 4-core Cortex-A72 ARM64 node hits its single-worker inbound reassembly ceiling at 100 Hz × 16 subscribers × 64 KiB UDP.
+- **Sustained near-gigabit endurance**: The four-core Cortex-A72 passed 10 consecutive 3-second rounds at 100 Hz × 16 × 64 KiB with zero drops under `--workers 2` (see [ARM64 100 Hz physical reception](#arm64-100hz-reception)); sustained multi-minute/multi-hour near-gigabit endurance remains to be measured.
 - **Unmerged experiments**: Method-pattern indexes, domain-keyed member indexes, inline first-request proxy forwarding, immediate `WouldBlock` vectored retry, direct publish-result pop, idle UDS direct writes, split TCP readers, reused close-notify waits, stack `MaybeUninit` buffers, and empty-buffer TCP fast paths were evaluated and dropped (skipping redundant proxy ACKs was merged).
 
 ---
@@ -219,6 +257,42 @@ python3 tests/integration/loopback_business.py --burst --duration 3
 python3 tests/integration/loopback_business.py --network-check --duration 3
 python3 tests/integration/full_sessions.py
 ```
+
+### Automatic local IPC regression checks
+<a id="ipc-regression"></a>
+
+**Relative comparison.** The PR job runs the base revision and the proposed merge on the same Linux runner using the same driver. To reproduce on a development machine, run `cargo fetch --locked` and `python3 scripts/performance.py --build-only --output "$DIR"` in each checkout with distinct absolute output directories. Set `BASE_DIR` to the baseline and `BUILD_DIR` to the candidate. Use the same Rust toolchain, driver source and build options.
+
+```sh
+python3 scripts/performance.py --scenario ipc-reference \
+  --build "$BASE_DIR" "$BUILD_DIR" --output target/ipc-pair.json
+python3 scripts/summarize-performance.py --check relative target/ipc-pair.json \
+  > target/ipc-summary.json
+```
+
+The single client uses both async and registered completion with default workers, console error logging and no rate cap. Each case warms up with 50 calls, then measures 30,000 calls at 64 B and 1400 B or 3,000 at 64 KiB. Five rounds run by default. Each round reverses build and completion order relative to the previous round.
+
+For each case and metric, take the median of the paired percentage changes. A regression requires a change beyond the limit and a worse result in at least 80% of pairs. The relative limits are CI policy, separate from the absolute product targets.
+
+| Metric | Regression threshold |
+| --- | --- |
+| Calls/s | Decrease > 10% |
+| P50 / P99 | Increase > 10% / > 20% respectively |
+| Daemon plus applications CPU time per call | Increase > 10% |
+| Daemon or provider RSS | Increase > 10% and difference of medians > 1024 KiB for that process |
+
+**Absolute local Q01 check.** Cross-compile the Release binaries on the development machine. Copy `someipxd`, `someipxctl`, the `performance` example and `driver.sha256` (hex SHA-256 of `tests/performance/driver.rs` alone) into `BUILD_DIR` on the reference node. Run the following there with the two Python scripts. The check requires Linux aarch64, four Cortex-A72 cores and the `ondemand` governor. Keep kernel and background load consistent with [the baseline](#1-local-ipc-baseline).
+
+```sh
+python3 scripts/performance.py --scenario ipc-reference \
+  --build "$BUILD_DIR" --output target/ipc-arm64.json
+python3 scripts/summarize-performance.py --check arm64-q01 target/ipc-arm64.json \
+  > target/ipc-arm64-summary.json
+```
+
+The local [Q01 targets](../requirements.md) apply to each completion method. Compare the medians across rounds for P50 and throughput. Check provider RSS at every end-of-case sample. Cross-ECU throughput and peak RSS require separate measurements.
+
+Exit 0 means pass, 1 indicates regression, and 2 indicates invalid input such as missing rounds, fallback to centralized routing, errors, timeouts, drops or mismatched workloads. Inspect `check.failures` and the per-metric variation coefficients and pair counts in `paired_ipc`. CI retains raw and summary JSON in the `ipc-performance` artifact when available. Reproduce noisy cases on an idle node. Without `--check` the command only summarizes results.
 
 ### Local IPC, Multi-Domain Sharding Benchmark & Paired vSomeIP Run
 
@@ -256,7 +330,8 @@ python3 tests/performance/run_capacity_vm.py \
   --output "${run}-sdk"
 python3 tests/performance/summarize.py "$run/results.json" --output "$run/summary.json"
 
-python3 tests/acceptance/physical.py --topic udp-load --samples 200 --events 100 --repeats 3 --overload \
+python3 tests/acceptance/physical.py --topic udp-load --samples 200 --events 300 --repeats 3 --overload \
+  --target-100hz --sdk-consumer local --udp-receive-bytes 4194304 \
   --local-ssh <arm64-host> --local-root "$ARM64_BUILD" --local-ip <arm64-ip> --local-interface <arm64-iface> \
   --ssh <x86-host> --remote-root "$X86_BUILD" --remote-ip <x86-ip> --remote-interface <x86-iface> \
   --output target/udp-load

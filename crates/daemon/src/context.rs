@@ -133,8 +133,13 @@ impl DaemonContext {
     }
 
     #[cfg(unix)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.routers.lock().as_ref().map_or(1, Vec::len)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn session_worker(&self, domain: Option<&str>) -> usize {
-        let workers = self.routers.lock().as_ref().map_or(1, Vec::len);
+        let workers = self.worker_count();
         domain.map_or_else(
             || self.next_multidomain_worker.fetch_add(1, Ordering::Relaxed) % workers.max(1),
             |name| someipx_config::domain_worker(name, workers),
@@ -156,7 +161,35 @@ impl DaemonContext {
             Ok(()) => Ok(()),
             Err(error) => match error.into_inner() {
                 crate::execution::Incoming::Prepared(prepared) => Err(prepared),
-                crate::execution::Incoming::Raw(..) => unreachable!(),
+                crate::execution::Incoming::Raw(..)
+                | crate::execution::Incoming::UdpReceiver(_) => {
+                    unreachable!()
+                }
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn spawn_udp_receiver(
+        &self,
+        target: usize,
+        task: crate::outbound::UdpReceiverTask,
+    ) -> Result<(), Box<crate::outbound::UdpReceiverTask>> {
+        let pool = self.routers.lock();
+        let Some(senders) = pool.as_ref() else {
+            return Err(Box::new(task));
+        };
+        let Some(sender) = senders.get(target) else {
+            return Err(Box::new(task));
+        };
+        let incoming = crate::execution::Incoming::UdpReceiver(Box::new(task));
+        match sender.try_send(incoming) {
+            Ok(()) => Ok(()),
+            Err(error) => match error.into_inner() {
+                crate::execution::Incoming::UdpReceiver(task) => Err(task),
+                crate::execution::Incoming::Raw(..) | crate::execution::Incoming::Prepared(_) => {
+                    unreachable!()
+                }
             },
         }
     }
@@ -185,6 +218,8 @@ pub struct WorkerContext {
     outbound: OutboundRegistry,
     gateway: GatewayRegistry,
     telemetry: WorkerTelemetry,
+    #[cfg(unix)]
+    next_udp_receiver: Cell<usize>,
     #[cfg(all(test, unix))]
     latency_probe: Option<Rc<crate::host::latency::LatencyProbe>>,
 }
@@ -197,6 +232,8 @@ impl WorkerContext {
             outbound: OutboundRegistry::default(),
             gateway: GatewayRegistry::default(),
             telemetry: WorkerTelemetry::default(),
+            #[cfg(unix)]
+            next_udp_receiver: Cell::new(0),
             #[cfg(all(test, unix))]
             latency_probe: None,
         })
@@ -218,8 +255,16 @@ impl WorkerContext {
             outbound: OutboundRegistry::default(),
             gateway: GatewayRegistry::default(),
             telemetry: WorkerTelemetry::default(),
+            next_udp_receiver: Cell::new(0),
             latency_probe: Some(probe),
         })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn next_udp_receiver_slot(&self) -> usize {
+        let slot = self.next_udp_receiver.get();
+        self.next_udp_receiver.set(slot.wrapping_add(1));
+        slot
     }
 
     pub fn worker_index(&self) -> usize {

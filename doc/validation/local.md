@@ -76,15 +76,22 @@ ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 O
 #### 业务套接字缓冲区
 <a id="业务套接字缓冲区"></a>
 
-按域配置 UDP/TCP/TLS/DTLS 收发缓冲区请求值时，可运行以下专项检查验证平台设置、配置校验与端点重载隔离：
+按域配置 UDP/TCP/TLS/DTLS 收发缓冲区请求值时，可运行以下专项检查验证平台设置、配置校验与端点重载隔离。
+
+`network_smoke.py` 将状态中的 UDP 缓冲区与独立套接字的回读值比较，安全通信脚本核对 DTLS 自定义请求值。Linux 守护进程单元测试检查发送缓冲受限标志，将回环接收缓冲区设为 4096 字节，连续发送 128 个 1024 字节数据报且不读取，检查丢包计数增长，再关闭并重新绑定同一地址，确认计数隔离。
 
 ```sh
 cargo test --locked -p someipx-platform
 cargo test --locked -p someipx-daemon changed_buffer_settings
 python3 tests/integration/config_check.py
 python3 tests/integration/network_smoke.py
-python3 crates/platform/tests/verify_secure_daemon.py
+python3 tests/integration/ipv6_events.py
+OPENSSL_CLI="$(command -v openssl)" python3 crates/platform/tests/verify_secure_daemon.py
+# Linux
+cargo test --locked -p someipx-daemon udp_snapshot_tracks_clamping_overflow_and_socket_replacement
 ```
+
+Linux ARM64 虚拟机（内核 7.0.14）通过了回环接收队列溢出与套接字重建测试。macOS ARM64 通过了 IPv4 状态查询以及 IPv6 单播、组播和 DTLS 测试。这些测试未测量物理链路丢包率或目标 ECU 吞吐量。
 
 ### 2.3 C SDK 与发布交付包验证
 <a id="23-c-sdk-与发布交付包验证"></a>
@@ -105,6 +112,8 @@ sh scripts/package.sh
 #### 在 GitHub Actions 发布 SDK
 
 [主 CI](../../.github/workflows/ci.yml)运行 Linux x86-64、Linux ARM64 回归和 Windows 核心检查。[macOS CI](../../.github/workflows/ci-macos.yml)独立运行，同一分支或 PR 有新提交时取消旧的 Mac 回归。PR 运行调试回归，推送到 `main` 后运行含 Release 模式编译的完整回归。日常检查包含打包脚本单元测试，不生成 SDK 压缩包。
+
+PR 还会在 Linux x86-64 节点上独立运行 [Release 构建的 IPC 性能配对比较](performance.md#ipc-regression)。
 
 手动运行 **Release** 时，[打包工作流](../../.github/workflows/package.yml)先并行构建 Linux x86-64 和 Linux ARM64 两个包。Linux GNU 使用 Zig 指定 glibc 2.31 基线并检查符号版本。单独运行 **SDK package** 可交叉验证 Windows GNU 包，该包只做解包与离线编译检查。
 

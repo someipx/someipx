@@ -113,6 +113,179 @@ fn period_in(runtime: &someipx_runtime::Runtime, key: &ServiceKey) -> Option<u64
 fn current_period(runtime: &someipx_runtime::Runtime, key: &ServiceKey) -> Option<u64> {
     period_in(runtime, key)
 }
+fn drain_one_receiver(
+    k: &ServiceKey,
+    receiver: &mut Receiver,
+    routes: &BTreeMap<ServiceKey, Route>,
+    state: &std::sync::Arc<someipx_runtime::Runtime>,
+    failed: &mut Vec<(ServiceKey, SubscriptionState)>,
+) {
+    let expected_period = receiver.period;
+    let mut period_ok: Option<bool> = None;
+    let check_period = |cache: &mut Option<bool>| {
+        *cache.get_or_insert_with(|| current_period(state, k) == Some(expected_period))
+    };
+
+    if !receiver.multicast.is_empty() {
+        let mut multicast_messages = Vec::new();
+        // The group cursor is a key, so a removed group needs no special
+        // handling. Split the ordered map into disjoint ranges to wrap once.
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let last = receiver.last_multicast_group;
+        let mut remaining = 16;
+        let mut failed_multicast = Vec::new();
+        for range in [(Excluded(last), Unbounded), (Unbounded, Included(last))] {
+            for (&group, (_, socket)) in receiver.multicast.range_mut(range).take(remaining) {
+                receiver.last_multicast_group = group;
+                remaining -= 1;
+                if !receiver.active.contains(&group) {
+                    continue;
+                }
+                match socket.try_recv() {
+                    Ok((m, source))
+                        if source == receiver.source
+                            && m.service_id == k.service_id
+                            && m.interface_version == k.major
+                            && m.message_type == message_type::NOTIFICATION
+                            && receiver.events.contains(&m.method_id) =>
+                    {
+                        if check_period(&mut period_ok) {
+                            multicast_messages.push((m, group));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => {
+                        if !check_period(&mut period_ok) {
+                            return;
+                        }
+                        static MCAST_RECV_ERR_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = MCAST_RECV_ERR_RATE.check() {
+                            log::warn!(
+                                target: "network.event",
+                                "event=multicast_receiver_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} peer={} kind={:?} error={e}{}",
+                                k.domain,
+                                k.service_id,
+                                k.instance_id,
+                                k.major,
+                                receiver.source,
+                                e.kind(),
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
+                        state.record_failure(
+                            "subscription_failures",
+                            serde_json::json!({
+                                "service": api(k),
+                                "group": group,
+                                "peer": receiver.source,
+                                "stage": "multicast_receive",
+                                "error": format!("{:?}", e.kind()),
+                            }),
+                        );
+                        failed_multicast.push(group);
+                    }
+                }
+            }
+        }
+        for group in failed_multicast {
+            receiver.multicast.remove(&group);
+            receiver.active.remove(&group);
+            failed.push((k.clone(), SubscriptionState::Recovering));
+        }
+        for (message, group) in multicast_messages {
+            if let Some(remote) = routes.get(k)
+                && let Some(member) =
+                    remote.interface.events.iter().find(|member| {
+                        member.id == message.method_id && member.groups.contains(&group)
+                    })
+            {
+                let field = remote
+                    .interface
+                    .fields
+                    .iter()
+                    .any(|field| field.notifier == Some(member.id));
+                let wire_prefix = remote
+                    .interface
+                    .member_e2e(member.id)
+                    .is_some_and(|c| !c.protection.profile.method())
+                    .then(|| message.protection_prefix());
+                receiver.notification(k, member, field, wire_prefix, message.payload.into(), state);
+            }
+        }
+    }
+
+    for _ in 0..16 {
+        match receiver.udp.try_recv() {
+            Ok((m, source))
+                if source == receiver.source
+                    && m.service_id == k.service_id
+                    && m.interface_version == k.major
+                    && m.message_type == message_type::NOTIFICATION
+                    && receiver.events.contains(&m.method_id) =>
+            {
+                if !check_period(&mut period_ok) {
+                    break;
+                }
+                let Some(remote) = routes.get(k) else {
+                    continue;
+                };
+                let Some(member) = remote.interface.events.iter().find(|e| e.id == m.method_id)
+                else {
+                    continue;
+                };
+                let field = remote
+                    .interface
+                    .fields
+                    .iter()
+                    .any(|field| field.notifier == Some(member.id));
+                let wire_prefix = remote
+                    .interface
+                    .member_e2e(member.id)
+                    .is_some_and(|c| !c.protection.profile.method())
+                    .then(|| m.protection_prefix());
+                receiver.notification(k, member, field, wire_prefix, m.payload.into(), state);
+            }
+            Ok(_) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e) => {
+                if !check_period(&mut period_ok) {
+                    break;
+                }
+                state.record_failure(
+                    "subscription_failures",
+                    serde_json::json!({
+                        "service": api(k),
+                        "peer": receiver.source,
+                        "stage": "notification_receive",
+                        "error": format!("{:?}", e.kind()),
+                    }),
+                );
+                failed.push((
+                    k.clone(),
+                    if e.kind() == std::io::ErrorKind::OutOfMemory {
+                        SubscriptionState::Rejected
+                    } else {
+                        SubscriptionState::Recovering
+                    },
+                ));
+                break;
+            }
+        }
+    }
+}
 const STATIC_FIELD_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const STATIC_FIELD_CACHE_ENTRY_BYTES: usize = 128;
 struct PendingSample {
@@ -1334,168 +1507,22 @@ impl TransportBridge {
         routes: &BTreeMap<ServiceKey, Route>,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
     ) -> bool {
-        if self.receivers.is_empty() {
+        let total = self.receivers.len();
+        if total == 0 {
             return false;
         }
         // Each receive has an absolute deadline; keep the total pass bounded to 16 receivers.
-        let keys: Vec<_> = self.receivers.keys().cloned().collect();
+        let start = self.cursor % total;
+        let limit = total.min(16);
         let mut failed = Vec::new();
-        for index in 0..keys.len().min(16) {
-            let k = &keys[(self.cursor + index) % keys.len()];
-            let receiver = self.receivers.get_mut(k).unwrap();
-            if current_period(state, k) != Some(receiver.period) {
-                continue;
-            }
-            let mut multicast_messages = Vec::new();
-            // The group cursor is a key, so a removed group needs no special
-            // handling. Split the ordered map into disjoint ranges to wrap once.
-            use std::ops::Bound::{Excluded, Included, Unbounded};
-            let last = receiver.last_multicast_group;
-            let mut remaining = 16;
-            let mut failed_multicast = Vec::new();
-            for range in [(Excluded(last), Unbounded), (Unbounded, Included(last))] {
-                for (&group, (_, socket)) in receiver.multicast.range_mut(range).take(remaining) {
-                    receiver.last_multicast_group = group;
-                    remaining -= 1;
-                    if !receiver.active.contains(&group) {
-                        continue;
-                    }
-                    match socket.try_recv() {
-                        Ok((m, source))
-                            if source == receiver.source
-                                && m.service_id == k.service_id
-                                && m.interface_version == k.major
-                                && m.message_type == message_type::NOTIFICATION
-                                && receiver.events.contains(&m.method_id) =>
-                        {
-                            multicast_messages.push((m, group));
-                        }
-                        Ok(_) => {}
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(e) => {
-                            static MCAST_RECV_ERR_RATE: someipx_observability::RateLimiter =
-                                someipx_observability::RateLimiter::protocol();
-                            if let Some(suppressed) = MCAST_RECV_ERR_RATE.check() {
-                                log::warn!(
-                                    target: "network.event",
-                                    "event=multicast_receiver_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} peer={} kind={:?} error={e}{}",
-                                    k.domain,
-                                    k.service_id,
-                                    k.instance_id,
-                                    k.major,
-                                    receiver.source,
-                                    e.kind(),
-                                    someipx_observability::Suppressed(suppressed)
-                                );
-                            }
-                            state.record_failure(
-                                "subscription_failures",
-                                serde_json::json!({
-                                    "service": api(k),
-                                    "group": group,
-                                    "peer": receiver.source,
-                                    "stage": "multicast_receive",
-                                    "error": format!("{:?}", e.kind()),
-                                }),
-                            );
-                            failed_multicast.push(group);
-                        }
-                    }
-                }
-            }
-            for group in failed_multicast {
-                receiver.multicast.remove(&group);
-                receiver.active.remove(&group);
-                failed.push((k.clone(), SubscriptionState::Recovering));
-            }
-            for (message, group) in multicast_messages {
-                if let Some(remote) = routes.get(k)
-                    && let Some(member) = remote.interface.events.iter().find(|member| {
-                        member.id == message.method_id && member.groups.contains(&group)
-                    })
-                {
-                    let field = remote
-                        .interface
-                        .fields
-                        .iter()
-                        .any(|field| field.notifier == Some(member.id));
-                    let wire_prefix = remote
-                        .interface
-                        .member_e2e(member.id)
-                        .is_some_and(|c| !c.protection.profile.method())
-                        .then(|| message.protection_prefix());
-                    receiver.notification(
-                        k,
-                        member,
-                        field,
-                        wire_prefix,
-                        message.payload.into(),
-                        state,
-                    );
-                }
-            }
-            for _ in 0..16 {
-                match receiver.udp.try_recv() {
-                    Ok((m, source))
-                        if source == receiver.source
-                            && m.service_id == k.service_id
-                            && m.interface_version == k.major
-                            && m.message_type == message_type::NOTIFICATION
-                            && receiver.events.contains(&m.method_id) =>
-                    {
-                        let Some(remote) = routes.get(k) else {
-                            continue;
-                        };
-                        let Some(member) =
-                            remote.interface.events.iter().find(|e| e.id == m.method_id)
-                        else {
-                            continue;
-                        };
-                        let field = remote
-                            .interface
-                            .fields
-                            .iter()
-                            .any(|field| field.notifier == Some(member.id));
-                        let wire_prefix = remote
-                            .interface
-                            .member_e2e(member.id)
-                            .is_some_and(|c| !c.protection.profile.method())
-                            .then(|| m.protection_prefix());
-                        receiver.notification(
-                            k,
-                            member,
-                            field,
-                            wire_prefix,
-                            m.payload.into(),
-                            state,
-                        );
-                    }
-                    Ok(_) => continue,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(e) => {
-                        state.record_failure("subscription_failures",serde_json::json!({"service":api(k),"peer":receiver.source,"stage":"notification_receive","error":format!("{:?}",e.kind())}));
-                        failed.push((
-                            k.clone(),
-                            if e.kind() == std::io::ErrorKind::OutOfMemory {
-                                SubscriptionState::Rejected
-                            } else {
-                                SubscriptionState::Recovering
-                            },
-                        ));
-                        break;
-                    }
-                }
+        let mut visited = 0usize;
+        for (k, receiver) in self.receivers.iter_mut().skip(start).take(limit) {
+            drain_one_receiver(k, receiver, routes, state, &mut failed);
+            visited += 1;
+        }
+        if visited < limit {
+            for (k, receiver) in self.receivers.iter_mut().take(limit - visited) {
+                drain_one_receiver(k, receiver, routes, state, &mut failed);
             }
         }
         let had_failure = !failed.is_empty();
@@ -1513,9 +1540,7 @@ impl TransportBridge {
                 );
             }
         }
-        if !keys.is_empty() {
-            self.cursor = (self.cursor + 16) % keys.len();
-        }
+        self.cursor = (start + limit) % total;
         had_failure
     }
     fn message(

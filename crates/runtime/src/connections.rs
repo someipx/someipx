@@ -96,7 +96,23 @@ pub enum State {
     Closed,
     Retired,
 }
+#[derive(Serialize)]
+pub struct UdpBuffers {
+    pub receive_requested_bytes: u32,
+    pub send_requested_bytes: u32,
+    pub receive_actual_bytes: usize,
+    pub send_actual_bytes: usize,
+    pub receive_limited: bool,
+    pub send_limited: bool,
+}
+
+struct UdpDiagnostics {
+    buffers: Option<UdpBuffers>,
+    drops: Box<dyn Fn() -> Option<u32> + Send + Sync>,
+}
+
 struct Entry {
+    udp: Option<UdpDiagnostics>,
     identity: Identity,
     weight: usize,
     session: Option<u64>,
@@ -110,10 +126,15 @@ struct Entry {
 impl Entry {
     fn snapshot(&self, id: u64) -> serde_json::Value {
         let (queue_items, queue_bytes) = self.queue.load();
-        serde_json::json!({"id":id,"domain":self.identity.domain,"services":self.identity.services.iter().take(64).collect::<Vec<_>>(),"services_truncated":self.identity.services.len().saturating_sub(64),
+        let mut record = serde_json::json!({"id":id,"domain":self.identity.domain,"services":self.identity.services.iter().take(64).collect::<Vec<_>>(),"services_truncated":self.identity.services.len().saturating_sub(64),
             "session_id":self.session,"role":self.identity.role,"transport":self.identity.transport,"local":self.identity.local.filter(|p|p.port()!=0),"local_bind_address":self.identity.local.filter(|p|p.port()==0).map(|p|p.ip()),"peer":self.identity.peer,"state":self.state,
             "state_age_ms":self.since.elapsed().as_millis(),"incarnation":self.incarnation,"socket_ready":self.state==State::Ready,
-            "queue_items":queue_items,"queue_bytes":queue_bytes,"datagram_retained_bytes":self.datagram_budget.as_ref().map(|b| b.used()),"error_kind":self.error})
+            "queue_items":queue_items,"queue_bytes":queue_bytes,"datagram_retained_bytes":self.datagram_budget.as_ref().map(|b| b.used()),"error_kind":self.error});
+        if let Some(udp) = &self.udp {
+            record["udp_buffers"] = serde_json::json!(udp.buffers);
+            record["udp_socket_drops"] = serde_json::json!((udp.drops)());
+        }
+        record
     }
 }
 struct Fault {
@@ -316,6 +337,7 @@ impl Monitor {
                     incarnation: 0,
                     queue: Arc::clone(&queue),
                     datagram_budget: None,
+                    udp: None,
                     error: None,
                 },
             );
@@ -432,6 +454,22 @@ impl Monitor {
     }
 }
 impl Connection {
+    /// The sampler runs under the monitor lock. It must be nonblocking and
+    /// must not retain the socket or call back into the monitor.
+    pub fn observe_udp(
+        &self,
+        buffers: Option<UdpBuffers>,
+        drops: impl Fn() -> Option<u32> + Send + Sync + 'static,
+    ) {
+        let mut book = self.0.monitor.0.lock();
+        if let Some(entry) = self.0.id.and_then(|id| book.entries.get_mut(&id)) {
+            entry.udp = Some(UdpDiagnostics {
+                buffers,
+                drops: Box::new(drops),
+            });
+        }
+    }
+
     /// Read the receiver's actual reservations at snapshot time, including
     /// completed payloads still owned by a downstream consumer.
     pub fn observe_datagram_budget(&self, budget: &someipx_wire::ByteBudget) {

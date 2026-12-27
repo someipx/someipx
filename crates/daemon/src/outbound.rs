@@ -4,7 +4,7 @@ use crate::context::WorkerContext;
 use crate::stream_send::RcTcpWrite;
 use someipx_config::{ClientIdPrefix, SecurityProfile, ServiceContract, Transport};
 use someipx_runtime::limits::*;
-use someipx_wire::protocol::{message_type, return_code};
+use someipx_wire::protocol::{HEADER_BYTES, message_type, return_code};
 use someipx_wire::{
     Message, Reassembler, TcpDecoder, TpConfig, decode_datagram, decode_datagram_owned,
     segment_parts,
@@ -15,9 +15,11 @@ use std::{
     io,
     net::SocketAddr,
     rc::{Rc, Weak},
+    sync::{Arc, Weak as SyncWeak},
     task::Poll,
     time::Duration,
 };
+type SharedMembers = Arc<parking_lot::RwLock<Vec<SyncWeak<ServiceContract>>>>;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
@@ -78,7 +80,7 @@ struct Call {
 struct Inner {
     ctx: Rc<WorkerContext>,
     route: crate::remote::Route,
-    service: Rc<ServiceContract>,
+    service: Arc<ServiceContract>,
     network_interface: String,
     network_generation: Option<u64>,
     client_id_prefix: ClientIdPrefix,
@@ -103,9 +105,9 @@ impl Drop for Inner {
                 .method_members
                 .borrow()
                 .iter()
-                .filter_map(Weak::upgrade)
+                .filter_map(SyncWeak::upgrade)
                 .any(|member| {
-                    member.key() == self.service.key() && !Rc::ptr_eq(&member, &self.service)
+                    member.key() == self.service.key() && !Arc::ptr_eq(&member, &self.service)
                 });
             let notifications = association
                 .shared
@@ -145,7 +147,7 @@ impl Outbound {
         Self {
             inner: Rc::new(Inner {
                 ctx,
-                service: Rc::new(route.interface.clone()),
+                service: Arc::new(route.interface.clone()),
                 local: SocketAddr::new(domain.address, 0),
                 route,
                 network_interface: domain.interface.clone(),
@@ -288,7 +290,7 @@ impl Outbound {
             let association = acquire(definition, self.inner.service.clone())?;
             let mut methods = association.shared.method_members.borrow_mut();
             methods.retain(|member| member.strong_count() != 0);
-            methods.push(Rc::downgrade(&self.inner.service));
+            methods.push(Arc::downgrade(&self.inner.service));
             drop(methods);
             self.inner
                 .actors
@@ -378,9 +380,9 @@ struct Shared {
     readiness: RefCell<Readiness>,
     reserved_client: Cell<Option<Rc<ClientId>>>,
     client_id: Cell<u16>,
-    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+    members: SharedMembers,
     members_version: Cell<u64>,
-    method_members: RefCell<Vec<Weak<ServiceContract>>>,
+    method_members: RefCell<Vec<SyncWeak<ServiceContract>>>,
     notifications: RefCell<HashMap<(u16, u8), NotificationSink>>,
     wake: tokio::sync::Notify,
     diagnostic: RefCell<Option<someipx_runtime::connections::Connection>>,
@@ -391,7 +393,7 @@ impl Shared {
             readiness: RefCell::new(Readiness::new()),
             reserved_client: Cell::new(None),
             client_id: Cell::new(0),
-            members: Rc::new(RefCell::new(Vec::new())),
+            members: Arc::new(parking_lot::RwLock::new(Vec::new())),
             members_version: Cell::new(1),
             method_members: RefCell::new(Vec::new()),
             notifications: RefCell::new(HashMap::new()),
@@ -406,9 +408,9 @@ impl Shared {
     fn service_keys(&self) -> Vec<someipx_ipc::ServiceKey> {
         let mut services: Vec<_> = self
             .members
-            .borrow()
+            .read()
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(SyncWeak::upgrade)
             .map(|s| someipx_ipc::ServiceKey {
                 domain: s.domain.clone(),
                 service_id: s.service_id,
@@ -509,7 +511,7 @@ fn new_association(definition: Definition, next: u32) -> io::Result<Rc<Associati
         task,
     }))
 }
-fn acquire(definition: Definition, service: Rc<ServiceContract>) -> io::Result<Rc<Association>> {
+fn acquire(definition: Definition, service: Arc<ServiceContract>) -> io::Result<Rc<Association>> {
     let ctx = definition.ctx.clone();
     let mut entries = ctx.outbound().associations.borrow_mut();
     entries.retain(|entry| entry.strong_count() != 0);
@@ -524,9 +526,9 @@ fn acquire(definition: Definition, service: Rc<ServiceContract>) -> io::Result<R
         entries.push(Rc::downgrade(&association));
         association
     };
-    let mut members = association.shared.members.borrow_mut();
+    let mut members = association.shared.members.write();
     members.retain(|member| member.strong_count() != 0);
-    members.push(Rc::downgrade(&service));
+    members.push(Arc::downgrade(&service));
     drop(members);
     association.shared.bump_members();
     association.shared.wake.notify_one();
@@ -553,7 +555,7 @@ pub fn release_notifications(
                 .method_members
                 .borrow()
                 .iter()
-                .filter_map(Weak::upgrade)
+                .filter_map(SyncWeak::upgrade)
                 .any(|member| {
                     member.domain == service.domain
                         && member.service_id == service.service_id
@@ -571,7 +573,7 @@ pub fn release_notifications(
 }
 pub struct Notifications {
     association: Rc<Association>,
-    _service: Rc<ServiceContract>,
+    _service: Arc<ServiceContract>,
     token: Rc<()>,
     key: (u16, u8),
     messages: mpsc::Receiver<Message>,
@@ -647,7 +649,7 @@ impl Notifications {
             security,
             transport,
         };
-        let service = Rc::new(route.interface.clone());
+        let service = Arc::new(route.interface.clone());
         let association = acquire(definition, service.clone())?;
         if association
             .shared
@@ -763,13 +765,20 @@ impl Notifications {
         self.association.shared.wake.notify_one();
     }
 }
-fn known_tp(members: &RefCell<Vec<Weak<ServiceContract>>>, message: &Message) -> bool {
-    members.borrow().iter().filter_map(Weak::upgrade).any(|s| {
-        s.service_id == message.service_id
-            && s.major == message.interface_version
-            && (s.methods.iter().any(|m| m.id == message.method_id)
-                || s.events.iter().any(|e| e.id == message.method_id))
-    })
+fn known_tp(
+    members: &parking_lot::RwLock<Vec<SyncWeak<ServiceContract>>>,
+    message: &Message,
+) -> bool {
+    members
+        .read()
+        .iter()
+        .filter_map(SyncWeak::upgrade)
+        .any(|s| {
+            s.service_id == message.service_id
+                && s.major == message.interface_version
+                && (s.methods.iter().any(|m| m.id == message.method_id)
+                    || s.events.iter().any(|e| e.id == message.method_id))
+        })
 }
 #[derive(Clone)]
 struct Definition {
@@ -1305,77 +1314,115 @@ async fn deliver_datagram_event(
         }
     }
 }
-/// Process every message from this bounded datagram before a downstream await.
+const UDP_BATCH_SIZE: usize = 16;
+// A short recvmmsg does not imply Pending: the next datagram may already
+// be ready. Bound consecutive work even when every receive completes inline
+// so the same reactor can drain SDK session queues.
+#[derive(Default)]
+struct ReceiveBurst {
+    count: usize,
+    saw_tp: bool,
+}
+
+impl ReceiveBurst {
+    fn capacity(&self) -> usize {
+        let limit = if self.saw_tp {
+            NETWORK_DATAGRAM_BURST
+        } else {
+            UDP_BATCH_SIZE
+        };
+        (limit - self.count).min(UDP_BATCH_SIZE)
+    }
+
+    async fn account(&mut self, count: usize, saw_tp: bool) {
+        self.count += count;
+        self.saw_tp |= saw_tp;
+        if self.capacity() == 0 {
+            *self = Self::default();
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Process every message in this receive batch before a downstream await.
 /// Otherwise a queued prefix could move a later TP segment's reception time.
 #[allow(clippy::too_many_arguments)]
-fn datagram_slice_events(
-    raw: &[u8],
+fn datagram_batch_events(
+    mut frames: &[&[u8]],
     receive_return_code: someipx_wire::ReceiveReturnCode,
-    members: &RefCell<Vec<Weak<ServiceContract>>>,
+    members: &parking_lot::RwLock<Vec<SyncWeak<ServiceContract>>>,
     reassembly: &mut Reassembler,
     origin: Instant,
     received_at: Instant,
     diagnostic: &someipx_runtime::connections::Connection,
     out: &mut Vec<Event>,
 ) -> bool {
-    let single_frame = raw.len() >= 16
-        && (u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize).checked_add(8)
-            == Some(raw.len());
-    if !single_frame {
-        return datagram_events(
-            decode_datagram(raw, usize::MAX, receive_return_code),
-            members,
-            reassembly,
-            origin,
-            received_at,
-            diagnostic,
-            out,
-        );
-    }
     let received_ms = received_at.duration_since(origin).as_millis() as u64;
-    let (header, payload) = match Message::decode_borrowed(raw, usize::MAX, receive_return_code) {
-        Ok(decoded) => decoded,
-        Err(error) => {
-            diagnostic.decode_failure(&error);
-            return false;
+    let mut saw_tp = false;
+    while let Some((&raw, rest)) = frames.split_first() {
+        frames = rest;
+        let single_frame = raw.len() >= HEADER_BYTES
+            && (u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize).checked_add(8)
+                == Some(raw.len());
+        if !single_frame {
+            saw_tp |= datagram_events(
+                decode_datagram(raw, usize::MAX, receive_return_code),
+                members,
+                reassembly,
+                origin,
+                received_at,
+                diagnostic,
+                out,
+            );
+            continue;
         }
-    };
-    let is_tp = header.message_type & message_type::TP_FLAG != 0;
-    if is_tp && !known_tp(members, &header) {
-        return true;
+        let (header, payload) = match Message::decode_borrowed(raw, usize::MAX, receive_return_code)
+        {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                diagnostic.decode_failure(&error);
+                continue;
+            }
+        };
+        let is_tp = header.message_type & message_type::TP_FLAG != 0;
+        saw_tp |= is_tp;
+        if is_tp && !known_tp(members, &header) {
+            continue;
+        }
+        let fields = Message {
+            payload: Default::default(),
+            ..header
+        };
+        match reassembly.push_borrowed(1, header, payload, received_ms) {
+            Ok(Some(message)) => out.push(Event::Message(message, received_at)),
+            Ok(None) if !frames.is_empty() => {
+                // Connected UDP fixes the peer. Equal frame size and identical
+                // SOME/IP header imply the same validated member, session and code.
+                let mut bodies = [&[][..]; UDP_BATCH_SIZE - 1];
+                let mut count = 0;
+                for (body, next) in bodies.iter_mut().zip(frames) {
+                    if next.len() != raw.len() || next[..HEADER_BYTES] != raw[..HEADER_BYTES] {
+                        break;
+                    }
+                    *body = &next[HEADER_BYTES..];
+                    count += 1;
+                }
+                let used = reassembly.extend_contiguous(1, &fields, &bodies[..count], received_ms);
+                frames = &frames[used..];
+            }
+            Err(someipx_wire::Error::ResourceExhausted) => out.push(Event::Rejected(
+                fields,
+                protocol(someipx_wire::Error::ResourceExhausted),
+                received_at,
+            )),
+            Ok(None) | Err(_) => {}
+        }
     }
-    let header_fields = (
-        header.service_id,
-        header.method_id,
-        header.client_id,
-        header.session_id,
-        header.interface_version,
-        header.message_type,
-        header.return_code,
-    );
-    match reassembly.push_borrowed(1, header, payload, received_ms) {
-        Ok(Some(message)) => out.push(Event::Message(message, received_at)),
-        Err(someipx_wire::Error::ResourceExhausted) => out.push(Event::Rejected(
-            Message {
-                service_id: header_fields.0,
-                method_id: header_fields.1,
-                client_id: header_fields.2,
-                session_id: header_fields.3,
-                interface_version: header_fields.4,
-                message_type: header_fields.5,
-                return_code: header_fields.6,
-                payload: Default::default(),
-            },
-            protocol(someipx_wire::Error::ResourceExhausted),
-            received_at,
-        )),
-        Ok(None) | Err(_) => {}
-    }
-    is_tp
+    saw_tp
 }
 fn datagram_events(
     messages: Vec<Result<Message, someipx_wire::Error>>,
-    members: &RefCell<Vec<Weak<ServiceContract>>>,
+    members: &parking_lot::RwLock<Vec<SyncWeak<ServiceContract>>>,
     reassembly: &mut Reassembler,
     origin: Instant,
     received_at: Instant,
@@ -1436,8 +1483,65 @@ struct PacedSendJob {
     next_send: tokio::time::Instant,
 }
 
+enum UdpWriteHandle {
+    Local(Rc<tokio::net::UdpSocket>),
+    #[cfg(unix)]
+    Offloaded {
+        raw: std::net::UdpSocket,
+        // Registered with WRITABLE interest only on first WouldBlock so the
+        // domain reactor never receives EPOLLIN wakeups for offloaded sockets.
+        writable: Option<tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>>,
+    },
+}
+
+impl UdpWriteHandle {
+    fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(socket) => socket.try_send(buf),
+            #[cfg(unix)]
+            Self::Offloaded { raw, .. } => raw.send(buf),
+        }
+    }
+
+    async fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Local(socket) => socket.send(buf).await,
+            #[cfg(unix)]
+            Self::Offloaded { raw, writable } => {
+                if writable.is_none() {
+                    let dup = raw.try_clone()?;
+                    *writable = Some(tokio::io::unix::AsyncFd::with_interest(
+                        std::os::unix::io::OwnedFd::from(dup),
+                        tokio::io::Interest::WRITABLE,
+                    )?);
+                }
+                let fd = writable.as_ref().unwrap();
+                loop {
+                    let mut guard = fd.writable().await?;
+                    match raw.send(buf) {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            guard.clear_ready();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn local_socket(&self) -> Option<&tokio::net::UdpSocket> {
+        match self {
+            Self::Local(socket) => Some(socket),
+            #[cfg(unix)]
+            Self::Offloaded { .. } => None,
+        }
+    }
+}
+
 async fn send_udp_segment(
-    write: &tokio::net::UdpSocket,
+    write: &mut UdpWriteHandle,
     job: &SendJob,
     segment: &someipx_wire::Segment,
     bytes: &mut Vec<u8>,
@@ -1465,7 +1569,7 @@ async fn send_udp_segment(
 }
 
 async fn write_udp_request_unpaced(
-    write: &tokio::net::UdpSocket,
+    write: &mut UdpWriteHandle,
     job: &SendJob,
     segments: &[someipx_wire::Segment],
     bytes: &mut Vec<u8>,
@@ -1481,11 +1585,13 @@ async fn write_udp_request_unpaced(
         }
         remaining(job.deadline)?;
         #[cfg(target_os = "linux")]
-        if total > 1 {
+        if total > 1
+            && let Some(local_write) = write.local_socket()
+        {
             let burst_end =
                 (((index / NETWORK_DATAGRAM_BURST) + 1) * NETWORK_DATAGRAM_BURST).min(total);
             if let Some(batch) = someipx_transport::datagram::try_send_segments(
-                write,
+                local_write,
                 None,
                 &segments[index..burst_end],
                 None,
@@ -1516,88 +1622,209 @@ async fn write_udp_request_unpaced(
     }
     Ok(())
 }
-async fn datagram(
-    socket: Rc<tokio::net::UdpSocket>,
-    budget: usize,
-    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+#[cfg(unix)]
+pub(crate) struct UdpReceiverTask {
+    socket: std::net::UdpSocket,
+    members: SharedMembers,
     tp_timeout_ms: u64,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
+    reader_tx: mpsc::Sender<Event>,
+}
+
+#[cfg(unix)]
+pub(crate) async fn run_udp_receiver(
+    task: UdpReceiverTask,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let socket = match tokio::net::UdpSocket::from_std(task.socket) {
+        Ok(socket) => socket,
+        Err(e) => {
+            let _ = task.reader_tx.send(Event::Failed(e)).await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = stop.changed() => {},
+        _ = datagram_receive_loop(
+            &socket,
+            task.members,
+            task.tp_timeout_ms,
+            task.receive_return_code,
+            task.diagnostic,
+            task.reader_tx,
+            None,
+        ) => {},
+    }
+}
+
+async fn datagram_receive_loop(
+    read: &tokio::net::UdpSocket,
+    members: SharedMembers,
+    tp_timeout_ms: u64,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    receiver: someipx_runtime::connections::Connection,
+    reader_tx: mpsc::Sender<Event>,
+    reader_readiness: Option<Readiness>,
+) {
+    let mut batch = someipx_transport::datagram::UdpRecvBatch::new();
+    let mut ready_events = Vec::with_capacity(8);
+    let decoder_diagnostic = receiver.clone();
+    let receive_budget = someipx_wire::ByteBudget::new(TP_RECEIVER_BYTES);
+    receiver.observe_datagram_budget(&receive_budget);
+    let mut reassembly =
+        Reassembler::with_budget(receive_budget, TP_RECEIVER_SESSIONS, tp_timeout_ms)
+            .observe_failures(move |_, id, failure| receiver.reassembly_failure(None, id, failure));
+    let start = Instant::now();
+    let mut expiry = tokio::time::interval(NETWORK_RECONCILE);
+    let mut burst = ReceiveBurst::default();
+    loop {
+        if burst.saw_tp {
+            // Keep multi-segment TP bursts on recvmmsg instead of dropping
+            // back to single-datagram try_recv after a partial read.
+            batch.clear_short();
+        }
+        let received = tokio::select! {
+            _ = reader_tx.closed() => break,
+            _ = expiry.tick(), if !reassembly.is_empty() => { reassembly.expire(start.elapsed().as_millis() as u64); continue; },
+            received = batch.recv_batch(read, burst.capacity()) => received,
+        };
+        match received {
+            Ok(batch_len) => {
+                let received_at = Instant::now();
+                ready_events.clear();
+                let mut frames = [&[][..]; UDP_BATCH_SIZE];
+                for (idx, frame) in frames[..batch_len].iter_mut().enumerate() {
+                    *frame = batch.slot(idx).0;
+                }
+                let saw_tp = datagram_batch_events(
+                    &frames[..batch_len],
+                    receive_return_code,
+                    &members,
+                    &mut reassembly,
+                    start,
+                    received_at,
+                    &decoder_diagnostic,
+                    &mut ready_events,
+                );
+                for event in ready_events.drain(..) {
+                    if deliver_datagram_event(
+                        event,
+                        &reader_tx,
+                        &mut reassembly,
+                        start,
+                        &mut expiry,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+                burst.account(batch_len, saw_tp).await;
+            }
+            Err(e) => {
+                if let Some(readiness) = &reader_readiness {
+                    readiness.fail(e.kind(), &e.to_string());
+                }
+                let _ = deliver_datagram_event(
+                    Event::Failed(e),
+                    &reader_tx,
+                    &mut reassembly,
+                    start,
+                    &mut expiry,
+                )
+                .await;
+                break;
+            }
+        }
+    }
+}
+
+async fn datagram(
+    socket: Rc<tokio::net::UdpSocket>,
+    budget: usize,
+    members: SharedMembers,
+    tp_timeout_ms: u64,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    diagnostic: someipx_runtime::connections::Connection,
+) -> Connection {
+    let local_addr = socket.local_addr().ok();
+    datagram_with_writer(
+        local_addr,
+        Some(socket.clone()),
+        UdpWriteHandle::Local(socket.clone()),
+        Some(socket),
+        budget,
+        members,
+        tp_timeout_ms,
+        receive_return_code,
+        diagnostic,
+        #[cfg(unix)]
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn datagram_with_writer(
+    local_addr: Option<SocketAddr>,
+    direct_udp: Option<Rc<tokio::net::UdpSocket>>,
+    mut write: UdpWriteHandle,
+    local_read: Option<Rc<tokio::net::UdpSocket>>,
+    budget: usize,
+    members: SharedMembers,
+    tp_timeout_ms: u64,
+    receive_return_code: someipx_wire::ReceiveReturnCode,
+    diagnostic: someipx_runtime::connections::Connection,
+    #[cfg(unix)] offload: Option<(&crate::context::DaemonContext, usize, std::net::UdpSocket)>,
 ) -> Connection {
     let (tx, events) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);
     let (writer, mut jobs) = mpsc::channel::<SendJob>(OUTBOUND_QUEUE_ITEMS);
     let writer_busy = Rc::new(Cell::new(false));
     let mut tasks = JoinSet::new();
     let readiness = Readiness::new();
-    readiness.local.set(socket.local_addr().ok());
+    readiness.local.set(local_addr);
     readiness.active.set(true);
     let reader_readiness = readiness.clone();
     let writer_readiness = readiness.clone();
-    let read = socket.clone();
     let reader_tx = tx.clone();
-    let write = socket.clone();
     let receiver = diagnostic.clone();
-    tasks.spawn_local(async move {
-        let mut batch = someipx_transport::datagram::UdpRecvBatch::new();
-        let mut ready_events = Vec::with_capacity(8);
-        let decoder_diagnostic=receiver.clone();
-        let receive_budget = someipx_wire::ByteBudget::new(TP_RECEIVER_BYTES);
-        receiver.observe_datagram_budget(&receive_budget);
-        let mut reassembly = Reassembler::with_budget(receive_budget, TP_RECEIVER_SESSIONS, tp_timeout_ms).observe_failures(move |_,id,failure|receiver.reassembly_failure(None,id,failure));
-        let start = Instant::now();
-        let mut expiry = tokio::time::interval(NETWORK_RECONCILE);
-        loop {
-            let received = tokio::select! {
-                _ = expiry.tick(), if !reassembly.is_empty() => { reassembly.expire(start.elapsed().as_millis() as u64); continue; },
-                received = batch.recv_batch(&read, 16) => received,
-            };
-            match received {
-                Ok(mut batch_len) => {
-                    let mut burst = 0usize;
-                    let mut saw_tp = false;
-                    loop {
-                        let received_at = Instant::now();
-                        ready_events.clear();
-                        for slot_idx in 0..batch_len {
-                            let (slice, _) = batch.slot(slot_idx);
-                            saw_tp |= datagram_slice_events(
-                                slice,
-                                receive_return_code,
-                                &members,
-                                &mut reassembly,
-                                start,
-                                received_at,
-                                &decoder_diagnostic,
-                                &mut ready_events,
-                            );
-                            burst += 1;
-                        }
-                        for event in ready_events.drain(..) {
-                            if deliver_datagram_event(event, &reader_tx, &mut reassembly, start, &mut expiry).await.is_err() { return; }
-                        }
-                        let limit = if saw_tp { NETWORK_DATAGRAM_BURST } else { 16 };
-                        if batch.last_was_short() || burst >= limit {
-                            break;
-                        }
-                        match batch.try_recv_batch(&read, (limit - burst).min(16)) {
-                            Ok(next_len) => batch_len = next_len,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => {
-                                reader_readiness.fail(e.kind(), &e.to_string());
-                                let _ = deliver_datagram_event(Event::Failed(e), &reader_tx, &mut reassembly, start, &mut expiry).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    reader_readiness.fail(e.kind(), &e.to_string());
-                    let _ = deliver_datagram_event(Event::Failed(e), &reader_tx, &mut reassembly, start, &mut expiry).await;
-                    break;
-                }
-            }
+    #[cfg(unix)]
+    let fallback_read = if let Some((daemon, target_worker, read_socket)) = offload {
+        let task = UdpReceiverTask {
+            socket: read_socket,
+            members: Arc::clone(&members),
+            tp_timeout_ms,
+            receive_return_code,
+            diagnostic: receiver.clone(),
+            reader_tx: reader_tx.clone(),
+        };
+        match daemon.spawn_udp_receiver(target_worker, task) {
+            Ok(()) => None,
+            Err(task) => tokio::net::UdpSocket::from_std(task.socket)
+                .ok()
+                .map(Rc::new),
         }
-    });
+    } else {
+        local_read
+    };
+    #[cfg(not(unix))]
+    let fallback_read = local_read;
+    if let Some(read) = fallback_read {
+        tasks.spawn_local(async move {
+            datagram_receive_loop(
+                &read,
+                members,
+                tp_timeout_ms,
+                receive_return_code,
+                receiver,
+                reader_tx,
+                Some(reader_readiness),
+            )
+            .await;
+        });
+    }
     let busy = writer_busy.clone();
     tasks.spawn_local(async move {
         let mut bytes = Vec::new();
@@ -1627,7 +1854,8 @@ async fn datagram(
                         };
                     if segments.len() <= 1 || job.tp_separation.is_zero() {
                         let result =
-                            write_udp_request_unpaced(&write, &job, &segments, &mut bytes).await;
+                            write_udp_request_unpaced(&mut write, &job, &segments, &mut bytes)
+                                .await;
                         busy.set(!paced.is_empty() || !deferred.is_empty());
                         match result {
                             Ok(()) => {
@@ -1649,7 +1877,8 @@ async fn datagram(
                             Err(e) => Err(e),
                         }
                     } else {
-                        let result = send_udp_segment(&write, &job, &segments[0], &mut bytes).await;
+                        let result =
+                            send_udp_segment(&mut write, &job, &segments[0], &mut bytes).await;
                         match result {
                             Ok(()) => {
                                 let next_send = tokio::time::Instant::now() + job.tp_separation;
@@ -1756,7 +1985,7 @@ async fn datagram(
                         }
                         let idx = paced[i].next_index;
                         let result = send_udp_segment(
-                            &write,
+                            &mut write,
                             &paced[i].job,
                             &paced[i].segments[idx],
                             &mut bytes,
@@ -1824,7 +2053,7 @@ async fn datagram(
         writer_busy,
         events,
         tasks,
-        udp: Some(socket),
+        udp: direct_udp,
         tcp: None,
         client: None,
         budget,
@@ -1835,7 +2064,7 @@ async fn datagram(
 #[cfg(unix)]
 async fn dtls(
     socket: someipx_platform::async_dtls::Session,
-    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+    members: SharedMembers,
     tp_timeout_ms: u64,
     receive_return_code: someipx_wire::ReceiveReturnCode,
     diagnostic: someipx_runtime::connections::Connection,
@@ -2220,27 +2449,65 @@ async fn connect_work(
     d: &Definition,
     deadline: Instant,
     diagnostic: someipx_runtime::connections::Connection,
-    members: Rc<RefCell<Vec<Weak<ServiceContract>>>>,
+    members: SharedMembers,
     client_id: Rc<ClientId>,
 ) -> io::Result<Connection> {
     let target = d.target;
     match d.transport {
         Transport::Udp => {
-            let socket = if d.local.port() != 0 {
-                let socket = d.ctx.endpoints().static_receiver(d.local)?;
-                socket.set_nonblocking(true)?;
-                tokio::net::UdpSocket::from_std(socket)?
+            let raw = if d.local.port() != 0 {
+                d.ctx.endpoints().static_receiver(d.local)?
             } else {
-                let raw = someipx_platform::bind_domain_udp(
+                someipx_platform::bind_domain_udp(
                     d.local,
                     &d.network_interface,
                     someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos)
                         .with_multicast_ttl(d.multicast_ttl),
-                )?;
-                raw.set_nonblocking(true)?;
-                tokio::net::UdpSocket::from_std(raw)?
+                )?
             };
-            socket.connect(target).await?;
+            crate::udp_diagnostics::observe(&diagnostic, &raw, d.socket_buffers);
+            raw.set_nonblocking(true)?;
+            raw.connect(target)?;
+            #[cfg(unix)]
+            {
+                let workers = d.ctx.daemon().worker_count();
+                let active = d
+                    .ctx
+                    .outbound()
+                    .associations
+                    .borrow()
+                    .iter()
+                    .filter(|a| a.strong_count() != 0)
+                    .count();
+                if workers > 1 && active > 1 {
+                    let slot = d.ctx.next_udp_receiver_slot();
+                    // Keep the first outbound association local for single-service RR
+                    // latency and spread additional UDP/TP receivers across peer workers
+                    // so high-fanout reception does not contend with domain IPC writers.
+                    let target_worker =
+                        (d.ctx.worker_index() + 1 + (slot % (workers - 1))) % workers;
+                    if let Ok(write_raw) = raw.try_clone() {
+                        let local_addr = raw.local_addr().ok();
+                        return Ok(datagram_with_writer(
+                            local_addr,
+                            None,
+                            UdpWriteHandle::Offloaded {
+                                raw: write_raw,
+                                writable: None,
+                            },
+                            None,
+                            d.budget,
+                            members,
+                            d.tp_timeout_ms,
+                            d.receive_return_code,
+                            diagnostic,
+                            Some((d.ctx.daemon().as_ref(), target_worker, raw)),
+                        )
+                        .await);
+                    }
+                }
+            }
+            let socket = tokio::net::UdpSocket::from_std(raw)?;
             Ok(datagram(
                 Rc::new(socket),
                 d.budget,
@@ -2313,6 +2580,7 @@ async fn connect_work(
                     someipx_config::SocketTuning::new(d.socket_buffers.udp(), d.socket_qos)
                         .with_multicast_ttl(d.multicast_ttl),
                 )?;
+                crate::udp_diagnostics::observe(&diagnostic, &raw, d.socket_buffers);
                 let session = someipx_platform::async_dtls::Session::connect_with_context(
                     raw,
                     target,
@@ -2602,26 +2870,56 @@ async fn actor_at(
             }, if notifications.len() < OUTBOUND_QUEUE_ITEMS => {
                 if !definition.binding_current(){break;}
 
-                if let Some(Event::Message(message, _)) = &event
-                    && message.message_type == message_type::NOTIFICATION
-                {
-                    if let Some(sink) = shared.notifications.borrow().get(&(message.service_id, message.interface_version)) {
-                        notifications.push_back((sink.sender.clone(), sink.wake.clone(), message.clone()));
+                match event {
+                    Some(Event::Message(message, _))
+                        if message.message_type == message_type::NOTIFICATION =>
+                    {
+                        if let Some(sink) = shared
+                            .notifications
+                            .borrow()
+                            .get(&(message.service_id, message.interface_version))
+                        {
+                            if notifications.is_empty() {
+                                match sink.sender.try_send(message) {
+                                    Ok(()) => sink.wake.notify_one(),
+                                    Err(mpsc::error::TrySendError::Full(message)) => {
+                                        notifications.push_back((
+                                            sink.sender.clone(),
+                                            sink.wake.clone(),
+                                            message,
+                                        ));
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                }
+                            } else {
+                                notifications.push_back((
+                                    sink.sender.clone(),
+                                    sink.wake.clone(),
+                                    message,
+                                ));
+                            }
+                        }
                     }
-                } else {
-                    let failed = matches!(&event, None | Some(Event::Failed(_)));
-                    handle_event(
-                        event,
-                        &definition,
-                        &mut pending,
-                        &mut connection,
-                        &mut ids,
-                    );
-                    if failed {
-                        earliest_deadline = None;
-                        notifications.clear();
-                        shared.wake_consumers();
-                        if !shared.notifications.borrow().is_empty() { shared.wake.notify_one(); }
+                    event => {
+                        let failure_detail = match &event {
+                            None => Some((io::ErrorKind::ConnectionAborted, "transport actor ended".to_string())),
+                            Some(Event::Failed(error)) => Some((error.kind(), error.to_string())),
+                            _ => None,
+                        };
+                        handle_event(
+                            event,
+                            &definition,
+                            &mut pending,
+                            &mut connection,
+                            &mut ids,
+                        );
+                        if let Some((kind, detail)) = failure_detail {
+                            shared.readiness.borrow().fail(kind, &detail);
+                            earliest_deadline = None;
+                            notifications.clear();
+                            shared.wake_consumers();
+                            if !shared.notifications.borrow().is_empty() { shared.wake.notify_one(); }
+                        }
                     }
                 }
             },

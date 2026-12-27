@@ -50,6 +50,7 @@ impl Drop for Admission {
 pub(crate) enum Incoming {
     Raw(std::os::unix::net::UnixStream, Admission),
     Prepared(Box<crate::ipc_session::PreparedSession>),
+    UdpReceiver(Box<crate::outbound::UdpReceiverTask>),
 }
 
 #[cfg(unix)]
@@ -113,6 +114,19 @@ impl<F> Drop for CurrentThreadLocal<F> {
 }
 
 #[cfg(unix)]
+fn worker_reactor() -> std::io::Result<tokio::runtime::Runtime> {
+    // The outer runtime schedules a LocalSet as one task. A single
+    // poll already runs a batch of local tasks. Check socket readiness
+    // every few batches so busy UDP readers cannot postpone IPC writable
+    // notifications without adding an epoll_pwait on every single tick.
+    tokio::runtime::Builder::new_current_thread()
+        .event_interval(4)
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+}
+
+#[cfg(unix)]
 impl WorkerPool {
     pub fn start(
         count: usize,
@@ -154,10 +168,7 @@ impl WorkerPool {
             let configuration = configuration.clone();
             let admin_policy = admin_policy.clone();
             let stop = stop.clone();
-            let reactor = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(1)
-                .build()?;
+            let reactor = worker_reactor()?;
             let thread_name = format!("someipx-io-{index}");
             let name_for_hook = thread_name.clone();
             let join = std::thread::Builder::new()
@@ -252,7 +263,7 @@ impl WorkerPool {
             }
             match e.into_inner() {
                 Incoming::Raw(stream, _) => stream,
-                Incoming::Prepared(_) => unreachable!(),
+                Incoming::Prepared(_) | Incoming::UdpReceiver(_) => unreachable!(),
             }
         })
     }
@@ -456,6 +467,9 @@ async fn run_worker(
                             )
                             .await;
                         }
+                        Incoming::UdpReceiver(task) => {
+                            crate::outbound::run_udp_receiver(*task, stop).await;
+                        }
                     }
                 });
             },
@@ -627,6 +641,40 @@ impl Drop for CriticalThread {
 mod tests {
     use super::*;
     use someipx_ipc::{Command, Reply, Request, ServerMessage};
+
+    #[test]
+    fn busy_local_tasks_do_not_starve_ipc_readiness() {
+        use std::{cell::Cell, rc::Rc, task::Poll};
+        let reactor = worker_reactor().unwrap();
+        let task = reactor.spawn(CurrentThreadLocal {
+            owner: std::thread::current().id(),
+            future: async {
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        let (reader, writer) = tokio::net::UnixStream::pair().unwrap();
+                        writer.writable().await.unwrap();
+                        assert_eq!(writer.try_write(b"x").unwrap(), 1);
+                        // Keep local work runnable without timers or additional I/O.
+                        // Cap it so a regression fails instead of hanging the test.
+                        let polls = Rc::new(Cell::new(0));
+                        let work = polls.clone();
+                        tokio::task::spawn_local(std::future::poll_fn(move |cx| {
+                            work.set(work.get() + 1);
+                            if work.get() >= 512 {
+                                return Poll::Ready(());
+                            }
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }));
+                        reader.readable().await.unwrap();
+                        assert!(polls.get() < 512, "IPC waited for the entire backlog");
+                    })
+                    .await
+            },
+        });
+        reactor.block_on(task).unwrap();
+    }
+
     fn status(runtime: &Runtime) -> serde_json::Value {
         let (tx, mut rx) = someipx_runtime::runtime_channel(8);
         let app = runtime.attach("health-observer".into(), tx).unwrap();

@@ -276,6 +276,13 @@ transport="tcp"
    secure_transport='tls' if sid==100 else 'dtls'
    ready=[c for c in view['connections']['active'] if c['role']=='outbound' and any(s['service_id']==sid for s in c['services'])]
    assert len(ready)==1 and ready[0]['transport']==secure_transport and ready[0]['state']=='ready',ready
+   if secure_transport=='dtls':
+    buffers=ready[0]['udp_buffers']
+    assert buffers['receive_requested_bytes']==buffers['send_requested_bytes']==786432,buffers
+    assert buffers['receive_actual_bytes']>0 and buffers['send_actual_bytes']>0,buffers
+    assert 'udp_socket_drops' in ready[0],ready
+   else:
+    assert 'udp_buffers' not in ready[0] and 'udp_socket_drops' not in ready[0],ready
    assert ready[0]['peer']==f'127.0.0.1:{tlsport if sid==100 else dtlsport}',ready
    assert any(s['service']['service_id']==sid and s['transport_ready'] for s in view['objects']['services']),view['objects']['services']
    assert not any(c['role']=='outbound' and c['transport'] in ('tcp','udp') for c in view['connections']['active']),view['connections']

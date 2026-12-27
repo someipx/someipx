@@ -146,9 +146,20 @@ notifier=32770
    assert len(associations)==1 and associations[0]['local']==peer,associations
    shared_local=associations[0]['local']
    server=snapshot(provider,ps)['connections']
+   if transport in ('udp','dtls'):
+    listeners=[c for c in server['active'] if c['role']=='listener' and c['transport']==transport]
+    assert listeners,server
+    sockets=associations+listeners
+    if mode=='multicast':
+     groups=[c for c in view['connections']['active'] if c['role']=='event_multicast']
+     assert groups,view['connections']
+     sockets+=groups
+    for endpoint in sockets:
+     assert endpoint['udp_buffers']['receive_actual_bytes']>0 and 'udp_socket_drops' in endpoint,endpoint
    if transport in ('tcp','tls','dtls'):
     accepted=[c for c in server['active']+server['recent_closed'] if c['role']=='inbound' and c['transport']==transport]
     assert len(accepted)==1 and accepted[0]['peer']==peer,accepted
+    if transport=='dtls':assert accepted[0]['udp_buffers']['send_actual_bytes']>0,accepted
    payload=bytes(i%251 for i in range(65536));request(provider,ps,5,{'Publish':{'handle':handle,'payload':list(payload)}})
    deadline=time.monotonic()+10
    while True:

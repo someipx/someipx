@@ -169,6 +169,8 @@ Each field accepts `1..=2147483647` bytes and applies per socket. Actual sizes a
 
 Check effective requested values with [`someipxctl config check`](cli.md#offline-configuration-validation-before-deployment) (`null` means OS-managed). If multiple files declare the same domain name, their buffer settings must match.
 
+After startup, [check UDP/DTLS diagnostics](runtime.md#udp-socket-diagnostics) to verify the assigned buffers.
+
 #### `[domains.tcp_keepalive]` TCP/TLS Dead-Peer Detection
 
 Configure TCP keepalive probes and optional Linux `TCP_USER_TIMEOUT` to detect silent peer power-off or severed links on both accepted server sockets and outbound client sockets:

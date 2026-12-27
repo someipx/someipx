@@ -76,15 +76,22 @@ Key integration scenarios covered by `scripts/test.sh`:
 #### Business Socket Buffers
 <a id="business-socket-buffers"></a>
 
-Run these focused checks when verifying per-domain UDP/TCP/TLS/DTLS socket buffer requests, config validation, and endpoint reload isolation:
+Run these focused checks when verifying per-domain UDP/TCP/TLS/DTLS socket buffer requests, config validation, and endpoint reload isolation.
+
+`network_smoke.py` compares UDP status with an independent socket. The secure daemon test checks custom DTLS requests. The Linux daemon unit test checks send buffer clamping, requests a 4096-byte loopback receive buffer, sends 128 datagrams of 1024 bytes without reading, verifies the drop counter increases, then closes and rebinds the same address to verify counter isolation.
 
 ```sh
 cargo test --locked -p someipx-platform
 cargo test --locked -p someipx-daemon changed_buffer_settings
 python3 tests/integration/config_check.py
 python3 tests/integration/network_smoke.py
-python3 crates/platform/tests/verify_secure_daemon.py
+python3 tests/integration/ipv6_events.py
+OPENSSL_CLI="$(command -v openssl)" python3 crates/platform/tests/verify_secure_daemon.py
+# Linux
+cargo test --locked -p someipx-daemon udp_snapshot_tracks_clamping_overflow_and_socket_replacement
 ```
+
+The Linux ARM64 VM (kernel 7.0.14) passed the loopback overflow and socket replacement test. On macOS ARM64, the IPv4 status check and IPv6 unicast, multicast and DTLS tests passed. These tests do not measure physical link loss or target ECU throughput.
 
 ### 2.3 C SDK and Release Package Validation
 <a id="23-c-sdk-and-package-validation"></a>
@@ -105,6 +112,8 @@ The packager includes only shipped sources, headers, binaries, vendored dependen
 #### Publishing the SDK with GitHub Actions
 
 [Main CI](../../../.github/workflows/ci.yml) runs Linux x86-64 and ARM64 regression and Windows core checks. [macOS CI](../../../.github/workflows/ci-macos.yml) runs independently and cancels older Mac checks for the same branch or pull request. Pull requests run debug regression. Pushes to `main` include a Release build. Both run packaging script unit tests without producing SDK archives.
+
+Pull requests also run a separate [paired Release IPC comparison](performance.md#ipc-regression) on Linux x86-64.
 
 Starting **Release** manually runs [SDK packaging](../../../.github/workflows/package.yml) in parallel for Linux x86-64 and Linux ARM64. Linux builds use Zig with a glibc 2.31 baseline and check symbol versions. Run **SDK package** separately for optional Windows GNU cross-build, extraction and offline compilation checks.
 

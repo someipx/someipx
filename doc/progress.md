@@ -24,7 +24,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 1. **跨平台部署**：目前主要在 macOS 与 Linux（x86_64/aarch64）完成验证；Windows 与 QNX 平台支持及真实嵌入式部署验收排期在第二阶段。
 2. **标准数据类型与 E2E**：`someipx-gen` 的 Rust / C99 / C++17 RAII 编解码器已通过三语言有效与畸形字节流差分属性测试（`crates/codegen/tests/differential_fuzz.rs`）及 ASAN+UBSAN 守护进程跨语言互通（`examples/cpp_typed_codec_probe.cpp`）；独立 Python/OpenSSL 对端已完成 IPv6 `[::1]` TLS/DTLS + E2E（`P04`/`P04m`/`P07m`）双向方法与事件互通、非法证书拒收与篡改恢复（`tests/integration/ipv6_secure_e2e_interop.py`）；ETS 单播 Session ID 已在本机完成完整网络回绕，商用 CP/AP 对端与真实 ECU 验收尚未开展（PR-063、PR-064）。
-3. **长期性能与实网压力测试**：Linux ARM64 本机直连 6 档与[跨机网络基线](validation/performance.md#2-跨机网络基线)均已满足当前 Q01 参考基线（本机小包 P50 为 78～87 µs、吞吐 11,000+ 次/秒，64 KiB 吞吐 4,600+ 次/秒，提供端常驻内存约 15～16 MiB），但尚未在目标 ECU 完成 Q01 终验。物理有线链路已完成六小时持续运行测试与 16 订阅端 64 KiB 事件分档测试（50 Hz 双向零丢包，ARM64 节点 100 Hz 发送零丢包、16 实例 SDK 接收受单核限制为 4690/4800），大 UDP 突发在五元组预热与足够接收缓冲下双方向并发 4 / 16 / 32 均零丢包通过。8 小时以上稳定性测试及目标 ECU 的 Q01～Q03 指标仍待完成。
+3. **长期性能与实网压力测试**：Linux ARM64 本机直连 6 档与[跨机网络基线](validation/performance.md#2-跨机网络基线)均已满足当前 Q01 参考基线（本机小包 P50 为 78～87 µs、吞吐 11,000+ 次/秒，64 KiB 吞吐 4,600+ 次/秒，提供端常驻内存约 15～16 MiB），但尚未在目标 ECU 完成 Q01 终验。物理有线链路已完成六小时持续运行测试与 16 订阅端 64 KiB 事件分档测试（50 Hz 双向零丢包，ARM64 节点 100 Hz 发送零丢包、[100 Hz SDK 接收](validation/performance.md#arm64-100hz-reception)连续 10/10 轮 4800/4800 零丢包），大 UDP 突发在五元组预热与足够接收缓冲下双方向并发 4 / 16 / 32 均零丢包通过。8 小时以上稳定性测试及目标 ECU 的 Q01～Q03 指标仍待完成。
 
 ## 2. 状态定义
 
@@ -103,9 +103,9 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-038 UDP 消息边界 | 已实现 | 单数据报多消息解析、1400 B 直接承载边界及异常消息隔离已测 | 其余异常与跨传输场景 |
 | PR-039 TCP 通信 | 已实现 | 客户端连接复用、收到 StopOffer 后保持连接、TCP 字节流成帧与跨包解码及域级 `tcp_keepalive`（含 Linux ARM64 内核 `getsockopt(TCP_USER_TIMEOUT) == 5000` ms 回读与 `someipxd` 接收套接字 `ss -tio` 保活计时实测）已测 | 真实断链超时与其余异常同步场景 |
 | PR-040 服务实例端点 | 已实现 | 跨服务与通知共享物理端点、多实例端口隔离及退出释放已测 | 真实多网卡与 VLAN |
-| PR-041 IP 配置与通信 | 已实现 | IPv4/IPv6 单播与组播、域级 `multicast_ttl`（`IP_MULTICAST_TTL` / `IPV6_MULTICAST_HOPS`）、接口绑定与路由更新已通过本机及跨虚拟机验证；Linux 除 `lo` 外的域套接字与组播接收套接字按网卡绑定（`SO_BINDTODEVICE`，旧内核无权限时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`，已在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过双命名空间 802.1Q VLAN 隔离实测（IPv4/IPv6 共享组播零串收，跨网卡单播不串到错误接口）；业务套接字缓冲区支持按域设置，见[本机验证](validation/local.md#业务套接字缓冲区) | 车载实机多物理网卡/VLAN 切换与二期平台；在其他目标平台验证显式缓冲区设置 |
+| PR-041 IP 配置与通信 | 已实现 | IPv4/IPv6 单播与组播、域级 `multicast_ttl`（`IP_MULTICAST_TTL` / `IPV6_MULTICAST_HOPS`）、接口绑定与路由更新已通过本机及跨虚拟机验证；Linux 除 `lo` 外的域套接字与组播接收套接字按网卡绑定（`SO_BINDTODEVICE`，旧内核无权限时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`，已在 Linux ARM64（内核 6.18）与 Linux x86_64（内核 6.6）通过双命名空间 802.1Q VLAN 隔离实测（IPv4/IPv6 共享组播零串收，跨网卡单播不串到错误接口）；业务套接字缓冲区支持按域设置，已接入 UDP/DTLS 缓冲区回读、受限告警和 Linux 套接字丢包计数，见[本机验证](validation/local.md#业务套接字缓冲区) | 车载实机多物理网卡/VLAN 切换与二期平台；在其他目标平台验证显式缓冲区设置 |
 | PR-042 网络上下线 | 已实现 | 路由事件监控、按域独立离线/恢复及接口下线通知已测 | 物理断链端到端实测 |
-| PR-043 大消息传输 | 已实现 | 自动 SOME/IP-TP 分片与重组（覆盖 0 B 至数百 KiB 载荷）与域/服务/成员级 `tp_separation_time_us`（`member > service > domain`，共享端口/关联下慢速节流不阻塞 `0 µs` 全速报文）已测；物理双机六小时负载覆盖 64 KiB UDP TP | 高并发大包持续承载与目标 ECU 验收 |
+| PR-043 大消息传输 | 已实现 | 自动 SOME/IP-TP 分片与重组（覆盖 0 B 至数百 KiB 载荷）与域/服务/成员级 `tp_separation_time_us`（`member > service > domain`，共享端口/关联下慢速节流不阻塞 `0 µs` 全速报文）已测；物理双机六小时负载覆盖 64 KiB UDP TP。已在 Linux ARM64 虚拟机验证[已连接 UDP 的批量重组](validation/performance.md#tp-batch)。 | 高并发大包持续承载与目标 ECU 验收 |
 | PR-044 分片重组 | 已实现 | 双向乱序、重复、缺片及多来源并行重组已测（有限乱序为已知偏离） | 安全、组播与压力组合测试 |
 | PR-045 重组超时 | 已实现 | 域级可配置超时回收及交付阻塞期间继续回收已测；物理双机六小时负载覆盖缺片超时及同源恢复 | 二期目标平台 |
 | PR-046 容量与资源 | 已实现 | 已验证载荷切片持有期间禁止复用、截断读取释放空间、满表对端隔离、部署期 `[runtime]` 配额与单会话防饿死隔离（`max_session_memory_bytes`、`max_session_pending_calls`，单会话触顶仅自身返回 `ResourceExhausted` 且释放/断开后精确归零，应用 `Attach` 提交 `[runtime]` 明确拒绝）、C SDK 按应用实例隔离 8 MiB 输入暂存上限及四目标回环交付 | 多对端混合负载对标 |
@@ -129,8 +129,8 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 
 | 需求 | 状态 | 现状与已测范围 | 还缺什么 |
 | --- | --- | --- | --- |
-| PR-057 性能测量与对标 | 部分实现 | 已完成 Linux x86_64 与 ARM64 的[本机跨进程基线](validation/performance.md#1-本机跨进程调用基线)、[跨机网络基线](validation/performance.md#2-跨机网络基线)及[按域分片多域并发实测](validation/performance.md#14-多网络域集中路径按域分片前后对照)（ARM64 本机直连 6 档领先 vSomeIP 3.8.0；4 域 8 客户端 `--workers 4` 在 x86_64 与 ARM64 单机及物理有线双机上均将运行时锁争用降至 0，x86_64 多域集中 RR 吞吐提升 36.9%～39.4%；64 KiB UDP 并发 4 / 16 / 32 与[物理有线大 UDP 分档](validation/performance.md#物理双机分档结果)零丢包通过） | 在目标车载 ECU 上验证最终性能指标（Q01～Q03） |
-| PR-058 容量与资源测量 | 部分实现 | 分档测量应用、服务、在途调用与重组容量拒绝及释放恢复；[16 端点事件测量](validation/performance.md#物理双机分档结果)通过 50 Hz 基线与 200 Hz 恢复，优化后 ARM64 节点 100 Hz 发送 4800/4800、SDK 接收 4690/4800 | 目标环境组合负载与 Q02 数值 |
+| PR-057 性能测量与对标 | 部分实现 | [IPC 性能回退自动检测](validation/performance.md#ipc-regression)覆盖 PR 配对构建和 ARM64 本机 Q01 阈值。已完成 Linux x86_64 与 ARM64 的[本机跨进程基线](validation/performance.md#1-本机跨进程调用基线)、[跨机网络基线](validation/performance.md#2-跨机网络基线)及[按域分片多域并发实测](validation/performance.md#14-多网络域集中路径按域分片前后对照)（ARM64 本机直连 6 档领先 vSomeIP 3.8.0；4 域 8 客户端 `--workers 4` 在 x86_64 与 ARM64 单机及物理有线双机上均将运行时锁争用降至 0，x86_64 多域集中 RR 吞吐提升 36.9%～39.4%；64 KiB UDP 并发 4 / 16 / 32 与[物理有线大 UDP 分档](validation/performance.md#物理双机分档结果)零丢包通过） | 在目标车载 ECU 上验证最终性能指标（Q01～Q03） |
+| PR-058 容量与资源测量 | 部分实现 | 分档测量应用、服务、在途调用与重组容量拒绝及释放恢复；[16 端点事件测量](validation/performance.md#物理双机分档结果)通过 50 Hz 基线与 200 Hz 恢复，ARM64 节点 100 Hz 发送 4800/4800，[100 Hz SDK 接收](validation/performance.md#arm64-100hz-reception)连续 10/10 轮 4800/4800 零丢包 | 目标环境组合负载与 Q02 数值 |
 | PR-059 标准过载行为 | 已实现 | 容量内保留 SD 回复、成功才推进 Session/Reboot 及过载 `E_NOT_READY` 恢复已测 | 其余过载组合 |
 | PR-060 混合负载测量 | 部分实现 | 完成 300 秒本机混合压力测试、8 路大 TP 与 4 目标事件并发；物理双机六小时双向小/大 UDP/TCP、FF、事件、Field 与异常输入并发通过 | 目标硬件部署验收 |
 | PR-061 长期稳定性 | 部分实现 | 完成[物理双机六小时持续运行测试](validation/performance.md#六小时物理双机实测)，双向 78 轮应用恢复、正向 19 轮守护进程重启；常驻进程 RSS 后半程趋平，退出资源归零 | 8 小时以上及多日稳定性测试、单应用进程全程持续运行与目标 ECU 的 Q03 数值 |
@@ -154,7 +154,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 ### 4.2 待扩大的验证范围
 1. **物理双机链路扩展**：继续覆盖多拓扑与车载 ECU；Linux ARM64 与 x86_64 物理双机的基础通信、E2E 和安全通信结果见[双机验证](validation/local.md#物理有线双机验证)。
 2. **多网卡/VLAN/IPv6 实网**：验证真实多网卡与 VLAN 环境下的组播隔离、IP 变更与反复上下线。
-3. **高并发大 TP 与复杂竞态**：结合真实业务载荷评估同一来源多 Session 并行突发场景的处理需求，以及单线程事件循环在接近千兆入向大流量时的接收调度扩展；扩展安全订阅、多组退订与 Field 初值交错压力测试。
+3. **高并发大 TP 与复杂竞态**：结合真实业务载荷评估同一来源多 Session 并行突发场景的处理需求，并在四核 Cortex-A72 已完成 10/10 轮 100 Hz × 16 × 64 KiB（每轮 3 秒）零丢包的基础上补充长时间持续近线速验证；扩展安全订阅、多组退订与 Field 初值交错测试。
 4. **异常输入（Fuzz）**：`tests/integration/adversarial_flood.py` 已覆盖高密度 UDP TP 分片洪泛、TLS/DTLS 慢握手与伪造 Cookie 风暴及畸形 SD/SOME/IP 报文同正常四传输流量并发；`fuzz/` 下全部 8 个 `cargo-fuzz` 目标（含虚拟时钟有状态目标 `runtime_stateful` 与 `sd_stateful`）已完成覆盖率引导 + ASAN 搜索（零崩溃），后续可接入持续多小时语料积累与物理网卡多小时异常流量观察。
 5. **E2E 与真实 ECU 验收**：在 CP/AP 对端核对保护范围和报文字节，在真实目标 ECU 与第三方对端上完成性能（Q01～Q03）与一致性终验。
 

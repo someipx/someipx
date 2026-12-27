@@ -101,12 +101,14 @@ macOS 和 Linux 自动启用本机直连，无需额外配置或启动参数。�
 - **检查 Server Name**：配置中的 `server_name` 必须与对端证书中的 CN（Common Name）或 SAN（Subject Alternative Name）精确匹配。
 - **检查文件权限**：确保证书和私钥文件对 daemon 运行账号可读。注意：**安全握手失败时系统会直接阻断通信，不会静默回退到明文**。
 
+<a id="udp-socket-diagnostics"></a>
 ### 6. 小 UDP 正常，但大包或并发调用超时
 
 64 KiB 业务数据需要约 48 个 TP 分片；任一分片丢失都会使整条消息无法交付。排查时先查看守护进程的 TP 重组统计和接收机的内核 UDP 丢包计数，而不是只延长调用超时：
 
 ```sh
 # 1. 查看守护进程累计 TP 重组失败计数与最近失败明细
+bin/someipxctl status | jq '.Ok.Snapshot.value.connections.active[] | select(has("udp_buffers")) | {id, domain, role, local, peer, udp_buffers, udp_socket_drops}'
 bin/someipxctl status | jq '.Ok.Snapshot.value.connections | {tp: {tp_timeouts: .metrics.tp_timeouts, tp_session_superseded: .metrics.tp_session_superseded, tp_resource_rejections: .metrics.tp_resource_rejections, tp_invalid_segments: .metrics.tp_invalid_segments}, recent_tp_failures}'
 
 # 2. 在 Linux 上查看内核 UDP 接收/发送缓冲丢包与各套接字的实际队列容量
@@ -114,12 +116,18 @@ nstat -az UdpRcvbufErrors UdpSndbufErrors
 ss -u -a -m -p
 ```
 
+查看业务 UDP/DTLS 连接的 `udp_buffers`。每个方向的 `receive_requested_bytes`、`send_requested_bytes` 是请求值，`receive_actual_bytes`、`send_actual_bytes` 是内核原始回读值。Linux 将内核接受的请求值加倍后返回，判断是否受限时先将回读值除以 2。例如申请 1 MiB、回读 2 MiB 表示满足请求。若 `receive_limited` 或 `send_limited` 为真，守护进程会限频记录 `network.udp` 的 `event=buffer_limited`，请分别检查 `net.core.rmem_max` 或 `net.core.wmem_max`。回读失败时 `udp_buffers` 为 `null`，通信仍可继续。
+
+Linux 的 `udp_socket_drops` 是该套接字自创建以来的内核累计接收丢包数（32 位，可能回绕）。比较同一套接字的两次读数。新建套接字会重新计数，多个连接共享同一套接字时不要相加。平台不支持或读取失败时为 `null`。计数增长不能单独证明缓冲区不足，也不等于丢失的完整 TP 消息数。
+
 结合 `someipxd.log` 中的 `network.tp` 告警日志，可按下面四类原因分别定位：
 
-1. **内核接收缓冲丢包**：`UdpRcvbufErrors` 或套接字丢包增长，说明短时突发超过了接收队列容量。守护进程默认分别为 UDP 域端点和可复用接收端点申请 1 MiB 发送、接收缓冲，实际大小仍受操作系统限制；在 Linux 上可检查内核上限 `net.core.rmem_max`，并在配置 `[domains.socket_buffers]` 中提高 `udp_receive_bytes`（例如大包并发突发场景可设为 `4194304` 即 4 MiB，见[配置参考](configuration.md)）。
+1. **内核接收缓冲丢包**：`UdpRcvbufErrors` 增长时，结合对应套接字丢包增量检查接收队列容量。守护进程默认分别为 UDP 域端点和可复用接收端点申请 1 MiB 发送、接收缓冲，实际大小仍受操作系统限制；在 Linux 上可检查内核上限 `net.core.rmem_max`，并在配置 `[domains.socket_buffers]` 中提高 `udp_receive_bytes`（例如大包并发突发场景可设为 `4194304` 即 4 MiB，见[配置参考](configuration.md)）。
 2. **跨会话分片交错覆盖（`tp_session_superseded`）**：内核没有丢包，但 `network.tp` 记录同一对端与方法上相邻 `session_id` 交替覆盖。按协议条款 `PRS_SOMEIP_00742` 与 `PRS_SOMEIP_00750`，同一来源、客户端与方法在同一时刻只保留最新激活的重组会话；该现象通常由同一客户端向同一方法连续并发发送大包、或高频大事件经过会动态切换转发路径的交换机/路由器产生乱序引起，可排查中间网络设备、降低同方法大包并发度或改用 TCP。
 3. **重组超时（`tp_timeouts`）**：收到部分分片后在超时期限内未收齐其余片段，多见于对端中途停止发送或中间链路静默丢片；可排查网络丢包并在 `[domains]` 中检查 `tp_reassembly_timeout_ms`。
 4. **重组容量拒绝（`tp_resource_rejections`）**：在途大消息数或保留字节数达到重组上限。
+
+如果同一 SDK 会话的多个订阅同时停止接收，检查故障前后 `metrics.session_queue_failure` 的增量，按会话关联 `daemon.session_queue` 与 `runtime.delivery` 日志。断开原因为 `queue_bytes_exhausted` 时，守护进程已无法向该会话继续投递。请检查 IPC 写入与应用消费速度。计数表示入队失败次数，不能直接换算成缺失通知条数。
 
 缓冲只能吸收短时突发；如果持续负载超过物理链路或处理能力，应降低发布速率、并发量或订阅端点数；要求大载荷完整可靠交付时，也可选择 TCP。
 

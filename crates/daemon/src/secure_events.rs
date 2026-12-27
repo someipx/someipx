@@ -87,17 +87,15 @@ impl DatagramReceiver {
         self.diagnostic.abandon();
     }
     fn launch<F, Fut>(
-        connections: &someipx_runtime::connections::Monitor,
+        diagnostic: someipx_runtime::connections::Connection,
         source: SocketAddr,
         wake: Rc<tokio::sync::Notify>,
-        identity: someipx_runtime::connections::Identity,
         work: F,
     ) -> Self
     where
         F: FnOnce(Rc<Cell<Option<SocketAddr>>>, EventSender) -> Fut + 'static,
         Fut: std::future::Future<Output = io::Result<()>> + 'static,
     {
-        let diagnostic = connections.register(identity);
         let readiness = Readiness::new();
         let local = readiness.local.clone();
         let failure: Failure = Rc::new(RefCell::new(None));
@@ -151,12 +149,13 @@ impl DatagramReceiver {
         identity.local = Some(socket.local_addr()?);
         socket.set_nonblocking(true)?;
         socket.set_read_timeout(None)?;
+        let diagnostic = ctx.connections().register(identity);
+        crate::udp_diagnostics::observe(&diagnostic, &socket, domain.socket_buffers);
         let socket = tokio::net::UdpSocket::from_std(socket)?;
         Ok(Self::launch(
-            ctx.connections(),
+            diagnostic,
             source,
             wake,
-            identity,
             move |local, tx| async move {
                 local.set(Some(socket.local_addr()?));
                 tx.wake();
@@ -578,10 +577,9 @@ mod readiness_tests {
                 let (closed, close) = tokio::sync::oneshot::channel();
                 let connections = someipx_runtime::connections::Monitor::default();
                 let mut receiver = DatagramReceiver::launch(
-                    &connections,
+                    connections.register(identity()),
                     address,
                     Rc::new(tokio::sync::Notify::new()),
-                    identity(),
                     move |local, tx| async move {
                         connection.await.unwrap();
                         local.set(Some(address));
@@ -617,10 +615,9 @@ mod readiness_tests {
                 assert!(receiver.local_addr().is_err());
                 let (started, start) = tokio::sync::oneshot::channel();
                 let receiver = DatagramReceiver::launch(
-                    &connections,
+                    connections.register(identity()),
                     address,
                     Rc::new(tokio::sync::Notify::new()),
-                    identity(),
                     move |local, tx| async move {
                         local.set(Some(address));
                         tx.wake();

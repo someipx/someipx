@@ -57,6 +57,43 @@ jobs:
         env:
           SOMEIPX_REQUIRE_DESCRIPTOR_TOOLS: "1"
         run: sh scripts/package.sh --fast
+  ipc-performance:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          path: baseline
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Build both revisions with the same IPC workload
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cp candidate/tests/performance/driver.rs baseline/tests/performance/driver.rs
+          for tree in baseline candidate; do
+            (cd "$tree" && cargo fetch --locked &&
+              python3 scripts/performance.py --build-only --output target/ipc-build)
+          done
+      - name: Compare interleaved IPC measurements
+        run: |
+          mkdir results
+          python3 candidate/scripts/performance.py --scenario ipc-reference \
+            --build baseline/target/ipc-build candidate/target/ipc-build --output results/ipc.json
+          python3 candidate/scripts/summarize-performance.py --check relative results/ipc.json > results/summary.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ipc-performance
+          path: results/*.json
+          if-no-files-found: warn
   windows-core:
     runs-on: windows-latest
     timeout-minutes: 30

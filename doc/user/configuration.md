@@ -168,6 +168,8 @@ udp_receive_bytes = 2097152
 
 部署前运行 [`someipxctl config check`](cli.md#部署前离线检查配置)，查看各网络域的请求值。TCP 字段显示 `null` 表示不设置该方向的大小，仍由操作系统管理。
 
+启动后用 [运行诊断](runtime.md#udp-socket-diagnostics) 核对业务 UDP/DTLS 端点实际获得的缓冲区。
+
 如果应用使用守护进程已加载的网络域，服务声明通过 `domain` 引用它即可。若多个文件都定义同名网络域，缓冲区设置也必须一致。
 
 #### `[domains.tcp_keepalive]` TCP/TLS 死链检测

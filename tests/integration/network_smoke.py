@@ -57,6 +57,27 @@ def main():
             attached=request(app,None,1,{'Attach':{'name':'provider','config':text}});session=attached['Attached']['session']
             for seq,method in [(2,1),(3,2),(4,3)]:request(app,session,seq,{'RegisterMethod':{'service':key,'method':method}})
             request(app,session,5,{'Provide':{'service':key}})
+            deadline=time.monotonic()+5
+            while True:
+                status=json.loads(subprocess.check_output([ROOT/'target/debug/someipxctl','--socket',path,'status']))
+                active=status['Ok']['Snapshot']['value']['connections']['active']
+                endpoints=[c for c in active if c['transport']=='udp' and c['local']==f'127.0.0.1:{udp}' and c['socket_ready']]
+                if endpoints:break
+                assert time.monotonic()<deadline,active
+                time.sleep(.01)
+            endpoint,=endpoints
+            buffers=endpoint['udp_buffers']
+            scale=2 if os.uname().sysname in ('Linux','Android') else 1
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as reference:
+                for direction,option in [('receive',socket.SO_RCVBUF),('send',socket.SO_SNDBUF)]:
+                    requested=buffers[direction+'_requested_bytes']
+                    assert requested==1048576,buffers
+                    reference.setsockopt(socket.SOL_SOCKET,option,requested)
+                    actual=reference.getsockopt(socket.SOL_SOCKET,option)
+                    assert buffers[direction+'_actual_bytes']==actual,buffers
+                    assert buffers[direction+'_limited']==(actual<scale*requested),buffers
+            assert endpoint['udp_socket_drops']==(0 if os.uname().sysname=='Linux' else None),endpoint
+            assert all('udp_buffers' not in c for c in active if c['transport']=='tcp')
             failures=[];stop=threading.Event()
             def handler():
                 seq=6

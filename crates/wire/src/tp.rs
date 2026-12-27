@@ -117,7 +117,7 @@ fn fragments(message: &Message, config: &TpConfig) -> Result<Vec<Message>, Error
         .map(|part| Message::decode_owned(part.encode().into(), usize::MAX, Default::default()))
         .collect()
 }
-#[derive(Hash, PartialEq, Eq, Clone)]
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
 struct Key<P> {
     peer: P,
     service: u16,
@@ -125,6 +125,18 @@ struct Key<P> {
     client: u16,
     version: u8,
     kind: u8,
+}
+impl<P> Key<P> {
+    fn new(peer: P, header: &Message) -> Self {
+        Self {
+            peer,
+            service: header.service_id,
+            method: header.method_id,
+            client: header.client_id,
+            version: header.interface_version,
+            kind: header.message_type & !message_type::TP_FLAG,
+        }
+    }
 }
 #[derive(Clone, Copy)]
 struct FastBuildHasher {
@@ -183,6 +195,37 @@ impl std::hash::Hasher for FastHasher {
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
     }
+}
+fn segment_bounds(
+    raw: &[u8],
+    session_id: u16,
+    capacity: usize,
+) -> Result<(usize, usize, bool), Error> {
+    if raw.len() <= 4 || session_id == 0 {
+        return Err(Error::InvalidSegment);
+    }
+    let h = u32::from_be_bytes(raw[..4].try_into().unwrap());
+    // PRS_SOMEIP_00726: reserved bits are ignored, never validated.
+    let start = (h & !15) as usize;
+    let data = &raw[4..];
+    let more = h & 1 != 0;
+    let end = start.checked_add(data.len()).ok_or(Error::TooLarge)?;
+    // PRS_SOMEIP_00042, PRS_SOMEIP_00728: the reassembled payload plus
+    // the final eight SOME/IP header bytes must fit the 32-bit Length.
+    // Reject an impossible original message before retaining fragments,
+    // even when deployment buffering is larger than the protocol range.
+    if end > u32::MAX as usize - crate::protocol::LENGTH_FIELD_OVERHEAD {
+        return Err(Error::TooLarge);
+    }
+    // PRS_SOMEIP_00729: only nonfinal segment data must be 16-byte aligned.
+    if more && !data.len().is_multiple_of(16) {
+        return Err(Error::InvalidSegment);
+    }
+    // PRS_SOMEIP_00743: admission follows available receiver buffering.
+    if end > capacity {
+        return Err(Error::ResourceExhausted);
+    }
+    Ok((start, end, more))
 }
 const ASSEMBLY_OVERHEAD: usize = 128;
 struct Assembly {
@@ -292,6 +335,10 @@ pub struct Reassembler<P = u64> {
     /// or `None` when `entries` is empty. Lets `expire` skip map scans before
     /// any assembly can time out.
     next_expiry: Option<u64>,
+    /// Size of the most recently completed multi-segment in-order message,
+    /// used as a bounded initial capacity hint for subsequent assemblies to
+    /// avoid repeated doubling reallocations on steady large streams.
+    last_in_order_len: usize,
 }
 impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
     /// PRS_SOMEIP_00740, PRS_SOMEIP_00743: deployment supplies concurrent
@@ -309,6 +356,7 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
             max_sessions,
             timeout_ms,
             next_expiry: None,
+            last_in_order_len: 0,
         }
     }
     fn entry_expiry(time: u64, timeout_ms: u64) -> u64 {
@@ -421,14 +469,65 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
         }
         result
     }
+    /// Append a prefix of TP payloads with the same validated SOME/IP header,
+    /// peer and reception time as the preceding segment. The caller must feed
+    /// the unconsumed suffix through normal admission, including the final
+    /// segment. No speculative reservation survives a failed batch admission.
+    pub fn extend_contiguous(
+        &mut self,
+        peer: P,
+        header: &Message,
+        payloads: &[&[u8]],
+        now: u64,
+    ) -> usize {
+        if payloads.is_empty()
+            || self.timeout_ms == 0
+            || header.message_type & message_type::TP_FLAG == 0
+        {
+            return 0;
+        }
+        let Some(a) = self.entries.get_mut(&Key::new(peer, header)) else {
+            return 0;
+        };
+        if !a.in_order || a.session != header.session_id || a.time != now {
+            return 0;
+        }
+        // Leave gaps, overlaps and terminal offsets to normal admission.
+        let mut end = a.end;
+        let mut count = 0;
+        for payload in payloads {
+            let Ok((start, next, true)) =
+                segment_bounds(payload, header.session_id, self.budget.capacity())
+            else {
+                break;
+            };
+            if start != end {
+                break;
+            }
+            end = next;
+            count += 1;
+        }
+        let added = end - a.end;
+        // PRS_SOMEIP_00743: if the batch does not fit, retry individually so
+        // rejection still occurs on the first segment exceeding the byte budget.
+        if count == 0 || a.reservation.try_grow(added).is_err() {
+            return 0;
+        }
+        a.in_order_buf.reserve(added);
+        for payload in &payloads[..count] {
+            a.in_order_buf.extend_from_slice(&payload[4..]);
+        }
+        a.end = end;
+        a.contiguous_end = end;
+        count
+    }
     fn start_assembly(
         budget: &ByteBudget,
         header: Message,
         payload: PayloadInput<'_>,
-        start: usize,
-        end: usize,
-        more: bool,
+        (start, end, more): (usize, usize, bool),
         now: u64,
+        capacity_hint: usize,
     ) -> Result<Assembly, Error> {
         let session = header.session_id;
         let data_len = payload.as_slice().len() - 4;
@@ -440,11 +539,15 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
             .map_err(|_| Error::ResourceExhausted)?;
         if start == 0 {
             let data = &payload.as_slice()[4..];
-            let mut in_order_buf = Vec::with_capacity(if more {
-                data.len().saturating_mul(2)
+            let initial_capacity = if more {
+                capacity_hint
+                    .min(budget.capacity())
+                    .min(128 * 1024)
+                    .max(data.len().saturating_mul(2))
             } else {
                 data.len()
-            });
+            };
+            let mut in_order_buf = Vec::with_capacity(initial_capacity);
             in_order_buf.extend_from_slice(data);
             Ok(Assembly {
                 message: header,
@@ -508,45 +611,14 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                 ..header
             }));
         }
-        let key = Key {
-            peer,
-            service: header.service_id,
-            method: header.method_id,
-            client: header.client_id,
-            version: header.interface_version,
-            kind: header.message_type & !message_type::TP_FLAG,
-        };
+        let key = Key::new(peer, &header);
         // PRS_SOMEIP_00754: an obvious TP error cancels this buffer, including
         // truncated headers and misaligned nonfinal segments.
-        let validate = || -> Result<(usize, usize, bool), Error> {
-            let raw = payload.as_slice();
-            if raw.len() <= 4 || header.session_id == 0 {
-                return Err(Error::InvalidSegment);
-            }
-            let h = u32::from_be_bytes(raw[..4].try_into().unwrap());
-            // PRS_SOMEIP_00726: reserved bits are ignored, never validated.
-            let start = (h & !15) as usize;
-            let data = &raw[4..];
-            let more = h & 1 != 0;
-            let end = start.checked_add(data.len()).ok_or(Error::TooLarge)?;
-            // PRS_SOMEIP_00042, PRS_SOMEIP_00728: the reassembled payload plus
-            // the final eight SOME/IP header bytes must fit the 32-bit Length.
-            // Reject an impossible original message before retaining fragments,
-            // even when deployment buffering is larger than the protocol range.
-            if end > u32::MAX as usize - crate::protocol::LENGTH_FIELD_OVERHEAD {
-                return Err(Error::TooLarge);
-            }
-            // PRS_SOMEIP_00729: only nonfinal segment data must be 16-byte aligned.
-            if more && !data.len().is_multiple_of(16) {
-                return Err(Error::InvalidSegment);
-            }
-            // PRS_SOMEIP_00743: admission follows available receiver buffering.
-            if end > self.budget.capacity() {
-                return Err(Error::ResourceExhausted);
-            }
-            Ok((start, end, more))
-        };
-        let (start, end, more) = match validate() {
+        let (start, end, more) = match segment_bounds(
+            payload.as_slice(),
+            header.session_id,
+            self.budget.capacity(),
+        ) {
             Ok(parsed) => parsed,
             Err(error) => {
                 self.entries.remove(&key);
@@ -577,22 +649,13 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                         self.clear_expiry_if_empty();
                         return Err(Error::ResourceExhausted);
                     }
-                    let key = Key {
-                        peer,
-                        service: header.service_id,
-                        method: header.method_id,
-                        client: header.client_id,
-                        version: header.interface_version,
-                        kind: header.message_type & !message_type::TP_FLAG,
-                    };
                     let a = match Self::start_assembly(
                         &self.budget,
                         header,
                         payload,
-                        start,
-                        end,
-                        more,
+                        (start, end, more),
                         now,
+                        self.last_in_order_len,
                     ) {
                         Ok(a) => a,
                         Err(error) => {
@@ -674,7 +737,14 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                 if entry_count >= self.max_sessions {
                     return Err(Error::ResourceExhausted);
                 }
-                let a = Self::start_assembly(&self.budget, header, payload, start, end, more, now)?;
+                let a = Self::start_assembly(
+                    &self.budget,
+                    header,
+                    payload,
+                    (start, end, more),
+                    now,
+                    self.last_in_order_len,
+                )?;
                 if a.is_complete() {
                     Some(a)
                 } else {
@@ -690,6 +760,7 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
             a.message.message_type &= !message_type::TP_FLAG;
             a.message.return_code = return_code;
             if a.in_order {
+                self.last_in_order_len = a.end;
                 a.reservation.shrink_to(a.end);
                 a.message.payload = a.reservation.attach_vec(a.in_order_buf);
             } else {

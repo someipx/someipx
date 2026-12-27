@@ -140,6 +140,12 @@ def sdk_consumer_enabled(selection, consumer_label):
     return selection in ('both', consumer_label)
 
 
+def session_queue_failures(before, after):
+    # Runtime snapshots omit counters that are still zero.
+    return (after['metrics'].get('session_queue_failure', 0)
+            - before['metrics'].get('session_queue_failure', 0))
+
+
 def ensure_ports_free(host, udp_ports, tcp_ports=()):
     for port in udp_ports:
         if host.run(['ss', '-Huan', f'sport = :{port}'], capture_output=True).stdout:
@@ -187,8 +193,8 @@ def run_sdk_fanout(run, provider, consumer, args, wait_success):
             for rate in rates:
                 kind = 'target' if rate == 100 else 'in_link'
                 before_net = (udp_counters(provider), udp_counters(consumer))
-                before_prov_m = provider.snapshot()['tp_metrics']
-                before_cons_m = consumer.snapshot()['tp_metrics']
+                before_prov = provider.snapshot()
+                before_cons = consumer.snapshot()
                 name = f'{provider.label}-sdk-fanout-{repeat}-{rate}.json'
                 ready = str(Path(name).with_suffix('.ready'))
                 timeout_ms = int((args.events / rate + 8) * 1000)
@@ -203,8 +209,8 @@ def run_sdk_fanout(run, provider, consumer, args, wait_success):
                 provider.wait_file('sdk-control.done', provider_proc, timeout=args.events / rate + 10)
                 wait_success(cons_proc, args.events / rate + 20)
                 after_net = (udp_counters(provider), udp_counters(consumer))
-                after_prov_m = provider.snapshot()['tp_metrics']
-                after_cons_m = consumer.snapshot()['tp_metrics']
+                after_prov = provider.snapshot()
+                after_cons = consumer.snapshot()
                 row = json.loads(consumer.read(name))
                 sent = json.loads(provider.read('sdk-control.done'))
                 if sent['command'] != command:
@@ -213,8 +219,10 @@ def run_sdk_fanout(run, provider, consumer, args, wait_success):
                 failed |= status in ('failed', 'invalid_pacing')
                 counters = {side: {k: e - s[k] for k, e in f.items()}
                             for side, s, f in zip(('provider', 'consumer'), before_net, after_net)}
-                counters['provider_tp'] = tp_metric_deltas(before_prov_m, after_prov_m)
-                counters['consumer_tp'] = tp_metric_deltas(before_cons_m, after_cons_m)
+                counters['provider_tp'] = tp_metric_deltas(before_prov['tp_metrics'], after_prov['tp_metrics'])
+                counters['consumer_tp'] = tp_metric_deltas(before_cons['tp_metrics'], after_cons['tp_metrics'])
+                counters['provider_session_queue_failure'] = session_queue_failures(before_prov, after_prov)
+                counters['consumer_session_queue_failure'] = session_queue_failures(before_cons, after_cons)
                 run.record('load_sdk_fanout', provider=provider.label, repeat=repeat, kind=kind,
                            status=status, rate_hz=rate, offered_payload_bps=rate * SIZE * SUBSCRIBERS * 8,
                            counters=counters, publication=sent, result=row)

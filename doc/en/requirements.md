@@ -313,9 +313,9 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-041 IP Configuration and Network Communication
 
-**Requirement**: Support configured target IPs across UDP, TCP, multicast, multi-NIC, and VLAN setups with per-domain configurable UDP/DTLS and TCP/TLS socket buffer requests.
+**Requirement**: Support configured target IPs across UDP, TCP, multicast, multi-NIC, and VLAN setups with per-domain configurable UDP/DTLS and TCP/TLS socket buffer requests. Report requested and kernel-reported buffer sizes and warn when either direction is limited on an active UDP/DTLS application socket. Expose cumulative receive drops per socket where supported and distinguish unavailable measurements from zero.
 
-**Acceptance**: Verify multi-IP/VLAN routing, interface/multicast isolation, and socket buffer defaults, overrides, and invalid-value rejections.
+**Acceptance**: Verify multi-IP/VLAN routing, interface/multicast isolation, and socket buffer defaults, overrides, and invalid-value rejections. Compare status with kernel readback and verify drop attribution across receive queue overflow and socket replacement.
 
 #### PR-042 Network Up and Down
 

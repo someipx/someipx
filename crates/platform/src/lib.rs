@@ -2,6 +2,7 @@
 //! interface enumeration, route-change notifications, thread CPU time, and OpenSSL
 //! TLS/DTLS backends.
 pub mod interface_events;
+pub mod udp_diagnostics;
 use someipx_config::{SocketBufferSizes, SocketQos, SocketTuning, TcpKeepalive};
 use std::{
     io,

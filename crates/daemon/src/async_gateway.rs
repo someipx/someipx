@@ -3053,6 +3053,7 @@ async fn endpoint_work(
     match transport {
         Transport::Udp => {
             let raw = ctx.endpoints().udp(addr, false)?;
+            crate::udp_diagnostics::observe(&diagnostic, &raw, socket_buffers);
             diagnostic.ready(Some(raw.local_addr()?), None);
             raw.set_nonblocking(true)?;
             if drain {
@@ -3379,6 +3380,7 @@ async fn endpoint_work(
             #[cfg(unix)]
             {
                 let raw = ctx.endpoints().udp(addr, true)?;
+                crate::udp_diagnostics::observe(&diagnostic, &raw, socket_buffers);
                 raw.set_nonblocking(true)?;
                 if drain {
                     drain_udp(&raw).await;
@@ -3458,6 +3460,7 @@ async fn endpoint_work(
                             );
                             let timeout = Duration::from_millis(profile.handshake_timeout_ms);
                             let connection=ctx.connection(someipx_runtime::connections::Identity{domain:table.borrow().first().map(|s|s.domain.clone()).unwrap_or_default(),services:table.borrow().iter().map(key).collect(),role:"inbound",transport:"dtls",local:Some(addr),peer:Some(peer),recoverable:false});
+                            crate::udp_diagnostics::observe(&connection, &raw, socket_buffers);
                             connection.handshaking();
                             children.spawn_local(async move {
                                 match someipx_platform::async_dtls::Session::accept_verified(verified_client,raw,peer,timeout,budget as u32).await {

@@ -701,6 +701,9 @@ impl UdpRecvBatch {
     pub fn last_was_short(&self) -> bool {
         self.last_was_short
     }
+    pub fn clear_short(&mut self) {
+        self.last_was_short = false;
+    }
     pub fn slot(&self, idx: usize) -> (&[u8], Option<SocketAddr>) {
         let start = idx * RECV_SLOT_BYTES;
         (&self.buf[start..start + self.lens[idx]], self.addrs[idx])

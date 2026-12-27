@@ -28,6 +28,8 @@ mod remote;
 pub mod server;
 #[cfg(any(unix, test))]
 mod stream_send;
+#[cfg(any(unix, test))]
+mod udp_diagnostics;
 
 #[cfg(unix)]
 pub use config_worker::{ConfigWorker, Configuration};
