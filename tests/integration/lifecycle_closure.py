@@ -1136,12 +1136,23 @@ def test_pr011_hybrid_fanout_and_cross_process_revocation(driver: Path, bin_dir:
             assert prov.cmd(f'PUB 0x5220 32770 rev-{r}', 'PUB_DONE ') == 'PUB_DONE 0'
         ta.join()
 
-        # Remote subscriber still receives all 3 post-revocation E2E UDP & TCP notifications cleanly!
+        # Remote subscriber still receives all 3 concurrent-revocation E2E UDP & TCP notifications cleanly!
         for r in range(3):
             assert f'prof={SX_E2E_OK}' in rsub.wait_prefix('EV_NOTE event=32769 ')
             assert f'prof={SX_E2E_OK}' in rsub.wait_prefix('EV_NOTE event=32770 ')
+        # Events published concurrently before unsub_a completed may legally arrive at dsub_a;
+        # drain those first, then verify publications issued after UNSUB + RELEASE_TOK never arrive.
         time.sleep(0.05)
-        assert not dsub_a.drain_matching('EV_NOTE '), 'unsubscribed dsub_a received late event'
+        pre_unsub = dsub_a.drain_matching('EV_NOTE ')
+        assert all('head=rev-' in note for note in pre_unsub), pre_unsub
+        assert prov.cmd('PUB 0x5220 32769 post-unsub', 'PUB_DONE ') == 'PUB_DONE 0'
+        assert prov.cmd('PUB 0x5220 32770 post-unsub', 'PUB_DONE ') == 'PUB_DONE 0'
+        u_post = rsub.wait_prefix('EV_NOTE event=32769 ')
+        t_post = rsub.wait_prefix('EV_NOTE event=32770 ')
+        assert f'prof={SX_E2E_OK}' in u_post and 'head=post-unsub' in u_post, u_post
+        assert f'prof={SX_E2E_OK}' in t_post and 'head=post-unsub' in t_post, t_post
+        time.sleep(0.05)
+        assert not dsub_a.drain_matching('EV_NOTE '), 'unsubscribed dsub_a received post-unsubscribe event'
 
         dsub_a.deinit()
         apps.remove(dsub_a)
