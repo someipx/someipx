@@ -1075,7 +1075,7 @@ async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
         operation
             .as_mut()
             .poll(&mut Context::from_waker(std::task::Waker::noop())),
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(_))
     ));
     let mut datagram = [0; 36];
     for index in 0..NETWORK_DATAGRAM_BURST {
@@ -2978,7 +2978,7 @@ async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
                 raw: write_raw_probe,
                 writable: None,
             };
-            assert_eq!(write_probe.send(ping).await.unwrap(), ping.len());
+            assert_eq!(write_probe.send(ping).await.unwrap().1, ping.len());
             let mut buf = [0u8; 32];
             write_peer
                 .set_read_timeout(Some(Duration::from_secs(1)))
@@ -2987,6 +2987,158 @@ async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
             assert_eq!(&buf[..n], ping);
 
             // Dropping the connection closes reader_tx and lets the offloaded task exit cleanly.
+            drop(connection);
+            let _ = stop_tx.send(true);
+            pool.join().unwrap();
+            drop(configuration);
+            config_worker.join().unwrap();
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let runtime = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let daemon = crate::context::DaemonContext::new(std::sync::Arc::clone(&runtime));
+            let (configuration, config_worker) = crate::Configuration::new(
+                someipx_config::ConfigStore::new(),
+                std::sync::Arc::clone(&daemon),
+            )
+            .unwrap();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let pool = crate::execution::WorkerPool::start(
+                2,
+                std::sync::Arc::clone(&daemon),
+                configuration.clone(),
+                crate::ipc_session::AdminPolicy::for_current_user(),
+                true,
+                stop_rx,
+            )
+            .unwrap();
+            let ctx = crate::context::WorkerContext::new(0, std::sync::Arc::clone(&daemon));
+            ctx.host().sample_interfaces().unwrap();
+            let echo_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer_addr = echo_peer.local_addr().unwrap();
+            let echo_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let echo_stop_bg = Arc::clone(&echo_stop);
+            echo_peer
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let echo_thread = std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                while !echo_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok((n, from)) = echo_peer.recv_from(&mut buf)
+                        && n >= 16
+                    {
+                        buf[14] = message_type::RESPONSE;
+                        buf[15] = return_code::OK;
+                        let _ = echo_peer.send_to(&buf[..n], from);
+                    }
+                }
+            });
+
+            let def = Rc::new(definition(&ctx, peer_addr.port()));
+            let contract = Arc::new(def.interface.clone());
+            let members = Arc::new(parking_lot::RwLock::new(vec![Arc::downgrade(&contract)]));
+            let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            raw.set_nonblocking(true).unwrap();
+            raw.connect(peer_addr).unwrap();
+            let write_raw = raw.try_clone().unwrap();
+            let local_addr = raw.local_addr().ok();
+            let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
+                domain: "offload-rr".into(),
+                services: vec![],
+                role: "outbound",
+                transport: "udp",
+                local: local_addr,
+                peer: Some(peer_addr),
+                recoverable: true,
+            });
+            let mut connection = datagram_with_writer(
+                local_addr,
+                None,
+                UdpWriteHandle::Offloaded {
+                    raw: write_raw,
+                    writable: None,
+                },
+                None,
+                1416,
+                members,
+                1000,
+                Default::default(),
+                diagnostic,
+                Some((daemon.as_ref(), 1, raw)),
+            )
+            .await;
+
+            for session_id in 1..=200u16 {
+                let sent = Rc::new(Cell::new(None));
+                let request = Message {
+                    service_id: def.interface.service_id,
+                    method_id: 1,
+                    client_id: 1,
+                    session_id,
+                    interface_version: def.interface.major,
+                    message_type: message_type::REQUEST,
+                    return_code: return_code::OK,
+                    payload: vec![session_id as u8; 8].into(),
+                };
+                let (result_tx, _result_rx) = oneshot::channel();
+                let pending = PendingRequest {
+                    header: Message {
+                        payload: Default::default(),
+                        ..request.clone()
+                    },
+                    ff: false,
+                    sent: sent.clone(),
+                    result: result_tx,
+                    deadline: Instant::now() + Duration::from_secs(2),
+                    _permit: Rc::new(Reservation {
+                        used: Rc::new(Cell::new(8)),
+                        bytes: 8,
+                    }),
+                };
+                connection
+                    .writer
+                    .send(SendJob {
+                        runtime_call: None,
+                        binding: def.clone(),
+                        _permit: Rc::new(Reservation {
+                            used: Rc::new(Cell::new(8)),
+                            bytes: 8,
+                        }),
+                        cancelled: Rc::new(Cell::new(false)),
+                        sent,
+                        message: request,
+                        ff: false,
+                        stream_offset: 0,
+                        cfg: TpConfig {
+                            datagram_budget: 1416,
+                        },
+                        tp_separation: Duration::ZERO,
+                        deadline: Instant::now() + Duration::from_secs(2),
+                    })
+                    .await
+                    .unwrap();
+                let event = tokio::time::timeout(Duration::from_secs(2), connection.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let Event::Message(reply, received_at) = event else {
+                    panic!("expected reply message");
+                };
+                assert_eq!(
+                    response_mismatch(&reply, received_at, &pending),
+                    None,
+                    "fast cross-core reply must not fail before_send_completed"
+                );
+            }
+
+            echo_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            echo_thread.join().unwrap();
             drop(connection);
             let _ = stop_tx.send(true);
             pool.join().unwrap();

@@ -836,7 +836,10 @@ struct SendJob {
 }
 impl SendJob {
     fn mark_written(&self) {
-        self.sent.set(Some(Instant::now()));
+        self.mark_written_at(Instant::now());
+    }
+    fn mark_written_at(&self, at: Instant) {
+        self.sent.set(Some(at));
         if let Some((runtime, token)) = &self.runtime_call {
             runtime.outbound_written(*token);
         }
@@ -1503,9 +1506,17 @@ impl UdpWriteHandle {
         }
     }
 
-    async fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
+    async fn send(&mut self, buf: &[u8]) -> io::Result<(Instant, usize)> {
         match self {
-            Self::Local(socket) => socket.send(buf).await,
+            Self::Local(socket) => loop {
+                socket.writable().await?;
+                let before_send = Instant::now();
+                match socket.try_send(buf) {
+                    Ok(n) => return Ok((before_send, n)),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            },
             #[cfg(unix)]
             Self::Offloaded { raw, writable } => {
                 if writable.is_none() {
@@ -1518,8 +1529,9 @@ impl UdpWriteHandle {
                 let fd = writable.as_ref().unwrap();
                 loop {
                     let mut guard = fd.writable().await?;
+                    let before_send = Instant::now();
                     match raw.send(buf) {
-                        Ok(n) => return Ok(n),
+                        Ok(n) => return Ok((before_send, n)),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
                         }
@@ -1545,7 +1557,7 @@ async fn send_udp_segment(
     job: &SendJob,
     segment: &someipx_wire::Segment,
     bytes: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<Instant> {
     if !job.binding.binding_current() {
         return Err(failure(
             io::ErrorKind::ConnectionAborted,
@@ -1554,18 +1566,22 @@ async fn send_udp_segment(
     }
     remaining(job.deadline)?;
     segment.encode_into(bytes);
-    let sent = match write.try_send(bytes) {
+    // Capture the send timestamp immediately before the succeeding transmit
+    // syscall so an offloaded receiver on another CPU core cannot observe the
+    // peer's reply with a monotonic timestamp earlier than `pending.sent`.
+    let before_send = Instant::now();
+    let (sent_at, sent) = match write.try_send(bytes) {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
             tokio::time::timeout_at(job.deadline, while_bound(&job.binding, write.send(bytes)))
                 .await
                 .map_err(|_| failure(io::ErrorKind::TimedOut, "UDP send deadline"))??
         }
-        other => other?,
+        other => (before_send, other?),
     };
     if sent != bytes.len() {
         return Err(failure(io::ErrorKind::WriteZero, "partial UDP datagram"));
     }
-    Ok(())
+    Ok(sent_at)
 }
 
 async fn write_udp_request_unpaced(
@@ -1573,9 +1589,10 @@ async fn write_udp_request_unpaced(
     job: &SendJob,
     segments: &[someipx_wire::Segment],
     bytes: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<Instant> {
     let total = segments.len();
     let mut index = 0;
+    let mut last_sent_at = Instant::now();
     while index < total {
         if !job.binding.binding_current() {
             return Err(failure(
@@ -1590,6 +1607,7 @@ async fn write_udp_request_unpaced(
         {
             let burst_end =
                 (((index / NETWORK_DATAGRAM_BURST) + 1) * NETWORK_DATAGRAM_BURST).min(total);
+            let before_batch = Instant::now();
             if let Some(batch) = someipx_transport::datagram::try_send_segments(
                 local_write,
                 None,
@@ -1599,6 +1617,9 @@ async fn write_udp_request_unpaced(
                 match batch {
                     Ok(sent) if sent > 0 => {
                         index += sent;
+                        if index == total {
+                            last_sent_at = before_batch;
+                        }
                         if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
                             tokio::task::yield_now().await;
                         }
@@ -1612,7 +1633,7 @@ async fn write_udp_request_unpaced(
                 }
             }
         }
-        send_udp_segment(write, job, &segments[index], bytes).await?;
+        last_sent_at = send_udp_segment(write, job, &segments[index], bytes).await?;
         index += 1;
         if index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
             // Yield between bursts, never between the final send and
@@ -1620,7 +1641,7 @@ async fn write_udp_request_unpaced(
             tokio::task::yield_now().await;
         }
     }
-    Ok(())
+    Ok(last_sent_at)
 }
 #[cfg(unix)]
 pub(crate) struct UdpReceiverTask {
@@ -1858,8 +1879,8 @@ async fn datagram_with_writer(
                                 .await;
                         busy.set(!paced.is_empty() || !deferred.is_empty());
                         match result {
-                            Ok(()) => {
-                                job.mark_written();
+                            Ok(sent_at) => {
+                                job.mark_written_at(sent_at);
                                 if job.ff
                                     && tx
                                         .send(Event::Sent(PendingKey::from_message(&job.message)))
@@ -1880,7 +1901,7 @@ async fn datagram_with_writer(
                         let result =
                             send_udp_segment(&mut write, &job, &segments[0], &mut bytes).await;
                         match result {
-                            Ok(()) => {
+                            Ok(_) => {
                                 let next_send = tokio::time::Instant::now() + job.tp_separation;
                                 paced.push(PacedSendJob {
                                     job,
@@ -1992,7 +2013,7 @@ async fn datagram_with_writer(
                         )
                         .await;
                         match result {
-                            Ok(()) => {
+                            Ok(sent_at) => {
                                 if idx + 1 >= paced[i].segments.len() {
                                     let finished = paced.swap_remove(i);
                                     let key = (
@@ -2000,7 +2021,7 @@ async fn datagram_with_writer(
                                         finished.job.message.method_id,
                                     );
                                     // A TP request is complete only after its final datagram.
-                                    finished.job.mark_written();
+                                    finished.job.mark_written_at(sent_at);
                                     if finished.job.ff
                                         && tx
                                             .send(Event::Sent(PendingKey::from_message(
@@ -2471,19 +2492,21 @@ async fn connect_work(
             #[cfg(unix)]
             {
                 let workers = d.ctx.daemon().worker_count();
-                let active = d
+                let active_udp = d
                     .ctx
                     .outbound()
                     .associations
                     .borrow()
                     .iter()
-                    .filter(|a| a.strong_count() != 0)
+                    .filter_map(Weak::upgrade)
+                    .filter(|a| a.definition.transport == Transport::Udp)
                     .count();
-                if workers > 1 && active > 1 {
+                if workers > 1 && active_udp > 1 {
                     let slot = d.ctx.next_udp_receiver_slot();
-                    // Keep the first outbound association local for single-service RR
-                    // latency and spread additional UDP/TP receivers across peer workers
-                    // so high-fanout reception does not contend with domain IPC writers.
+                    // Keep the first outbound UDP association local for single-service
+                    // RR latency and spread additional UDP/TP receivers across peer
+                    // workers so high-fanout reception does not contend with domain IPC
+                    // writers.
                     let target_worker =
                         (d.ctx.worker_index() + 1 + (slot % (workers - 1))) % workers;
                     if let Ok(write_raw) = raw.try_clone() {
