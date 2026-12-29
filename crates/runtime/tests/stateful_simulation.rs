@@ -20,60 +20,16 @@ use someipx_runtime::{
     AuthorizationContext, Authorizer, DirectGrantContext, Runtime, RuntimeConfig, RuntimeReceiver,
     SessionHandle, runtime_channel,
 };
+use someipx_sim::{
+    Prng, ReplayRecorder, SharedVirtualClock, SimConfig, TieOrder, TraceEntry, TraceLog,
+};
 use someipx_wire::protocol::{message_type, return_code};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
-
-struct Prng(u64);
-
-impl Prng {
-    fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn range(&mut self, upper: usize) -> usize {
-        assert!(upper > 0);
-        (self.next_u64() as usize) % upper
-    }
-
-    fn bool_pct(&mut self, pct: u32) -> bool {
-        (self.next_u64() % 100) < u64::from(pct)
-    }
-}
-
-fn sim_seeds() -> usize {
-    match std::env::var("SOMEIPX_SIM_SEEDS") {
-        Ok(val) => val
-            .parse::<usize>()
-            .expect("SOMEIPX_SIM_SEEDS must be a positive usize")
-            .max(1),
-        Err(std::env::VarError::NotPresent) => 24,
-        Err(err) => panic!("{err}"),
-    }
-}
-
-fn sim_steps() -> usize {
-    match std::env::var("SOMEIPX_SIM_STEPS") {
-        Ok(val) => val
-            .parse::<usize>()
-            .expect("SOMEIPX_SIM_STEPS must be a positive usize")
-            .max(1),
-        Err(std::env::VarError::NotPresent) => 400,
-        Err(err) => panic!("{err}"),
-    }
-}
+use std::time::Instant;
 
 /// Select `shards` distinct domain names mapping 1:1 onto `0..shards`, plus one
 /// extra sibling domain sharing shard 0 to exercise multi-domain-per-shard isolation.
@@ -388,7 +344,7 @@ impl CallLedger {
 struct SimWorld {
     runtime: Runtime,
     contracts: SimContracts,
-    clock_ms: Arc<AtomicU64>,
+    clock: SharedVirtualClock,
     allow_direct: Arc<AtomicBool>,
     apps: Vec<AppState>,
     network_sessions: Vec<(SessionHandle, RuntimeReceiver, u64)>,
@@ -396,6 +352,7 @@ struct SimWorld {
     discovered_remotes: HashSet<ServiceKey>,
     next_app_seq: u64,
     ledger: CallLedger,
+    trace: TraceLog,
 }
 
 impl SimWorld {
@@ -407,8 +364,7 @@ impl SimWorld {
         quota_chunk_bytes: usize,
     ) -> Self {
         let base = Instant::now();
-        let clock_ms = Arc::new(AtomicU64::new(0));
-        let clock_reader = Arc::clone(&clock_ms);
+        let clock = SharedVirtualClock::new();
         let allow_direct = Arc::new(AtomicBool::new(true));
         let runtime = Runtime::with_config(
             boot,
@@ -417,9 +373,7 @@ impl SimWorld {
                 registry_quota_bytes,
                 calls_quota_bytes,
                 quota_chunk_bytes,
-                clock: Some(Arc::new(move || {
-                    base + Duration::from_millis(clock_reader.load(Ordering::Acquire))
-                })),
+                clock: Some(clock.instant_adapter(base)),
                 ..RuntimeConfig::default()
             },
         );
@@ -429,7 +383,7 @@ impl SimWorld {
         Self {
             runtime,
             contracts,
-            clock_ms,
+            clock,
             allow_direct,
             apps: Vec::new(),
             network_sessions: Vec::new(),
@@ -437,11 +391,41 @@ impl SimWorld {
             discovered_remotes: HashSet::new(),
             next_app_seq: 1,
             ledger: CallLedger::default(),
+            trace: TraceLog::new(),
         }
     }
 
     fn advance_time(&self, delta_ms: u64) {
-        self.clock_ms.fetch_add(delta_ms, Ordering::AcqRel);
+        self.clock.advance_ms(delta_ms);
+    }
+
+    fn record_trace_step(&mut self, step: usize, action: &str) {
+        let snap = self.runtime.inspect();
+        self.trace.record(TraceEntry {
+            step,
+            node: "runtime".into(),
+            time: self.clock.now(),
+            identity: format!("apps={}", self.apps.len()),
+            action: action.to_owned(),
+            outcome: format!(
+                "calls={}/{} qrej={}",
+                self.ledger.completed.len(),
+                self.ledger.submitted.len(),
+                self.ledger.quota_rejections
+            ),
+            resources: BTreeMap::from([
+                ("active_sessions".into(), snap.active_sessions as u64),
+                (
+                    "registry_used".into(),
+                    snap.registry_quota.total_shard_used_bytes as u64,
+                ),
+                (
+                    "calls_used".into(),
+                    snap.calls_quota.total_shard_used_bytes as u64,
+                ),
+                ("discovered".into(), snap.discovered_count as u64),
+            ]),
+        });
     }
 
     fn peer_identity(seq: u64) -> PeerIdentity {
@@ -1907,10 +1891,148 @@ impl SimWorld {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SeededRuntimeRun {
+    seed: u64,
+    boot: u64,
+    base_dom: usize,
+    collab_dom: usize,
+    reg_quota: usize,
+    calls_quota: usize,
+    trace: TraceLog,
+    submitted_calls: usize,
+    quota_rejections: u64,
+    direct_attaches: u64,
+}
+
+fn run_seeded_runtime_simulation(
+    seed: u64,
+    steps: usize,
+    tie_order: TieOrder,
+    contracts: &SimContracts,
+) -> SeededRuntimeRun {
+    // Derive every initial topology, boot, and quota parameter strictly from `seed`
+    // (never from loop index `seed_idx`) so single-seed replay (`SOMEIPX_SIM_REPLAY_SEED`)
+    // reproduces batch execution bit-for-bit, including exact PRNG consumption.
+    let mut setup_rng = Prng::new(seed ^ 0x517c_c1b7_2722_0a95);
+    let boot = 1000 + (setup_rng.next_u64() % 100_000);
+    let tight_quota = (setup_rng.next_u64() & 1) == 0;
+    let (reg_quota, calls_quota) = if tight_quota {
+        (4096 + setup_rng.range(3072), 3584 + setup_rng.range(3072))
+    } else {
+        (16 * 1024, 12 * 1024)
+    };
+    let base_dom = setup_rng.range(contracts.domains.len());
+    let collab_dom = (base_dom + 1) % contracts.domains.len();
+
+    let mut rng = Prng::new(seed);
+    let mut replay = ReplayRecorder::new(seed, tie_order);
+    let mut world = SimWorld::new(boot, contracts.clone(), reg_quota, calls_quota, 1024);
+
+    // Seed initial multi-role topology across shards (sole provider + collaborative pair + consumers)
+    // so direct bypass grants, collaborative offers, and cross-shard calls start active immediately.
+    world.attach_app_with_kind(
+        AppKind::SoleProvider {
+            domain_idx: base_dom,
+        },
+        true,
+        &mut rng,
+    );
+    world.attach_app_with_kind(
+        AppKind::CollabProviderA {
+            domain_idx: collab_dom,
+        },
+        true,
+        &mut rng,
+    );
+    world.attach_app_with_kind(
+        AppKind::CollabProviderB {
+            domain_idx: collab_dom,
+        },
+        true,
+        &mut rng,
+    );
+    world.attach_app_with_kind(AppKind::Consumer, true, &mut rng);
+    world.attach_app_with_kind(AppKind::Consumer, true, &mut rng);
+    world.assert_step_invariants(&format!("seed=0x{seed:016x} initial_attach"));
+    world.record_trace_step(0, "initial_attach");
+
+    for step in 0..steps {
+        let roll = rng.range(100);
+        let label = match roll {
+            0..=9 => {
+                world.attach_random_app(&mut rng);
+                "attach_random_app"
+            }
+            10..=15 => {
+                world.disconnect_random_app(&mut rng);
+                "disconnect_random_app"
+            }
+            16..=37 => {
+                world.provider_step(&mut rng);
+                "provider_step"
+            }
+            38..=54 => {
+                world.consumer_step(&mut rng);
+                "consumer_step"
+            }
+            55..=70 => {
+                world.call_step(&mut rng);
+                "call_step"
+            }
+            71..=81 => {
+                world.reply_or_cancel_step(&mut rng);
+                "reply_or_cancel_step"
+            }
+            82..=86 => {
+                world.direct_grant_step(&mut rng);
+                "direct_grant_step"
+            }
+            87..=92 => {
+                world.remote_and_network_step(&mut rng);
+                "remote_and_network_step"
+            }
+            93..=95 => {
+                world.domain_pause_resume_step(&mut rng);
+                "domain_pause_resume_step"
+            }
+            96..=97 => {
+                world.quota_saturation_burst_step(&mut rng);
+                "quota_saturation_burst_step"
+            }
+            _ => {
+                world.virtual_clock_step(&mut rng);
+                "virtual_clock_step"
+            }
+        };
+        replay.push(step, world.clock.now(), format!("{label}(roll={roll})"));
+        let ctx = format!("seed=0x{seed:016x} step={step} action={label}");
+        world.assert_step_invariants(&ctx);
+        world.record_trace_step(step + 1, label);
+    }
+
+    replay.assert_or_report(
+        world.trace.len() == steps + 1,
+        "trace entry count diverged from executed steps",
+    );
+    world.final_drain_and_verify();
+    SeededRuntimeRun {
+        seed,
+        boot,
+        base_dom,
+        collab_dom,
+        reg_quota,
+        calls_quota,
+        trace: world.trace,
+        submitted_calls: world.ledger.submitted.len(),
+        quota_rejections: world.ledger.quota_rejections,
+        direct_attaches: world.ledger.direct_attaches_observed,
+    }
+}
+
 #[test]
 fn multi_shard_seeded_virtual_clock_stateful_simulation() {
-    let seeds = sim_seeds();
-    let steps = sim_steps();
+    let config = SimConfig::from_env(24, 400);
     let domains = shard_mapped_domains(4);
     let contracts = SimContracts::build(domains);
 
@@ -1918,91 +2040,29 @@ fn multi_shard_seeded_virtual_clock_stateful_simulation() {
     let mut total_quota_rejections = 0u64;
     let mut total_direct_attaches = 0u64;
 
-    for seed_idx in 0..seeds {
-        let seed = 0x534f_4d45_4950_0000u64.wrapping_add(seed_idx as u64 * 0x9e37);
-        let mut rng = Prng::new(seed);
-
-        // Alternate tight multi-shard quotas (forcing frequent chunk fallback and saturation)
-        // with moderate quotas allowing deeper collaborative graphs.
-        let (reg_quota, calls_quota) = if seed_idx % 2 == 0 {
-            (4096 + rng.range(3072), 3584 + rng.range(3072))
-        } else {
-            (16 * 1024, 12 * 1024)
-        };
-        let mut world = SimWorld::new(
-            1000 + seed_idx as u64,
-            contracts.clone(),
-            reg_quota,
-            calls_quota,
-            1024,
-        );
-
-        // Seed initial multi-role topology across shards (sole provider + collaborative pair + consumers)
-        // so direct bypass grants, collaborative offers, and cross-shard calls start active immediately.
-        let base_dom = seed_idx % contracts.domains.len();
-        let collab_dom = (seed_idx + 1) % contracts.domains.len();
-        world.attach_app_with_kind(
-            AppKind::SoleProvider {
-                domain_idx: base_dom,
-            },
-            true,
-            &mut rng,
-        );
-        world.attach_app_with_kind(
-            AppKind::CollabProviderA {
-                domain_idx: collab_dom,
-            },
-            true,
-            &mut rng,
-        );
-        world.attach_app_with_kind(
-            AppKind::CollabProviderB {
-                domain_idx: collab_dom,
-            },
-            true,
-            &mut rng,
-        );
-        world.attach_app_with_kind(AppKind::Consumer, true, &mut rng);
-        world.attach_app_with_kind(AppKind::Consumer, true, &mut rng);
-        world.assert_step_invariants("initial_attach");
-
-        for step in 0..steps {
-            match rng.range(100) {
-                0..=9 => world.attach_random_app(&mut rng),
-                10..=15 => world.disconnect_random_app(&mut rng),
-                16..=37 => world.provider_step(&mut rng),
-                38..=54 => world.consumer_step(&mut rng),
-                55..=70 => world.call_step(&mut rng),
-                71..=81 => world.reply_or_cancel_step(&mut rng),
-                82..=86 => world.direct_grant_step(&mut rng),
-                87..=92 => world.remote_and_network_step(&mut rng),
-                93..=95 => world.domain_pause_resume_step(&mut rng),
-                96..=97 => world.quota_saturation_burst_step(&mut rng),
-                _ => world.virtual_clock_step(&mut rng),
-            }
-            let ctx = format!("seed={seed_idx} step={step}");
-            world.assert_step_invariants(&ctx);
-        }
-
-        world.final_drain_and_verify();
-        total_calls += world.ledger.submitted.len();
-        total_quota_rejections += world.ledger.quota_rejections;
-        total_direct_attaches += world.ledger.direct_attaches_observed;
+    for seed in config.seeds(0x534f_4d45_4950_0000, 0x9e37) {
+        let outcome =
+            run_seeded_runtime_simulation(seed, config.steps, config.tie_order, &contracts);
+        total_calls += outcome.submitted_calls;
+        total_quota_rejections += outcome.quota_rejections;
+        total_direct_attaches += outcome.direct_attaches;
     }
 
-    assert!(
-        total_calls > 100,
-        "simulation must exercise substantial cross-shard call volume (got {total_calls})"
-    );
-    assert!(
-        total_quota_rejections > 0,
-        "simulation must exercise ShardedQuota byte-quota saturation rejections"
-    );
-    #[cfg(unix)]
-    assert!(
-        total_direct_attaches > 0,
-        "simulation must exercise local DirectAttach grant lifecycles"
-    );
+    if config.replay_seed.is_none() && config.seed_count >= 4 {
+        assert!(
+            total_calls > 100,
+            "simulation must exercise substantial cross-shard call volume (got {total_calls})"
+        );
+        assert!(
+            total_quota_rejections > 0,
+            "simulation must exercise ShardedQuota byte-quota saturation rejections"
+        );
+        #[cfg(unix)]
+        assert!(
+            total_direct_attaches > 0,
+            "simulation must exercise local DirectAttach grant lifecycles"
+        );
+    }
 }
 
 #[test]
@@ -2273,4 +2333,52 @@ fn collaborative_provide_field_cache_shared_subscriptions_and_calls_quota_satura
         Command::Release { handle: b_provide },
     );
     world.final_drain_and_verify();
+}
+
+#[test]
+fn single_seed_replay_matches_batch_run_topology_quotas_and_trace() {
+    let domains = shard_mapped_domains(4);
+    let contracts = SimContracts::build(domains);
+    let batch_config = SimConfig {
+        seed_count: 4,
+        steps: 80,
+        replay_seed: None,
+        tie_order: TieOrder::Fifo,
+    };
+    let batch_seeds = batch_config.seeds(0x534f_4d45_4950_0000, 0x9e37);
+    let batch_runs: Vec<_> = batch_seeds
+        .iter()
+        .map(|&seed| {
+            run_seeded_runtime_simulation(
+                seed,
+                batch_config.steps,
+                batch_config.tie_order,
+                &contracts,
+            )
+        })
+        .collect();
+
+    // Verify non-zero-index seeds (including index 1 = 0x534f4d4549509e37 and index 3)
+    // produce identical boot, domains, quotas, and step-by-step traces under single-seed replay.
+    for idx in [1usize, 2, 3] {
+        let seed = batch_seeds[idx];
+        let replay_config = SimConfig {
+            seed_count: 24,
+            steps: 80,
+            replay_seed: Some(seed),
+            tie_order: TieOrder::Fifo,
+        };
+        let replay_seeds = replay_config.seeds(0x534f_4d45_4950_0000, 0x9e37);
+        assert_eq!(replay_seeds, vec![seed]);
+        let replay_run = run_seeded_runtime_simulation(
+            replay_seeds[0],
+            replay_config.steps,
+            replay_config.tie_order,
+            &contracts,
+        );
+        assert_eq!(
+            batch_runs[idx], replay_run,
+            "single-seed replay diverged from batch index {idx} for seed 0x{seed:016x}"
+        );
+    }
 }

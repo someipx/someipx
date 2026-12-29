@@ -1,6 +1,8 @@
 //! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Protocol and SOME/IP Service Discovery Protocol.
+use someipx_protocol::id::ServiceKey;
+use someipx_protocol::sd::{FindTiming, OfferConfig, OfferTiming, SdEvent};
 use someipx_transport::datagram::{DatagramSocket, UdpRecvBatch};
-use someipx_transport::discovery::DiscoveryEngine;
+use someipx_transport::discovery::DiscoveryDriver;
 use someipx_transport::*;
 use std::{
     cell::Cell,
@@ -263,11 +265,10 @@ fn udp_message_errors_preserve_valid_prefix_and_suffix_in_order() {
 }
 #[test]
 fn sd_independent_find_and_offer() {
-    use someipx_transport::discovery::*;
-    use someipx_wire::sd::{OfferTiming, OptionValue};
+    use someipx_wire::sd::OptionValue;
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let (mut engine, peer) = sd_peer::Peer::engine(peer, 16);
+    let (mut engine, peer) = sd_peer::Peer::driver(peer, 16);
     engine
         .provide(
             ServiceKey {
@@ -279,7 +280,7 @@ fn sd_independent_find_and_offer() {
             60,
             vec![OptionValue::ipv4([127, 0, 0, 1], 30500, false, false)],
             vec![1],
-            someipx_transport::discovery::OfferConfig {
+            OfferConfig {
                 schedule: OfferTiming {
                     initial_ms: 0,
                     repetition_base_ms: 100,
@@ -304,7 +305,7 @@ fn sd_independent_find_and_offer() {
         let mut packet = find;
         packet[10..12].copy_from_slice(&sequence.to_be_bytes());
         packet[33..36].copy_from_slice(&ttl.to_be_bytes()[1..]);
-        peer.send_to(&packet, engine.local_addr().unwrap()).unwrap();
+        peer.send_to(&packet, engine.local_addr()).unwrap();
         engine.poll(Duration::from_secs(1)).unwrap();
         let mut b = [0; 512];
         let (n, _) = peer.recv_from(&mut b).unwrap();
@@ -350,11 +351,10 @@ fn destination_metadata_distinguishes_multicast_and_unicast() {
 }
 #[test]
 fn sd_subscription_ack_counter_and_initial_rules() {
-    use someipx_transport::discovery::*;
-    use someipx_wire::sd::{Entry, OfferTiming, OptionValue, Packet};
+    use someipx_wire::sd::{Entry, OptionValue, Packet};
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let (mut engine, peer) = sd_peer::Peer::engine(peer, 16);
+    let (mut engine, peer) = sd_peer::Peer::driver(peer, 16);
     let key = ServiceKey {
         service: 0x1234,
         instance: 1,
@@ -367,7 +367,7 @@ fn sd_subscription_ack_counter_and_initial_rules() {
             3,
             vec![OptionValue::ipv4([127, 0, 0, 1], 30500, false, false)],
             vec![1],
-            someipx_transport::discovery::OfferConfig {
+            OfferConfig {
                 schedule: OfferTiming {
                     initial_ms: 1000,
                     repetition_base_ms: 100,
@@ -403,7 +403,7 @@ fn sd_subscription_ack_counter_and_initial_rules() {
         .unwrap()
         .encode()
         .unwrap();
-        peer.send_to(&p, engine.local_addr().unwrap()).unwrap();
+        peer.send_to(&p, engine.local_addr()).unwrap();
         engine.poll(Duration::from_secs(1)).unwrap();
         let (n, _) = peer.recv_from(&mut buffer).unwrap();
         let ack = Message::decode(&buffer[..n], 1400, Default::default()).unwrap();
@@ -412,7 +412,7 @@ fn sd_subscription_ack_counter_and_initial_rules() {
         assert_eq!(ack.entries[0].counter(), 3);
         assert_eq!(ack.entries[0].ttl, 3);
         match engine.next_event().unwrap() {
-            Event::Subscribed { initial: i, .. } => assert_eq!(i, initial),
+            SdEvent::Subscribed { initial: i, .. } => assert_eq!(i, initial),
             other => panic!("{other:?}"),
         }
     }
@@ -428,22 +428,22 @@ fn sd_subscription_ack_counter_and_initial_rules() {
     .unwrap()
     .encode()
     .unwrap();
-    peer.send_to(&p, engine.local_addr().unwrap()).unwrap();
+    peer.send_to(&p, engine.local_addr()).unwrap();
     engine.poll(Duration::from_secs(1)).unwrap();
     peer.recv_from(&mut buffer).unwrap();
     assert!(matches!(
         engine.next_event(),
-        Some(Event::Unsubscribed { .. })
+        Some(SdEvent::Unsubscribed { .. })
     ));
     assert!(matches!(
         engine.next_event(),
-        Some(Event::Subscribed { initial: true, .. })
+        Some(SdEvent::Subscribed { initial: true, .. })
     ));
 }
 
 #[test]
 fn domain_find_policy_schedules_queries_independently() {
-    fn poll_for(engine: &mut DiscoveryEngine, duration: Duration) {
+    fn poll_for(engine: &mut DiscoveryDriver, duration: Duration) {
         let deadline = std::time::Instant::now() + duration;
         while std::time::Instant::now() < deadline {
             engine
@@ -454,8 +454,15 @@ fn domain_find_policy_schedules_queries_independently() {
     let raw = UdpSocket::bind("127.0.0.1:0").unwrap();
     raw.set_read_timeout(Some(Duration::from_millis(10)))
         .unwrap();
-    let (mut engine, raw) = sd_peer::Peer::engine(raw, 16);
-    engine.configure_find(Some((100, 100, 10, 0))).unwrap();
+    let (mut engine, raw) = sd_peer::Peer::driver(raw, 16);
+    engine
+        .configure_find(Some(FindTiming {
+            initial_min_ms: 100,
+            initial_max_ms: 100,
+            repetition_base_ms: 10,
+            repetitions: 0,
+        }))
+        .unwrap();
     engine.find(0x1111, 1, 1, 0).unwrap();
     poll_for(&mut engine, Duration::from_millis(50));
     engine.find(0x2222, 1, 1, 0).unwrap();
@@ -477,8 +484,15 @@ fn stop_offer_is_passive_but_ttl_expiry_restarts_the_domain_find_policy() {
     let raw = UdpSocket::bind("127.0.0.1:0").unwrap();
     raw.set_read_timeout(Some(Duration::from_millis(20)))
         .unwrap();
-    let (mut engine, raw) = sd_peer::Peer::engine(raw, 16);
-    engine.configure_find(Some((120, 120, 70, 0))).unwrap();
+    let (mut engine, raw) = sd_peer::Peer::driver(raw, 16);
+    engine
+        .configure_find(Some(FindTiming {
+            initial_min_ms: 120,
+            initial_max_ms: 120,
+            repetition_base_ms: 70,
+            repetitions: 0,
+        }))
+        .unwrap();
     engine.find(0x1234, 1, 1, 0).unwrap();
     for (session, ttl) in [(1, 3), (2, 0)] {
         let mut entry = Entry::service(entry_type::OFFER_SERVICE, 0x1234, 1, 1, 0, ttl);
@@ -496,7 +510,7 @@ fn stop_offer_is_passive_but_ttl_expiry_restarts_the_domain_find_policy() {
         };
         raw.send_to(
             &packet.encode(session).unwrap().encode().unwrap(),
-            engine.local_addr().unwrap(),
+            engine.local_addr(),
         )
         .unwrap();
         engine.poll(Duration::from_millis(5)).unwrap();
@@ -505,7 +519,7 @@ fn stop_offer_is_passive_but_ttl_expiry_restarts_the_domain_find_policy() {
             .expect("valid Offer/StopOffer must change discovery");
         assert!(matches!(
             (ttl, event),
-            (3, discovery::Event::Available(_)) | (0, discovery::Event::Unavailable { .. })
+            (3, SdEvent::Available(_)) | (0, SdEvent::Unavailable { .. })
         ));
     }
     // PRS_SOMEIPSD_00430: StopOffer enters Stopped, retaining passive interest.
@@ -530,19 +544,16 @@ fn stop_offer_is_passive_but_ttl_expiry_restarts_the_domain_find_policy() {
         .unwrap()
         .encode()
         .unwrap(),
-        engine.local_addr().unwrap(),
+        engine.local_addr(),
     )
     .unwrap();
     engine.poll(Duration::from_millis(5)).unwrap();
-    assert!(matches!(
-        engine.next_event(),
-        Some(discovery::Event::Available(_))
-    ));
+    assert!(matches!(engine.next_event(), Some(SdEvent::Available(_))));
     // Unlike StopOffer, TTL expiry starts the configured 120 ms Initial Wait.
     engine.poll(Duration::from_millis(1050)).unwrap();
     assert!(matches!(
         engine.next_event(),
-        Some(discovery::Event::Unavailable { .. })
+        Some(SdEvent::Unavailable { .. })
     ));
     assert!(raw.recv_from(&mut bytes).is_err());
     engine.poll(Duration::from_millis(150)).unwrap();
@@ -556,12 +567,12 @@ async fn reactor_sd_timers_continue_while_peer_is_idle() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let raw = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let (mut engine, peer) = sd_peer::Peer::engine(raw, 32);
+            let (mut engine, peer) = sd_peer::Peer::driver(raw, 32);
             let receiver = tokio::net::UdpSocket::from_std(peer.into_multicast()).unwrap();
             engine.enable_async().unwrap();
             engine
                 .provide(
-                    discovery::ServiceKey {
+                    ServiceKey {
                         service: 0x1234,
                         instance: 1,
                         major: 1,
@@ -575,8 +586,8 @@ async fn reactor_sd_timers_continue_while_peer_is_idle() {
                         false,
                     )],
                     vec![],
-                    someipx_transport::discovery::OfferConfig {
-                        schedule: someipx_wire::sd::OfferTiming {
+                    OfferConfig {
+                        schedule: OfferTiming {
                             initial_ms: 0,
                             repetition_base_ms: 5,
                             repetitions: 0,
@@ -668,11 +679,15 @@ fn sd_offer_entry(service: u16, ttl: u32, option: u8) -> [u8; 16] {
 }
 #[test]
 fn sd_receives_many_entries_shared_options_and_concatenated_messages() {
-    use someipx_transport::discovery::Event;
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let (mut engine, peer) = sd_peer::Peer::engine(peer, 256);
+    let (mut engine, peer) = sd_peer::Peer::driver(peer, 256);
     engine
-        .configure_find(Some((60_000, 60_000, 100, 0)))
+        .configure_find(Some(FindTiming {
+            initial_min_ms: 60_000,
+            initial_max_ms: 60_000,
+            repetition_base_ms: 100,
+            repetitions: 0,
+        }))
         .unwrap();
     let entries: Vec<_> = (1..=100)
         .map(|service| {
@@ -685,11 +700,11 @@ fn sd_receives_many_entries_shared_options_and_concatenated_messages() {
     ];
     let frame = sd_frame(&entries, &options, 1);
     assert!(frame.len() > 1400);
-    peer.send_to(&frame, engine.local_addr().unwrap()).unwrap();
+    peer.send_to(&frame, engine.local_addr()).unwrap();
     engine.poll(Duration::from_millis(10)).unwrap();
     let mut found = std::collections::BTreeSet::new();
     while let Some(event) = engine.next_event() {
-        if let Event::Available(remote) = event {
+        if let SdEvent::Available(remote) = event {
             let (_, port, _) = remote.endpoints[0].endpoint().unwrap();
             assert_eq!(
                 port,
@@ -713,16 +728,16 @@ fn sd_receives_many_entries_shared_options_and_concatenated_messages() {
         2,
     );
     mixed.extend(sd_frame(&[sd_offer_entry(102, 7, 0)], &options[..12], 3));
-    peer.send_to(&mixed, engine.local_addr().unwrap()).unwrap();
+    peer.send_to(&mixed, engine.local_addr()).unwrap();
     engine.poll(Duration::from_millis(10)).unwrap();
     let mut available = std::collections::BTreeSet::new();
     let mut stopped = false;
     while let Some(event) = engine.next_event() {
         match event {
-            Event::Available(r) => {
+            SdEvent::Available(r) => {
                 available.insert(r.key.service);
             }
-            Event::Unavailable { key: k, .. } if k.service == 1 => stopped = true,
+            SdEvent::Unavailable { key: k, .. } if k.service == 1 => stopped = true,
             _ => {}
         }
     }
@@ -734,26 +749,29 @@ fn sd_receives_many_entries_shared_options_and_concatenated_messages() {
     let mut invalid = sd_frame(&[], &[], 4);
     invalid[15] = 1;
     invalid.extend(sd_frame(&[sd_offer_entry(103, 7, 0)], &options[..12], 5));
-    peer.send_to(&invalid, engine.local_addr().unwrap())
-        .unwrap();
+    peer.send_to(&invalid, engine.local_addr()).unwrap();
     assert!(engine.poll(Duration::from_millis(10)).is_err());
-    assert!(matches!(engine.next_event(),Some(Event::Available(r)) if r.key.service==103));
+    assert!(matches!(engine.next_event(), Some(SdEvent::Available(r)) if r.key.service == 103));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn sd_batches_find_offer_and_shutdown_with_shared_options_and_bounded_size() {
-    use someipx_transport::discovery::{OfferConfig, ServiceKey};
-    use someipx_wire::sd::{
-        FIND_TTL_PLACEHOLDER, MAX_PAYLOAD_BYTES, OfferTiming, OptionValue, Packet,
-    };
+    use someipx_wire::sd::{FIND_TTL_PLACEHOLDER, MAX_PAYLOAD_BYTES, OptionValue, Packet};
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let capture_port: u16 = std::env::var("SOMEIPX_SD_CAPTURE_PORT")
         .map(|value| value.parse().unwrap())
         .unwrap_or(0);
-    let (mut engine, peer) = sd_peer::Peer::engine_at(peer, 256, capture_port);
+    let (mut engine, peer) = sd_peer::Peer::driver_at(peer, 256, capture_port);
     engine.enable_async().unwrap();
-    engine.configure_find(Some((0, 0, 100, 0))).unwrap();
+    engine
+        .configure_find(Some(FindTiming {
+            initial_min_ms: 0,
+            initial_max_ms: 0,
+            repetition_base_ms: 100,
+            repetitions: 0,
+        }))
+        .unwrap();
     engine.find(1001, 1, 1, 0).unwrap();
     engine.find(1002, 1, 1, 0).unwrap();
     for service in 1..=100 {

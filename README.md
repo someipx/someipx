@@ -105,11 +105,13 @@ The following maintainer and validation documents are maintained in the source r
 ```
 crates/
   wire/           OS-independent SOME/IP & SOME/IP-SD wire codec, primitive codecs, and TP reassembly
+  protocol/       OS-independent deterministic protocol core (monotonic time, identities, SOME/IP-SD state machine)
+  sim/            Test/fuzz-only deterministic simulation primitives (virtual clock, seed replay, event scheduler)
   codegen/        .sidl schema & profiles.toml parser and Rust/C99/C++17 serializer code generator (someipx-gen)
   ipc/            High-performance binary IPC between the daemon and local applications
   config/         Strict TOML configuration parser, multi-file merger, and integrity validator
   platform/       OS abstraction layer, domain-bound sockets, and async TLS/DTLS backend
-  transport/      Network transport layer, SOME/IP-SD engine, and batch UDP I/O
+  transport/      Real-socket SOME/IP-SD driver (DiscoveryDriver), destination-aware UDP sockets, and batch UDP I/O
   runtime/        Domain-sharded protocol-core state machine (sessions, routing, subscriptions, direct grants)
   daemon/         Daemon process, domain-pinned reactor workers, and network/IPC I/O (produces someipxd and someipxctl)
   sdk-rs/         Rust SDK crate for applications

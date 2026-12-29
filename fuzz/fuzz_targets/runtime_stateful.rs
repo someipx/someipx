@@ -477,8 +477,12 @@ fuzz_target!(|data: &[u8]| {
         42,
         RuntimeConfig {
             worker_count,
+            max_sessions: 32,
             registry_quota_bytes,
             calls_quota_bytes,
+            max_session_memory_bytes: (registry_quota_bytes + calls_quota_bytes)
+                .clamp(4096, 64 * 1024),
+            max_session_pending_calls: 64,
             quota_chunk_bytes,
             clock: Some(Arc::new(move || {
                 base + Duration::from_millis(clock_reader.load(Ordering::Acquire))

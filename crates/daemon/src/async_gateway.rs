@@ -13,7 +13,7 @@ use someipx_wire::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
     net::SocketAddr,
     rc::Rc,
@@ -47,12 +47,54 @@ impl Drop for Reservation {
         self.bytes.set(self.bytes.get().saturating_sub(self.size));
     }
 }
+/// Synchronous liveness flag paired with an async cancellation signal.
+///
+/// Clearing the flag immediately invalidates synchronous `valid()` checks and
+/// wakes any parked async writer awaiting `WriteScope::invalidated()`.
+#[derive(Clone)]
+pub(crate) struct LivenessFlag {
+    alive: Rc<Cell<bool>>,
+    notify: Rc<tokio::sync::Notify>,
+}
+
+impl LivenessFlag {
+    fn new() -> Self {
+        Self {
+            alive: Rc::new(Cell::new(true)),
+            notify: Rc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.get()
+    }
+
+    pub(crate) fn revoke(&self) {
+        if self.alive.replace(false) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.alive, &other.alive)
+    }
+
+    pub(crate) fn notifier(&self) -> Rc<tokio::sync::Notify> {
+        Rc::clone(&self.notify)
+    }
+
+    fn downgrade_alive(&self) -> std::rc::Weak<Cell<bool>> {
+        Rc::downgrade(&self.alive)
+    }
+}
+
 /// Failures belong to the precise SD registration periods participating in this
 /// target's transmission. A queued old job never looks up a replacement period.
 #[derive(Clone)]
 pub struct NotificationFailure {
     pub valid: Rc<dyn Fn() -> bool>,
     pub fail: Rc<dyn Fn()>,
+    pub signals: Vec<Rc<tokio::sync::Notify>>,
 }
 pub struct NotificationTarget {
     pub address: SocketAddr,
@@ -107,7 +149,39 @@ impl WriteScope {
     async fn invalidated(&self) {
         match self {
             Self::Protocol | Self::Traced(..) => std::future::pending().await,
-            Self::Publication(validity, _) => validity.invalidated().await,
+            Self::Publication(validity, participants) => {
+                let mut pub_invalidated = std::pin::pin!(validity.invalidated());
+                let mut waiters: Vec<(
+                    &tokio::sync::Notify,
+                    std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>,
+                )> = participants
+                    .iter()
+                    .flat_map(|participant| participant.signals.iter())
+                    .map(|signal| {
+                        let notify = signal.as_ref();
+                        (notify, Box::pin(notify.notified()))
+                    })
+                    .collect();
+                std::future::poll_fn(|cx| {
+                    if !self.valid() {
+                        return std::task::Poll::Ready(());
+                    }
+                    if pub_invalidated.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    for (notify, waiter) in &mut waiters {
+                        if waiter.as_mut().poll(cx).is_ready() {
+                            if !self.valid() {
+                                return std::task::Poll::Ready(());
+                            }
+                            *waiter = Box::pin(notify.notified());
+                            let _ = waiter.as_mut().poll(cx);
+                        }
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+            }
         }
     }
 }
@@ -162,7 +236,7 @@ enum WriteBody {
     Packets(Vec<bytes::Bytes>),
     Segments(Rc<[someipx_wire::Segment]>),
 }
-struct WriteJob {
+pub(crate) struct WriteJob {
     binding: Binding,
     scope: WriteScope,
     notification: Option<NotificationSession>,
@@ -207,19 +281,24 @@ impl WriteJob {
             self.packets[index].to_vec()
         }
     }
+    #[cfg(test)]
+    pub(crate) fn scope_valid_for_test(&self) -> bool {
+        self.scope.valid()
+    }
 }
-struct AssociationGuard(Rc<Cell<bool>>);
+struct AssociationGuard(LivenessFlag);
 impl Drop for AssociationGuard {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.revoke();
     }
 }
 #[derive(Clone)]
-struct Writer {
+pub(crate) struct Writer {
     binding: Binding,
     tx: mpsc::Sender<WriteJob>,
     bytes: Rc<Cell<usize>>,
-    active: Rc<Cell<bool>>,
+    active: LivenessFlag,
+    superseded: Rc<RefCell<HashSet<(ServiceKey, SocketAddr, Transport)>>>,
     notification_session: Rc<Cell<u16>>,
     last_error: Rc<Cell<Option<io::ErrorKind>>>,
 }
@@ -231,15 +310,50 @@ impl Writer {
                 binding,
                 tx,
                 bytes: Rc::new(Cell::new(0)),
-                active: Rc::new(Cell::new(true)),
+                active: LivenessFlag::new(),
+                superseded: Rc::new(RefCell::new(HashSet::new())),
                 notification_session: Rc::new(Cell::new(1)),
                 last_error: Rc::new(Cell::new(None)),
             },
             rx,
         )
     }
+    #[cfg(test)]
+    pub(crate) fn channel_for_test() -> (Self, tokio::sync::mpsc::Receiver<WriteJob>) {
+        Self::channel(Binding::from_fn(|| true))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_inactive_for_test(&self) {
+        self.active.revoke();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notification_session_for_test(&self) -> u16 {
+        self.notification_session.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_bytes_for_test(&self) -> usize {
+        self.bytes.get()
+    }
+
+    fn mark_superseded(&self, entry_key: &(ServiceKey, SocketAddr, Transport)) {
+        self.superseded.borrow_mut().insert(entry_key.clone());
+    }
+
+    fn is_superseded(&self, entry_key: &(ServiceKey, SocketAddr, Transport)) -> bool {
+        self.superseded.borrow().contains(entry_key)
+    }
+
+    fn downgrade_superseded(
+        &self,
+    ) -> std::rc::Weak<RefCell<HashSet<(ServiceKey, SocketAddr, Transport)>>> {
+        Rc::downgrade(&self.superseded)
+    }
+
     fn ready(&self) -> bool {
-        self.binding.is_valid() && self.active.get() && !self.tx.is_closed()
+        self.binding.is_valid() && self.active.is_alive() && !self.tx.is_closed()
     }
     fn send(&self, packets: Vec<Vec<u8>>, target: SocketAddr, scope: WriteScope) -> io::Result<()> {
         let size = packets.iter().map(Vec::len).sum();
@@ -810,7 +924,7 @@ struct PacedWriteJob {
 async fn datagram_writer(
     socket: &impl DatagramWrite,
     writes: mpsc::Receiver<WriteJob>,
-    active: Rc<Cell<bool>>,
+    active: LivenessFlag,
     binding: Binding,
     fatal_on_any_error: bool,
 ) {
@@ -820,7 +934,7 @@ async fn datagram_writer(
 async fn datagram_writer_inner(
     socket: &impl DatagramWrite,
     mut writes: mpsc::Receiver<WriteJob>,
-    active: Rc<Cell<bool>>,
+    active: LivenessFlag,
     binding: Binding,
     fatal_on_any_error: bool,
     last_error: Option<Rc<Cell<Option<io::ErrorKind>>>>,
@@ -1129,7 +1243,7 @@ where
 async fn stream_writer<W: AsyncWrite + Unpin>(
     write: W,
     writes: mpsc::Receiver<WriteJob>,
-    active: Rc<Cell<bool>>,
+    active: LivenessFlag,
     tls: bool,
 ) {
     stream_writer_inner(write, writes, active, tls, None, None).await;
@@ -1138,7 +1252,7 @@ async fn stream_writer<W: AsyncWrite + Unpin>(
 async fn stream_writer_inner<W: AsyncWrite + Unpin>(
     mut write: W,
     mut writes: mpsc::Receiver<WriteJob>,
-    active: Rc<Cell<bool>>,
+    active: LivenessFlag,
     tls: bool,
     peer: Option<SocketAddr>,
     last_error: Option<Rc<Cell<Option<io::ErrorKind>>>>,
@@ -1184,6 +1298,7 @@ struct Notification {
     // Only events that encountered pressure retain a starting target.
     next_udp_target: RefCell<HashMap<u16, SocketAddr>>,
     generation: u64,
+    registered: LivenessFlag,
     writer: Writer,
     udp: Option<Rc<tokio::net::UdpSocket>>,
     service: EffectiveProvidedService,
@@ -1192,11 +1307,35 @@ struct Notification {
 }
 type TcpAcceptHook = Rc<dyn Fn(&ServiceKey)>;
 
+struct ActiveRegistrationTask {
+    generation: u64,
+    active: std::rc::Weak<Cell<bool>>,
+    superseded: std::rc::Weak<RefCell<HashSet<(ServiceKey, SocketAddr, Transport)>>>,
+}
+
+impl ActiveRegistrationTask {
+    fn is_live(&self) -> bool {
+        self.active.upgrade().is_some_and(|alive| alive.get()) && self.superseded.strong_count() > 0
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct GatewayRegistry {
     entries: RefCell<HashMap<(ServiceKey, SocketAddr, Transport), Notification>>,
+    /// Live registration tasks per `(peer, transport)` holding only `Weak`
+    /// pointers to each task's liveness and supersession sets. Pruned on
+    /// `unregister` and `register` so memory stays bounded by active tasks.
+    active_tasks: RefCell<HashMap<(SocketAddr, Transport), Vec<ActiveRegistrationTask>>>,
     tcp_acceptors: RefCell<BTreeMap<u64, TcpAcceptHook>>,
     next_acceptor_id: Cell<u64>,
+}
+
+impl Drop for GatewayRegistry {
+    fn drop(&mut self) {
+        for entry in self.entries.get_mut().values() {
+            entry.registered.revoke();
+        }
+    }
 }
 
 struct TcpAcceptHookGuard {
@@ -1225,52 +1364,123 @@ impl GatewayRegistry {
         TcpAcceptHookGuard { ctx, id }
     }
 
-    fn drain_pending_tcp_accepts(&self, service: &ServiceKey) {
+    /// PRS_SOMEIPSD_00712: a remote subscriber completes TCP connect() before
+    /// sending SubscribeEventgroup over UDP. Drain any already-completed kernel
+    /// TCP handshakes before deciding SD admission so UDP SD polling cannot
+    /// outrun the local listener task.
+    pub fn drain_pending_tcp_accepts(&self, service: &ServiceKey) {
         let hooks: Vec<TcpAcceptHook> = self.tcp_acceptors.borrow().values().cloned().collect();
         for hook in hooks {
             hook(service);
         }
     }
 
-    /// Capture the actual accepted association, never a future connection at the
-    /// same address. Queue pressure does not revoke this lifetime.
-    pub fn notification_lifetime(
+    /// Snapshot all currently ready connection-oriented provider associations in `domain`.
+    pub fn active_associations_for_domain(
         &self,
-        service: &ServiceKey,
-        peer: SocketAddr,
-        transport: &Transport,
-    ) -> Option<someipx_transport::discovery::SubscriptionLifetime> {
-        if *transport == Transport::Udp {
-            return None;
-        }
-        if *transport == Transport::Tcp {
-            // PRS_SOMEIPSD_00712: a remote subscriber completes TCP connect()
-            // before sending SubscribeEventgroup over UDP. Drain any already-
-            // completed kernel TCP handshakes before deciding SD admission so
-            // UDP SD polling cannot outrun the local listener task.
-            let missing =
-                !self
-                    .entries
-                    .borrow()
-                    .contains_key(&(service.clone(), peer, Transport::Tcp));
-            if missing {
-                self.drain_pending_tcp_accepts(service);
+        domain: &str,
+    ) -> BTreeMap<someipx_protocol::id::AssociationKey, someipx_protocol::id::AssociationGeneration>
+    {
+        let mut out = BTreeMap::new();
+        for ((service, peer, transport), entry) in self.entries.borrow().iter() {
+            if service.domain != domain || !entry.writer.ready() || !entry.registered.is_alive() {
+                continue;
             }
+            let Some(proto_transport) = (match transport {
+                Transport::Udp => None,
+                Transport::Tcp => Some(someipx_protocol::id::ProviderTransport::Tcp),
+                Transport::Tls => Some(someipx_protocol::id::ProviderTransport::Tls),
+                Transport::Dtls => Some(someipx_protocol::id::ProviderTransport::Dtls),
+            }) else {
+                continue;
+            };
+            out.insert(
+                someipx_protocol::id::AssociationKey {
+                    service: someipx_protocol::id::ServiceKey {
+                        service: service.service_id,
+                        instance: service.instance_id,
+                        major: service.major,
+                    },
+                    peer: *peer,
+                    transport: proto_transport,
+                },
+                someipx_protocol::id::AssociationGeneration(entry.generation),
+            );
         }
-        let registry = self.entries.borrow();
-        let entry = registry.get(&(service.clone(), peer, transport.clone()))?;
-        if !entry.writer.ready() {
-            return None;
-        }
-        let writer = entry.writer.clone();
-        Some(Box::new(move || writer.ready()) as someipx_transport::discovery::SubscriptionLifetime)
+        out
     }
 
     pub fn udp_ready(&self, service: &ServiceKey) -> bool {
-        self.entries
-            .borrow()
-            .iter()
-            .any(|((k, _, t), entry)| k == service && *t == Transport::Udp && entry.writer.ready())
+        self.entries.borrow().iter().any(|((k, _, t), entry)| {
+            k == service
+                && *t == Transport::Udp
+                && entry.writer.ready()
+                && entry.registered.is_alive()
+        })
+    }
+
+    /// Capture live transport-readiness flags (`entry.registered` and
+    /// `entry.writer.active`) for every transport dependency recorded when an
+    /// SD provider subscription was admitted, pinned to each registration's
+    /// exact monotonic generation.
+    ///
+    /// Because `AssociationGuard::drop` revokes `writer.active` synchronously on
+    /// the worker thread and `GatewayRegistry::register` / `unregister`
+    /// synchronously revoke `entry.registered` whenever a registration is
+    /// replaced, filtered out, or removed (without harming unrelated services
+    /// sharing the same `Writer` or same-generation refreshes), any queued or
+    /// already-pending notification on a sibling transport observes invalidation
+    /// immediately before the next SD discovery poll runs, closing the
+    /// stale-delivery window in both disconnect-first and replace-first orders.
+    pub fn capture_transport_liveness(
+        &self,
+        domain: &str,
+        service: &ServiceKey,
+        deps: &someipx_protocol::sd::ProviderSubscriptionDeps,
+    ) -> Option<Vec<LivenessFlag>> {
+        let entries = self.entries.borrow();
+        let mut flags = Vec::with_capacity(
+            (usize::from(deps.requires_udp_ready) + deps.required_associations.len()) * 2,
+        );
+        if deps.requires_udp_ready {
+            let (registered, active) = entries.iter().find_map(|((k, _, t), entry)| {
+                (k == service
+                    && *t == Transport::Udp
+                    && entry.writer.ready()
+                    && entry.registered.is_alive())
+                .then(|| (entry.registered.clone(), entry.writer.active.clone()))
+            })?;
+            flags.push(registered);
+            flags.push(active);
+        }
+        for (assoc_key, expected_gen) in &deps.required_associations {
+            let transport = match assoc_key.transport {
+                someipx_protocol::id::ProviderTransport::Udp => Transport::Udp,
+                someipx_protocol::id::ProviderTransport::Tcp => Transport::Tcp,
+                someipx_protocol::id::ProviderTransport::Tls => Transport::Tls,
+                someipx_protocol::id::ProviderTransport::Dtls => Transport::Dtls,
+            };
+            let lookup_key = (
+                ServiceKey {
+                    domain: domain.to_string(),
+                    service_id: assoc_key.service.service,
+                    instance_id: assoc_key.service.instance,
+                    major: assoc_key.service.major,
+                },
+                assoc_key.peer,
+                transport,
+            );
+            let entry = entries.get(&lookup_key)?;
+            if entry.generation != expected_gen.raw()
+                || !entry.writer.ready()
+                || !entry.registered.is_alive()
+            {
+                return None;
+            }
+            flags.push(entry.registered.clone());
+            flags.push(entry.writer.active.clone());
+        }
+        Some(flags)
     }
 
     pub fn send_udp_notification(
@@ -1595,10 +1805,40 @@ impl GatewayRegistry {
         first_error.map_or(Ok(()), Err)
     }
 
+    #[cfg(test)]
+    pub(crate) fn register_for_test(
+        &self,
+        services: &[EffectiveProvidedService],
+        peer: SocketAddr,
+        transport: &Transport,
+        writer: &Writer,
+        generation: u64,
+    ) {
+        self.register(services, peer, transport, writer, None, 1416, 0, generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unregister_for_test(&self, generation: u64) {
+        self.unregister(generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_task_count_for_test(&self) -> usize {
+        self.active_tasks.borrow().values().map(Vec::len).sum()
+    }
+
     fn unregister(&self, generation: u64) {
-        self.entries
-            .borrow_mut()
-            .retain(|_, v| v.generation != generation);
+        self.entries.borrow_mut().retain(|_, v| {
+            let keep = v.generation != generation;
+            if !keep {
+                v.registered.revoke();
+            }
+            keep
+        });
+        self.active_tasks.borrow_mut().retain(|_, tasks| {
+            tasks.retain(|task| task.generation != generation && task.is_live());
+            !tasks.is_empty()
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1614,13 +1854,85 @@ impl GatewayRegistry {
         generation: u64,
     ) {
         let mut r = self.entries.borrow_mut();
-        r.retain(|(k, _, _), v| v.generation != generation || table.iter().any(|s| key(s) == *k));
+        let mut active_tasks = self.active_tasks.borrow_mut();
+        if !writer.ready() {
+            r.retain(|_, v| {
+                let keep = v.generation != generation;
+                if !keep {
+                    v.registered.revoke();
+                }
+                keep
+            });
+            active_tasks.retain(|_, tasks| {
+                tasks.retain(|task| task.generation != generation && task.is_live());
+                !tasks.is_empty()
+            });
+            return;
+        }
+        let peer_tasks = active_tasks.entry((peer, t.clone())).or_default();
+        peer_tasks.retain(ActiveRegistrationTask::is_live);
+        let current_task = ActiveRegistrationTask {
+            generation,
+            active: writer.active.downgrade_alive(),
+            superseded: writer.downgrade_superseded(),
+        };
+        if let Some(existing_task) = peer_tasks
+            .iter_mut()
+            .find(|task| task.generation == generation)
+        {
+            *existing_task = current_task;
+        } else {
+            peer_tasks.push(current_task);
+        }
+        r.retain(|(k, _, _), v| {
+            let keep = v.generation != generation || table.iter().any(|s| key(s) == *k);
+            if !keep {
+                v.registered.revoke();
+            }
+            keep
+        });
         for s in table {
+            let entry_key = (key(s), peer, t.clone());
+            if writer.is_superseded(&entry_key) {
+                continue;
+            }
+            let registered = match r.get(&entry_key) {
+                Some(existing) if existing.generation > generation => {
+                    writer.mark_superseded(&entry_key);
+                    continue;
+                }
+                Some(existing)
+                    if existing.generation == generation
+                        && existing.writer.active.ptr_eq(&writer.active)
+                        && existing.registered.is_alive() =>
+                {
+                    existing.registered.clone()
+                }
+                Some(existing) => {
+                    existing.registered.revoke();
+                    if existing.generation < generation {
+                        existing.writer.mark_superseded(&entry_key);
+                    }
+                    LivenessFlag::new()
+                }
+                None => LivenessFlag::new(),
+            };
+            // Mark every still-live older connection task on the same
+            // `(peer, transport)` as superseded for `entry_key`, even when that
+            // older task had temporarily filtered `entry_key` out of `entries`.
+            for task in peer_tasks.iter() {
+                if task.generation < generation
+                    && let Some(superseded) = task.superseded.upgrade()
+                {
+                    superseded.borrow_mut().insert(entry_key.clone());
+                }
+            }
             r.insert(
-                (key(s), peer, t.clone()),
+                entry_key,
                 Notification {
                     next_udp_target: RefCell::default(),
                     generation,
+                    registered,
                     writer: writer.clone(),
                     udp: udp.clone(),
                     service: s.clone(),
@@ -2778,7 +3090,7 @@ async fn connection_registered(
         }
     }
     // Stop accepting subscriptions immediately, before graceful output drain.
-    writer.active.set(false);
+    writer.active.revoke();
     writer.flush().await;
 }
 #[allow(clippy::too_many_arguments)]
@@ -3770,6 +4082,96 @@ pub fn start(
             let _ = w.task.await;
         }
     })
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct GatedDatagramSocket {
+    socket: Rc<tokio::net::UdpSocket>,
+    pass_immediate: Rc<Cell<usize>>,
+    released: Rc<Cell<bool>>,
+    release_notify: Rc<tokio::sync::Notify>,
+    entered_send: Rc<Cell<usize>>,
+    retire_on_cancel: bool,
+}
+
+#[cfg(test)]
+impl GatedDatagramSocket {
+    pub(crate) async fn bind_gated(
+        pass_immediate: usize,
+        retire_on_cancel: bool,
+    ) -> io::Result<Self> {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        if pass_immediate > 0 {
+            socket.writable().await?;
+        }
+        Ok(Self {
+            socket: Rc::new(socket),
+            pass_immediate: Rc::new(Cell::new(pass_immediate)),
+            released: Rc::new(Cell::new(false)),
+            release_notify: Rc::new(tokio::sync::Notify::new()),
+            entered_send: Rc::new(Cell::new(0)),
+            retire_on_cancel,
+        })
+    }
+
+    pub(crate) fn entered_send(&self) -> usize {
+        self.entered_send.get()
+    }
+
+    pub(crate) fn release(&self) {
+        self.released.set(true);
+        self.release_notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+impl DatagramWrite for GatedDatagramSocket {
+    fn try_send(&self, bytes: &[u8], target: SocketAddr) -> Option<io::Result<usize>> {
+        let remaining = self.pass_immediate.get();
+        if remaining > 0 {
+            self.pass_immediate.set(remaining - 1);
+            return Some(self.socket.try_send_to(bytes, target));
+        }
+        if !self.released.get() {
+            return Some(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+        }
+        Some(self.socket.try_send_to(bytes, target))
+    }
+
+    async fn send(&self, bytes: &[u8], target: SocketAddr) -> io::Result<usize> {
+        self.entered_send.set(self.entered_send.get() + 1);
+        while !self.released.get() {
+            self.release_notify.notified().await;
+        }
+        self.socket.send_to(bytes, target).await
+    }
+
+    fn cancellation_retires(&self) -> bool {
+        self.retire_on_cancel
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn flush_datagram_job_for_test(mut job: WriteJob) -> io::Result<()> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    write_datagram_job(&socket, &mut job, &mut Vec::new()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn flush_datagram_job_with_gate_for_test(
+    mut job: WriteJob,
+    socket: &GatedDatagramSocket,
+) -> io::Result<()> {
+    write_datagram_job(socket, &mut job, &mut Vec::new()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn flush_stream_job_for_test<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    mut job: WriteJob,
+) -> io::Result<()> {
+    write_stream_job(write, &mut job, false).await
 }
 
 #[cfg(test)]

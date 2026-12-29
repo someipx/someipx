@@ -468,7 +468,7 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
         .set_read_timeout(Some(Duration::from_millis(10)))
         .unwrap();
     let port = multicast.local_addr().unwrap().port();
-    let mut engine = DiscoveryEngine::bind(
+    let mut driver = DiscoveryDriver::bind(
         std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         std::net::SocketAddr::from((group, port)),
         32,
@@ -531,10 +531,10 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
         }
         result
     };
-    reconcile_offers(&domain, &desired, &mut offered, &mut engine, |_| true);
-    engine.poll(Duration::from_millis(1)).unwrap();
+    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |_| true);
+    driver.poll(Duration::from_millis(1)).unwrap();
     packets(&multicast);
-    let subscribe = |engine: &mut DiscoveryEngine, key: &ServiceKey, sequence| {
+    let subscribe = |driver: &mut DiscoveryDriver, key: &ServiceKey, sequence| {
         let mut entry = Entry::eventgroup(
             entry_type::SUBSCRIBE_EVENTGROUP,
             key.service_id,
@@ -559,16 +559,16 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
         };
         peer.send_to(
             &request.encode(sequence).unwrap().encode().unwrap(),
-            engine.local_addr().unwrap(),
+            driver.local_addr(),
         )
         .unwrap();
-        engine.poll(Duration::from_millis(10)).unwrap();
+        driver.poll(Duration::from_millis(10)).unwrap();
         packets(&peer);
     };
-    subscribe(&mut engine, &first, 1);
-    subscribe(&mut engine, &second_key, 2);
-    assert_eq!(engine.subscribers(wire(&first), 1).len(), 1);
-    assert_eq!(engine.subscribers(wire(&second_key), 1).len(), 1);
+    subscribe(&mut driver, &first, 1);
+    subscribe(&mut driver, &second_key, 2);
+    assert_eq!(driver.subscribers(wire(&first), 1).len(), 1);
+    assert_eq!(driver.subscribers(wire(&second_key), 1).len(), 1);
     // The worker sees only the final nonempty snapshot, not an intermediate
     // withdraw. An incarnation change still retires the old registration.
     let replacement = desired.get_mut(&first).unwrap();
@@ -576,15 +576,15 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
     replacement.config.udp_port = Some(30302);
     replacement.config.ttl_seconds = 7;
     replacement.config.offer_timing.cyclic_offer_ms = 200;
-    reconcile_offers(&domain, &desired, &mut offered, &mut engine, |key| {
+    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |key| {
         key != &first
     });
     assert!(
         !offered.contains_key(&first),
         "do not announce a replacement before its UDP sender is ready"
     );
-    assert!(engine.subscribers(wire(&first), 1).is_empty());
-    assert_eq!(engine.subscribers(wire(&second_key), 1).len(), 1);
+    assert!(driver.subscribers(wire(&first), 1).is_empty());
+    assert_eq!(driver.subscribers(wire(&second_key), 1).len(), 1);
     let stopped = packets(&multicast);
     assert!(stopped.iter().any(|packet| {
         packet
@@ -598,8 +598,8 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
             .iter()
             .any(|entry| entry.service == second_key.service_id)
     }));
-    reconcile_offers(&domain, &desired, &mut offered, &mut engine, |_| true);
-    engine.poll(Duration::from_millis(1)).unwrap();
+    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |_| true);
+    driver.poll(Duration::from_millis(1)).unwrap();
     let announcements = packets(&multicast);
     let announced = announcements
         .iter()
@@ -620,7 +620,7 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
     );
     assert_eq!(offered[&first].incarnation, 22);
     // A definition change also matters when the local incarnation remains.
-    subscribe(&mut engine, &first, 3);
+    subscribe(&mut driver, &first, 3);
     desired.get_mut(&first).unwrap().config.udp_port = Some(30303);
     desired
         .get_mut(&first)
@@ -628,10 +628,10 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
         .config
         .offer_timing
         .cyclic_offer_ms = 300;
-    reconcile_offers(&domain, &desired, &mut offered, &mut engine, |_| true);
-    assert!(engine.subscribers(wire(&first), 1).is_empty());
-    assert_eq!(engine.subscribers(wire(&second_key), 1).len(), 1);
-    engine.poll(Duration::from_millis(1)).unwrap();
+    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |_| true);
+    assert!(driver.subscribers(wire(&first), 1).is_empty());
+    assert_eq!(driver.subscribers(wire(&second_key), 1).len(), 1);
+    driver.poll(Duration::from_millis(1)).unwrap();
     let updated = packets(&multicast);
     assert!(
         updated
@@ -747,4 +747,208 @@ fn different_required_business_addresses_keep_both_transport_endpoints() {
     .unwrap();
     assert_eq!(route.udp, Some("127.0.0.1:30502".parse().unwrap()));
     assert_eq!(route.tcp, Some("127.0.0.2:30501".parse().unwrap()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn static_domain_binds_zero_sd_sockets_and_delivers_static_events() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use someipx_ipc::{Command, Event as ApiEvent, Request, ServerMessage};
+            use someipx_wire::Message;
+            use someipx_wire::protocol::{message_type, return_code};
+
+            let actual = someipx_platform::interfaces().unwrap();
+            let interface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let free_port = || {
+                std::net::UdpSocket::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port()
+            };
+            let provider_port = free_port();
+            let consumer_port = free_port();
+            let document = someipx_config::ConfigDocument::parse(
+                "static-zero-sd",
+                &format!(
+                    r#"schema_version=1
+[[domains]]
+name="static-zero-sd"
+interface="{interface}"
+address="127.0.0.1"
+[[remote_services]]
+address="127.0.0.1"
+domain="static-zero-sd"
+service_id=4660
+instance_id=1
+major=1
+udp_port={provider_port}
+groups=[1]
+static_subscription={{groups=[1],local_endpoint="127.0.0.1:{consumer_port}"}}
+[[remote_services.events]]
+id=32769
+transport="udp"
+groups=[1]
+"#
+                ),
+            )
+            .unwrap();
+            let domain = document.domains[0].clone();
+            let mut store = ConfigStore::new();
+            store
+                .attach("static-zero-sd", vec![document.clone()])
+                .unwrap();
+            let state = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let ctx = crate::context::WorkerContext::for_test(state.clone());
+            ctx.host().observe_for_test(actual);
+            ctx.endpoints().prepare(store.effective()).unwrap();
+            assert_eq!(
+                ctx.endpoints().discovery_socket_count(),
+                0,
+                "static-only domain must prepare zero SD sockets"
+            );
+
+            let configs = Rc::new(RefCell::new(store));
+            let (tx, mut rx) = someipx_runtime::runtime_channel(128);
+            let session = state
+                .attach_configured("static-zero-sd".into(), tx, &document)
+                .unwrap();
+            state.set_domain_online(&domain.name, true);
+            let service = api(&document.remote_services[0].key());
+            state.handle(
+                &session,
+                Request {
+                    id: 1,
+                    session: Some(*session),
+                    command: Command::Subscribe {
+                        service: service.clone(),
+                        events: vec![32769],
+                    },
+                },
+            );
+            let (shutdown, stop) = tokio::sync::watch::channel(false);
+            let (routes_tx, _) = tokio::sync::watch::channel(0u64);
+            let (_cfg_tx, cfg_rx) = tokio::sync::watch::channel(0u64);
+            let worker = start(
+                ctx.clone(),
+                configs.clone(),
+                Rc::new(RefCell::new(BTreeMap::new())),
+                routes_tx,
+                cfg_rx,
+                stop,
+            );
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let snap = state.connections().snapshot();
+                let active = snap["active"].as_array().unwrap();
+                let static_ctrl = active
+                    .iter()
+                    .find(|row| row["domain"] == domain.name && row["role"] == "static_control");
+                let has_discovery = active
+                    .iter()
+                    .any(|row| row["domain"] == domain.name && row["role"] == "discovery");
+                let has_static_rx = active
+                    .iter()
+                    .any(|row| row["domain"] == domain.name && row["role"] == "outbound");
+                assert!(
+                    !has_discovery,
+                    "static domain must never create a discovery role"
+                );
+                if let Some(ctrl) = static_ctrl
+                    && has_static_rx
+                {
+                    assert!(
+                        ctrl["local"].is_null(),
+                        "static_control must not bind a real ephemeral UDP port: {ctrl:?}"
+                    );
+                    assert_eq!(
+                        ctrl["local_bind_address"].as_str(),
+                        Some("127.0.0.1"),
+                        "static_control should retain its configured domain bind address"
+                    );
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(ctx.endpoints().discovery_socket_count(), 0);
+            state.handle(
+                &session,
+                Request {
+                    id: 2,
+                    session: Some(*session),
+                    command: Command::Snapshot,
+                },
+            );
+            let mut saw_snapshot = false;
+            while let Ok(msg) = rx.try_recv() {
+                if let ServerMessage::Result {
+                    id: 2,
+                    result: Ok(someipx_ipc::Reply::Snapshot { value }),
+                } = msg
+                {
+                    assert!(
+                        value["diagnostics"]["sd"][&domain.name].is_null(),
+                        "static-only domain must not publish SD diagnostics"
+                    );
+                    saw_snapshot = true;
+                }
+            }
+            assert!(saw_snapshot);
+
+            // Send a static SOME/IP UDP event notification directly to the consumer's static endpoint.
+            let sender = std::net::UdpSocket::bind(("127.0.0.1", provider_port)).unwrap();
+            let frame = Message {
+                service_id: 4660,
+                method_id: 32769,
+                client_id: 0,
+                session_id: 1,
+                interface_version: 1,
+                message_type: message_type::NOTIFICATION,
+                return_code: return_code::OK,
+                payload: vec![0xca, 0xfe].into(),
+            }
+            .encode()
+            .unwrap();
+            sender
+                .send_to(&frame, ("127.0.0.1", consumer_port))
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let mut got_notification = false;
+                while let Ok(msg) = rx.try_recv() {
+                    if let ServerMessage::Event(ApiEvent::Notification {
+                        event: 32769,
+                        payload,
+                        ..
+                    }) = msg
+                    {
+                        assert_eq!(payload.as_slice(), &[0xca, 0xfe]);
+                        got_notification = true;
+                    }
+                }
+                if got_notification {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "static UDP event was not delivered without SD bind"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            shutdown.send(true).unwrap();
+            worker.await.unwrap();
+            configs.borrow_mut().detach("static-zero-sd").unwrap();
+            ctx.endpoints()
+                .prepare(configs.borrow_mut().effective())
+                .unwrap();
+        })
+        .await;
 }

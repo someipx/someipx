@@ -529,6 +529,7 @@ dependencies = [
  "someipx-ipc",
  "someipx-observability",
  "someipx-platform",
+ "someipx-protocol",
  "someipx-runtime",
  "someipx-sdk",
  "someipx-transport",
@@ -573,6 +574,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "someipx-protocol"
+version = "0.3.0"
+dependencies = [
+ "someipx-sim",
+ "someipx-wire",
+]
+
+[[package]]
 name = "someipx-runtime"
 version = "0.3.0"
 dependencies = [
@@ -584,6 +593,8 @@ dependencies = [
  "someipx-config",
  "someipx-ipc",
  "someipx-observability",
+ "someipx-protocol",
+ "someipx-sim",
  "someipx-wire",
  "tokio",
 ]
@@ -615,6 +626,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "someipx-sim"
+version = "0.3.0"
+dependencies = [
+ "someipx-protocol",
+]
+
+[[package]]
 name = "someipx-transport"
 version = "0.3.0"
 dependencies = [
@@ -625,6 +643,7 @@ dependencies = [
  "someipx-config",
  "someipx-observability",
  "someipx-platform",
+ "someipx-protocol",
  "someipx-wire",
  "tokio",
 ]

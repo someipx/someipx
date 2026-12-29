@@ -41,7 +41,7 @@ The script runs these stages in order (aborting on the first failure):
 ### 2.1 Protocol and Core Runtime Unit Tests
 - **`crates/wire`**: SOME/IP and SD codecs, primitive/typed serialization, standard test vectors and corruption recovery for all 12 E2E profiles, and TP segmentation/out-of-order reassembly.
 - **`crates/ipc` & `crates/config`**: Control/data lane isolation, multi-slot large-frame buffer reuse and byte budgets, strict TOML conflict rejection, and atomic port reservation.
-- **`crates/transport`, `crates/runtime` & `crates/daemon`**: Domain-sharded runtime concurrency (`multi_shard_tests`), deterministic virtual-clock stateful simulations (`crates/runtime/tests/stateful_simulation.rs` verifying 4-shard `Runtime` collaborative providing, direct grants/revocations, cross-shard calls, and exact `ShardedQuota` byte conservation; `crates/transport/tests/sd_stateful_simulation.rs` verifying SOME/IP-SD phases, `1..=65535 -> 1` Session ID wraparound vs. reboot recovery, and 1,024-peer capacity protection), embedded `DaemonBuilder` lifecycle & `Authorizer` policy-tightening tests (`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs`), session cleanup, late-reply isolation, and single-outcome method call semantics.
+- **`crates/protocol`, `crates/sim`, `crates/transport`, `crates/runtime` & `crates/daemon`**: OS-independent SOME/IP-SD protocol-core conformance tests (`crates/protocol/src/sd/conformance_tests.rs`) and real-socket driver/fault tests (`crates/transport/src/internal_tests/discovery_driver_tests.rs`), domain-sharded runtime concurrency (`multi_shard_tests`), deterministic virtual-clock stateful simulations backed by `crates/sim` (`crates/runtime/tests/stateful_simulation.rs` verifying 4-shard `Runtime` collaborative providing, direct grants/revocations, cross-shard calls, and exact `ShardedQuota` byte conservation; `crates/protocol/tests/sd_stateful_simulation.rs` verifying SOME/IP-SD phases, `1..=65535 -> 1` Session ID wraparound vs. reboot recovery, blocked/failed/duplicate transmit commits, and 1,024-peer capacity protection), embedded `DaemonBuilder` lifecycle & `Authorizer` policy-tightening tests (`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs`), session cleanup, late-reply isolation, and single-outcome method call semantics.
 - **`crates/sdk-rs` & `crates/sdk-c`**: Async/blocking APIs, symmetric method and subscribed-event route inspection (`method_path` / `event_path`, `sx_app_method_path` / `sx_app_event_path`, `ServiceToken::event_path`), 40-symbol C99 ABI/header parity, callback lane isolation, and clean shutdown.
 
 For TP budgets and connected UDP readiness, run these tests locally.
@@ -79,8 +79,8 @@ Offline decoder and 12-profile E2E mutation tests (8,192 rounds each by default;
 ```sh
 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
-cargo test --locked -p someipx-runtime --test stateful_simulation -p someipx-transport --test sd_stateful_simulation
-SOMEIPX_SIM_SEEDS=300 SOMEIPX_SIM_STEPS=500 cargo test --release --locked -p someipx-runtime --test stateful_simulation -p someipx-transport --test sd_stateful_simulation
+cargo test --locked -p someipx-runtime --test stateful_simulation -p someipx-protocol --test sd_stateful_simulation
+SOMEIPX_SIM_SEEDS=300 SOMEIPX_SIM_STEPS=500 cargo test --release --locked -p someipx-runtime --test stateful_simulation -p someipx-protocol --test sd_stateful_simulation
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
 
@@ -235,3 +235,98 @@ Verifies the daemon delivers interface-loss and control-state callbacks within m
 - Local regressions use loopback or Linux virtual network namespaces; dual-host package tests cover IPv4 LANs and do not yet cover multi-NIC automotive ECU switching. On Linux, non-loopback domain and multicast sockets set `SO_BINDTODEVICE` before bind (falling back on `EPERM` on older kernels) and disable `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`. Linux ARM64 (4-core Cortex-A72, Kernel 6.18.60) and Linux `x86_64` (Kernel 7.2) passed `someipx-platform` native unit tests (covering IPv4/IPv6 DSCP, Linux `SO_PRIORITY`, `IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`, kernel `TCP_USER_TIMEOUT` readback, and stateless DTLS cookie flood defense), Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` unit tests, live `someipxd` accepted-socket keepalive timers (`ss -tio`), live SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` mTLS (TLS + DTLS) and online certificate reload (`tests/integration/pkcs11_security.py --require-softhsm`), `g++ 14` C++17 (`-fno-exceptions`) & C99 UBSAN checks, and dual-namespace 802.1Q VLAN `tests/integration/multicast_isolation.py`. Note: the tested embedded ARM64 kernel uses a 39-bit user VA space (`CONFIG_ARM64_VA_BITS_39`) where `gcc 14` ASAN's 48-bit mapping aborts at startup; full C99/C++17 ASAN+UBSAN passed on macOS ARM64.
 - For SD unicast Session ID wrap validation see [TC8 Validation](tc8.md#22-standalone-sd-session-id-wrap-check).
 - All eight coverage-guided `cargo-fuzz` targets (`wire_message`, `wire_sd`, `wire_tp`, `wire_e2e`, `ipc_frame`, `config_toml`, and virtual-clock stateful `runtime_stateful`, `sd_stateful`) completed coverage-guided campaigns on Apple Silicon macOS (nightly `cargo-fuzz` + LLVM ASAN) with zero crashes, panics, or sanitizer findings (verifying per-step and post-drain quota and protocol invariants on the stateful targets); sustained multi-hour / scheduled CI campaigns remain open.
+
+<a id="core-checks"></a>
+## 4. Protocol core migration checks
+
+Select the delivery scope from the [migration handoff](../progress.md#core-migration) and verify the [design boundaries](../design.md#protocol-core). The following checks define acceptance. Report only checks actually performed and update commands and paths when moving tests.
+
+### 4.1 First delivery baseline and replay
+
+Prepare the environment as in §1 and run from the repository root. At `0a33f60` on macOS ARM64 the four groups below passed 5, 2, 6 and 1 tests respectively (the SD simulation previously lived in `someipx-transport` and now resides in `someipx-protocol` with 7 tests plus single-seed replay via `SOMEIPX_SIM_REPLAY_SEED`). Repeat on the candidate and confirm each filter selects the intended cases.
+
+```sh
+python3 scripts/verify-sd-baseline.py --baseline 0a33f60
+cargo test --locked -p someipx-protocol --test sd_stateful_simulation
+cargo test --locked -p someipx-runtime --test stateful_simulation
+cargo test --locked -p someipx-runtime --lib multi_shard_tests
+cargo test --locked -p someipx-daemon --lib response_requires_completed_send_at_reception_not_event_processing
+```
+
+- **Stage 0.** Run [scripts/verify-sd-baseline.py](../../../scripts/verify-sd-baseline.py) to export the baseline revision into a temporary directory and verify byte-for-byte SHA-256 trace parity against the working-tree `SdMachine`, while recording baseline and candidate revisions, uncommitted differences, platform, toolchain, seeds and inputs. Retain independent assertions in both simulations. Capture node, monotonic time, operation or registration identity, result and resource changes per observable action. Compare wire bytes, state and causal order, ignoring incidental pointer and thread identities. Allow all legal outcomes for concurrent schedules. Resolve discrepancies against requirements and standards and retain triggering inputs for fixes.
+- **Stage 1.** Replay the same input twice in separate processes with fixed ordering for simultaneous events and fixed random samples. Compare packets, notifications, deadlines and resource changes after each step. Separately vary simultaneous event order to explore legal schedules. Cover just before, at and after deadlines, microsecond spacing, overflow, late completions after cancellation and duplicate completion. Print the failing seed and a replayable event sequence. Existing `SOMEIPX_SIM_SEEDS` and `SOMEIPX_SIM_STEPS` control the count of seeds and steps. Provide a separate way to replay one failing seed.
+- **Stage 2.** Run SD tests in the protocol crate alone. Use `cargo tree --locked -p someipx-protocol -e normal` and source inspection to verify the [core boundary](../design.md#protocol-core). Trace production callers and `sd_stateful` to the same implementation. Offline tests must run without real sockets, sleeps, a Tokio driver or global time. Count endpoint creation or use a test driver to demonstrate zero SD binds with SD disabled while static event delivery still works.
+
+### 4.2 Required SD interleavings
+
+Cover the required interleavings below with [SD protocol conformance and transmission tests](../../../crates/protocol/src/sd/conformance_tests.rs), [SD driver and socket tests](../../../crates/transport/src/internal_tests/discovery_driver_tests.rs), and [stateful simulation](../../../crates/protocol/tests/sd_stateful_simulation.rs). Check intermediate state and visible actions after each injection as well as the final state.
+
+| Input sequence | Required observations |
+|---|---|
+| Find during initial wait, then cross repetition and half-cycle boundaries | Verify silence, unicast or multicast, timer resets and zero-cycle behavior |
+| Temporary blockage, failure, success and duplicate success on one Session sequence | Failure consumes no ID. Success advances once. Cover unicast, multicast and wrap at 65535 |
+| An admitted reply to A fails while B is writable | B progresses. A retains reply order after recovery. Pressure cannot erase an owed reply |
+| Block an ACK, stop or expire the registration, resubscribe with identical wire identity and restore writes | Old ACK cannot confirm the replacement or trigger stale initial delivery. Also test valid renewal preserving registration and using current endpoints |
+| Peer reboot or lost security association followed by stale events | Old routes, registrations and pending initial values expire. Resubscribe only after required associations recover |
+| Multi-entry datagram at the reply capacity boundary followed by recovery | Verify whole-datagram admission, actual ACK/NACK, Session/Reboot and returned quota |
+| Dynamic subscription supersedes a static target with matching identity, then ends | Superseded address stays inactive and unrelated static subscriptions continue |
+
+Start each change set with `sh scripts/test.sh --fast`, then test affected crates. After the first migration cover at least the protocol, transport, runtime, daemon and independent peer cases below. Set up OpenSSL as in §1 and complete the debug build before running integration scripts.
+
+```sh
+cargo test --locked -p someipx-protocol -p someipx-sim -p someipx-transport -p someipx-runtime -p someipx-daemon
+cargo build --workspace --all-targets --locked
+python3 scripts/run-integration.py --parallel \
+  tests/integration/sd_conformance.py tests/integration/sd_subscription.py \
+  tests/integration/sd_ack_resources.py tests/integration/sd_peer_capacity.py \
+  tests/integration/sd_identity.py tests/integration/sd_policy.py \
+  tests/integration/sd_secure_conditions.py tests/integration/discovery_smoke.py \
+  tests/integration/static_events.py tests/integration/discovery_minor.py
+```
+
+Build and exercise `sd_stateful` separately using the fuzz procedure above and retain minimized failures. Workspace tests exclude `fuzz`. Search for all callers of migrated entry points, including standalone tests, fuzz targets and examples. Fix any migrated filter selecting zero tests before claiming coverage.
+
+<a id="core-first-results"></a>
+#### First-round local results
+
+On macOS ARM64 the comparison with `0a33f60` matched all 36 SD records byte for byte. The five crates in §4.2 passed 411 tests and all ten integration scripts passed. The eight fuzz targets compiled. The `sd_stateful` and `runtime_stateful` runs completed 25,000 and 12,000 inputs respectively without crashes.
+
+Run `cargo test --locked -p someipx-daemon --lib mixed_transport` for the [association cases](../../../crates/daemon/src/internal_tests/event_bridge_tests.rs). In a separate check, generation 10 filtered out A and kept B. Generation 11 took both services and exited before generation 10 refreshed. The refresh restored neither association. The SD reply had TTL 0, then TTL 10 after generation 12 connected and the peer subscribed again. UDP loopback received 32 bytes and the TCP test buffer held 32 bytes. The test controlled TCP task order with test writers. It did not reproduce a physical TCP reconnect.
+
+In 256 three-generation cycles, alternating the order in which the two older tasks refreshed and exited, the tracked task count returned to zero each time. Separately, one writer stayed alive while other tasks registered and removed 256 distinct service keys for the same peer and transport. Its `superseded` set retained 256 keys and was released when the writer dropped. The measurement covered registry objects only. ECU memory use was not measured.
+
+<a id="core-stage-checks"></a>
+### 4.3 Acceptance for later stages
+
+For Stage 3 run the following from the repository root after the fast checks in §1. Preserve the Stage 2 association tests and add deterministic tests for each decision moved into the protocol core.
+
+```sh
+cargo test --locked -p someipx-protocol -p someipx-runtime -p someipx-daemon
+cargo build --workspace --all-targets --locked
+python3 scripts/run-integration.py --parallel \
+  tests/integration/service_tokens.py tests/integration/mixed_events.py \
+  tests/integration/dynamic_field_capacity.py tests/integration/static_field_capacity.py
+```
+
+| Stage | Injection and observation | Existing starting points |
+|---|---|---|
+| 3 | Remove a collaborating provider, race ownership claims, interleave last unsubscribe with a new subscription and deliver a late Setter. Verify ownership, StopOffer, reference counts, initial delivery count and preservation of the previous value on failure | `service_tokens.py`, `mixed_events.py`, `dynamic_field_capacity.py`, `static_field_capacity.py` |
+| 4 | Permute early response, write completion, timeout, cancel, revocation and reconnect. Live reachable callers eventually receive one result. Preserve committed results and prevent replay. Cover FF, RR, E2E and direct draining | `application_races.py`, `direct_rr.py --bin-dir target/debug`, `lifecycle_closure.py`, `ipv6_secure_e2e_interop.py` |
+| 5 | Drop an ACK between two nodes, reboot, delay old notifications and inject TCP short writes and out-of-order TP. Compare each step with independent expectations and reproduce the same failure after shrinking. Enumerate bounded call termination and cross-shard close schedules, stating model bounds and progress assumptions | Both stateful simulations, `runtime_stateful`, `sd_stateful`, `wire_tp` |
+| 6 | Test each charge one below, at and one above its required capacity. Fail after reservation, retain slices, fan out and exit. Reconcile live charges with usage and shard reservations with global leases after each step. Return to idle levels after draining | `runtime_payload_budget_tests`, `application_result_budget_tests`, `full_sessions.py`, `adversarial_flood.py` |
+| 7 | Saturate queues on same-thread and cross-thread paths with domains sharing or spanning shards. Disconnect, switch policies, read snapshots and terminate a worker. Check for orphan operations, descriptor leaks, deadlock and unrelated revocation | `multi_shard_tests`, `multi_domain_concurrency.py`, `domain_control.py` |
+| 8 | Validate independent peers, physical links and target ECUs under matching configs. Record hardware, duration, errors and resource recovery. Simulated association state cannot validate real handshakes | [Interoperability](interop.md), [TC8](tc8.md), [Performance and endurance](performance.md) |
+
+For stage 7 alternate baseline and candidate runs on the same node and driver for `ipc-reference`, `multi-domain-rr`, `multi-domain-events` and mixed large and small traffic. Verify actual routing, errors, P50/P99, throughput, CPU, RSS, queue and timer lag. Apply paired thresholds where applicable under [performance guide §5](performance.md) and report raw differences and spread elsewhere. Investigate and correct regressions before claiming an improvement.
+
+<a id="core-report"></a>
+### 4.4 Delivery and verification
+
+Run the debug regression at cross-module convergence and one full regression on the final tree before commit or merge as in §1. After a failure rerun the affected checks, failed step and remaining steps. For SDK dependency changes verify offline package crate lists, lockfiles, Rust/C/C++ examples, exports and package tests. Run only cross-built artifacts and test scripts on embedded boards.
+
+Include these details in the delivery response and update progress in both languages without creating parallel tracking documents.
+
+1. Baseline, candidate revision or uncommitted scope, stages completed, ownership changes and removed entry points.
+2. One production path from actual input to state commit, its simulation entry point, key files and symbols and a replayable boundary case.
+3. Actual commands, environment, test counts, results, failure reproduction and untested scope with reasons. Distinguish simulation, real processes, physical networks and target ECUs.
+4. Design deviations, resource and performance changes, remaining risks and next steps. Keep affected stages open for duplicate implementations, unowned state, missing replies, duplicate completions, leaked charges or unexplained regressions.

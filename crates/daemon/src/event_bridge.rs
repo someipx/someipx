@@ -9,9 +9,9 @@ use someipx_runtime::limits::*;
 use someipx_wire::protocol::{message_type, return_code};
 use someipx_wire::sd::option_type;
 
-use someipx_transport::discovery::{
-    DiscoveryEngine, Event, ServiceKey as WireService, SubscriptionState as WireState,
-};
+use someipx_protocol::id::{ProviderRegistration, ServiceKey as WireService};
+use someipx_protocol::sd::{RemoteLoss, SdEvent, SdMachine, SubscriptionState as WireState};
+use someipx_transport::discovery::DiscoveryDriver;
 use someipx_wire::{Message, sd::OptionValue};
 use std::{
     cell::RefCell,
@@ -79,11 +79,14 @@ fn static_subscriber_active(
     domain: &Domain,
     key: &ServiceKey,
     subscriber: &someipx_config::StaticSubscriber,
-    engine: &DiscoveryEngine,
+    driver: Option<&DiscoveryDriver>,
 ) -> bool {
+    let Some(driver) = driver else {
+        return true;
+    };
     subscriber.sd_peer.is_none_or(|peer| {
         someipx_platform::scope_socket_addr(peer, &domain.interface)
-            .is_ok_and(|peer| engine.static_subscriber_active(wire(key), subscriber.group, peer))
+            .is_ok_and(|peer| driver.static_subscriber_active(wire(key), subscriber.group, peer))
     })
 }
 fn subscription_admission_state(error: &someipx_transport::Error) -> SubscriptionState {
@@ -652,13 +655,7 @@ struct TransportBridge {
     >,
     // Only failed notifier IDs, never retained payloads. Every entry belongs
     // to one still-active SD provider registration, so SD admission bounds it.
-    pending_initials: BTreeMap<
-        (
-            ServiceKey,
-            someipx_transport::discovery::ProviderRegistration,
-        ),
-        BTreeSet<u16>,
-    >,
+    pending_initials: BTreeMap<(ServiceKey, ProviderRegistration), BTreeSet<u16>>,
     target_cache: std::collections::HashMap<(u16, u16, u8, u16), CachedEventTargets>,
     pending_publications: std::collections::VecDeque<someipx_runtime::NetworkPublication>,
     runtime_publications_more: bool,
@@ -700,12 +697,14 @@ impl TransportBridge {
         effective: &EffectiveConfig,
         routes: &BTreeMap<ServiceKey, Route>,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
-        engine: &mut DiscoveryEngine,
+        mut driver: Option<&mut DiscoveryDriver>,
         subscriptions: &mut SubscriptionPass<'_>,
     ) {
         self.pending_initials.retain(|(service, registration), _| {
             effective.services.contains_key(service)
-                && engine.provider_subscription_active(*registration)
+                && driver
+                    .as_deref()
+                    .is_some_and(|d| d.provider_subscription_active(*registration))
         });
         let mut intents: BTreeMap<ServiceKey, BTreeSet<u16>> = BTreeMap::new();
         let mut subscribers: BTreeMap<ServiceKey, BTreeMap<u64, Vec<u16>>> = BTreeMap::new();
@@ -1031,7 +1030,11 @@ impl TransportBridge {
                         receiver.initial_consumers.remove(group);
                     }
                 }
-                if receiver.groups.contains(group) && engine.has_subscription(wire(&k), *group) {
+                if receiver.groups.contains(group)
+                    && driver
+                        .as_deref()
+                        .is_some_and(|d| d.has_subscription(wire(&k), *group))
+                {
                     let retry = receiver
                         .retry_initial_at
                         .get(group)
@@ -1050,7 +1053,10 @@ impl TransportBridge {
                             .initial_requests
                             .entry((k.clone(), *group))
                             .or_insert_with(|| {
-                                match engine.request_initial_value(wire(&k), *group) {
+                                let Some(driver) = driver.as_deref_mut() else {
+                                    return false;
+                                };
+                                match driver.request_initial_value(wire(&k), *group) {
                                     Ok(()) => true,
                                     Err(error) => {
                                         let events: Vec<_> = remote.interface.events.iter().filter(|member| member.groups.contains(group) && receiver.events.contains(&member.id)).map(|member| member.id).collect();
@@ -1122,7 +1128,7 @@ impl TransportBridge {
                     continue;
                 };
                 for subscriber in &service.static_subscribers {
-                    if !static_subscriber_active(domain, key, subscriber, engine) {
+                    if !static_subscriber_active(domain, key, subscriber, driver.as_deref()) {
                         continue;
                     }
                     let Some(generation) = effective
@@ -1188,6 +1194,7 @@ impl TransportBridge {
                                 failures: vec![NotificationFailure {
                                     valid: Rc::new(|| true),
                                     fail: Rc::new(|| {}),
+                                    signals: Vec::new(),
                                 }],
                             }],
                             &validity,
@@ -1217,7 +1224,7 @@ impl TransportBridge {
         }
         // Publish has already completed locally. Report downstream writer rejection in the daemon log.
         if self.publications {
-            self.drain_publications(domain, effective, state, engine);
+            self.drain_publications(domain, effective, state, driver.as_deref());
         }
         self.drain_receivers(routes, state);
     }
@@ -1243,7 +1250,7 @@ impl TransportBridge {
         domain: &Domain,
         effective: &EffectiveConfig,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
-        engine: &DiscoveryEngine,
+        driver: Option<&DiscoveryDriver>,
     ) -> bool {
         if self.pending_publications.is_empty() {
             let batch = state.take_network_publications(&domain.name, NETWORK_PUBLICATION_BATCH);
@@ -1255,7 +1262,7 @@ impl TransportBridge {
             if !publication.validity.is_valid() {
                 continue;
             }
-            target_writes += self.dispatch_publication(domain, effective, engine, publication);
+            target_writes += self.dispatch_publication(domain, effective, driver, publication);
             // Share the reactor with downstream network writers so large fan-out
             // cannot fill NETWORK_WRITER_ITEMS in a single synchronous pass.
             if target_writes >= NETWORK_DATAGRAM_BURST / 2 {
@@ -1272,7 +1279,7 @@ impl TransportBridge {
         &mut self,
         domain: &Domain,
         effective: &EffectiveConfig,
-        engine: &DiscoveryEngine,
+        driver: Option<&DiscoveryDriver>,
         publication: someipx_runtime::NetworkPublication,
     ) -> usize {
         let someipx_runtime::NetworkPublication {
@@ -1289,7 +1296,7 @@ impl TransportBridge {
             service.major,
             event,
         );
-        let sub_rev = engine.provider_subscription_revision();
+        let sub_rev = driver.map_or(0, |d| d.machine().provider_subscription_revision());
         if let Some(cached) = self.target_cache.get(&cache_key)
             && cached.config_revision == effective.revision
             && cached.subscription_revision == sub_rev
@@ -1359,36 +1366,34 @@ impl TransportBridge {
         } else {
             17
         };
-        let mut target_list: Vec<(
-            SocketAddr,
-            bool,
-            Vec<someipx_transport::discovery::ProviderRegistration>,
-        )> = Vec::new();
-        for group in &member.groups {
-            for (registration, opts) in engine.subscribers(wire(&k), *group) {
-                for opt in opts {
-                    if [
-                        option_type::IPV4_ENDPOINT,
-                        option_type::IPV6_ENDPOINT,
-                        option_type::IPV4_MULTICAST,
-                        option_type::IPV6_MULTICAST,
-                    ]
-                    .contains(&opt.kind)
-                        && let Ok((address, port, protocol)) = opt.endpoint()
-                        && protocol == expected_proto
-                        && let Ok(target) = someipx_platform::scope_socket_addr(
-                            SocketAddr::new(address, port),
-                            &domain.interface,
-                        )
-                    {
-                        if let Some(existing) =
-                            target_list.iter_mut().find(|(addr, _, _)| *addr == target)
+        let mut target_list: Vec<(SocketAddr, bool, Vec<ProviderRegistration>)> = Vec::new();
+        if let Some(driver) = driver {
+            for group in &member.groups {
+                for (registration, opts) in driver.subscribers(wire(&k), *group) {
+                    for opt in opts {
+                        if [
+                            option_type::IPV4_ENDPOINT,
+                            option_type::IPV6_ENDPOINT,
+                            option_type::IPV4_MULTICAST,
+                            option_type::IPV6_MULTICAST,
+                        ]
+                        .contains(&opt.kind)
+                            && let Ok((address, port, protocol)) = opt.endpoint()
+                            && protocol == expected_proto
+                            && let Ok(target) = someipx_platform::scope_socket_addr(
+                                SocketAddr::new(address, port),
+                                &domain.interface,
+                            )
                         {
-                            if !existing.2.contains(&registration) {
-                                existing.2.push(registration);
+                            if let Some(existing) =
+                                target_list.iter_mut().find(|(addr, _, _)| *addr == target)
+                            {
+                                if !existing.2.contains(&registration) {
+                                    existing.2.push(registration);
+                                }
+                            } else {
+                                target_list.push((target, false, vec![registration]));
                             }
-                        } else {
-                            target_list.push((target, false, vec![registration]));
                         }
                     }
                 }
@@ -1396,7 +1401,7 @@ impl TransportBridge {
         }
         for subscriber in &config.static_subscribers {
             if member.groups.contains(&subscriber.group)
-                && static_subscriber_active(domain, &k, subscriber, engine)
+                && static_subscriber_active(domain, &k, subscriber, driver)
                 && let Ok(target) =
                     someipx_platform::scope_socket_addr(subscriber.endpoint, &domain.interface)
             {
@@ -1414,26 +1419,30 @@ impl TransportBridge {
             .filter_map(|(address, implicit, registrations)| {
                 let mut failures: Vec<_> = registrations
                     .into_iter()
-                    .filter_map(|registration| engine.provider_subscription_validity(registration))
-                    .map(|validity| {
-                        let failure = validity.clone();
-                        NotificationFailure {
-                            valid: Rc::new(move || validity.is_valid()),
-                            fail: Rc::new(move || failure.fail()),
-                        }
+                    .filter_map(|registration| {
+                        driver.and_then(|d| {
+                            notification_failure(
+                                self.ctx.gateway(),
+                                &domain.name,
+                                &service,
+                                registration,
+                                d,
+                            )
+                        })
                     })
                     .collect();
                 if implicit {
                     failures.push(NotificationFailure {
                         valid: Rc::new(|| true),
                         fail: Rc::new(|| {}),
+                        signals: Vec::new(),
                     });
                 }
                 (!failures.is_empty()).then_some(NotificationTarget { address, failures })
             })
             .collect();
-        let cacheable =
-            config.static_subscribers.is_empty() && !engine.has_multicast_group(wire(&k));
+        let cacheable = config.static_subscribers.is_empty()
+            && driver.is_none_or(|d| !d.has_multicast_group(wire(&k)));
         let targets: Rc<[NotificationTarget]> = resolved.into();
         if cacheable {
             if self
@@ -1573,23 +1582,23 @@ impl TransportBridge {
         domain: &Domain,
         effective: &EffectiveConfig,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
-        engine: &mut DiscoveryEngine,
-        event: &Event,
+        driver: &mut DiscoveryDriver,
+        event: &SdEvent,
     ) {
         match event {
             // A reboot and its replacement Offer can arrive in the same poll.
             // Even with the same address the old socket and Field samples belong
             // to the previous peer; retire them before examining the new Offer.
-            Event::Unavailable {
+            SdEvent::Unavailable {
                 key: remote,
-                cause: someipx_transport::discovery::RemoteLoss::Rebooted,
+                cause: RemoteLoss::Rebooted,
                 ..
             } => {
                 let service = key(&domain.name, *remote);
                 self.receivers.remove(&service);
                 self.reconnect_after.remove(&service);
             }
-            Event::MulticastEndpoint {
+            SdEvent::MulticastEndpoint {
                 key: remote,
                 group,
                 endpoint,
@@ -1661,7 +1670,7 @@ impl TransportBridge {
                     }
                 }
             }
-            Event::Subscription {
+            SdEvent::Subscription {
                 key: remote,
                 group,
                 state: wire_state,
@@ -1774,12 +1783,12 @@ impl TransportBridge {
                     }
                 }
             }
-            Event::Subscribed {
+            SdEvent::Subscribed {
                 registration,
                 endpoints,
                 initial: true,
             }
-            | Event::InitialValueRetry {
+            | SdEvent::InitialValueRetry {
                 registration,
                 endpoints,
             } => {
@@ -1793,10 +1802,10 @@ impl TransportBridge {
                 };
                 let registration_key = (k.clone(), *registration);
                 let pending = self.pending_initials.remove(&registration_key);
-                if !engine.provider_subscription_active(*registration) {
+                if !driver.provider_subscription_active(*registration) {
                     return;
                 }
-                let retry = matches!(event, Event::InitialValueRetry { .. });
+                let retry = matches!(event, SdEvent::InitialValueRetry { .. });
                 if retry && pending.is_none() {
                     return;
                 }
@@ -1830,7 +1839,14 @@ impl TransportBridge {
                     } else {
                         17
                     };
-                    let Some(failure) = engine.provider_subscription_validity(*registration) else {
+                    let service = api(&k);
+                    let Some(participant_failure) = notification_failure(
+                        self.ctx.gateway(),
+                        &domain.name,
+                        &service,
+                        *registration,
+                        driver,
+                    ) else {
                         return;
                     };
                     let targets: Vec<_> = endpoints
@@ -1848,21 +1864,11 @@ impl TransportBridge {
                             )
                             .ok()
                         })
-                        .map(|address| {
-                            let failure = failure.clone();
-                            NotificationTarget {
-                                address,
-                                failures: vec![{
-                                    let validity = failure.clone();
-                                    NotificationFailure {
-                                        valid: Rc::new(move || validity.is_valid()),
-                                        fail: Rc::new(move || failure.fail()),
-                                    }
-                                }],
-                            }
+                        .map(|address| NotificationTarget {
+                            address,
+                            failures: vec![participant_failure.clone()],
                         })
                         .collect();
-                    let service = api(&k);
                     let fixed_session = wire_prefix.is_some();
                     let m = Self::message(&service, event, wire_prefix, payload);
                     let secure = config
@@ -1916,7 +1922,7 @@ impl TransportBridge {
                 }
                 if !failed.is_empty() {
                     self.pending_initials.insert(registration_key, failed);
-                    engine.retry_initial_value(*registration);
+                    driver.retry_initial_value(*registration);
                 }
             }
             _ => {}
@@ -1938,9 +1944,6 @@ impl ReadySubscription {
         self.associations
             .iter()
             .all(|association| association.local_addr().is_some())
-    }
-    fn accepts_ack(&self, options: &[OptionValue]) -> bool {
-        self.ready() && (options.is_empty() || self.multicast)
     }
 }
 pub struct Bridge {
@@ -1970,26 +1973,26 @@ impl Bridge {
             ctx,
         }
     }
-    /// Runtime owns transport capabilities and association lifetime; the wire
-    /// engine cannot distinguish DTLS from plain UDP using an endpoint option.
-    pub fn acknowledgement_validator(
+    /// Synchronize current consumer-side transport readiness and interest period
+    /// match into [`SdMachine`] before ACK processing (replaces closure validator).
+    pub fn sync_wanted_readiness(
         &self,
         domain: &str,
-        state: std::sync::Arc<someipx_runtime::Runtime>,
-    ) -> someipx_transport::discovery::AcknowledgementValidator {
-        let ready = self.ready.clone();
-        let interests = self.interests.clone();
-        let domain = domain.to_owned();
-        Box::new(move |service, group, options| {
-            let key = key(&domain, service);
-            if interests.borrow().get(&key).copied() != current_period(&state, &key) {
-                return false;
+        state: &std::sync::Arc<someipx_runtime::Runtime>,
+        machine: &mut SdMachine,
+    ) {
+        let interests = self.interests.borrow();
+        let ready = self.ready.borrow();
+        for (service, group) in self.subscriptions.keys() {
+            if service.domain != domain {
+                continue;
             }
-            ready
-                .borrow()
-                .get(&(key, group))
-                .is_some_and(|subscription| subscription.accepts_ack(options))
-        })
+            let is_ready = interests.get(service).copied() == current_period(state, service)
+                && ready
+                    .get(&(service.clone(), *group))
+                    .is_some_and(ReadySubscription::ready);
+            machine.set_wanted_readiness(wire(service), *group, is_ready);
+        }
     }
     fn ready_subscriptions(
         &self,
@@ -2200,12 +2203,12 @@ impl Bridge {
         domain: &Domain,
         effective: &EffectiveConfig,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
-        engine: &DiscoveryEngine,
+        driver: Option<&DiscoveryDriver>,
     ) -> bool {
         self.lanes
             .iter_mut()
             .filter(|lane| lane.publications)
-            .any(|lane| lane.drain_publications(domain, effective, state, engine))
+            .any(|lane| lane.drain_publications(domain, effective, state, driver))
     }
     /// Fast data-plane notification receive pass. Returns `true` if a receiver
     /// failed or is still establishing/subscribing and therefore needs a full reconcile.
@@ -2247,7 +2250,7 @@ impl Bridge {
         effective: &EffectiveConfig,
         routes: &BTreeMap<ServiceKey, Route>,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
-        engine: &mut DiscoveryEngine,
+        mut driver: Option<&mut DiscoveryDriver>,
     ) {
         let interests: BTreeMap<_, _> = state
             .used_services_in_shard(state.shard_for_domain(&domain.name))
@@ -2257,7 +2260,7 @@ impl Bridge {
                 (
                     key(
                         &domain.name,
-                        someipx_transport::discovery::ServiceKey {
+                        WireService {
                             service: service.service_id,
                             instance: service.instance_id,
                             major: service.major,
@@ -2293,7 +2296,9 @@ impl Bridge {
                 .cloned()
                 .collect();
             for (key, group) in groups {
-                if let Err(error) = engine.unsubscribe(wire(&key), group) {
+                if let Some(driver) = driver.as_deref_mut()
+                    && let Err(error) = driver.unsubscribe(wire(&key), group)
+                {
                     static UNSUB_RATE: someipx_observability::RateLimiter =
                         someipx_observability::RateLimiter::protocol();
                     if let Some(suppressed) = UNSUB_RATE.check() {
@@ -2314,23 +2319,27 @@ impl Bridge {
             state.connections().forget_multicast(&api(&service));
         }
         *self.interests.borrow_mut() = interests;
-        let bindings = effective
-            .services
-            .iter()
-            .filter(|(service, _)| service.domain == domain.name)
-            .flat_map(|(service, config)| {
-                config.static_subscribers.iter().filter_map(|subscriber| {
-                    let peer =
-                        someipx_platform::scope_socket_addr(subscriber.sd_peer?, &domain.interface)
-                            .ok()?;
-                    let generation = *effective
-                        .static_subscriber_generations
-                        .get(service)?
-                        .get(subscriber)?;
-                    Some((wire(service), subscriber.group, peer, generation))
-                })
-            });
-        engine.configure_static_subscribers(bindings);
+        if let Some(driver) = driver.as_deref_mut() {
+            let bindings = effective
+                .services
+                .iter()
+                .filter(|(service, _)| service.domain == domain.name)
+                .flat_map(|(service, config)| {
+                    config.static_subscribers.iter().filter_map(|subscriber| {
+                        let peer = someipx_platform::scope_socket_addr(
+                            subscriber.sd_peer?,
+                            &domain.interface,
+                        )
+                        .ok()?;
+                        let generation = *effective
+                            .static_subscriber_generations
+                            .get(service)?
+                            .get(subscriber)?;
+                        Some((wire(service), subscriber.group, peer, generation))
+                    })
+                });
+            driver.configure_static_subscribers(bindings);
+        }
         // One owner waits for every configured transport in a selected group.
         // In particular, a plain UDP endpoint cannot trigger Subscribe while
         // the same group's TLS/DTLS association is still handshaking.
@@ -2346,65 +2355,81 @@ impl Bridge {
             .map(|(group, _)| group.clone())
             .collect();
         for (service, group) in changed {
-            match engine.unsubscribe(wire(&service), group) {
-                Ok(()) => {
-                    self.subscriptions.remove(&(service, group));
+            if let Some(driver) = driver.as_deref_mut() {
+                match driver.unsubscribe(wire(&service), group) {
+                    Ok(()) => {
+                        self.subscriptions.remove(&(service, group));
+                    }
+                    Err(error) => {
+                        static UNSUB_CHG_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = UNSUB_CHG_RATE.check() {
+                            log::warn!(
+                                target: "network.event",
+                                "event=unsubscribe_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} stage=endpoint_changed error={error}{}",
+                                service.domain,
+                                service.service_id,
+                                service.instance_id,
+                                service.major,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
+                    }
                 }
-                Err(error) => {
-                    static UNSUB_CHG_RATE: someipx_observability::RateLimiter =
-                        someipx_observability::RateLimiter::protocol();
-                    if let Some(suppressed) = UNSUB_CHG_RATE.check() {
-                        log::warn!(
-                            target: "network.event",
-                            "event=unsubscribe_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} stage=endpoint_changed error={error}{}",
-                            service.domain,
-                            service.service_id,
-                            service.instance_id,
-                            service.major,
-                            someipx_observability::Suppressed(suppressed)
+            } else {
+                self.subscriptions.remove(&(service, group));
+            }
+        }
+        *self.ready.borrow_mut() = ready;
+        if let Some(driver) = driver.as_deref_mut() {
+            for ((service, group), plan) in self.ready.borrow().iter() {
+                if self.subscriptions.contains_key(&(service.clone(), *group))
+                    && driver.has_subscription(wire(service), *group)
+                {
+                    continue;
+                }
+                let counter = self.counters.entry((service.clone(), *group)).or_insert(0);
+                let remote = &routes[service];
+                match driver.subscribe(
+                    wire(service),
+                    *group,
+                    *counter,
+                    remote.interface.ttl_seconds,
+                    plan.endpoints.clone(),
+                    plan.multicast,
+                ) {
+                    Ok(()) => {
+                        self.subscriptions
+                            .insert((service.clone(), *group), plan.endpoints.clone());
+                        *counter = (*counter + 1) & 15;
+                    }
+                    Err(error) => {
+                        let events: Vec<_> = remote
+                            .interface
+                            .events
+                            .iter()
+                            .filter(|event| event.groups.contains(group))
+                            .map(|event| event.id)
+                            .collect();
+                        state.record_failure(
+                            "subscription_failures",
+                            serde_json::json!({
+                                "service": api(service),
+                                "group": group,
+                                "stage": "subscribe_admission",
+                                "error": subscription_admission_reason(&error)
+                            }),
+                        );
+                        state.network_subscription_status(
+                            &api(service),
+                            &events,
+                            subscription_admission_state(&error),
+                            None,
                         );
                     }
                 }
             }
-        }
-        *self.ready.borrow_mut() = ready;
-        for ((service, group), plan) in self.ready.borrow().iter() {
-            if self.subscriptions.contains_key(&(service.clone(), *group))
-                && engine.has_subscription(wire(service), *group)
-            {
-                continue;
-            }
-            let counter = self.counters.entry((service.clone(), *group)).or_insert(0);
-            let remote = &routes[service];
-            match engine.subscribe(
-                wire(service),
-                *group,
-                *counter,
-                remote.interface.ttl_seconds,
-                plan.endpoints.clone(),
-            ) {
-                Ok(()) => {
-                    self.subscriptions
-                        .insert((service.clone(), *group), plan.endpoints.clone());
-                    *counter = (*counter + 1) & 15;
-                }
-                Err(error) => {
-                    let events: Vec<_> = remote
-                        .interface
-                        .events
-                        .iter()
-                        .filter(|event| event.groups.contains(group))
-                        .map(|event| event.id)
-                        .collect();
-                    state.record_failure("subscription_failures",serde_json::json!({"service":api(service),"group":group,"stage":"subscribe_admission","error":subscription_admission_reason(&error)}));
-                    state.network_subscription_status(
-                        &api(service),
-                        &events,
-                        subscription_admission_state(&error),
-                        None,
-                    );
-                }
-            }
+            self.sync_wanted_readiness(&domain.name, state, driver.machine_mut());
         }
         let active = self.subscriptions.keys().cloned().collect();
         let mut subscriptions = SubscriptionPass {
@@ -2419,7 +2444,7 @@ impl Bridge {
                 effective,
                 routes,
                 state,
-                engine,
+                driver.as_deref_mut(),
                 &mut subscriptions,
             );
         }
@@ -2437,11 +2462,11 @@ impl Bridge {
         domain: &Domain,
         effective: &EffectiveConfig,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
-        engine: &mut DiscoveryEngine,
-        event: &Event,
+        driver: &mut DiscoveryDriver,
+        event: &SdEvent,
     ) {
         // Count a wire ACK once, even when its eventgroup spans TCP and UDP.
-        if let Event::Subscription {
+        if let SdEvent::Subscription {
             key: remote,
             group,
             state: WireState::Rejected(cause),
@@ -2463,10 +2488,37 @@ impl Bridge {
         }
         for index in 0..self.lanes.len() {
             self.project_other_initial_failures(index);
-            self.lanes[index].event(domain, effective, state, engine, event);
+            self.lanes[index].event(domain, effective, state, driver, event);
         }
         self.restore_shared_initials(state);
     }
+}
+
+fn notification_failure(
+    gateway: &crate::async_gateway::GatewayRegistry,
+    domain: &str,
+    service: &someipx_ipc::ServiceKey,
+    registration: ProviderRegistration,
+    driver: &DiscoveryDriver,
+) -> Option<NotificationFailure> {
+    let validity = driver.provider_subscription_validity(registration)?;
+    let deps = driver.provider_subscription_deps(registration)?;
+    let liveness = gateway.capture_transport_liveness(domain, service, &deps)?;
+    let signals = liveness
+        .iter()
+        .map(crate::async_gateway::LivenessFlag::notifier)
+        .collect();
+    let failure = validity.clone();
+    Some(NotificationFailure {
+        valid: Rc::new(move || {
+            validity.is_valid()
+                && liveness
+                    .iter()
+                    .all(crate::async_gateway::LivenessFlag::is_alive)
+        }),
+        fail: Rc::new(move || failure.fail()),
+        signals,
+    })
 }
 
 #[cfg(test)]

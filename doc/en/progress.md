@@ -110,7 +110,7 @@ Of 64 requirements: **56 Implemented**, **8 Partial**, **0 Not Implemented**.
 | PR-045 Reassembly Timeout | Implemented | Per-domain timeout cleanup (including under delivery backpressure) tested locally & in 6-hour soak | Phase 2 target platforms |
 | PR-046 Capacity & Resources | Implemented | Verified TP capacity accounting across concurrent peers, batch growth, reordering and expiry. Slice-hold reuse protection, truncated-read release, full-table isolation, deployment-only `[runtime]` limits and per-session anti-noisy-neighbor quotas (`max_session_memory_bytes`, `max_session_pending_calls` isolating overflowing sessions with `ResourceExhausted`, returning strictly to zero on release/disconnect, and rejecting `[runtime]` on app `Attach`), per-`sx_app` 8 MiB C staging budget, and 4-target loopback delivery tested | Multi-peer mixed-load benchmarks |
 | PR-047 Phase 1 Byte Stream | Implemented | Byte-stream IPC/API verified across all four communication patterns | Additional transport mixes |
-| PR-048 Protocol Validation & Interop | Implemented | Independent peer & offline tests cover SD option bounds, TP overlap, nested payloads, bitfields, and deterministic mutation across all 12 E2E profiles; `crates/runtime/tests/stateful_simulation.rs` and `crates/transport/tests/sd_stateful_simulation.rs` verify virtual-clock multi-shard `Runtime` and SOME/IP-SD state-machine invariants; all 8 `cargo-fuzz` targets under `fuzz/` (including stateful `runtime_stateful` and `sd_stateful`) ran with coverage-guided libFuzzer + LLVM ASAN with 0 crashes | Sustained multi-hour / CI fuzzing campaigns |
+| PR-048 Protocol Validation & Interop | Implemented | Independent peer & offline tests cover SD option bounds, TP overlap, nested payloads, bitfields, and deterministic mutation across all 12 E2E profiles; `crates/runtime/tests/stateful_simulation.rs` and `crates/protocol/tests/sd_stateful_simulation.rs` verify virtual-clock multi-shard `Runtime` and SOME/IP-SD state-machine invariants; all 8 `cargo-fuzz` targets under `fuzz/` (including stateful `runtime_stateful` and `sd_stateful`) ran with coverage-guided libFuzzer + LLVM ASAN with 0 crashes | Sustained multi-hour / CI fuzzing campaigns |
 
 ### 3.6 Extensibility, Security, and Diagnostics
 
@@ -161,6 +161,34 @@ Detailed validation procedures and scopes live in [Local Regression](validation/
 ### 4.3 External Inputs Pending Confirmation
 1. Target ECU hardware, topology, and benchmark baselines (to finalize `Q01`–`Q03` and the 200 ms `Q04` boundaries).
 2. Target ECU E2E configs, service definitions, and peer toolchain versions.
+
+<a id="core-migration"></a>
+### 4.4 Protocol core migration handoff
+
+**Start with Stage 3 only.** Stages 0–2 passed independent architectural review. The connection replacement and pending write findings are closed. Start from the repository state containing this handoff. Record `git rev-parse HEAD` and check `git status --short` before editing. The earlier revision `0a33f60` is the SD comparison baseline.
+
+Read [AGENTS.md](../../AGENTS.md), the [product boundary](requirements.md#15-product-positioning-and-scope-boundaries), the [ownership model](design.md#protocol-core) and the [stage checks](validation/local.md#core-checks).
+
+#### Stage 3 scope and delivery
+
+1. Cover PR-008 through PR-012, PR-020 through PR-026 and PR-032 through PR-036. Trace provider eligibility and generation changes in [registry](../../crates/runtime/src/registry.rs) and [service state](../../crates/runtime/src/service_state.rs). Extract the decisions governing availability, Offer, StopOffer and token revocation first.
+2. Follow `subscription_intents`, `field_initial_values` and the [event bridge](../../crates/daemon/src/event_bridge.rs) through shared Eventgroup references, initial delivery and Field cache commits. Keep I/O and resource ownership in the runtime and drivers. Preserve generation checks, pending write cancellation and isolation of unrelated services.
+3. Run the [Stage 3 cases and delivery checks](validation/local.md#core-stage-checks). Update both languages, report the changed ownership, removed entry points, reproducible cases and outstanding checks, then stop for independent review. Stage 4 starts after Stage 3 passes review.
+
+#### Completed in the first round
+
+- Stage 0 established a [repeatable SD comparison](../../scripts/verify-sd-baseline.py). See [local results and limits](validation/local.md#core-first-results).
+- Stage 1 introduced [shared simulation primitives](../../crates/sim/src/lib.rs) for tests and fuzzing, and [protocol time and identities](../../crates/protocol/src/lib.rs). [Runtime](../../crates/runtime/tests/stateful_simulation.rs) and [SD](../../crates/protocol/tests/sd_stateful_simulation.rs) share seed replay and retain independent assertions.
+- Stage 2 moved SD decisions into [SdMachine](../../crates/protocol/src/sd/mod.rs). [DiscoveryDriver](../../crates/transport/src/discovery.rs) owns socket I/O. The daemon synchronizes snapshots and enforces association lifetimes. Simulation and [SD fuzzing](../../fuzz/fuzz_targets/sd_stateful.rs) use the same machine. The old engine, simulated backend and duplicate wire timers were removed.
+- Physical Linux ARM64 and x86_64 node tests, embedded ECU testing and multi-hour runs of the migrated implementation remain open.
+
+#### Later stages
+
+- **Stage 4, calls and direct transport.** Align terminal decisions across `remove_call` in [routing](../../crates/runtime/src/routing.rs), `response_mismatch` in [outbound](../../crates/daemon/src/outbound.rs), [SDK calls](../../crates/sdk-rs/src/methods.rs) and [direct replies](../../crates/sdk-rs/src/direct/calls.rs). Separate endpoint operations from the [direct coordinator](../../crates/runtime/src/direct.rs). Preserve resource ownership in the proxy, IPC and SDK. Cover PR-027 through PR-031 and PR-064.
+- **Stage 5, combined simulation.** Connect multi-node SD, routing, subscriptions, Fields, calls and real TP reassembly. Add fault injection, minimal failing sequences and bounded concurrency models. Turn model counterexamples into implementation regressions.
+- **Stage 6, resources.** Trace acquisition, transfer, release and recovery from rejection for registry, calls and results, followed by publications, Fields, TP, SD and direct grants. Reconcile PR-046 and PR-059 charges. Measure the count and byte cost of distinct keys in a long-lived `Writer.superseded` and check reclamation on exit against the [first-round measurement](validation/local.md#core-first-results). Use internal inspection for deployment sizing first. New public CLI, configuration or preallocation policies require separate requirements and acceptance criteria.
+- **Stage 7, execution.** Measure same-thread execution, cross-thread waits and timer lag before changing [shards](../../crates/runtime/src/shard.rs), [execution](../../crates/daemon/src/execution.rs), [IPC dispatch](../../crates/daemon/src/ipc_session.rs) and [cross-shard disconnect](../../crates/runtime/src/lib.rs). Verify admission closure and cleanup acknowledgements, then migrate all writers and snapshot reads. Evaluate route caching last. Removing locks or reducing lock counts alone cannot establish success.
+- **Stage 8, system validation.** Repeat package, external peer and ECU checks using [local validation](validation/local.md), [interoperability](validation/interop.md), [TC8](validation/tc8.md) and [performance](validation/performance.md). List unavailable environments under §4.1–4.3. Platform ports remain separate work.
 
 ---
 

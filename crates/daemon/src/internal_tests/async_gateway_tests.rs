@@ -137,6 +137,7 @@ fn counted_failure(count: &Rc<Cell<usize>>) -> NotificationFailure {
     NotificationFailure {
         valid: Rc::new(move || live.get() == 0),
         fail: Rc::new(move || count.set(count.get() + 1)),
+        signals: Vec::new(),
     }
 }
 struct FastDatagrams {
@@ -226,7 +227,7 @@ fn idle_reply_never_overtakes_an_inflight_datagram_or_retries_a_sent_packet() {
         )
         .unwrap()
     );
-    writer.active.set(false);
+    writer.active.revoke();
     assert!(!attempt());
     assert_eq!(socket.attempts.get(), 2);
 }
@@ -459,7 +460,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         datagram_writer(
             &output,
             queue,
-            Rc::new(Cell::new(true)),
+            LivenessFlag::new(),
             Binding::from_fn(|| true),
             false,
         )
@@ -470,7 +471,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         let live = live.clone();
         move || live.get()
     }));
-    let active = Rc::new(Cell::new(true));
+    let active = LivenessFlag::new();
     let (done, completed) = tokio::sync::oneshot::channel();
     writer
         .tx
@@ -504,7 +505,7 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         false,
     )
     .await;
-    assert!(!active.get());
+    assert!(!active.is_alive());
     assert!(completed.await.is_err());
     assert!(someipx_observability::flush(Duration::from_secs(1)));
     let records = records.lock().unwrap();
@@ -587,7 +588,7 @@ async fn udp_send_failure_is_registration_scoped_and_keeps_other_targets_writabl
         datagram_writer(
             &output,
             queue,
-            Rc::new(Cell::new(true)),
+            LivenessFlag::new(),
             Binding::from_fn(|| true),
             false,
         )
@@ -656,6 +657,7 @@ async fn multicast_keeps_live_static_participant_after_dynamic_registration_expi
                 NotificationFailure {
                     valid: Rc::new(|| true),
                     fail: Rc::new(|| {}),
+                    signals: Vec::new(),
                 },
             ],
         ),
@@ -1858,7 +1860,7 @@ groups=[1]
             let control = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let local = control.local_addr().unwrap();
             drop(control);
-            let mut engine = someipx_transport::discovery::DiscoveryEngine::bind(
+            let mut engine = someipx_transport::discovery::DiscoveryDriver::bind(
                 local,
                 SocketAddr::new("239.255.44.9".parse().unwrap(), local.port()),
                 1024,
@@ -1872,7 +1874,13 @@ groups=[1]
                 // actual writer instead of filling it in one synchronous drain.
                 for _ in 0..16 {
                     wake.notified().await;
-                    bridge.reconcile(domain, &effective, &BTreeMap::new(), &state, &mut engine);
+                    bridge.reconcile(
+                        domain,
+                        &effective,
+                        &BTreeMap::new(),
+                        &state,
+                        Some(&mut engine),
+                    );
                     engine.poll_step().unwrap();
                     tokio::task::yield_now().await;
                 }
@@ -1892,7 +1900,13 @@ groups=[1]
                         },
                     );
                     wake.notified().await;
-                    bridge.reconcile(domain, &effective, &BTreeMap::new(), &state, &mut engine);
+                    bridge.reconcile(
+                        domain,
+                        &effective,
+                        &BTreeMap::new(),
+                        &state,
+                        Some(&mut engine),
+                    );
                     engine.poll_step().unwrap();
                     tokio::task::yield_now().await;
                 }
@@ -1944,11 +1958,11 @@ groups=[1]
 
 #[test]
 fn failed_field_initial_retries_only_failed_notifiers_and_stops_on_withdrawal() {
+    use someipx_protocol::id::ServiceKey as WireKey;
+    use someipx_protocol::sd::{OfferConfig, OfferTiming, SdEvent};
     use someipx_runtime::Runtime;
-    use someipx_transport::discovery::{
-        DiscoveryEngine, Event, OfferConfig, ServiceKey as WireKey,
-    };
-    use someipx_wire::sd::{Entry, OfferTiming, OptionValue, Packet, entry_type};
+    use someipx_transport::discovery::DiscoveryDriver;
+    use someipx_wire::sd::{Entry, OptionValue, Packet, entry_type};
     use std::net::UdpSocket;
     let document = someipx_config::ConfigDocument::parse(
         "initial-test",
@@ -2041,7 +2055,7 @@ notifier=32770
     let local = reservation.local_addr().unwrap();
     drop(reservation);
     let multicast = std::net::SocketAddr::new("239.255.43.82".parse().unwrap(), local.port());
-    let mut engine = DiscoveryEngine::bind(local, multicast, 32).unwrap();
+    let mut engine = DiscoveryDriver::bind(local, multicast, 32).unwrap();
     engine.configure_retry(5, 0).unwrap();
     engine
         .provide(
@@ -2078,12 +2092,12 @@ notifier=32770
     };
     peer.send_to(
         &packet.encode(1).unwrap().encode().unwrap(),
-        engine.local_addr().unwrap(),
+        engine.local_addr(),
     )
     .unwrap();
     engine.poll(Duration::from_millis(50)).unwrap();
     let event = std::iter::from_fn(|| engine.next_event())
-        .find(|event| matches!(event, Event::Subscribed { initial: true, .. }))
+        .find(|event| matches!(event, SdEvent::Subscribed { initial: true, .. }))
         .expect("successful subscription ACK must publish its initial request");
     let ctx = WorkerContext::for_test(state.clone());
     let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
@@ -2125,7 +2139,7 @@ notifier=32770
     let retry = loop {
         engine.poll(Duration::from_millis(10)).unwrap();
         if let Some(retry) = std::iter::from_fn(|| engine.next_event())
-            .find(|event| matches!(event, Event::InitialValueRetry { .. }))
+            .find(|event| matches!(event, SdEvent::InitialValueRetry { .. }))
         {
             break retry;
         }
@@ -2176,12 +2190,12 @@ notifier=32770
     replacement.entries.insert(0, stop);
     peer.send_to(
         &replacement.encode(2).unwrap().encode().unwrap(),
-        engine.local_addr().unwrap(),
+        engine.local_addr(),
     )
     .unwrap();
     engine.poll(Duration::from_millis(50)).unwrap();
     let current = std::iter::from_fn(|| engine.next_event())
-        .find(|event| matches!(event, Event::Subscribed { initial: true, .. }))
+        .find(|event| matches!(event, SdEvent::Subscribed { initial: true, .. }))
         .unwrap();
     writer.bytes.set(0);
     bridge.event(&domain, &effective, &state, &mut engine, &event);
@@ -2190,7 +2204,13 @@ notifier=32770
         queue.try_recv().is_err(),
         "old initial and failed-notifier retry cannot borrow the replacement registration"
     );
-    bridge.reconcile(&domain, &effective, &BTreeMap::new(), &state, &mut engine);
+    bridge.reconcile(
+        &domain,
+        &effective,
+        &BTreeMap::new(),
+        &state,
+        Some(&mut engine),
+    );
     bridge.event(&domain, &effective, &state, &mut engine, &current);
     let mut initials = Vec::new();
     while let Ok(queued) = queue.try_recv() {
@@ -2206,11 +2226,17 @@ notifier=32770
     bridge.event(&domain, &effective, &state, &mut engine, &current);
     engine.poll(Duration::from_millis(10)).unwrap();
     let current_retry = std::iter::from_fn(|| engine.next_event())
-        .find(|event| matches!(event, Event::InitialValueRetry { .. }))
+        .find(|event| matches!(event, SdEvent::InitialValueRetry { .. }))
         .unwrap();
     engine.withdraw(wire).unwrap();
     writer.bytes.set(0);
-    bridge.reconcile(&domain, &effective, &BTreeMap::new(), &state, &mut engine);
+    bridge.reconcile(
+        &domain,
+        &effective,
+        &BTreeMap::new(),
+        &state,
+        Some(&mut engine),
+    );
     bridge.event(&domain, &effective, &state, &mut engine, &current_retry);
     assert!(
         queue.try_recv().is_err(),
@@ -2432,11 +2458,53 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
             0,
             88,
         );
-        let lifetime = registry.notification_lifetime(&service_key, peer, &transport);
-        assert_eq!(lifetime.is_some(), transport != Transport::Udp);
+        let assoc_key = match transport {
+            Transport::Udp => None,
+            Transport::Tcp => Some(someipx_protocol::id::AssociationKey {
+                service: someipx_protocol::id::ServiceKey {
+                    service: service_key.service_id,
+                    instance: service_key.instance_id,
+                    major: service_key.major,
+                },
+                peer,
+                transport: someipx_protocol::id::ProviderTransport::Tcp,
+            }),
+            Transport::Tls => Some(someipx_protocol::id::AssociationKey {
+                service: someipx_protocol::id::ServiceKey {
+                    service: service_key.service_id,
+                    instance: service_key.instance_id,
+                    major: service_key.major,
+                },
+                peer,
+                transport: someipx_protocol::id::ProviderTransport::Tls,
+            }),
+            Transport::Dtls => Some(someipx_protocol::id::AssociationKey {
+                service: someipx_protocol::id::ServiceKey {
+                    service: service_key.service_id,
+                    instance: service_key.instance_id,
+                    major: service_key.major,
+                },
+                peer,
+                transport: someipx_protocol::id::ProviderTransport::Dtls,
+            }),
+        };
+        let lookup = |registry: &GatewayRegistry| {
+            assoc_key.and_then(|k| {
+                registry
+                    .active_associations_for_domain(&service_key.domain)
+                    .get(&k)
+                    .copied()
+            })
+        };
+        let generation = lookup(&registry);
+        assert_eq!(generation.is_some(), transport != Transport::Udp);
         writer.bytes.set(NETWORK_QUEUE_BYTES);
-        if let Some(valid) = &lifetime {
-            assert!(valid(), "queue pressure is not association failure");
+        if let Some(old_gen) = generation {
+            assert_eq!(
+                lookup(&registry),
+                Some(old_gen),
+                "queue pressure is not association failure"
+            );
         }
         writer.bytes.set(0);
         if transport == Transport::Udp {
@@ -2451,14 +2519,7 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
             peer,
             transport.clone()
         )));
-        if let Some(valid) = &lifetime {
-            assert!(!valid());
-        }
-        assert!(
-            registry
-                .notification_lifetime(&service_key, peer, &transport)
-                .is_none()
-        );
+        assert!(lookup(&registry).is_none());
         if transport == Transport::Udp {
             assert!(!registry.udp_ready(&service_key));
         }
@@ -2502,12 +2563,11 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
                 0,
                 89,
             );
-            assert!(registry
-                .notification_lifetime(&service_key, peer, &transport)
-                .unwrap()());
-            assert!(
-                !lifetime.unwrap()(),
-                "a new connection at the same endpoint cannot revive the old guard"
+            let new_gen = lookup(&registry).unwrap();
+            assert_ne!(
+                Some(new_gen),
+                generation,
+                "a new connection at the same endpoint must carry a distinct association generation"
             );
         }
     }
@@ -2613,10 +2673,19 @@ async fn tcp_short_reads_rearm_and_shutdown_interrupts_a_partial_frame() {
         })
         .await
         .expect("idle reader must observe shutdown or writer failure");
+        let tcp_assoc = someipx_protocol::id::AssociationKey {
+            service: someipx_protocol::id::ServiceKey {
+                service: service_key.service_id,
+                instance: service_key.instance_id,
+                major: service_key.major,
+            },
+            peer,
+            transport: someipx_protocol::id::ProviderTransport::Tcp,
+        };
         assert!(
-            ctx.gateway()
-                .notification_lifetime(&service_key, peer, &Transport::Tcp)
-                .is_none()
+            !ctx.gateway()
+                .active_associations_for_domain(&service_key.domain)
+                .contains_key(&tcp_assoc)
         );
     }
 }
@@ -2706,7 +2775,7 @@ async fn tp_separation_spaces_consecutive_segments_and_honors_binding_invalidati
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn notification_lifetime_drains_pending_tcp_accept_before_listener_poll() {
+async fn association_generation_drains_pending_tcp_accept_before_listener_poll() {
     use someipx_runtime::connections::{Identity, Monitor};
     let iface = if cfg!(target_os = "macos") {
         "lo0"
@@ -2788,20 +2857,31 @@ async fn notification_lifetime_drains_pending_tcp_accept_before_listener_poll() 
             let client = std::net::TcpStream::connect(addr).unwrap();
             let client_peer = client.local_addr().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_millis(200);
-            let lifetime = loop {
-                if let Some(lifetime) =
-                    ctx.gateway()
-                        .notification_lifetime(&service_key, client_peer, &Transport::Tcp)
+            let tcp_assoc = someipx_protocol::id::AssociationKey {
+                service: someipx_protocol::id::ServiceKey {
+                    service: service_key.service_id,
+                    instance: service_key.instance_id,
+                    major: service_key.major,
+                },
+                peer: client_peer,
+                transport: someipx_protocol::id::ProviderTransport::Tcp,
+            };
+            let generation = loop {
+                ctx.gateway().drain_pending_tcp_accepts(&service_key);
+                if let Some(&generation) = ctx
+                    .gateway()
+                    .active_associations_for_domain(&service_key.domain)
+                    .get(&tcp_assoc)
                 {
-                    break lifetime;
+                    break generation;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "notification_lifetime must drain pending TCP accept immediately"
+                    "drain_pending_tcp_accepts must register accepted TCP association immediately"
                 );
                 std::thread::sleep(Duration::from_millis(1));
             };
-            assert!(lifetime());
+            assert!(generation.0 > 0);
 
             drop(client);
             let _ = stop_tx.send(true);
@@ -3075,4 +3155,233 @@ async fn paced_datagram_writer_serializes_same_stream_fifo_without_blocking_fast
         slow_last_time >= Duration::from_millis(75),
         "3 sequential 3-segment TP messages with 15ms pacing must take >= 75ms: slow={slow_last_time:?}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_datagram_write_multi_participant_survival_and_tp_dtls_semantics() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let service = ServiceKey {
+                domain: "d0".into(),
+                service_id: 0x1234,
+                instance_id: 1,
+                major: 1,
+            };
+            let (_runtime, _session, _handle, _period, validity) =
+                publication_fixture(service.clone());
+            let rx_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx_sock
+                .set_read_timeout(Some(Duration::from_millis(80)))
+                .unwrap();
+            let target = rx_sock.local_addr().unwrap();
+
+            let make_participant = |flag: &LivenessFlag, fail_count: &Rc<Cell<usize>>| {
+                let flag_valid = flag.clone();
+                let fail_count = Rc::clone(fail_count);
+                NotificationFailure {
+                    valid: Rc::new(move || flag_valid.is_alive()),
+                    fail: Rc::new(move || fail_count.set(fail_count.get() + 1)),
+                    signals: vec![flag.notifier()],
+                }
+            };
+
+            // 1. Shared target with 2 participants: revoking only participant 1 while Pending
+            // must keep the write alive for surviving participant 2 and deliver once released.
+            let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
+            let flag1 = LivenessFlag::new();
+            let flag2 = LivenessFlag::new();
+            let fail1 = Rc::new(Cell::new(0usize));
+            let fail2 = Rc::new(Cell::new(0usize));
+            let p1 = make_participant(&flag1, &fail1);
+            let p2 = make_participant(&flag2, &fail2);
+            let encoded = notification(vec![0x42; 16]).encode().unwrap();
+            writer
+                .enqueue(
+                    encoded.len(),
+                    || WriteBody::Packets(vec![encoded.into()]),
+                    true,
+                    None,
+                    target,
+                    Duration::ZERO,
+                    WriteScope::Publication(validity.clone(), vec![p1, p2]),
+                )
+                .unwrap();
+            let job = queue.try_recv().unwrap();
+            let gate = GatedDatagramSocket::bind_gated(0, false).await.unwrap();
+            let gate_task = gate.clone();
+            let send_task = tokio::task::spawn_local(async move {
+                flush_datagram_job_with_gate_for_test(job, &gate_task).await
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(gate.entered_send(), 1);
+
+            flag1.revoke();
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !send_task.is_finished(),
+                "revoking one participant on a shared target must not cancel a surviving participant"
+            );
+            gate.release();
+            send_task.await.unwrap().unwrap();
+            let mut buf = [0u8; 128];
+            let (len, _) = rx_sock.recv_from(&mut buf).unwrap();
+            assert_eq!(len, 32);
+            assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 1);
+            assert_eq!(&buf[16..len], &[0x42; 16]);
+            assert_eq!(writer.notification_session_for_test(), 2);
+            assert_eq!(writer.queued_bytes_for_test(), 0);
+            assert_eq!(fail1.get(), 0);
+            assert_eq!(fail2.get(), 0);
+
+            // 2. Shared target where BOTH participants are revoked while Pending:
+            // stays alive after first revocation, cancels immediately on second revocation.
+            let flag3 = LivenessFlag::new();
+            let flag4 = LivenessFlag::new();
+            let fail3 = Rc::new(Cell::new(0usize));
+            let fail4 = Rc::new(Cell::new(0usize));
+            let encoded2 = notification(vec![0x43; 16]).encode().unwrap();
+            writer
+                .enqueue(
+                    encoded2.len(),
+                    || WriteBody::Packets(vec![encoded2.into()]),
+                    true,
+                    None,
+                    target,
+                    Duration::ZERO,
+                    WriteScope::Publication(
+                        validity.clone(),
+                        vec![
+                            make_participant(&flag3, &fail3),
+                            make_participant(&flag4, &fail4),
+                        ],
+                    ),
+                )
+                .unwrap();
+            let job2 = queue.try_recv().unwrap();
+            let gate2 = GatedDatagramSocket::bind_gated(0, false).await.unwrap();
+            let gate2_task = gate2.clone();
+            let send_task2 = tokio::task::spawn_local(async move {
+                flush_datagram_job_with_gate_for_test(job2, &gate2_task).await
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(gate2.entered_send(), 1);
+
+            flag3.revoke();
+            tokio::task::yield_now().await;
+            assert!(!send_task2.is_finished());
+
+            flag4.revoke();
+            tokio::time::timeout(Duration::from_millis(200), send_task2)
+                .await
+                .expect("revoking final surviving participant must wake pending write immediately")
+                .unwrap()
+                .unwrap();
+            gate2.release();
+            assert!(matches!(
+                rx_sock.recv_from(&mut buf).map_err(|e| e.kind()),
+                Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ));
+            assert_eq!(writer.notification_session_for_test(), 2);
+            assert_eq!(writer.queued_bytes_for_test(), 0);
+
+            // 3. Multi-segment TP: segment 0 sends immediately (committing Session ID once),
+            // segment 1 blocks Pending and participant is revoked -> segment 1 is cancelled
+            // without rolling back segment 0's Session ID or sending segment 1.
+            let tp_flag = LivenessFlag::new();
+            let tp_fail = Rc::new(Cell::new(0usize));
+            let tp_cfg = TpConfig {
+                datagram_budget: 36,
+            };
+            encode_send(
+                &writer,
+                &notification(vec![0x55; 32]),
+                target,
+                &tp_cfg,
+                true,
+                false,
+                Duration::ZERO,
+                WriteScope::Publication(
+                    validity.clone(),
+                    vec![make_participant(&tp_flag, &tp_fail)],
+                ),
+            )
+            .unwrap();
+            let tp_job = queue.try_recv().unwrap();
+            assert_eq!(tp_job.packet_count(), 2);
+            let tp_gate = GatedDatagramSocket::bind_gated(1, false).await.unwrap();
+            let tp_gate_task = tp_gate.clone();
+            let tp_task = tokio::task::spawn_local(async move {
+                flush_datagram_job_with_gate_for_test(tp_job, &tp_gate_task).await
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(tp_gate.entered_send(), 1, "segment 1 must block Pending");
+            let (seg0_len, _) = rx_sock.recv_from(&mut buf).unwrap();
+            assert!(seg0_len > 20, "segment 0 must already be on wire");
+            assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 2);
+
+            tp_flag.revoke();
+            tokio::time::timeout(Duration::from_millis(200), tp_task)
+                .await
+                .expect("revocation must cancel pending TP segment 1 immediately")
+                .unwrap()
+                .unwrap();
+            tp_gate.release();
+            assert!(matches!(
+                rx_sock.recv_from(&mut buf).map_err(|e| e.kind()),
+                Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ));
+            assert_eq!(
+                writer.notification_session_for_test(),
+                3,
+                "segment 0 committed Session ID 2 -> next must stay 3"
+            );
+            assert_eq!(writer.queued_bytes_for_test(), 0);
+
+            // 4. DTLS cancellation_retires() == true must return ConnectionAborted when a
+            // pending write is cancelled by participant revocation.
+            let dtls_flag = LivenessFlag::new();
+            let dtls_fail = Rc::new(Cell::new(0usize));
+            let encoded_dtls = notification(vec![0x66; 16]).encode().unwrap();
+            writer
+                .enqueue(
+                    encoded_dtls.len(),
+                    || WriteBody::Packets(vec![encoded_dtls.into()]),
+                    true,
+                    None,
+                    target,
+                    Duration::ZERO,
+                    WriteScope::Publication(
+                        validity,
+                        vec![make_participant(&dtls_flag, &dtls_fail)],
+                    ),
+                )
+                .unwrap();
+            let dtls_job = queue.try_recv().unwrap();
+            let dtls_gate = GatedDatagramSocket::bind_gated(0, true).await.unwrap();
+            let dtls_gate_task = dtls_gate.clone();
+            let dtls_task = tokio::task::spawn_local(async move {
+                flush_datagram_job_with_gate_for_test(dtls_job, &dtls_gate_task).await
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(dtls_gate.entered_send(), 1);
+
+            dtls_flag.revoke();
+            let dtls_err = tokio::time::timeout(Duration::from_millis(200), dtls_task)
+                .await
+                .expect("DTLS pending write must wake immediately on participant revocation")
+                .unwrap()
+                .expect_err("DTLS cancellation must retire session with ConnectionAborted");
+            assert_eq!(dtls_err.kind(), io::ErrorKind::ConnectionAborted);
+            dtls_gate.release();
+            assert!(matches!(
+                rx_sock.recv_from(&mut buf).map_err(|e| e.kind()),
+                Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ));
+            assert_eq!(writer.notification_session_for_test(), 3);
+            assert_eq!(writer.queued_bytes_for_test(), 0);
+        })
+        .await;
 }

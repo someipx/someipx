@@ -28,14 +28,14 @@ impl std::ops::Deref for Peer {
     }
 }
 impl Peer {
-    pub(super) fn engine(control: UdpSocket, max: usize) -> (DiscoveryEngine, Self) {
-        Self::engine_at(control, max, 0)
+    pub(super) fn driver(control: UdpSocket, max: usize) -> (DiscoveryDriver, Self) {
+        Self::driver_at(control, max, 0)
     }
     #[allow(dead_code)]
     pub(super) fn into_multicast(self) -> UdpSocket {
         self.multicast
     }
-    pub(super) fn engine_at(control: UdpSocket, max: usize, port: u16) -> (DiscoveryEngine, Self) {
+    pub(super) fn driver_at(control: UdpSocket, max: usize, port: u16) -> (DiscoveryDriver, Self) {
         let group = std::net::Ipv4Addr::new(239, 255, 43, 91);
         let prepared =
             DatagramSocket::bind(SocketAddr::from(([127, 0, 0, 1], port)), None).unwrap();
@@ -60,7 +60,7 @@ impl Peer {
         let timeout = Cell::new(control.read_timeout().unwrap());
         control.set_nonblocking(true).unwrap();
         multicast.set_nonblocking(true).unwrap();
-        let engine = DiscoveryEngine::with_datagram(
+        let driver = DiscoveryDriver::with_datagram(
             prepared
                 .with_group(Some(group.into()), someipx_config::SocketQos::default())
                 .unwrap(),
@@ -69,7 +69,7 @@ impl Peer {
         )
         .unwrap();
         (
-            engine,
+            driver,
             Self {
                 control,
                 multicast,
@@ -78,10 +78,12 @@ impl Peer {
             },
         )
     }
+    #[allow(dead_code)]
     pub(super) fn set_nonblocking(&self, value: bool) -> io::Result<()> {
         self.nonblocking.set(value);
         Ok(())
     }
+    #[allow(dead_code)]
     pub(super) fn set_read_timeout(&self, value: Option<Duration>) -> io::Result<()> {
         self.timeout.set(value);
         Ok(())

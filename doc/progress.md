@@ -110,7 +110,7 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 | PR-045 重组超时 | 已实现 | 域级可配置超时回收及交付阻塞期间继续回收已测；物理双机六小时负载覆盖缺片超时及同源恢复 | 二期目标平台 |
 | PR-046 容量与资源 | 已实现 | 已验证多对端 TP 预分配、批量扩容、转乱序及超时回收时的容量计费。已验证载荷切片持有期间禁止复用、截断读取释放空间、满表对端隔离、部署期 `[runtime]` 配额与单会话防饿死隔离（`max_session_memory_bytes`、`max_session_pending_calls`，单会话触顶仅自身返回 `ResourceExhausted` 且释放/断开后精确归零，应用 `Attach` 提交 `[runtime]` 明确拒绝）、C SDK 按应用实例隔离 8 MiB 输入暂存上限及四目标回环交付 | 多对端混合负载对标 |
 | PR-047 第一阶段字节流 | 已实现 | 字节流 IPC/API 及四类通信场景全部验证通过 | 更多传输组合覆盖 |
-| PR-048 协议校验与互通 | 已实现 | 独立对端与离线测试覆盖 SD 选项边界、TP 重叠重组、嵌套载荷、位域和 12 种 E2E Profile 的确定性变异与恢复；`crates/runtime/tests/stateful_simulation.rs` 与 `crates/transport/tests/sd_stateful_simulation.rs` 完成虚拟单调时钟下的多分片 `Runtime` 与 SOME/IP-SD 状态机不变量仿真；`fuzz/` 下全部 8 个 `cargo-fuzz` 目标（含新增有状态目标 `runtime_stateful` 与 `sd_stateful`）均已通过覆盖率引导 + LLVM ASAN 实跑零崩溃 | 持续多小时/CI 覆盖率语料探索 |
+| PR-048 协议校验与互通 | 已实现 | 独立对端与离线测试覆盖 SD 选项边界、TP 重叠重组、嵌套载荷、位域和 12 种 E2E Profile 的确定性变异与恢复；`crates/runtime/tests/stateful_simulation.rs` 与 `crates/protocol/tests/sd_stateful_simulation.rs` 完成虚拟单调时钟下的多分片 `Runtime` 与 SOME/IP-SD 状态机不变量仿真；`fuzz/` 下全部 8 个 `cargo-fuzz` 目标（含新增有状态目标 `runtime_stateful` 与 `sd_stateful`）均已通过覆盖率引导 + LLVM ASAN 实跑零崩溃 | 持续多小时/CI 覆盖率语料探索 |
 
 ### 3.6 扩展、安全与诊断
 
@@ -161,6 +161,34 @@ ETS 回绕与本机直连事件的[回归测试](validation/local.md)已同步�
 ### 4.3 待确认的外部条件
 1. 目标硬件环境、网络拓扑与性能对标基准（用于最终确定 Q01～Q03 数值与 200 ms 断链测量起止点）。
 2. 真实 ECU 对端的 E2E 配置、服务定义与互操作工具链版本。
+
+<a id="core-migration"></a>
+### 4.4 协议内核重构实施交接
+
+**当前只实施阶段 3。** 阶段 0 至 2 已通过独立架构复审，连接代次替换和挂起写入问题已关闭。从包含本交接说明的仓库状态继续，修改前用 `git rev-parse HEAD` 记录起点，用 `git status --short` 检查工作区。`0a33f60` 仅用于对照迁移前的 SD 行为。
+
+开始前阅读 [AGENTS.md](../AGENTS.md)、[产品边界](requirements.md#15-产品定位与职责边界)、[状态归属与执行边界](design.md#protocol-core)和[分阶段验证](validation/local.md#core-checks)。
+
+#### 阶段 3 的实施范围与交付
+
+1. 覆盖 PR-008 至 PR-012、PR-020 至 PR-026 和 PR-032 至 PR-036。沿 [registry](../crates/runtime/src/registry.rs) 和 [service_state](../crates/runtime/src/service_state.rs) 追踪提供者能力和代次变化，先提取服务可用性、Offer、StopOffer 与令牌失效的判定。
+2. 沿 `subscription_intents`、`field_initial_values` 和[事件桥接](../crates/daemon/src/event_bridge.rs) 追踪共享事件组引用、初值交付和 Field 缓存提交。运行时与驱动继续负责 I/O 和资源管理。保留代次校验、挂起写入撤销及无关服务隔离。
+3. 执行[阶段 3 验收与交付检查](validation/local.md#core-stage-checks)。同步中英文文档，说明状态归属变化、删除的入口、可重放用例和未测范围，然后停在阶段 3，交回独立复审。通过后再开始阶段 4。
+
+#### 第一轮已完成范围
+
+- 阶段 0 建立[可重复执行的 SD 行为对照](../scripts/verify-sd-baseline.py)，结果与验证范围见[首轮本机验证](validation/local.md#core-first-results)。
+- 阶段 1 引入测试和模糊测试共用的[仿真基础](../crates/sim/src/lib.rs)以及[协议时间和身份类型](../crates/protocol/src/lib.rs)。[Runtime 仿真](../crates/runtime/tests/stateful_simulation.rs)与 [SD 仿真](../crates/protocol/tests/sd_stateful_simulation.rs)共用种子重放机制，各自保留独立断言。
+- 阶段 2 将 SD 决策迁入 [SdMachine](../crates/protocol/src/sd/mod.rs)，由 [DiscoveryDriver](../crates/transport/src/discovery.rs) 负责套接字 I/O，守护进程同步快照并管理关联生命周期。仿真与 [SD 模糊测试](../fuzz/fuzz_targets/sd_stateful.rs)使用同一状态机。旧引擎、模拟后端及 wire 中重复的计时器已经删除。
+- 迁移后的实现仍需在 Linux ARM64 与 x86_64 物理节点、嵌入式目标 ECU 上验证，并补充多小时持续运行测试。
+
+#### 后续阶段
+
+- **阶段 4，调用和直连。** 沿 [routing](../crates/runtime/src/routing.rs) 的 `remove_call`、[outbound](../crates/daemon/src/outbound.rs) 的 `response_mismatch`、[SDK 调用](../crates/sdk-rs/src/methods.rs)和[直连回复](../crates/sdk-rs/src/direct/calls.rs) 统一终止判定。再从[直连协调器](../crates/runtime/src/direct.rs) 分离端点操作。保留代理、IPC、SDK 各自的资源所有权。覆盖 PR-027 至 PR-031 和 PR-064。
+- **阶段 5，整合仿真。** 接通多节点 SD、路由、订阅、Field、调用和实际 TP 重组。加入故障注入、最小失败序列和小规模并发模型。模型反例转为产品实现的回归用例。
+- **阶段 6，资源。** 逐类跟踪分配、转移、释放和拒绝恢复，先贯通注册、调用和结果，再覆盖发布、Field、TP、SD 与直连。补齐 PR-046、PR-059 计费核对。对照[首轮测量](validation/local.md#core-first-results)，核算长连接 `Writer.superseded` 中不同服务键的数量、字节开销和退出回收。先用内部检查输出核算部署预算。新增公开 CLI、配置或预分配策略需单独定义需求与验收。
+- **阶段 7，执行模型。** 先测量同线程执行、跨线程等待和定时延迟，再改 [shard](../crates/runtime/src/shard.rs)、[执行循环](../crates/daemon/src/execution.rs)、[IPC 分发](../crates/daemon/src/ipc_session.rs) 和[跨分片退出](../crates/runtime/src/lib.rs)。先验证关闭准入和清理确认，再切换全部写入口及快照读取，最后评估路由缓存。不可仅以删除锁或减少锁计数作为完成条件。
+- **阶段 8，系统验证。** 按[本机验证](validation/local.md)、[互操作](validation/interop.md)、[TC8](validation/tc8.md) 和[性能验证](validation/performance.md) 复测交付包、外部对端与目标 ECU。缺失环境按 §4.1 至 §4.3 单列，不将架构迁移扩大为平台移植任务。
 
 ---
 

@@ -1,18 +1,39 @@
 #![no_main]
-//! Stateful virtual-clock `cargo-fuzz` target for SOME/IP-SD (`DiscoveryEngine`).
+//! Stateful virtual-clock `cargo-fuzz` target for SOME/IP-SD (`someipx_protocol::sd::SdMachine`).
 //!
 //! Decodes arbitrary fuzzer bytes into bounded SOME/IP-SD schedules, peer frames
 //! (both structured protocol transitions and raw mutated wire datagrams),
-//! peer-capacity assaults, and virtual monotonic clock advances, asserting
-//! peer non-eviction, outbound `Session ID` monotonicity, and exact TTL cleanup.
+//! blocked/failed/duplicate transmit outcomes, association generation updates,
+//! peer-capacity assaults, and virtual monotonic clock advances, asserting peer
+//! non-eviction, outbound `Session ID` monotonicity, and exact TTL cleanup.
 
 use libfuzzer_sys::fuzz_target;
-use someipx_transport::datagram::Datagram;
-use someipx_transport::discovery::{DiscoveryEngine, OfferConfig, ServiceKey};
+use someipx_protocol::id::{
+    AssociationGeneration, AssociationKey, ProviderTransport, ServiceKey, TransmitId,
+};
+use someipx_protocol::sd::{
+    DelaySampler, FindTiming, OfferConfig, OfferTiming, SdDatagram, SdError, SdEvent, SdMachine,
+    TransmitCommit, TransmitErrorKind, TransmitOutcome,
+};
+use someipx_protocol::time::{MonoDuration, MonoTime};
+use someipx_sim::{Prng, VirtualClock};
 use someipx_wire::Message;
-use someipx_wire::sd::{Entry, OfferTiming, OptionValue, Packet, entry_type, option_type};
-use std::collections::{HashMap, HashSet};
+use someipx_wire::sd::{Entry, OptionValue, Packet, entry_type, option_type};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+
+struct FuzzSampler(Prng);
+
+impl DelaySampler for FuzzSampler {
+    fn sample_delay_ms(&mut self, min_ms: u64, max_ms: u64) -> Result<u64, SdError> {
+        let span = max_ms.saturating_sub(min_ms);
+        if span == 0 {
+            Ok(min_ms)
+        } else {
+            Ok(min_ms + (self.0.next_u64() % (span + 1)))
+        }
+    }
+}
 
 struct ByteCursor<'a> {
     bytes: &'a [u8],
@@ -93,11 +114,21 @@ fn ipv4_bytes(addr: SocketAddr) -> [u8; 4] {
     }
 }
 
-fn drain_outbound_and_verify_sessions(
-    engine: &mut DiscoveryEngine,
-    expected_sessions: &mut HashMap<SocketAddr, SessionSeq>,
+fn flush_and_verify_sessions(
+    machine: &mut SdMachine,
+    now: MonoTime,
+    expected_sessions: &mut BTreeMap<SocketAddr, SessionSeq>,
+    last_tx: &mut Option<TransmitId>,
 ) {
-    while let Some((target, raw)) = engine.pop_outbound() {
+    while let Ok(Some(attempt)) = machine.prepare_transmit(now) {
+        let target = attempt.target;
+        let raw = attempt.bytes;
+        let id = attempt.id;
+        let commit = machine
+            .complete_transmit(id, TransmitOutcome::Sent, now)
+            .unwrap();
+        assert_eq!(commit, TransmitCommit::Sent);
+        *last_tx = Some(id);
         let msg = Message::decode(&raw, raw.len().max(1400), Default::default())
             .expect("outbound SD datagram must decode");
         let pkt = Packet::decode(&msg, 256, 256).expect("outbound SD packet must decode");
@@ -108,10 +139,31 @@ fn drain_outbound_and_verify_sessions(
     }
     for (&target, seq) in expected_sessions.iter() {
         assert_eq!(
-            engine.outbound_session(target),
+            machine.outbound_session(target),
             Some((seq.next, seq.reboot)),
             "outbound Session ID for {target} reset or mutated without transmission"
         );
+    }
+}
+
+fn deliver_datagram(
+    machine: &mut SdMachine,
+    now: MonoTime,
+    sampler: &mut FuzzSampler,
+    bytes: Vec<u8>,
+    source: SocketAddr,
+    destination: IpAddr,
+) {
+    let parsed = machine.parse_datagram(&SdDatagram {
+        bytes,
+        source,
+        destination,
+        interface: 0,
+    });
+    for item in parsed {
+        if let Ok(msg) = item {
+            let _ = machine.apply_message(now, msg, sampler);
+        }
     }
 }
 
@@ -129,10 +181,21 @@ fuzz_target!(|data: &[u8]| {
         _ => 1024,
     };
     let seed = u64::from(u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
-    let mut engine = DiscoveryEngine::simulated(local, multicast, max_objects, seed).unwrap();
-    let _ = engine.configure_retry(100 + u64::from(data[1]) * 2, u32::from(data[2] % 4));
-    let _ = engine.configure_find(Some((10, 30, 80, u32::from(data[3] % 3))));
-    let _ = engine.configure_subscription_response_delay(0, u64::from(data[2] % 20));
+    let mut clock = VirtualClock::new();
+    let mut sampler = FuzzSampler(Prng::new(seed));
+    let mut machine = SdMachine::new(local, multicast, 0, max_objects).unwrap();
+    let _ = machine.configure_retry(100 + u64::from(data[1]) * 2, u32::from(data[2] % 4));
+    let _ = machine.configure_find(
+        Some(FindTiming {
+            initial_min_ms: 10,
+            initial_max_ms: 30,
+            repetition_base_ms: 80,
+            repetitions: u32::from(data[3] % 3),
+        }),
+        clock.now(),
+        &mut sampler,
+    );
+    let _ = machine.configure_subscription_response_delay(0, u64::from(data[2] % 20));
 
     let local_services: [ServiceKey; 4] = std::array::from_fn(|i| ServiceKey {
         service: 0x7100 + i as u16,
@@ -155,12 +218,14 @@ fuzz_target!(|data: &[u8]| {
         (peer_addr(10 + i as u32), uni, mcast)
     });
 
-    let mut expected_outbound: HashMap<SocketAddr, SessionSeq> = HashMap::new();
-    let mut protected_peers: HashSet<SocketAddr> = HashSet::new();
-    let mut tracked_queries: HashSet<(u16, u16, u8, u32)> = HashSet::new();
-    let mut known_remotes: HashSet<ServiceKey> = HashSet::new();
-    let mut local_offered: HashSet<ServiceKey> = HashSet::new();
+    let mut expected_outbound: BTreeMap<SocketAddr, SessionSeq> = BTreeMap::new();
+    let mut protected_peers: BTreeSet<SocketAddr> = BTreeSet::new();
+    let mut tracked_queries: BTreeSet<(u16, u16, u8, u32)> = BTreeSet::new();
+    let mut known_remotes: BTreeSet<ServiceKey> = BTreeSet::new();
+    let mut local_offered: BTreeSet<ServiceKey> = BTreeSet::new();
+    let mut last_tx: Option<TransmitId> = None;
     let mut attacker_seq = 5_000u32;
+    let mut assoc_gen_seq = 1u64;
 
     // Pre-admit our 4 active peers so we assert they are never evicted even at capacity.
     for (i, (addr, uni, _)) in peers.iter_mut().enumerate() {
@@ -178,34 +243,37 @@ fuzz_target!(|data: &[u8]| {
             )],
             options: vec![],
         };
-        let _ = engine.inject_datagram(Datagram {
-            bytes: find.encode(ses).unwrap().encode().unwrap(),
-            source: *addr,
-            destination: local.ip(),
-            interface: 0,
-        });
-        assert!(engine.has_peer(*addr));
+        deliver_datagram(
+            &mut machine,
+            clock.now(),
+            &mut sampler,
+            find.encode(ses).unwrap().encode().unwrap(),
+            *addr,
+            local.ip(),
+        );
+        assert!(machine.has_peer(*addr));
         protected_peers.insert(*addr);
     }
-    drain_outbound_and_verify_sessions(&mut engine, &mut expected_outbound);
-    while engine.next_event().is_some() {}
+    flush_and_verify_sessions(&mut machine, clock.now(), &mut expected_outbound, &mut last_tx);
+    while machine.next_event().is_some() {}
 
     let mut cursor = ByteCursor::new(&data[4..]);
     for _ in 0..96 {
         if cursor.is_empty() {
             break;
         }
-        let tag = cursor.next_u8() % 12;
+        let now = clock.now();
+        let tag = cursor.next_u8() % 14;
         match tag {
             0 => {
-                // Local provide or withdraw.
                 let svc = local_services[usize::from(cursor.next_u8() % 4)];
                 if !local_offered.contains(&svc) {
                     let initial_ms = u64::from(cursor.next_u8() % 80);
                     let cyclic_ms = 200 + u64::from(cursor.next_u8()) * 4;
                     let ttl = 1 + u32::from(cursor.next_u8() % 6);
-                    if engine
+                    if machine
                         .provide(
+                            now,
                             svc,
                             1,
                             ttl,
@@ -227,31 +295,32 @@ fuzz_target!(|data: &[u8]| {
                         local_offered.insert(svc);
                     }
                 } else {
-                    let _ = engine.withdraw(svc);
+                    let _ = machine.withdraw(svc);
                     local_offered.remove(&svc);
                 }
             }
             1 => {
-                // Local find or forget_query (using concrete service/instance so release_service is exact).
                 let svc = remote_services[usize::from(cursor.next_u8() % 4)];
                 let q = (svc.service, svc.instance, svc.major, 1u32);
                 if !tracked_queries.contains(&q) {
-                    if engine.find(q.0, q.1, q.2, q.3).is_ok() {
+                    if machine
+                        .find(now, q.0, q.1, q.2, q.3, &mut sampler)
+                        .is_ok()
+                    {
                         tracked_queries.insert(q);
                     }
                 } else if cursor.next_u8() & 1 == 0 {
-                    engine.forget_query(q);
+                    machine.forget_query(q);
                     tracked_queries.remove(&q);
                 } else {
-                    let _ = engine.release_service(svc);
+                    let _ = machine.release_service(now, svc, &mut sampler);
                 }
             }
             2 => {
-                // Structured remote peer Offer / StopOffer.
                 let idx = usize::from(cursor.next_u8() % 4);
                 let svc = remote_services[idx];
                 let mcast = cursor.next_u8() & 1 == 0;
-                let ttl = u32::from(cursor.next_u8() % 5); // 0 = StopOffer, 1..4 = finite Offer
+                let ttl = u32::from(cursor.next_u8() % 5);
                 let (addr, ref mut uni, ref mut mc) = peers[idx];
                 let (ses, reb) = if mcast { mc.step() } else { uni.step() };
                 let mut e = Entry::service(
@@ -267,38 +336,52 @@ fuzz_target!(|data: &[u8]| {
                     reboot: reb,
                     unicast: true,
                     entries: vec![e],
-                    options: vec![OptionValue::ipv4(ipv4_bytes(addr), 31000 + idx as u16, false, false)],
+                    options: vec![OptionValue::ipv4(
+                        ipv4_bytes(addr),
+                        31000 + idx as u16,
+                        false,
+                        false,
+                    )],
                 };
-                let _ = engine.inject_datagram(Datagram {
-                    bytes: pkt.encode(ses).unwrap().encode().unwrap(),
-                    source: addr,
-                    destination: if mcast { multicast.ip() } else { local.ip() },
-                    interface: 0,
-                });
+                deliver_datagram(
+                    &mut machine,
+                    now,
+                    &mut sampler,
+                    pkt.encode(ses).unwrap().encode().unwrap(),
+                    addr,
+                    if mcast { multicast.ip() } else { local.ip() },
+                );
                 known_remotes.insert(svc);
             }
             3 => {
-                // Local consumer subscribe / unsubscribe / request_initial_value.
                 let svc = remote_services[usize::from(cursor.next_u8() % 4)];
                 let group = 1 + u16::from(cursor.next_u8() & 1);
-                if !engine.has_subscription(svc, group) {
+                if !machine.has_subscription(svc, group) {
                     let counter = cursor.next_u8() & 0x0f;
                     let ttl = 1 + u32::from(cursor.next_u8() % 4);
-                    let _ = engine.subscribe(
+                    let allow_mcast = cursor.next_u8() & 1 == 0;
+                    let _ = machine.subscribe(
+                        now,
                         svc,
                         group,
                         counter,
                         ttl,
-                        vec![OptionValue::ipv4(ipv4_bytes(local), 32000 + group, false, false)],
+                        vec![OptionValue::ipv4(
+                            ipv4_bytes(local),
+                            32000 + group,
+                            false,
+                            false,
+                        )],
+                        allow_mcast,
+                        &mut sampler,
                     );
                 } else if cursor.next_u8() & 1 == 0 {
-                    let _ = engine.request_initial_value(svc, group);
+                    let _ = machine.request_initial_value(now, svc, group);
                 } else {
-                    let _ = engine.unsubscribe(svc, group);
+                    let _ = machine.unsubscribe(now, svc, group);
                 }
             }
             4 => {
-                // Remote peer SubscribeEventgroupAck or NACK.
                 let idx = usize::from(cursor.next_u8() % 4);
                 let svc = remote_services[idx];
                 let group = 1 + u16::from(cursor.next_u8() & 1);
@@ -321,16 +404,17 @@ fuzz_target!(|data: &[u8]| {
                         entries: vec![ack],
                         options: vec![],
                     };
-                    let _ = engine.inject_datagram(Datagram {
-                        bytes: pkt.encode(ses).unwrap().encode().unwrap(),
-                        source: addr,
-                        destination: local.ip(),
-                        interface: 0,
-                    });
+                    deliver_datagram(
+                        &mut machine,
+                        now,
+                        &mut sampler,
+                        pkt.encode(ses).unwrap().encode().unwrap(),
+                        addr,
+                        local.ip(),
+                    );
                 }
             }
             5 => {
-                // Remote subscriber SubscribeEventgroup / StopSubscribeEventgroup.
                 let p_idx = usize::from(cursor.next_u8() % 4);
                 let svc = local_services[usize::from(cursor.next_u8() % 4)];
                 let group = 1 + u16::from(cursor.next_u8() % 3);
@@ -352,18 +436,24 @@ fuzz_target!(|data: &[u8]| {
                         reboot: reb,
                         unicast: true,
                         entries: vec![sub],
-                        options: vec![OptionValue::ipv4(ipv4_bytes(addr), 33000 + group, false, false)],
+                        options: vec![OptionValue::ipv4(
+                            ipv4_bytes(addr),
+                            33000 + group,
+                            false,
+                            false,
+                        )],
                     };
-                    let _ = engine.inject_datagram(Datagram {
-                        bytes: pkt.encode(ses).unwrap().encode().unwrap(),
-                        source: addr,
-                        destination: local.ip(),
-                        interface: 0,
-                    });
+                    deliver_datagram(
+                        &mut machine,
+                        now,
+                        &mut sampler,
+                        pkt.encode(ses).unwrap().encode().unwrap(),
+                        addr,
+                        local.ip(),
+                    );
                 }
             }
             6 => {
-                // Remote peer Find (unicast / multicast, unicast flag 0 or 1).
                 let p_idx = usize::from(cursor.next_u8() % 4);
                 let svc = local_services[usize::from(cursor.next_u8() % 4)];
                 let mcast = cursor.next_u8() & 1 == 0;
@@ -383,15 +473,16 @@ fuzz_target!(|data: &[u8]| {
                     )],
                     options: vec![],
                 };
-                let _ = engine.inject_datagram(Datagram {
-                    bytes: pkt.encode(ses).unwrap().encode().unwrap(),
-                    source: addr,
-                    destination: if mcast { multicast.ip() } else { local.ip() },
-                    interface: 0,
-                });
+                deliver_datagram(
+                    &mut machine,
+                    now,
+                    &mut sampler,
+                    pkt.encode(ses).unwrap().encode().unwrap(),
+                    addr,
+                    if mcast { multicast.ip() } else { local.ip() },
+                );
             }
             7 => {
-                // Remote peer Session ID wraparound (`65534 -> 65535 -> 1`) or Reboot reset.
                 let p_idx = usize::from(cursor.next_u8() % 4);
                 if cursor.next_u8() & 1 == 0 {
                     peers[p_idx].1.next = 65534;
@@ -407,16 +498,17 @@ fuzz_target!(|data: &[u8]| {
                         entries: vec![],
                         options: vec![],
                     };
-                    let _ = engine.inject_datagram(Datagram {
-                        bytes: empty.encode(ses).unwrap().encode().unwrap(),
-                        source: addr,
-                        destination: multicast.ip(),
-                        interface: 0,
-                    });
+                    deliver_datagram(
+                        &mut machine,
+                        now,
+                        &mut sampler,
+                        empty.encode(ses).unwrap().encode().unwrap(),
+                        addr,
+                        multicast.ip(),
+                    );
                 }
             }
             8 => {
-                // Peer capacity ceiling assault (inject distinct unknown peers past `max_objects`).
                 let count = if max_objects == 1024 {
                     32 + usize::from(cursor.next_u8())
                 } else {
@@ -465,16 +557,10 @@ fuzz_target!(|data: &[u8]| {
                         .encode()
                         .unwrap()
                     };
-                    let _ = engine.inject_datagram(Datagram {
-                        bytes,
-                        source: attacker,
-                        destination: local.ip(),
-                        interface: 0,
-                    });
+                    deliver_datagram(&mut machine, now, &mut sampler, bytes, attacker, local.ip());
                 }
             }
             9 => {
-                // Raw arbitrary fuzzer datagram bytes injected directly into SOME/IP-SD wire decoder!
                 let len = 1 + usize::from(cursor.next_u8());
                 let raw = cursor.take_slice(len).to_vec();
                 let source = match cursor.next_u8() % 5 {
@@ -487,39 +573,79 @@ fuzz_target!(|data: &[u8]| {
                 } else {
                     multicast.ip()
                 };
-                let _ = engine.inject_datagram(Datagram {
-                    bytes: raw,
-                    source,
-                    destination: dst,
-                    interface: 0,
-                });
+                deliver_datagram(&mut machine, now, &mut sampler, raw, source, dst);
+            }
+            10 => {
+                // Exercise blocked/failed/duplicate transmit outcomes directly on SdMachine.
+                if let Ok(Some(attempt)) = machine.prepare_transmit(now) {
+                    let outcome = if cursor.next_u8() & 1 == 0 {
+                        TransmitOutcome::WouldBlock
+                    } else {
+                        TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable)
+                    };
+                    let _ = machine.complete_transmit(attempt.id, outcome, now);
+                    assert_eq!(
+                        machine
+                            .complete_transmit(attempt.id, TransmitOutcome::Sent, now)
+                            .unwrap(),
+                        TransmitCommit::IgnoredStale
+                    );
+                } else if let Some(stale) = last_tx {
+                    assert_eq!(
+                        machine
+                            .complete_transmit(stale, TransmitOutcome::Sent, now)
+                            .unwrap(),
+                        TransmitCommit::IgnoredStale
+                    );
+                }
+            }
+            11 => {
+                // Exercise explicit association generation + consumer wanted readiness transitions.
+                let svc = local_services[usize::from(cursor.next_u8() % 4)];
+                let peer = peers[usize::from(cursor.next_u8() % 4)].0;
+                let key = AssociationKey {
+                    service: svc,
+                    peer,
+                    transport: ProviderTransport::Tcp,
+                };
+                if cursor.next_u8() & 1 == 0 {
+                    assoc_gen_seq += 1;
+                    machine.set_provider_association(key, Some(AssociationGeneration(assoc_gen_seq)));
+                } else {
+                    machine.set_provider_association(key, None);
+                }
+                let r_svc = remote_services[usize::from(cursor.next_u8() % 4)];
+                let group = 1 + u16::from(cursor.next_u8() & 1);
+                machine.set_wanted_readiness(r_svc, group, cursor.next_u8() & 1 == 0);
             }
             _ => {
-                // Virtual clock advance.
                 let delta = u64::from(cursor.next_u16() % 3000) + 1;
-                let _ = engine.advance_clock(delta);
+                clock.advance(MonoDuration::saturating_from_millis(delta));
+                let _ = machine.tick(clock.now(), &mut sampler);
             }
         }
 
-        // Drain events + outbound packets across bounded passes (in case event queue hit `max_objects`!).
+        // Drain events + outbound packets across bounded passes.
         for _ in 0..4 {
-            while let Some(ev) = engine.next_event() {
-                if let someipx_transport::discovery::Event::Available(remote) = ev {
+            while let Some(ev) = machine.next_event() {
+                if let SdEvent::Available(remote) = ev {
                     known_remotes.insert(remote.key);
                 }
             }
-            let _ = engine.advance_clock(0);
-            drain_outbound_and_verify_sessions(&mut engine, &mut expected_outbound);
-            if engine.inspect().queued_events == 0 {
+            let now = clock.now();
+            let _ = machine.tick(now, &mut sampler);
+            flush_and_verify_sessions(&mut machine, now, &mut expected_outbound, &mut last_tx);
+            if machine.inspect(now).queued_events == 0 {
                 break;
             }
         }
 
-        let snap = engine.inspect();
+        let now = clock.now();
+        let snap = machine.inspect(now);
         assert!(snap.peers <= max_objects);
         for &protected in &protected_peers {
             assert!(
-                engine.has_peer(protected),
+                machine.has_peer(protected),
                 "admitted active peer {protected} evicted under capacity pressure"
             );
         }
@@ -528,31 +654,32 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(snap.expired_active_wanted_subscriptions, 0);
     }
 
-    // Final drain: withdraw local offers, forget queries, release all remote services
-    // (including any raw-frame admitted services or `MAX_TTL` entries), and advance clock
-    // past the maximum 24-bit finite TTL (`0xfffffe` seconds = `16_777_214_000 ms`).
+    // Final drain: withdraw local offers, forget queries, release all remote services,
+    // and advance clock past maximum 24-bit finite TTL (`0xfffffe` seconds).
     for svc in local_offered {
-        let _ = engine.withdraw(svc);
+        let _ = machine.withdraw(svc);
     }
     for svc in &local_services {
-        let _ = engine.withdraw(*svc);
+        let _ = machine.withdraw(*svc);
     }
     for q in tracked_queries {
-        engine.forget_query(q);
+        machine.forget_query(q);
     }
     for svc in remote_services.into_iter().chain(known_remotes) {
-        let _ = engine.release_service(svc);
+        let _ = machine.release_service(clock.now(), svc, &mut sampler);
     }
     for _ in 0..4 {
-        let _ = engine.advance_clock(20_000_000_000);
-        drain_outbound_and_verify_sessions(&mut engine, &mut expected_outbound);
-        while engine.next_event().is_some() {}
+        clock.advance(MonoDuration::saturating_from_millis(20_000_000_000));
+        let now = clock.now();
+        let _ = machine.tick(now, &mut sampler);
+        flush_and_verify_sessions(&mut machine, now, &mut expected_outbound, &mut last_tx);
+        while machine.next_event().is_some() {}
     }
 
     for &protected in &protected_peers {
-        assert!(engine.has_peer(protected));
+        assert!(machine.has_peer(protected));
     }
-    let drained = engine.inspect();
+    let drained = machine.inspect(clock.now());
     assert_eq!(drained.active_offers, 0);
     assert_eq!(drained.withdrawing_offers, 0);
     assert_eq!(drained.active_remotes, 0);

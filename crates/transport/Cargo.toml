@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 someipx-config = { path = "../config" }
 someipx-observability = { path = "../observability" }
 someipx-platform = { path = "../platform" }
+someipx-protocol = { path = "../protocol" }
 someipx-wire = { path = "../wire" }
 libc = "0.2"
 log = "0.4"

@@ -1,4 +1,5 @@
-//! UDP destination-metadata sockets, Linux batch UDP I/O, and the SOME/IP-SD engine.
+//! UDP destination-metadata sockets, Linux batch UDP I/O, and the real-socket SOME/IP-SD driver.
+use someipx_protocol::sd::SdError;
 use someipx_wire::Error as WireError;
 use std::io;
 pub mod datagram;
@@ -64,6 +65,15 @@ impl From<io::Error> for Error {
 impl From<WireError> for Error {
     fn from(e: WireError) -> Self {
         Self::Wire(e)
+    }
+}
+impl From<SdError> for Error {
+    fn from(e: SdError) -> Self {
+        match e {
+            SdError::Wire(w) => Self::Wire(w),
+            SdError::ResourceExhausted => Self::ResourceExhausted,
+            SdError::SamplerFailed => Self::Io(io::Error::other("OS randomness unavailable")),
+        }
     }
 }
 impl std::fmt::Display for Error {

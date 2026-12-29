@@ -12,6 +12,7 @@ getrandom = "0.3"
 tokio = { version = "1", features = ["sync", "rt", "net", "io-util", "time", "macros"] }
 someipx-runtime = { path = "../runtime" }
 someipx-observability = { path = "../observability" }
+someipx-protocol = { path = "../protocol" }
 someipx-transport = { path = "../transport" }
 someipx-platform = { path = "../platform" }
 ctrlc = "3.4"

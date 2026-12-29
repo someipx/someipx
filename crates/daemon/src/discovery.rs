@@ -7,10 +7,13 @@ use someipx_runtime::limits::*;
 use someipx_wire::protocol::ip_protocol;
 use someipx_wire::sd::option_type;
 
-use someipx_transport::discovery::{
-    DiscoveryEngine, DiscoveryStatus, Event, ServiceKey as WireService,
+use someipx_protocol::id::{ProviderTransport, ServiceKey as WireService};
+use someipx_protocol::sd::{
+    DecodedSdMessage, FindTiming, OfferConfig, OfferRequirements, OfferTiming, OfferedGroupSpec,
+    RemoteLoss, SdEvent, SdMachine, SdStatus, SubscriptionRejection, SubscriptionState,
 };
-use someipx_wire::sd::{OfferTiming, OptionValue};
+use someipx_transport::discovery::{DiscoveryDriver, DriverSync};
+use someipx_wire::sd::OptionValue;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -22,7 +25,7 @@ use std::{
 struct SdDiagnostics {
     runtime: Arc<someipx_runtime::Runtime>,
     domain: String,
-    last: Option<(DiscoveryStatus, usize)>,
+    last: Option<(SdStatus, usize)>,
 }
 impl SdDiagnostics {
     fn new(runtime: Arc<someipx_runtime::Runtime>, domain: String) -> Self {
@@ -33,7 +36,7 @@ impl SdDiagnostics {
             last: None,
         }
     }
-    fn update(&mut self, status: DiscoveryStatus, deferred_instances: usize) {
+    fn update(&mut self, status: SdStatus, deferred_instances: usize) {
         if self.last == Some((status, deferred_instances)) {
             return;
         }
@@ -166,6 +169,153 @@ fn offered_route(
         tcp,
     })
 }
+fn offered_group_specs_for_service(
+    service: &someipx_config::EffectiveProvidedService,
+) -> BTreeMap<u16, OfferedGroupSpec> {
+    let mut specs = BTreeMap::new();
+    for &group in service.groups.iter().flatten() {
+        let mut transports = BTreeSet::new();
+        let mut has_udp_field = false;
+        for event in service.events.iter().filter(|e| e.groups.contains(&group)) {
+            let pt = match event.transport {
+                someipx_config::Transport::Udp => ProviderTransport::Udp,
+                someipx_config::Transport::Tcp => ProviderTransport::Tcp,
+                someipx_config::Transport::Tls => ProviderTransport::Tls,
+                someipx_config::Transport::Dtls => ProviderTransport::Dtls,
+            };
+            transports.insert(pt);
+            if event.transport == someipx_config::Transport::Udp
+                && service
+                    .fields
+                    .iter()
+                    .any(|field| field.notifier == Some(event.id))
+            {
+                has_udp_field = true;
+            }
+        }
+        specs.insert(
+            group,
+            OfferedGroupSpec {
+                transports,
+                has_udp_field,
+            },
+        );
+    }
+    specs
+}
+
+fn sync_domain_policy(
+    domain: &Domain,
+    effective: &someipx_config::EffectiveConfig,
+    driver: &mut DiscoveryDriver,
+) {
+    let mut offer_requirements = BTreeMap::new();
+    let domain_keys: BTreeSet<&ServiceKey> = effective
+        .services
+        .keys()
+        .chain(effective.remote_services.keys())
+        .filter(|k| k.domain == domain.name)
+        .collect();
+    for k in domain_keys {
+        if let Some(template) = effective.remote_contract(k) {
+            let mut udp_required = false;
+            let mut tcp_required = false;
+            for transport in template
+                .methods
+                .iter()
+                .map(|m| &m.transport)
+                .chain(template.events.iter().map(|e| &e.transport))
+            {
+                match transport {
+                    someipx_config::Transport::Udp | someipx_config::Transport::Dtls => {
+                        udp_required = true;
+                    }
+                    someipx_config::Transport::Tcp | someipx_config::Transport::Tls => {
+                        tcp_required = true;
+                    }
+                }
+            }
+            offer_requirements.insert(
+                wire(k),
+                OfferRequirements {
+                    udp_required,
+                    tcp_required,
+                },
+            );
+        }
+    }
+    driver.sync_offer_requirements(offer_requirements);
+
+    let mut all_group_specs = BTreeMap::new();
+    for (k, service) in effective
+        .services
+        .iter()
+        .filter(|(k, _)| k.domain == domain.name)
+    {
+        for (group, spec) in offered_group_specs_for_service(service) {
+            all_group_specs.insert((wire(k), group), spec);
+        }
+    }
+    driver.sync_offered_group_specs(all_group_specs);
+}
+
+fn sync_gateway_readiness(
+    domain: &Domain,
+    offered: &BTreeMap<ServiceKey, OfferedInstance>,
+    ctx: &crate::context::WorkerContext,
+    machine: &mut SdMachine,
+) {
+    let ready = offered
+        .keys()
+        .map(|k| (wire(k), ctx.gateway().udp_ready(&api(k))))
+        .collect();
+    machine.sync_service_udp_ready(ready);
+    machine.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
+}
+
+fn sync_driver_gateway_readiness(
+    domain: &Domain,
+    offered: &BTreeMap<ServiceKey, OfferedInstance>,
+    ctx: &crate::context::WorkerContext,
+    driver: &mut DiscoveryDriver,
+) {
+    let ready = offered
+        .keys()
+        .map(|k| (wire(k), ctx.gateway().udp_ready(&api(k))))
+        .collect();
+    driver.sync_service_udp_ready(ready);
+    driver.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
+}
+
+struct DaemonSync<'a> {
+    domain: &'a Domain,
+    offered: &'a BTreeMap<ServiceKey, OfferedInstance>,
+    ctx: &'a crate::context::WorkerContext,
+    runtime: &'a Arc<someipx_runtime::Runtime>,
+    bridge: &'a crate::event_bridge::Bridge,
+}
+
+impl DriverSync for DaemonSync<'_> {
+    fn sync_before_transmit(&mut self, machine: &mut SdMachine) {
+        sync_gateway_readiness(self.domain, self.offered, self.ctx, machine);
+    }
+
+    fn sync_before_apply(&mut self, machine: &mut SdMachine, message: &DecodedSdMessage) {
+        let subscribe_services = message.subscribe_services();
+        if !subscribe_services.is_empty() {
+            for svc in subscribe_services {
+                let service = key(&self.domain.name, svc);
+                self.ctx.gateway().drain_pending_tcp_accepts(&api(&service));
+            }
+            sync_gateway_readiness(self.domain, self.offered, self.ctx, machine);
+        }
+        if message.has_ack_entries() {
+            self.bridge
+                .sync_wanted_readiness(&self.domain.name, self.runtime, machine);
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct OfferedInstance {
     incarnation: u64,
@@ -175,7 +325,7 @@ fn reconcile_offers(
     domain: &Domain,
     desired: &BTreeMap<ServiceKey, OfferedInstance>,
     offered: &mut BTreeMap<ServiceKey, OfferedInstance>,
-    engine: &mut DiscoveryEngine,
+    driver: &mut DiscoveryDriver,
     udp_ready: impl Fn(&ServiceKey) -> bool,
 ) {
     let ready = |key: &ServiceKey, instance: &OfferedInstance| {
@@ -195,7 +345,7 @@ fn reconcile_offers(
         .map(|(key, _)| key.clone())
         .collect();
     for key in changed {
-        match engine.withdraw(wire(&key)) {
+        match driver.withdraw(wire(&key)) {
             Ok(()) => {
                 log::info!(
                     target: "network.sd",
@@ -270,13 +420,15 @@ fn reconcile_offers(
         };
         // While an earlier Stop is queued or failed, provide refuses reuse of
         // its slot. The new Initial Wait begins only after actual Stop delivery.
-        match engine.provide(
+        driver.set_offered_group_specs(wire(key), offered_group_specs_for_service(service));
+        driver.set_service_udp_ready(wire(key), udp_ready(key));
+        match driver.provide(
             wire(key),
             service.minor,
             service.ttl_seconds,
             endpoints,
             service.groups.clone().unwrap_or_default(),
-            someipx_transport::discovery::OfferConfig {
+            OfferConfig {
                 schedule: timing,
                 response_min_ms: policy.request_response_min_ms,
                 response_max_ms: policy.request_response_max_ms,
@@ -455,6 +607,9 @@ async fn run(
     let mut host_changes = ctx.host().changes();
     let mut binding_changes = ctx.endpoints().binding_changes();
     let Some(sd) = domain.discovery.clone() else {
+        // Static-only domain: bind zero SD UDP sockets and instantiate no SD
+        // state machine. Retain the `static_control` diagnostic for lifecycle
+        // and network-generation tracking.
         let diagnostic = ctx.connection(someipx_runtime::connections::Identity {
             domain: domain.name.clone(),
             services: Vec::new(),
@@ -464,30 +619,7 @@ async fn run(
             peer: None,
             recoverable: true,
         });
-        let mut engine = match DiscoveryEngine::bind(
-            local_bind,
-            {
-                let mut address = local_bind;
-                address.set_port(9);
-                address
-            },
-            1024,
-        ) {
-            Ok(engine) => engine,
-            Err(error) => {
-                log::warn!(
-                    target: "network.sd",
-                    "event=static_bind_failed domain={} local={local_bind} error={error}",
-                    domain.name
-                );
-                diagnostic.failed(match error {
-                    someipx_transport::Error::Io(error) => error.kind(),
-                    _ => std::io::ErrorKind::Other,
-                });
-                return;
-            }
-        };
-        diagnostic.ready(engine.local_addr().ok(), None);
+        diagnostic.ready(Some(local_bind), None);
         let mut bridge = crate::event_bridge::Bridge::new(ctx.clone());
         let mut cached_effective = configs.borrow_mut().effective().clone();
         let mut cached_routes: BTreeMap<ServiceKey, Route> = BTreeMap::new();
@@ -505,13 +637,7 @@ async fn run(
                     .filter(|(k, r)| k.domain == domain.name && r.static_subscription.is_some())
                     .filter_map(|(k, r)| Some((k.clone(), Route::from_config(r)?)))
                     .collect();
-                bridge.reconcile(
-                    &domain,
-                    &cached_effective,
-                    &cached_routes,
-                    &runtime,
-                    &mut engine,
-                );
+                bridge.reconcile(&domain, &cached_effective, &cached_routes, &runtime, None);
                 reconcile_due = false;
                 next_reconcile = tokio::time::Instant::now() + Duration::from_millis(500);
                 // Let the bounded writer drain between full reconcile passes.
@@ -527,7 +653,7 @@ async fn run(
                     if configs.borrow().effective().revision != cached_effective.revision {
                         cached_effective = configs.borrow().effective().clone();
                     }
-                    if bridge.drain_publications(&domain, &cached_effective, &runtime, &engine) {
+                    if bridge.drain_publications(&domain, &cached_effective, &runtime, None) {
                         tokio::task::yield_now().await;
                     }
                 }
@@ -568,11 +694,11 @@ async fn run(
         peer: Some(sd_target),
         recoverable: true,
     });
-    let mut engine = match ctx
+    let mut driver = match ctx
         .endpoints()
         .discovery(local)
         .map_err(someipx_transport::Error::from)
-        .and_then(|socket| DiscoveryEngine::with_datagram(socket, sd_target, DISCOVERY_ITEMS))
+        .and_then(|socket| DiscoveryDriver::with_datagram(socket, sd_target, DISCOVERY_ITEMS))
     {
         Ok(e) => e,
         Err(e) => {
@@ -585,12 +711,12 @@ async fn run(
             return;
         }
     };
-    engine.set_allowed_subscriber_addresses(sd.allowed_subscriber_addresses.clone());
-    engine.set_find_without_unicast_flag_reply(
+    driver.set_allowed_subscriber_addresses(sd.allowed_subscriber_addresses.clone());
+    driver.set_find_without_unicast_flag_reply(
         domain.protocol.find_without_unicast_flag
             == someipx_config::FindWithoutUnicastFlag::MulticastReply,
     );
-    if let Err(error) = engine.enable_async() {
+    if let Err(error) = driver.enable_async() {
         log::warn!(
             target: "network.sd",
             "event=async_setup_failed domain={} error={error}",
@@ -598,171 +724,11 @@ async fn run(
         );
         return;
     }
-    diagnostic.ready(engine.local_addr().ok(), Some(sd_target));
-    sd_diagnostics.update(engine.status(), 0);
+    diagnostic.ready(Some(driver.local_addr()), Some(sd_target));
+    sd_diagnostics.update(driver.status(), 0);
     let mut bridge = crate::event_bridge::Bridge::new(ctx.clone());
-    engine.set_ack_validator(bridge.acknowledgement_validator(&domain.name, Arc::clone(&runtime)));
-    let offer_domain = domain.name.clone();
-    let offer_address = domain.address;
-    let offer_configs = configs.clone();
-    engine.set_offer_validator(Box::new(move |remote, options| {
-        let configs = offer_configs.borrow();
-        let effective = configs.effective();
-        let key = key(&offer_domain, remote);
-        let template = effective.remote_contract(&key);
-        let accepted = match template {
-            Some(template) => {
-                offered_route(template, offer_address, template.minor, options).is_some()
-            }
-            // Discovery-only queries have no transport template, but still
-            // cannot use addresses from an unsupported address family.
-            None => options.iter().any(|option| {
-                option
-                    .endpoint()
-                    .is_ok_and(|(ip, _, _)| ip.is_ipv4() == offer_address.is_ipv4())
-            }),
-        };
-        if !accepted {
-            static OFFER_VAL_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::protocol();
-            if let Some(suppressed) = OFFER_VAL_RATE.check() {
-                log::warn!(
-                    target: "network.sd",
-                    "event=offer_rejected reason=unusable_endpoint domain={} svc=0x{:04x} inst=0x{:04x} major={} options={}{}",
-                    offer_domain,
-                    remote.service,
-                    remote.instance,
-                    remote.major,
-                    options.len(),
-                    someipx_observability::Suppressed(suppressed)
-                );
-            }
-        }
-        accepted
-    }));
-    let validator_domain = domain.name.clone();
-    let validator_address = domain.address;
-    let validator_interface = domain.interface.clone();
-    let validator_configs = configs.clone();
-    let validator_ctx = ctx.clone();
-    engine.set_subscription_validator(Box::new(move |remote, group, options| {
-        let key = key(&validator_domain, remote);
-        let service = validator_configs
-            .borrow()
-            .effective()
-            .services
-            .get(&key)
-            .cloned();
-        let service = service?;
-        let mut lifetimes = Vec::<someipx_transport::discovery::SubscriptionLifetime>::new();
-        let valid = service
-            .events
-            .iter()
-            .filter(|e| e.groups.contains(&group))
-            .all(|event| {
-                // A UDP wire option does not create a DTLS group association.
-                // Client multicast delivery is unsupported for secured UDP.
-                if event.transport == someipx_config::Transport::Dtls
-                    && options.iter().any(|option| {
-                        matches!(
-                            option.kind,
-                            option_type::IPV4_MULTICAST | option_type::IPV6_MULTICAST
-                        )
-                    })
-                {
-                    return false;
-                }
-                let field = service
-                    .fields
-                    .iter()
-                    .any(|field| field.notifier == Some(event.id));
-                // PRS_SOMEIPSD_00810: this product's configured multicast
-                // group uses the server's fixed multicast endpoint. A plain
-                // non-Field event needs no client unicast destination then.
-                if event.transport == someipx_config::Transport::Udp
-                    && !field
-                    && service
-                        .multicast_groups
-                        .iter()
-                        .any(|multicast| multicast.group == group && multicast.threshold == 1)
-                    && validator_ctx.gateway().udp_ready(&api(&key))
-                {
-                    return true;
-                }
-                options
-                    .iter()
-                    // PRS_SOMEIPSD_00130, PRS_SOMEIPSD_00810: outside
-                    // the fixed-server multicast case above, each required
-                    // transport needs a client unicast Endpoint Option. A
-                    // client Multicast Option cannot stand in for UDP, even
-                    // when an unrelated TCP Endpoint is also present.
-                    .filter(|option| {
-                        matches!(
-                            option.kind,
-                            option_type::IPV4_ENDPOINT | option_type::IPV6_ENDPOINT
-                        )
-                    })
-                    .filter_map(|o| o.endpoint().ok())
-                    .any(|(ip, port, protocol)| {
-                        // PRS_SOMEIPSD_00130, PRS_SOMEIPSD_00234: a
-                        // reachable sender does not make a business endpoint
-                        // from an unsupported address family usable.
-                        if ip.is_ipv4() != validator_address.is_ipv4() {
-                            return false;
-                        }
-                        let Ok(peer) = someipx_platform::scope_socket_addr(
-                            SocketAddr::new(ip, port),
-                            &validator_interface,
-                        ) else {
-                            return false;
-                        };
-                        if event.transport == someipx_config::Transport::Udp {
-                            return protocol == ip_protocol::UDP
-                                && validator_ctx.gateway().udp_ready(&api(&key));
-                        }
-                        if protocol
-                            != if event.transport == someipx_config::Transport::Dtls {
-                                ip_protocol::UDP
-                            } else {
-                                ip_protocol::TCP
-                            }
-                        {
-                            return false;
-                        }
-                        let Some(lifetime) = validator_ctx.gateway().notification_lifetime(
-                            &api(&key),
-                            peer,
-                            &event.transport,
-                        ) else {
-                            return false;
-                        };
-                        lifetimes.push(lifetime);
-                        true
-                    })
-            });
-        if !valid {
-            static SUB_VAL_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::protocol();
-            if let Some(suppressed) = SUB_VAL_RATE.check() {
-                log::warn!(
-                    target: "network.sd",
-                    "event=subscription_validation_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} options={}{}",
-                    validator_domain,
-                    remote.service,
-                    remote.instance,
-                    remote.major,
-                    options.len(),
-                    someipx_observability::Suppressed(suppressed)
-                );
-            }
-        }
-        valid.then(|| {
-            Box::new(move || lifetimes.iter().all(|valid| valid()))
-                as someipx_transport::discovery::SubscriptionLifetime
-        })
-    }));
-    engine.set_domain(domain.name.clone());
-    if let Err(error) = engine.configure_subscription_response_delay(
+    driver.set_domain(domain.name.clone());
+    if let Err(error) = driver.configure_subscription_response_delay(
         sd.subscription.request_response_min_ms,
         sd.subscription.request_response_max_ms,
     ) {
@@ -773,7 +739,7 @@ async fn run(
         );
     }
     if let Err(error) =
-        engine.configure_retry(sd.subscription.retry_delay_ms, sd.subscription.retry_max)
+        driver.configure_retry(sd.subscription.retry_delay_ms, sd.subscription.retry_max)
     {
         log::warn!(
             target: "network.sd",
@@ -781,13 +747,11 @@ async fn run(
             domain.name
         );
     }
-    let find_configured = match engine.configure_find(sd.find.as_ref().map(|timing| {
-        (
-            timing.initial_delay_min_ms,
-            timing.initial_delay_max_ms,
-            timing.repetition_base_ms,
-            u32::from(timing.repetitions),
-        )
+    let find_configured = match driver.configure_find(sd.find.as_ref().map(|timing| FindTiming {
+        initial_min_ms: timing.initial_delay_min_ms,
+        initial_max_ms: timing.initial_delay_max_ms,
+        repetition_base_ms: timing.repetition_base_ms,
+        repetitions: u32::from(timing.repetitions),
     })) {
         Ok(()) => sd.find.is_some(),
         Err(error) => {
@@ -817,6 +781,7 @@ async fn run(
     let mut poll_had_error = false;
     let poll_error_rate = someipx_observability::RateLimiter::protocol();
     let mut cached_effective = configs.borrow_mut().effective().clone();
+    sync_domain_policy(&domain, &cached_effective, &mut driver);
     let mut cached_routes: BTreeMap<ServiceKey, Route> = BTreeMap::new();
     let mut reconcile_due = true;
     let mut next_reconcile = tokio::time::Instant::now();
@@ -824,6 +789,7 @@ async fn run(
         if reconcile_due {
             if configs.borrow().effective().revision != cached_effective.revision {
                 cached_effective = configs.borrow().effective().clone();
+                sync_domain_policy(&domain, &cached_effective, &mut driver);
             }
             let effective = &cached_effective;
             let provided = runtime.offered_services_in_shard(domain_shard);
@@ -861,7 +827,7 @@ async fn run(
                 .copied()
                 .collect::<Vec<_>>()
             {
-                engine.forget_query(query);
+                driver.forget_query(query);
                 queries.remove(&query);
             }
             for query in wanted_queries
@@ -869,7 +835,7 @@ async fn run(
                 .copied()
                 .collect::<Vec<_>>()
             {
-                match engine.find(query.0, query.1, query.2, query.3) {
+                match driver.find(query.0, query.1, query.2, query.3) {
                     Ok(()) => {
                         queries.insert(query);
                     }
@@ -912,7 +878,7 @@ async fn run(
                 .map(|(key, _)| key.clone())
                 .collect::<Vec<_>>()
             {
-                let _ = engine.release_service(wire(&k));
+                let _ = driver.release_service(wire(&k));
                 requested.remove(&k);
                 discovered.remove(&k);
                 routes.borrow_mut().remove(&k);
@@ -939,7 +905,7 @@ async fn run(
                     ))
                 })
                 .collect();
-            reconcile_offers(&domain, &desired, &mut offered, &mut engine, |key| {
+            reconcile_offers(&domain, &desired, &mut offered, &mut driver, |key| {
                 ctx.gateway().udp_ready(&api(key))
             });
             // Only acknowledge groups whose transport and Field initial capabilities exist.
@@ -977,10 +943,10 @@ async fn run(
                             runtime.field_initial_values(&api(k), &fields).len() == fields.len()
                         })
                         .collect();
-                    engine.update_groups(wire(k), groups);
+                    driver.update_groups(wire(k), groups);
                     for m in &service.multicast_groups {
                         if let Err(error) =
-                            engine.set_multicast(wire(k), m.group, m.endpoint, m.threshold)
+                            driver.set_multicast(wire(k), m.group, m.endpoint, m.threshold)
                         {
                             static MCAST_CFG_RATE: someipx_observability::RateLimiter =
                                 someipx_observability::RateLimiter::protocol();
@@ -1015,7 +981,7 @@ async fn run(
                 if template.is_none() {
                     continue;
                 }
-                match engine.find(k.service_id, k.instance_id, k.major, u32::MAX) {
+                match driver.find(k.service_id, k.instance_id, k.major, u32::MAX) {
                     Ok(()) => {
                         requested.insert(k, period);
                     }
@@ -1047,8 +1013,25 @@ async fn run(
                     entry.insert(route);
                 }
             }
-            bridge.reconcile(&domain, effective, &cached_routes, &runtime, &mut engine);
-            match engine.poll_step() {
+            sync_driver_gateway_readiness(&domain, &offered, &ctx, &mut driver);
+            bridge.reconcile(
+                &domain,
+                effective,
+                &cached_routes,
+                &runtime,
+                Some(&mut driver),
+            );
+            let poll_res = {
+                let mut sync = DaemonSync {
+                    domain: &domain,
+                    offered: &offered,
+                    ctx: &ctx,
+                    runtime: &runtime,
+                    bridge: &bridge,
+                };
+                driver.poll_step_with(&mut sync)
+            };
+            match poll_res {
                 Ok(()) => {
                     if poll_had_error {
                         diagnostic.ready(None, None);
@@ -1083,17 +1066,17 @@ async fn run(
                 .take(runtime.discovery_capacity())
                 .collect();
             loop {
-                let event = engine.next_event().or_else(|| {
+                let event = driver.next_event().or_else(|| {
                     while let Some(remote) = retries.pop_front() {
-                        if let Some(remote) = engine.remote_service(remote) {
-                            return Some(Event::Available(remote.clone()));
+                        if let Some(remote) = driver.remote_service(remote) {
+                            return Some(SdEvent::Available(remote.clone()));
                         }
                         pending_discovery.remove(&remote);
                     }
                     None
                 });
                 let Some(event) = event else { break };
-                if let Event::Available(remote) = &event {
+                if let SdEvent::Available(remote) = &event {
                     let k = key(&domain.name, remote.key);
                     if runtime.discovered(api(&k), remote.minor, true).is_err() {
                         if pending_discovery.insert(remote.key) {
@@ -1110,9 +1093,9 @@ async fn run(
                     }
                     pending_discovery.remove(&remote.key);
                 }
-                bridge.event(&domain, effective, &runtime, &mut engine, &event);
+                bridge.event(&domain, effective, &runtime, &mut driver, &event);
                 match event {
-                    Event::Available(remote) => {
+                    SdEvent::Available(remote) => {
                         let k = key(&domain.name, remote.key);
                         if let Some(previous) = known_minor.insert(k.clone(), remote.minor)
                             && previous != remote.minor
@@ -1199,16 +1182,16 @@ async fn run(
                             }
                         }
                     }
-                    Event::Unavailable {
+                    SdEvent::Unavailable {
                         key: remote,
                         peer,
                         cause,
                     } => {
                         let cause_str = match cause {
-                            someipx_transport::discovery::RemoteLoss::Withdrawn => "withdrawn",
-                            someipx_transport::discovery::RemoteLoss::Expired => "expired",
-                            someipx_transport::discovery::RemoteLoss::Rebooted => "rebooted",
-                            someipx_transport::discovery::RemoteLoss::Released => "released",
+                            RemoteLoss::Withdrawn => "withdrawn",
+                            RemoteLoss::Expired => "expired",
+                            RemoteLoss::Rebooted => "rebooted",
+                            RemoteLoss::Released => "released",
                         };
                         log::info!(
                             target: "network.sd",
@@ -1239,7 +1222,7 @@ async fn run(
                         discovered.remove(&k);
                         runtime.discovery_status(api(&k), false);
                     }
-                    Event::Subscribed {
+                    SdEvent::Subscribed {
                         registration,
                         initial,
                         ..
@@ -1270,7 +1253,7 @@ async fn run(
                             );
                         }
                     }
-                    Event::Unsubscribed {
+                    SdEvent::Unsubscribed {
                         key: remote,
                         group,
                         peer,
@@ -1284,28 +1267,26 @@ async fn run(
                             remote.major
                         );
                     }
-                    Event::Subscription {
+                    SdEvent::Subscription {
                         key: remote,
                         group,
                         state,
                     } => {
                         let state_str = match state {
-                            someipx_transport::discovery::SubscriptionState::Pending => "pending",
-                            someipx_transport::discovery::SubscriptionState::Active => "active",
-                            someipx_transport::discovery::SubscriptionState::Rejected(
-                                someipx_transport::discovery::SubscriptionRejection::PeerNack,
-                            ) => "rejected_peer_nack",
-                            someipx_transport::discovery::SubscriptionState::Rejected(
-                                someipx_transport::discovery::SubscriptionRejection::InvalidAck,
-                            ) => "rejected_invalid_ack",
-                            someipx_transport::discovery::SubscriptionState::Rejected(
-                                someipx_transport::discovery::SubscriptionRejection::LocalEventCapacity,
-                            ) => "rejected_local_capacity",
-                            someipx_transport::discovery::SubscriptionState::Expired => "expired",
-                            someipx_transport::discovery::SubscriptionState::Recovering => {
-                                "recovering"
+                            SubscriptionState::Pending => "pending",
+                            SubscriptionState::Active => "active",
+                            SubscriptionState::Rejected(SubscriptionRejection::PeerNack) => {
+                                "rejected_peer_nack"
                             }
-                            someipx_transport::discovery::SubscriptionState::Closed => "closed",
+                            SubscriptionState::Rejected(SubscriptionRejection::InvalidAck) => {
+                                "rejected_invalid_ack"
+                            }
+                            SubscriptionState::Rejected(
+                                SubscriptionRejection::LocalEventCapacity,
+                            ) => "rejected_local_capacity",
+                            SubscriptionState::Expired => "expired",
+                            SubscriptionState::Recovering => "recovering",
+                            SubscriptionState::Closed => "closed",
                         };
                         runtime.record_flight_event(
                             "subscription",
@@ -1317,8 +1298,7 @@ async fn run(
                         );
                         if matches!(
                             state,
-                            someipx_transport::discovery::SubscriptionState::Rejected(_)
-                                | someipx_transport::discovery::SubscriptionState::Expired
+                            SubscriptionState::Rejected(_) | SubscriptionState::Expired
                         ) {
                             static SUB_STATE_RATE: someipx_observability::RateLimiter =
                                 someipx_observability::RateLimiter::protocol();
@@ -1344,7 +1324,7 @@ async fn run(
                             );
                         }
                     }
-                    Event::MulticastEndpoint {
+                    SdEvent::MulticastEndpoint {
                         key: remote,
                         group,
                         endpoint,
@@ -1366,10 +1346,10 @@ async fn run(
                             remote.major
                         ),
                     },
-                    Event::PeerRestarted(_) | Event::InitialValueRetry { .. } => {}
+                    SdEvent::PeerRestarted(_) | SdEvent::InitialValueRetry { .. } => {}
                 }
             }
-            sd_diagnostics.update(engine.status(), pending_discovery.len());
+            sd_diagnostics.update(driver.status(), pending_discovery.len());
             reconcile_due = false;
             let idle_step = if desired.len() == offered.len() && pending_discovery.is_empty() {
                 Duration::from_millis(500)
@@ -1395,8 +1375,10 @@ async fn run(
             _ = publications.notified() => {
                 if configs.borrow().effective().revision != cached_effective.revision {
                     cached_effective = configs.borrow().effective().clone();
+                    sync_domain_policy(&domain, &cached_effective, &mut driver);
                 }
-                if bridge.drain_publications(&domain, &cached_effective, &runtime, &engine) {
+                sync_driver_gateway_readiness(&domain, &offered, &ctx, &mut driver);
+                if bridge.drain_publications(&domain, &cached_effective, &runtime, Some(&driver)) {
                     tokio::task::yield_now().await;
                 }
             }
@@ -1405,7 +1387,7 @@ async fn run(
                     reconcile_due = true;
                 }
             }
-            _ = engine.wait_ready(wait_step) => {
+            _ = driver.wait_ready(wait_step) => {
                 reconcile_due = true;
             }
         }
@@ -1419,14 +1401,14 @@ async fn run(
             .expect("removing discovery metadata cannot exhaust capacity");
     }
     for (k, _) in offered {
-        let _ = engine.withdraw(wire(&k));
+        let _ = driver.withdraw(wire(&k));
     }
     for k in discovered {
         routes.borrow_mut().remove(&k);
         routes_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
         runtime.discovery_status(api(&k), false);
     }
-    if let Err(error) = engine.close_async(SD_CLOSE_TIMEOUT).await {
+    if let Err(error) = driver.close_async(SD_CLOSE_TIMEOUT).await {
         log::warn!(
             target: "network.sd",
             "event=shutdown_flush_failed domain={} error={error}",

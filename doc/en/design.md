@@ -19,7 +19,7 @@ Core architectural principles:
 2. **Owner-scoped resource management**: The daemon manages control sessions, registrations, and centralized traffic. Application SDKs manage local direct channels, direct in-flight calls, and local buffers. Control and direct disconnects are handled independently.
 3. **Explicitly separated communication states**: Service discovery availability, transport readiness, subscription acknowledgment, payload delivery, and call completion are distinct states represented by explicit events rather than collapsed into one coarse status.
 4. **Separate recovery for network vs. process restarts**: Network recovery preserves active application intent. After a daemon restart, applications re-establish control sessions and re-register handlers and active offers; historical calls and unacknowledged replies are never replayed automatically.
-5. **OS-independent protocol core**: Wire codecs (`crates/wire`) are pure Rust with zero OS dependencies, enabling deterministic unit testing with virtual monotonic clocks and byte vectors.
+5. **OS-independent protocol core**: Wire codecs (`crates/wire`) and deterministic protocol state machines (`crates/protocol`) are pure Rust with zero OS, socket, clock, or async-runtime dependencies, allowing the live daemon, offline virtual-clock simulations, and stateful fuzz targets to execute the exact same state machine.
 6. **Bounded queues and buffers everywhere**: Network buffers, IPC queues, callback lanes, TP reassembly buffers, and log queues all enforce explicit ceilings, applying backpressure (`ResourceExhausted` or data-loss alerts) rather than unbounded memory growth.
 
 ---
@@ -47,11 +47,13 @@ The diagram and table below show crate layering from a developer perspective:
 | Crate Path | Responsibilities & Boundaries |
 | --- | --- |
 | `crates/wire` | OS-independent Rust SOME/IP & SOME/IP-SD codecs, primitive codecs, TP reassembly, and byte-budget accounting |
+| `crates/protocol` | OS-independent deterministic protocol core (only `someipx-wire` as a normal dependency): microsecond monotonic time (`MonoTime`/`MonoDuration`), protocol identities/association generations, and the SOME/IP-SD state machine (`sd::SdMachine`) shared by the daemon, offline simulations, and fuzz targets |
+| `crates/sim` | Test/fuzz-only deterministic simulation primitives (`VirtualClock`, `Prng`, `EventQueue`, `SimConfig`); never a normal dependency of any product crate |
 | `crates/codegen` | `.sidl` schema & `profiles.toml` parser and Rust/C99 serializer generator |
 | `crates/ipc` | Binary local IPC between daemon and applications (control, centralized data, and direct channels) |
 | `crates/config` | Strict TOML config parser, multi-file conflict checker, and atomic effective config compiler |
 | `crates/platform` | OS abstraction layer: domain-bound UDP/TCP/multicast sockets (including non-loopback NIC binding on macOS/Linux and Linux multicast isolation), NIC enumeration, route notifications, thread CPU timing, and OpenSSL-backed async TLS/DTLS |
-| `crates/transport` | SOME/IP-SD state machine, destination/interface-aware UDP datagram sockets, and Linux batch UDP (`recvmmsg`/`sendmmsg`) helpers |
+| `crates/transport` | Real-socket SOME/IP-SD driver (`DiscoveryDriver`), destination/interface-aware UDP datagram sockets, and Linux batch UDP (`recvmmsg`/`sendmmsg`) helpers |
 | `crates/runtime` | Domain-sharded protocol-core state machine library: global session table and sharded quotas, per-domain routing, subscriptions, call tracking, direct-grant coordination, and capacity enforcement (zero network/TLS dependencies) |
 | `crates/daemon` | Daemon and CLI binaries (`someipxd` / `someipxctl`): explicit-context fixed worker pool, configuration worker, dual-lane IPC sessions, interface monitoring, endpoint pool, and shard-scoped SD/event-bridge/gateway/outbound network actors |
 | `crates/sdk-rs` | Rust application SDK |
@@ -132,6 +134,16 @@ SOME/IP-SD follows AUTOSAR timing rules:
   - If `>= cyclic_offer_ms / 2` has elapsed, reply via multicast and reset the cyclic timer.
   - When `cyclic_offer_ms == 0`, after completing Initial Wait and Repetition Phase the service enters a silent Main Phase with no periodic multicast Offer (`next = None`); in SD-enabled domains this requires infinite `ttl_seconds = 0xFFFFFF` so consumer leases never expire silently, disables half-cycle multicast optimization, and responds via unicast to valid `FindService` requests with `Unicast Flag = 1` (while `Unicast Flag = 0` follows the domain's `find_without_unicast_flag` policy).
 
+### 5.4 Deterministic SD State Machine and Transport Driver Boundary
+
+All SOME/IP-SD protocol state and decisions reside in the OS-independent `someipx-protocol::sd::SdMachine` ([crates/protocol/src/sd/mod.rs](../../crates/protocol/src/sd/mod.rs)), covering logical peers (with the 1,024-peer cap), unicast and multicast Session/Reboot sequences, Offer/Find/Subscribe timing phases and retries, subscription registrations and leases, reply capacity reservations, and outbound datagram composition. The live daemon, offline simulations, and `sd_stateful` fuzz target drive this single `SdMachine`.
+
+- **Separated transmission preparation and commit**: `SdMachine::prepare_transmit` selects an eligible peer, combines entries, and revalidates registration IDs, leases, local endpoints, and association generations immediately before the socket write, keeping at most one unconfirmed `TransmitId` in flight per Session sequence. Every tracked send timer (`Offer`, `StopOffer`, `Find`, `Subscribe`, `StopSubscribe`) and delayed response carries a monotonic generation so stale completions or failures cannot re-arm timers after policy disablement, reconfiguration, service withdrawal, or peer replacement. Only after the driver completes a nonblocking write and reports `TransmitOutcome::Sent` does `complete_transmit` advance Session/Reboot, commit timers, and release Field initial values for still-valid registrations. `WouldBlock` and `Failed` never consume Session IDs, preserve per-peer order for admitted replies while letting other peers progress, and duplicate or stale `TransmitId` completions are ignored without reviving expired registrations.
+- **Transport driver.** `DiscoveryDriver` owns the sockets, readiness waits, delay sampling, error mapping, rate-limited logging and shutdown drain. The daemon supplies full policy and readiness snapshots. Through `DriverSync` it drains pending TCP accepts and refreshes association generations before admitting incoming requests or writing outgoing packets.
+- **Notification cancellation.** For mixed-transport Eventgroups the event bridge uses `ProviderSubscriptionDeps` to bind each event or Field initial value to the registration and writer. Revoking either `LivenessFlag` invalidates queued work and wakes pending writes. A shared target can still send for another valid participant. Already accepted TP segments remain committed. Cancelling an outstanding DTLS write retires the session.
+- **Connection ownership.** [GatewayRegistry](../../crates/daemon/src/async_gateway.rs) tracks live tasks by `(peer, transport)` using weak references. When a new connection takes over a service, every older live writer for that pair records the service key in `superseded`, including keys temporarily absent from its service table. Late refreshes cannot reclaim the key even after the new connection exits. Other services on the same writer can still refresh. Unregistration removes the task from the registry. Its key set lives until the last writer reference drops.
+- **Zero SD binds on static domains**: Domains without SD (`discovery = None`) instantiate no `DiscoveryDriver` and bind zero SD sockets (retaining the port-0 `static_control` connection diagnostic entry); static subscriptions and event delivery run directly over the event bridge subscription table and actual data endpoints.
+
 ---
 
 ## 6. Event Publish/Subscribe
@@ -142,6 +154,7 @@ SOME/IP-SD follows AUTOSAR timing rules:
 - **Peer reboot recovery**: On detecting peer reboot, the daemon clears stale routes and cached Field initial values before admitting the new Offer, and waits for new receive endpoints to bind before sending Subscribe.
 - **ACK validation and initial values**: Dynamic subscriptions turn `Active` only after a valid peer ACK, triggering Field initial-value delivery (also re-sent when a collaborative local service regains readiness).
 - **Ordered replies across consecutive Stop/Subscribe**: On receiving a unicast message containing StopSubscribe, queued outbound replies flush first so rapid Stop/Subscribe sequences do not turn deliverable ACKs into NACKs; under true backpressure, registration IDs prevent stale ACKs or initial-value tasks from attaching to a newer subscription.
+- **Static targets and dynamic coexistence**: Domains without SD bind no SD sockets and rely solely on the event bridge subscription table and actual data endpoints; once a dynamic subscription supersedes a static target with matching logical peer identity, ending that dynamic relationship never restores the superseded static address while unrelated static subscriptions keep running.
 
 ---
 
@@ -251,3 +264,39 @@ IPC and local direct `socketpair` frames carry real protected payloads. General 
 On connect, each session gets a unique non-zero `local_client_id` for local general-profile calls; remote general-profile `client_id`s are allocated from the domain pool only when declared. TCP/TLS `client_id`s recycle immediately on release; UDP/DTLS `client_id`s enter a monotonic cooldown (`>= 120s`, covering recent call timeouts plus margin) to avoid collisions with late replies.
 
 Events and Field updates are protected once by the provider SDK (`client_id = 0`, monotonic non-zero `session_id`) and fanned out unchanged by the daemon (reusing shared TP segment buffers across UDP subscribers without recomputing CRCs). Each application owns its own receive windows and optional state machines; on call timeout, the SDK feeds `NoNewData` locally and returns `Timeout` + `e2e` immediately. See [Standards Conformance](standards.md#4-e2e-protection-scope) for exact wire coverage.
+
+<!-- repository-only:start -->
+<a id="protocol-core"></a>
+## 14. Design target for a deterministic protocol core
+
+The preceding sections describe the implementation. See the [migration handoff](progress.md#core-migration) for scope and sequence and [core validation](validation/local.md#core-checks) for acceptance. As each responsibility moves, integrate the resulting design into its owning section and remove duplication here. Keep the [product boundary](requirements.md#15-product-positioning-and-scope-boundaries), daemon, local direct transport, SDK-side E2E and communication semantics intact.
+
+### 14.1 State machines and drivers
+
+`someipx-protocol` is now established depending only on protocol data, pure computation, and `someipx-wire` (currently hosting microsecond monotonic time, protocol identities, association generations, and the SOME/IP-SD state machine `SdMachine`; later stages migrate service, subscription, Field, method, and direct-transport decisions). Live drivers, simulation and fuzzing run identical transitions. Drivers translate configuration and IPC into protocol inputs, perform network, authorization, queue and callback work and return outcomes. The core holds no sockets, descriptors, Tokio types, session senders or closures reading external state. It never calls system clocks, system randomness or logging backends. Keep the existing wire codecs and TP reassembler.
+
+One owner mutates each state machine. Inputs include monotonic time, the event and relevant identities and generations. Return a bounded set of actions and the next deadline as needed. Use integer monotonic time precise enough for microsecond TP spacing, preserving protocol units and boundary behavior. Supply timing samples explicitly and keep production identity and security randomness separate. Use stable iteration wherever order affects packets or notifications. Admission, authorization, connection readiness and write outcomes are replay inputs.
+
+Secure output capacity before producing actions. Under pressure, retain bounded obligations or reject the whole input before mutating state. Match completions by operation and relevant generation. Duplicate or obsolete completions may only release their own resources. Separate the protocol decision from its execution outcome so a queued write cannot advance transmission state.
+
+### 14.2 SD transmission and subscriptions
+
+For the `SdMachine` and `DiscoveryDriver` boundary see [§5.4](#54-deterministic-sd-state-machine-and-transport-driver-boundary). [§6](#6-event-publishsubscribe) describes event delivery and subscription lifetimes.
+
+### 14.3 State ownership
+
+| State | Decision owner | Execution boundary |
+|---|---|---|
+| Services and tokens | Domain registry combines sessions, provider intent, required capabilities and endpoints | Derive availability, offers and revocation from facts. Indexes must be rebuildable |
+| Subscriptions and Fields | Aggregate application references by logical eventgroup and decide initial delivery from current network bindings | Provider SDK owns recovery values and E2E counters. Central caches accept only valid commits from the current provider |
+| Methods | Domain call table for centralized traffic, caller SDK for direct traffic | Share terminal rules while keeping wait state, transmission progress and committed results distinct |
+| Direct transport | Domain coordinator decides eligibility, SDKs install and revoke endpoints | Recheck session, policy and grant generations after endpoint creation. Revocation invalidates access immediately. Diagnostic draining preserves committed work |
+
+Match responses using reception and full-write timestamps and retain peer, connection and identifier reuse isolation. Internal generations cannot distinguish delayed UDP packets with identical wire identities. Preserve identifier quarantine and exhaustion behavior. Only one of cancellation, timeout, disconnect, revocation and reply may claim completion. Reserve a result slot and retain committed results until taken or dropped. Evaluate FF local acceptance and RR response separately. Never replay committed calls after a path change.
+
+### 14.4 Resources and workers
+
+Build on [ByteBudget](../../crates/wire/src/budget.rs), [shard quotas and session admission](../../crates/runtime/src/global.rs) and queue permits. Release shared storage on the last reference and bound each subscriber's queue separately. Call termination releases the wait record's charges while retained results and payloads remain charged. Reserve capacity or independently signaled bounded pending work for admitted replies, results, revocation and cleanup.
+
+The target is one fixed writer per shard, direct same-thread execution and bounded cross-thread submission without circular blocking waits. Close admission first. A concurrent operation must either register its shard for cleanup or be rejected. Recheck sessions before execution. Release names and identities after all affected shards acknowledge cleanup. A late command cannot revive a session. Handle worker failure through an explicit shutdown path that reclaims resources. Read diagnostic snapshots per shard with stated consistency boundaries. Cache routes only after measuring a benefit and revalidate service, authorization, subscription, network and security generations before dispatch.
+<!-- repository-only:end -->

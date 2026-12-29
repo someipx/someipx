@@ -155,6 +155,15 @@ impl EndpointPool {
         &self.host
     }
 
+    #[cfg(test)]
+    pub fn discovery_socket_count(&self) -> usize {
+        self.sockets
+            .lock()
+            .keys()
+            .filter(|(_, kind)| *kind == Kind::Discovery)
+            .count()
+    }
+
     pub fn generation(&self, addr: SocketAddr, udp: bool, secure: bool) -> Option<u64> {
         let kind = match (udp, secure) {
             (true, false) => Kind::Udp,
