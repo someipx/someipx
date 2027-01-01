@@ -894,8 +894,13 @@ fn c_and_cross_language_via_someipxd() {
         consumer.stop_watch_service(&watch).unwrap();
         consumer.shutdown_blocking().unwrap();
 
-        let status = c_provider.wait().expect("wait C provider");
-        assert!(status.success(), "C provider failed with status {status}");
+        let out = c_provider.wait_with_output().expect("wait C provider");
+        assert!(
+            out.status.success(),
+            "C provider failed with status {}:\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 
@@ -1672,10 +1677,14 @@ fn cpp_and_cross_language_via_someipxd() {
         consumer.stop_watch_service(&watch).unwrap();
         consumer.shutdown_blocking().unwrap();
 
-        let status = cpp_provider.wait().expect("wait C++17 provider");
+        let out = cpp_provider
+            .wait_with_output()
+            .expect("wait C++17 provider");
         assert!(
-            status.success(),
-            "C++17 provider failed with status {status}"
+            out.status.success(),
+            "C++17 provider failed with status {}:\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 

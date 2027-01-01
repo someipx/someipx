@@ -5220,6 +5220,25 @@ transport='tcp'
             0
         );
     }
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin defaults `SO_SNDLOWAT` to 2048 bytes, so draining 24-byte frames
+        // every 5 iterations would leave kqueue `EVFILT_WRITE` silent until all
+        // 2048 bytes are read and trip the 2 s writer deadline on loaded hosts.
+        let lowat: i32 = 24;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    caller_fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDLOWAT,
+                    (&lowat as *const i32).cast(),
+                    4,
+                )
+            },
+            0
+        );
+    }
     let (mut to_provider, prov_fd) = std::os::unix::net::UnixStream::pair().unwrap();
     let make_grant = |generation: u64,
                       role: DirectRole,
@@ -5528,10 +5547,15 @@ fn direct_detach_control_retry_preserves_admitted_obligations_across_batch_and_d
             {
                 let _ = detached_tx.send((key, generation));
             }
-            peer.write(&ServerMessage::Result {
-                id: req.id,
-                result: Ok(Reply::Accepted),
-            });
+            if peer
+                .try_write(&ServerMessage::Result {
+                    id: req.id,
+                    result: Ok(Reply::Accepted),
+                })
+                .is_err()
+            {
+                break;
+            }
         }
     });
     let cfg = Config::from_toml(
@@ -5703,30 +5727,46 @@ transport='tcp'
     // once the server resumes reading.
     // -------------------------------------------------------------------------
     // Pause server reads so the real control lane saturates and triggers
-    // `ResourceExhausted` from `Client::submit`.
+    // `ResourceExhausted` from `Client::submit`. Wait until both the kernel
+    // socket buffer and the SDK mpsc send queue remain full after yielding so
+    // the I/O writer cannot free a slot before `notify_daemon_detach_reliable`.
     pause_reads.store(true, Ordering::Release);
-    // Flood control queue until `Client::submit` returns `ResourceExhausted`.
+    let mut seq = 0u64;
     let mut saturated = false;
-    for seq in 1..=20_000u64 {
-        let probe_key = test_grant_key(70_000 + seq);
-        match client.submit(Command::DirectDetach {
-            key: probe_key,
-            generation: 70_000 + seq,
-            reason: err(ErrorCode::StaleHandle, "fill-ctrl").to_ipc(),
-        }) {
-            Ok(_) => {}
-            Err(e) if e.code == ErrorCode::ResourceExhausted => {
-                saturated = true;
-                break;
-            }
-            Err(other) => {
-                panic!("unexpected submit error while saturating control lane: {other:?}")
+    for _pass in 0..200 {
+        let mut admitted_in_pass = 0usize;
+        let mut hit_exhausted = false;
+        while seq < 20_000 {
+            seq += 1;
+            let probe_key = test_grant_key(70_000 + seq);
+            match client.submit(Command::DirectDetach {
+                key: probe_key,
+                generation: 70_000 + seq,
+                reason: err(ErrorCode::StaleHandle, "fill-ctrl").to_ipc(),
+            }) {
+                Ok(_) => admitted_in_pass += 1,
+                Err(e) if e.code == ErrorCode::ResourceExhausted => {
+                    hit_exhausted = true;
+                    break;
+                }
+                Err(other) => {
+                    panic!("unexpected submit error while saturating control lane: {other:?}")
+                }
             }
         }
+        if hit_exhausted && admitted_in_pass == 0 {
+            saturated = true;
+            break;
+        }
+        assert!(
+            hit_exhausted,
+            "real control lane must hit ResourceExhausted while server pauses reads"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
         saturated,
-        "real control lane must hit ResourceExhausted while server pauses reads"
+        "real control lane must stay saturated once kernel socket buffer and mpsc queue fill"
     );
 
     // Submit duplicate target key via real `notify_daemon_detach_reliable` while saturated.
@@ -6656,4 +6696,142 @@ transport='tcp'
     app.shutdown_blocking().unwrap();
     let _ = srv.join();
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn provider_write_epipe_preserves_retained_ff_authority_gate_until_hard_revoke() {
+    use crate::engine::test_support::Peer;
+    use crate::engine::{Reply, ServerMessage};
+    use crate::{Application, Config};
+    use someipx_ipc::{ControlResourceRef, DirectPeerRef, ServiceKey};
+
+    let path = std::env::temp_dir().join(format!(
+        "sx-ff-epipe-{}-{}.sock",
+        std::process::id(),
+        NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let srv = std::thread::spawn(move || {
+        let mut peer = Peer::accept(
+            &listener,
+            Session {
+                boot: 1,
+                id: 801,
+                generation: 1,
+            },
+        );
+        loop {
+            let req = match peer.read() {
+                Ok(req) => req,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                Err(_) => break,
+            };
+            if peer
+                .try_write(&ServerMessage::Result {
+                    id: req.id,
+                    result: Ok(Reply::Accepted),
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml")).unwrap();
+    let prov = Application::connect_blocking(&path, "prov-epipe", cfg).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let prov_sess = prov.inner.client().session();
+    let svc_key = ServiceKey {
+        domain: "local".into(),
+        service_id: 0x1234,
+        instance_id: 1,
+        major: 1,
+    };
+    let (_caller_fd, prov_fd) = std::os::unix::net::UnixStream::pair().unwrap();
+    prov.inner.direct.attach(
+        &prov.inner,
+        DirectGrant {
+            key: test_grant_key(1),
+            generation: 1,
+            channel: 1,
+            role: DirectRole::Provider,
+            service: svc_key,
+            minor: 0,
+            methods: vec![4],
+            fire_and_forget: vec![4],
+            subscription: None,
+            provider_resource: ControlResourceRef {
+                session: prov_sess,
+                handle: 10,
+            },
+            token_resource: ControlResourceRef {
+                session: Session {
+                    boot: 1,
+                    id: 802,
+                    generation: 1,
+                },
+                handle: 42,
+            },
+            peer: DirectPeerRef {
+                application: "caller-epipe".into(),
+                session: Session {
+                    boot: 1,
+                    id: 802,
+                    generation: 1,
+                },
+            },
+        },
+        Some(Arc::new(prov_fd.into())),
+    );
+    let conn = prov
+        .inner
+        .direct
+        .state
+        .lock()
+        .grants
+        .get(&(test_grant_key(1), 1))
+        .unwrap()
+        .conn
+        .clone();
+
+    // Simulate one admitted FF callback queued on the provider business pool.
+    let (auth_gate, active_ff) = {
+        let provider = conn.provider.lock();
+        let slot = provider.slot_resources.get(&1).unwrap();
+        slot.active_ff.fetch_add(1, Ordering::AcqRel);
+        (slot.authority_gate.clone(), slot.active_ff.clone())
+    };
+
+    // First peer EOF retains the FF authority gate, and a concurrent EPIPE from
+    // `publish_event` (`one_way_write`) or writer/reply errors must NOT revoke it.
+    conn.fail_all("read_error", err(ErrorCode::Disconnected, "peer eof"));
+    assert!(
+        auth_gate.load(Ordering::Acquire),
+        "read_error must preserve active FF authority gate"
+    );
+    for peer_write_stage in [
+        "one_way_write",
+        "writer_error",
+        "reply_write_error",
+        "provider_error_reply",
+    ] {
+        conn.fail_all(peer_write_stage, err(ErrorCode::Transport, "Broken pipe"));
+        assert!(
+            auth_gate.load(Ordering::Acquire),
+            "{peer_write_stage} must not revoke retained FF authority gate"
+        );
+    }
+
+    // Explicit hard authority revocation MUST still flip the retained FF gate false.
+    conn.fail_all("daemon_detach", err(ErrorCode::Cancelled, "policy denied"));
+    assert!(
+        !auth_gate.load(Ordering::Acquire),
+        "hard daemon_detach must revoke retained FF authority gate"
+    );
+
+    active_ff.fetch_sub(1, Ordering::AcqRel);
+    drop(prov);
+    let _ = srv.join();
 }

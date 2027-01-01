@@ -977,7 +977,19 @@ impl DirectConnection {
     }
 
     pub(super) fn fail_all(self: &Arc<Self>, stage: &str, reason: Error) {
-        let peer_closed = stage == "read_error" || stage == "caller_detach_drain";
+        // Peer-side socket teardown or write EPIPE/ECONNRESET while the caller
+        // departs is not an authority revocation; already-admitted Fire-and-Forget
+        // work retains its authority gate until completion or an explicit local/
+        // daemon hard revocation (`daemon_detach`, `control_disconnect`, etc.).
+        let peer_closed = matches!(
+            stage,
+            "read_error"
+                | "caller_detach_drain"
+                | "one_way_write"
+                | "writer_error"
+                | "reply_write_error"
+                | "provider_error_reply"
+        );
         if self.closed.swap(true, Ordering::AcqRel) {
             if !peer_closed {
                 self.provider.lock().close_all_gates();

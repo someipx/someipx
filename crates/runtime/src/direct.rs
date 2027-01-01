@@ -707,7 +707,11 @@ impl DomainShard {
     }
 
     #[cfg(test)]
-    pub(crate) fn expire_direct_attach_fds_instant(&mut self, global: &GlobalState, now: Instant) {
+    pub(crate) fn expire_direct_attach_fds_instant(
+        &mut self,
+        global: &GlobalState,
+        now: std::time::Instant,
+    ) {
         self.expire_direct_attach_fds(global.mono_from_instant(now));
     }
 
