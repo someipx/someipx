@@ -1773,16 +1773,26 @@ fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions
                     generation: 1,
                 },
             );
-            while let Ok(req) = peer.read() {
+            loop {
+                let req = match peer.read() {
+                    Ok(req) => req,
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                    Err(_) => break,
+                };
                 let reply = match req.command {
                     Command::RequireServiceTokens | Command::Release { .. } => Ok(Reply::Accepted),
                     Command::SubscribeWithToken { .. } => Ok(Reply::Handle { handle: 500 }),
                     _ => Ok(Reply::Accepted),
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: reply,
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: reply,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
@@ -2785,10 +2795,15 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                     Err(_) => break,
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: Ok(Reply::Accepted),
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
@@ -3061,10 +3076,15 @@ fn shared_channel_100_round_soft_drain_retires_provider_slots_and_preserves_sibl
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                     Err(_) => break,
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: Ok(Reply::Accepted),
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
@@ -3404,10 +3424,15 @@ fn shared_channel_1000_round_token_churn_and_ff_gate_reclamation() {
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                     Err(_) => break,
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: Ok(Reply::Accepted),
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
@@ -3798,10 +3823,15 @@ transport = 'tcp'
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                     Err(_) => break,
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: Ok(Reply::Accepted),
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(toml_cfg)
@@ -4053,11 +4083,21 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
                         generation: 1,
                     },
                 );
-                while let Ok(req) = peer.read() {
-                    peer.write(&ServerMessage::Result {
-                        id: req.id,
-                        result: Ok(Reply::Accepted),
-                    });
+                loop {
+                    let req = match peer.read() {
+                        Ok(req) => req,
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                        Err(_) => break,
+                    };
+                    if peer
+                        .try_write(&ServerMessage::Result {
+                            id: req.id,
+                            result: Ok(Reply::Accepted),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             });
             let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
@@ -4301,11 +4341,21 @@ fn grant_drained_survives_zero_send_budget_one_byte_short_and_full_send_queue() 
                         generation: 1,
                     },
                 );
-                while let Ok(req) = peer.read() {
-                    peer.write(&ServerMessage::Result {
-                        id: req.id,
-                        result: Ok(Reply::Accepted),
-                    });
+                loop {
+                    let req = match peer.read() {
+                        Ok(req) => req,
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                        Err(_) => break,
+                    };
+                    if peer
+                        .try_write(&ServerMessage::Result {
+                            id: req.id,
+                            result: Ok(Reply::Accepted),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             });
             let cfg = Config::from_toml(include_str!("../../../../examples/sdk-example.toml"))
@@ -4433,10 +4483,21 @@ fn grant_drained_survives_zero_send_budget_one_byte_short_and_full_send_queue() 
         let mut work = Vec::new();
         let mut expected_data_bytes = 0usize;
         if mode == "full_queue" {
+            // Each incoming invocation reserves 2 slots from `CALLBACK_SLOTS` (128 -> 64
+            // concurrent invocations). Give the provider test pool enough slots so a
+            // full 128-item caller send-queue burst cannot be shed by provider callback
+            // admission while verifying caller-side full-queue GrantDrained delivery.
+            prov_app
+                .inner
+                .direct
+                .pools
+                .business
+                .incoming_slots
+                .add_permits(DIRECT_SEND_QUEUE_ITEMS);
             // First large frame fills kernel socket buffer so subsequent frames queue in send_queue.
             for i in 0..DIRECT_SEND_QUEUE_ITEMS {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                let payload_len = if i == 0 { 256 * 1024 } else { 64 };
+                let payload_len = if i == 0 { 1024 * 1024 } else { 64 };
                 let payload = Payload::from(vec![0xCD; payload_len]);
                 expected_data_bytes += header + payload_len;
                 caller_app
@@ -4509,7 +4570,7 @@ fn grant_drained_survives_zero_send_budget_one_byte_short_and_full_send_queue() 
         let expected_total = expected_data_bytes + 48; // two 24-byte GrantDrained frames
         let relay = std::thread::spawn(move || {
             from_caller
-                .set_read_timeout(Some(Duration::from_millis(800)))
+                .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut sent = 0usize;
             let mut buf = vec![0u8; 65536];
@@ -4609,10 +4670,15 @@ fn normal_token_release_preserves_ff_before_grant_drained_and_survives_slow_rela
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                     Err(_) => break,
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: Ok(Reply::Accepted),
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(
@@ -5085,10 +5151,15 @@ fn bounded_grant_drain_rejects_before_admission_preserves_all_admitted_drains_an
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                     Err(_) => break,
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: Ok(Reply::Accepted),
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(
@@ -5748,10 +5819,15 @@ fn batch_ff_send_eligibility_enforces_expiry_mixed_deadlines_partial_write_and_c
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                     Err(_) => break,
                 };
-                peer.write(&ServerMessage::Result {
-                    id: req.id,
-                    result: Ok(Reply::Accepted),
-                });
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         let cfg = Config::from_toml(
@@ -6036,10 +6112,35 @@ transport='tcp'
             frames
         };
 
+        let wait_head_started = |from: &std::os::unix::net::UnixStream| {
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut byte = [0u8; 1];
+            loop {
+                // SAFETY: `from` owns a live Unix stream fd and `byte` is a 1-byte buffer.
+                let n = unsafe {
+                    libc::recv(
+                        from.as_raw_fd(),
+                        byte.as_mut_ptr().cast(),
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    return;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "head frame did not begin writing to direct socket"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
         match case {
             BatchCase::AllExpired => {
                 // Head 1 MiB FF occupies writer; two 60 ms FFs queue behind it and expire before batch write.
                 submit_ff(&tok2, 2, 1024 * 1024 + 5000 - 44, Duration::from_secs(5), 0);
+                wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_millis(60), 1);
                 submit_ff(&tok2, 2, 18, Duration::from_millis(60), 2);
                 std::thread::sleep(Duration::from_millis(160));
@@ -6072,6 +6173,7 @@ transport='tcp'
                 // Head 1 MiB + [Expired, Valid, Expired] + normal token release while queued:
                 // only head and valid mid frame hit the wire, followed strictly by GrantDrained(2).
                 submit_ff(&tok2, 2, 1024 * 1024 + 5000 - 44, Duration::from_secs(5), 0);
+                wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_millis(60), 1);
                 submit_ff(&tok2, 2, 18, Duration::from_secs(5), 2);
                 submit_ff(&tok2, 2, 19, Duration::from_millis(60), 3);
@@ -6127,6 +6229,7 @@ transport='tcp'
                 // frame 4 (5s, valid tail).
                 let big = 16 * 1024 - 44;
                 submit_ff(&tok2, 2, big, Duration::from_secs(5), 0);
+                wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_millis(40), 1);
                 submit_ff(&tok2, 2, big, Duration::from_secs(5), 2);
                 submit_ff(&tok2, 2, 23, Duration::from_millis(120), 3);
@@ -6177,6 +6280,7 @@ transport='tcp'
                 // Cancelled and emit 0 bytes while sibling gen 3 in the same batch sends & executes.
                 let tok3 = tok3.as_ref().unwrap();
                 submit_ff(&tok2, 2, 1024 * 1024 + 5000 - 44, Duration::from_secs(5), 0);
+                wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_secs(5), 1);
                 submit_ff(tok3, 3, 25, Duration::from_secs(5), 2);
                 submit_ff(&tok2, 2, 19, Duration::from_secs(5), 3);
@@ -6285,11 +6389,21 @@ fn b3_detach_retry_state_accounting_1024_bound_re_enqueue_refcount_shrink_and_is
                 generation: 1,
             },
         );
-        while let Ok(req) = peer.read() {
-            peer.write(&ServerMessage::Result {
-                id: req.id,
-                result: Ok(Reply::Accepted),
-            });
+        loop {
+            let req = match peer.read() {
+                Ok(req) => req,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                Err(_) => break,
+            };
+            if peer
+                .try_write(&ServerMessage::Result {
+                    id: req.id,
+                    result: Ok(Reply::Accepted),
+                })
+                .is_err()
+            {
+                break;
+            }
         }
     });
     let cfg = Config::from_toml(

@@ -2089,6 +2089,7 @@ fn multi_shard_seeded_virtual_clock_stateful_simulation() {
 
     let mut total_calls = 0usize;
     let mut total_quota_rejections = 0u64;
+    #[cfg(unix)]
     let mut total_direct_attaches = 0u64;
 
     for seed in config.seeds(0x534f_4d45_4950_0000, 0x9e37) {
@@ -2096,7 +2097,10 @@ fn multi_shard_seeded_virtual_clock_stateful_simulation() {
             run_seeded_runtime_simulation(seed, config.steps, config.tie_order, &contracts);
         total_calls += outcome.submitted_calls;
         total_quota_rejections += outcome.quota_rejections;
-        total_direct_attaches += outcome.direct_attaches;
+        #[cfg(unix)]
+        {
+            total_direct_attaches += outcome.direct_attaches;
+        }
     }
 
     if config.replay_seed.is_none() && config.seed_count >= 4 {

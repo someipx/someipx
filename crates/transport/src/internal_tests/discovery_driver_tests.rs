@@ -58,7 +58,6 @@ impl SdSocket for FaultSocket {
         self.inner.try_recv()
     }
 
-    #[cfg(unix)]
     fn nonblocking_descriptors(&self) -> Result<(UdpSocket, Option<UdpSocket>), Error> {
         self.inner.nonblocking_descriptors()
     }
@@ -142,7 +141,6 @@ fn fault_driver(
     (fault_drv, failures, peer)
 }
 
-#[cfg(unix)]
 async fn wait_for_queued_unicast<S: SdSocket>(driver: &DiscoveryDriver<S>) {
     let (unicast, _) = driver.socket.nonblocking_descriptors().unwrap();
     let observer = tokio::net::UdpSocket::from_std(unicast).unwrap();

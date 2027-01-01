@@ -81,17 +81,18 @@ impl Peer {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    pub fn write(&mut self, message: &ServerMessage) {
+    pub fn try_write(&mut self, message: &ServerMessage) -> std::io::Result<()> {
         let stream = if message.expected_lane() == Lane::Data {
             &mut self.data
         } else {
             &mut self.control
         };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        write_frame(stream, message, MAX_FRAME).unwrap();
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        write_frame(stream, message, MAX_FRAME)
+    }
+    pub fn write(&mut self, message: &ServerMessage) {
+        self.try_write(message).unwrap();
     }
 }
 pub(crate) async fn accept_async(

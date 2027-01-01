@@ -21,7 +21,7 @@ use someipx_wire::sd::OptionValue;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::net::UdpSocket;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -86,7 +86,7 @@ pub trait SdSocket {
     fn send_to(&self, bytes: &[u8], target: SocketAddr) -> Result<(), Error>;
     fn recv(&self, timeout: Duration) -> Result<Datagram, Error>;
     fn try_recv(&self) -> Result<Datagram, Error>;
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     fn nonblocking_descriptors(&self) -> Result<(UdpSocket, Option<UdpSocket>), Error>;
 }
 
@@ -111,7 +111,7 @@ impl SdSocket for DatagramSocket {
         DatagramSocket::try_recv(self)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     fn nonblocking_descriptors(&self) -> Result<(UdpSocket, Option<UdpSocket>), Error> {
         DatagramSocket::nonblocking_descriptors(self)
     }
@@ -823,7 +823,6 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         if self.has_more_inbound && !paused {
             return Ok(());
         }
-        let writable_needed = self.machine.has_ready_transmit(now);
         let delay = if paused {
             mono_to_duration(
                 self.machine
@@ -834,6 +833,7 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         };
         #[cfg(unix)]
         if let Some(readiness) = &self.readiness {
+            let writable_needed = self.machine.has_ready_transmit(now);
             let sleep = tokio::time::sleep(delay);
             tokio::pin!(sleep);
             tokio::select! {
