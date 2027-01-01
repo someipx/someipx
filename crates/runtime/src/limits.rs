@@ -21,8 +21,7 @@ pub const MAX_DISCOVERED_SERVICES: usize = 4096;
 /// Byte ceiling for metadata entries stored in the runtime resource registry.
 /// Easily accommodates tens of thousands of entries while bounding zero-payload floods.
 pub const REGISTRY_MEMORY_BYTES: usize = 32 * 1024 * 1024;
-/// Byte ceiling for pending centralized calls (metadata only; direct calls do not enter this map).
-/// Easily accommodates tens of thousands of concurrent calls while bounding metadata growth.
+/// Shared byte ceiling for centralized calls (metadata and requests) and queued publications.
 pub const CENTRALIZED_CALLS_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum outstanding timeout-triggered callback probes retained per application.
 pub const CALLBACK_PROBE_HISTORY: usize = 128;
@@ -43,6 +42,9 @@ pub const NETWORK_WRITER_ITEMS: usize = 128;
 pub const NETWORK_DATAGRAM_BURST: usize = 24;
 /// Maximum queued network event publications popped per runtime lock acquisition.
 pub const NETWORK_PUBLICATION_BATCH: usize = 32;
+/// Soft byte ceiling per dequeued network publication batch so staging in
+/// `event_bridge` stays bounded while always admitting at least one oversized TP item.
+pub const NETWORK_PUBLICATION_BATCH_BYTES: usize = 1024 * 1024;
 pub const REMOTE_CONCURRENT_CALLS: usize = 32;
 pub const UDP_PEERS: usize = 128;
 pub const UDP_PENDING_ROUTES: usize = 1024;

@@ -8,15 +8,13 @@ This document tracks the implementation status, validated scope, and remaining w
 
 The core daemon-centric and local-direct communication stack is implemented and validated:
 
-- Resident daemon (`someipxd`) runs stably with local IPC;
+- Resident daemon (`someipxd`) runs stably with local IPC; the OS-independent protocol state machines live in `crates/protocol`, and each domain shard runs exclusively on its owning reactor thread;
 - Rust and C99 applications attach independently for SOME/IP-SD discovery, events, RR/FF methods, and Field getter/setter/notifier operations;
 - Supports UDP, TCP, transparent SOME/IP-TP segmentation/reassembly, and TLS/DTLS secure channels;
 - Ships `someipx-gen` (`.sidl` + `profiles.toml`) for cross-language Rust, C99, and zero-dependency C++17 RAII (`--cpp-header`, `-std=c++17 -fno-exceptions -fno-rtti` safe) standard-type serialization;
-- Validated across local loopback, cross-VM regressions, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server and §5.1.6 ETS suites, plus a 6-hour physical dual-host Gigabit soak (Linux ARM64 ↔ Linux `x86_64`) with fault injection and restarts.
+- Current `v0.4.0` passes full local regression, offline multi-node deterministic simulations, all 10 `cargo-fuzz` targets, and offline SDK packaging checks. Earlier Linux ARM64 ↔ `x86_64` physical dual-host 6-hour soak, bidirectional vSomeIP 3.8.0 interoperability, TC8 §5.1.5 Server, and §5.1.6 ETS runs were measured on prior releases and remain to be re-run on `v0.4.0`.
 
 The main CI and macOS regression run independently. [Manual releases](validation/local.md#publishing-the-sdk-with-github-actions) publish Linux x86-64 and ARM64 first and add the macOS ARM64 archive to the same release after verification.
-
-The [local regression](validation/local.md) synchronizes the initial Offer in the ETS wrap fixture and the first notification in the direct event test.
 
 ### 1.1 Known Limits and Open Items
 
@@ -110,14 +108,14 @@ Of 64 requirements: **56 Implemented**, **8 Partial**, **0 Not Implemented**.
 | PR-045 Reassembly Timeout | Implemented | Per-domain timeout cleanup (including under delivery backpressure) tested locally & in 6-hour soak | Phase 2 target platforms |
 | PR-046 Capacity & Resources | Implemented | Verified TP capacity accounting across concurrent peers, batch growth, reordering and expiry. Slice-hold reuse protection, truncated-read release, full-table isolation, deployment-only `[runtime]` limits and per-session anti-noisy-neighbor quotas (`max_session_memory_bytes`, `max_session_pending_calls` isolating overflowing sessions with `ResourceExhausted`, returning strictly to zero on release/disconnect, and rejecting `[runtime]` on app `Attach`), per-`sx_app` 8 MiB C staging budget, and 4-target loopback delivery tested | Multi-peer mixed-load benchmarks |
 | PR-047 Phase 1 Byte Stream | Implemented | Byte-stream IPC/API verified across all four communication patterns | Additional transport mixes |
-| PR-048 Protocol Validation & Interop | Implemented | Independent peer & offline tests cover SD option bounds, TP overlap, nested payloads, bitfields, and deterministic mutation across all 12 E2E profiles; `crates/runtime/tests/stateful_simulation.rs` and `crates/protocol/tests/sd_stateful_simulation.rs` verify virtual-clock multi-shard `Runtime` and SOME/IP-SD state-machine invariants; all 8 `cargo-fuzz` targets under `fuzz/` (including stateful `runtime_stateful` and `sd_stateful`) ran with coverage-guided libFuzzer + LLVM ASAN with 0 crashes | Sustained multi-hour / CI fuzzing campaigns |
+| PR-048 Protocol Validation & Interop | Implemented | Independent peer & offline tests cover SD option bounds, TP overlap, nested payloads, bitfields, and deterministic mutation across all 12 E2E profiles; virtual-clock simulations across `crates/protocol`, `crates/runtime`, and `crates/sim` (including multi-node simulation and four bounded concurrency models) plus all 10 `cargo-fuzz` targets under `fuzz/` (LLVM ASAN) pass with 0 crashes | Sustained multi-hour / CI fuzzing campaigns and external peer re-runs on `v0.4.0` |
 
 ### 3.6 Extensibility, Security, and Diagnostics
 
 | Requirement | Status | Current Status & Tested Scope | Remaining Work |
 | --- | --- | --- | --- |
 | PR-049 External IAM Hook | Implemented | Unforgeable context propagation and policy contract verified via stub | Target vehicle IAM (outside Phase 1) |
-| PR-050 Malformed Input Defense | Implemented | Seeded mutation, 12-profile E2E mutation test, 8-target `cargo-fuzz` + LLVM ASAN (including stateful `runtime_stateful` and `sd_stateful`, 0 crashes), randomized `FastBuildHasher` HashDoS defense, full-table recovery, 300 s invalid-IPC stress, 7-probe C99/C++17 ASAN+UBSAN gate, `tests/integration/adversarial_flood.py` (concurrent high-density out-of-order/overlapping/oversized-offset UDP TP fragment floods, cookie-less/forged-cookie DTLS floods, slow half-open TLS/DTLS handshake storms, and malformed SD/SOME/IP floods alongside live UDP/TCP/TLS/DTLS RR/FF/Event/Field traffic with bounded memory and post-shutdown `someipxctl status` return to zero), and [6-hour physical fault-injection soak](validation/performance.md#six-hour-physical-soak) passed with zero leaks | Sustained multi-hour `cargo-fuzz` campaigns and target ECU stress qualification |
+| PR-050 Malformed Input Defense | Implemented | Seeded mutation, 12-profile E2E mutation test, 10-target `cargo-fuzz` + LLVM ASAN (including stateful `runtime_stateful`, `sd_stateful`, `method_direct_stateful`, and multi-node `integrated_stateful`, 0 crashes), randomized `FastBuildHasher` HashDoS defense, full-table recovery, 300 s invalid-IPC stress, 7-probe C99/C++17 ASAN+UBSAN gate, `tests/integration/adversarial_flood.py` (concurrent high-density out-of-order/overlapping/oversized-offset UDP TP fragment floods, cookie-less/forged-cookie DTLS floods, slow half-open TLS/DTLS handshake storms, and malformed SD/SOME/IP floods alongside live UDP/TCP/TLS/DTLS RR/FF/Event/Field traffic with bounded memory and post-shutdown `someipxctl status` return to zero), and [6-hour physical fault-injection soak](validation/performance.md#six-hour-physical-soak) passed with zero leaks | Sustained multi-hour `cargo-fuzz` campaigns and target ECU stress qualification |
 | PR-051 TLS & DTLS | Implemented | Cert/mTLS checks, RFC 6347 stateless DTLS cookie exchange (with spoofed-flood unit test), slow-handshake cancel, weak-cipher exclusion, online cert reload, and live Linux ARM64 SoftHSMv2 + OpenSSL 3.5 `pkcs11-provider` TLS/DTLS mTLS handshake & reload verified; [physical dual-host](validation/local.md#physical-dual-host-validation) verified bidirectional traffic and expired/untrusted/wrong-name rejection | Physical hardware HSM, Phase 2 platforms, third-party TLS/DTLS interop |
 | PR-052 Diagnostic Data Protection | Implemented | Snapshot redaction, zero payload/key retention in logs and flight recorder, and log-failure resilience tested | Real full-filesystem recovery re-check |
 | PR-053 Logging & Fault Correlation | Partial | Verified unified pluggable logging (default `stderr`, explicit rotating files, Rust/C external callbacks, `[sdk.logging]` on blocking and C SDK connects, dual timestamps, hex protocol IDs, configurable lock-free rate limiting, live level control), zero-disk-I/O flight recorder (`someipxctl events`), centralized call correlation (including inbound/outbound `peer`/`cli`/`ses` and updated `call_reason` mapping), and redacted security-reload stage errors, local direct-channel, inbound connection-cap, non-TP byte-budget, multicast decode/receiver-task, SD invalid-option/retry-exhaustion, admin/observer denial, SDK background-disconnect, and hot-path rate-limited fault logging | Target-ECU measurement and log-storage stress qualification |
@@ -152,43 +150,15 @@ Detailed validation procedures and scopes live in [Local Regression](validation/
 4. **Linux/macOS & constrained `aarch64` deployment**: End-to-end target deployment, resource footprint, and exit qualification.
 
 ### 4.2 Expanded Validation Scope
-1. **Physical dual-host topologies**: Expand beyond the Linux ARM64 ↔ `x86_64` test bench ([dual-host results](validation/local.md#physical-dual-host-validation)) to automotive ECUs.
+1. **`v0.4.0` cross-host and external-peer re-validation**: Re-run physical Linux ARM64 ↔ `x86_64` functional, E2E, security, multi-domain centralized RR paired benchmarks, 6-hour soak, bidirectional vSomeIP 3.8.0 interoperability, and external TC8 §5.1.5 Server tests on `v0.4.0`.
 2. **Multi-NIC / VLAN / IPv6 physical networks**: Real multi-NIC VLAN isolation, IP changes, and repeated link toggles.
 3. **High-concurrency TP & complex races**: Evaluate multi-session same-source bursts, extend 100 Hz × 16 × 64 KiB validation on the four-core Cortex-A72 beyond the verified 10/10 zero-loss 3 s bursts to sustained long-duration runs, and expand secure multi-group unsubscribe + Field initial-value races.
-4. **Malformed input (Fuzz)**: `tests/integration/adversarial_flood.py` covers concurrent high-density UDP TP fragment floods, TLS/DTLS slow-handshake and forged-cookie storms, and malformed SD/SOME/IP floods alongside live traffic across all four transports; all 8 `cargo-fuzz` targets under `fuzz/` (including virtual-clock stateful `runtime_stateful` and `sd_stateful`) completed coverage-guided + ASAN campaigns with zero crashes, while sustained multi-hour corpus campaigns and multi-hour physical-NIC flood runs remain open.
+4. **Malformed input (Fuzz)**: `tests/integration/adversarial_flood.py` covers concurrent high-density UDP TP fragment floods, TLS/DTLS slow-handshake and forged-cookie storms, and malformed SD/SOME/IP floods alongside live traffic across all four transports; all 10 `cargo-fuzz` targets under `fuzz/` completed coverage-guided + ASAN campaigns with zero crashes, while sustained multi-hour corpus campaigns and multi-hour physical-NIC flood runs remain open.
 5. **E2E & real ECU qualification**: CP/AP wire interop and final `Q01`–`Q03` qualification on target ECUs.
 
 ### 4.3 External Inputs Pending Confirmation
 1. Target ECU hardware, topology, and benchmark baselines (to finalize `Q01`–`Q03` and the 200 ms `Q04` boundaries).
 2. Target ECU E2E configs, service definitions, and peer toolchain versions.
-
-<a id="core-migration"></a>
-### 4.4 Protocol core migration handoff
-
-**Start with Stage 3 only.** Stages 0–2 passed independent architectural review. The connection replacement and pending write findings are closed. Start from the repository state containing this handoff. Record `git rev-parse HEAD` and check `git status --short` before editing. The earlier revision `0a33f60` is the SD comparison baseline.
-
-Read [AGENTS.md](../../AGENTS.md), the [product boundary](requirements.md#15-product-positioning-and-scope-boundaries), the [ownership model](design.md#protocol-core) and the [stage checks](validation/local.md#core-checks).
-
-#### Stage 3 scope and delivery
-
-1. Cover PR-008 through PR-012, PR-020 through PR-026 and PR-032 through PR-036. Trace provider eligibility and generation changes in [registry](../../crates/runtime/src/registry.rs) and [service state](../../crates/runtime/src/service_state.rs). Extract the decisions governing availability, Offer, StopOffer and token revocation first.
-2. Follow `subscription_intents`, `field_initial_values` and the [event bridge](../../crates/daemon/src/event_bridge.rs) through shared Eventgroup references, initial delivery and Field cache commits. Keep I/O and resource ownership in the runtime and drivers. Preserve generation checks, pending write cancellation and isolation of unrelated services.
-3. Run the [Stage 3 cases and delivery checks](validation/local.md#core-stage-checks). Update both languages, report the changed ownership, removed entry points, reproducible cases and outstanding checks, then stop for independent review. Stage 4 starts after Stage 3 passes review.
-
-#### Completed in the first round
-
-- Stage 0 established a [repeatable SD comparison](../../scripts/verify-sd-baseline.py). See [local results and limits](validation/local.md#core-first-results).
-- Stage 1 introduced [shared simulation primitives](../../crates/sim/src/lib.rs) for tests and fuzzing, and [protocol time and identities](../../crates/protocol/src/lib.rs). [Runtime](../../crates/runtime/tests/stateful_simulation.rs) and [SD](../../crates/protocol/tests/sd_stateful_simulation.rs) share seed replay and retain independent assertions.
-- Stage 2 moved SD decisions into [SdMachine](../../crates/protocol/src/sd/mod.rs). [DiscoveryDriver](../../crates/transport/src/discovery.rs) owns socket I/O. The daemon synchronizes snapshots and enforces association lifetimes. Simulation and [SD fuzzing](../../fuzz/fuzz_targets/sd_stateful.rs) use the same machine. The old engine, simulated backend and duplicate wire timers were removed.
-- Physical Linux ARM64 and x86_64 node tests, embedded ECU testing and multi-hour runs of the migrated implementation remain open.
-
-#### Later stages
-
-- **Stage 4, calls and direct transport.** Align terminal decisions across `remove_call` in [routing](../../crates/runtime/src/routing.rs), `response_mismatch` in [outbound](../../crates/daemon/src/outbound.rs), [SDK calls](../../crates/sdk-rs/src/methods.rs) and [direct replies](../../crates/sdk-rs/src/direct/calls.rs). Separate endpoint operations from the [direct coordinator](../../crates/runtime/src/direct.rs). Preserve resource ownership in the proxy, IPC and SDK. Cover PR-027 through PR-031 and PR-064.
-- **Stage 5, combined simulation.** Connect multi-node SD, routing, subscriptions, Fields, calls and real TP reassembly. Add fault injection, minimal failing sequences and bounded concurrency models. Turn model counterexamples into implementation regressions.
-- **Stage 6, resources.** Trace acquisition, transfer, release and recovery from rejection for registry, calls and results, followed by publications, Fields, TP, SD and direct grants. Reconcile PR-046 and PR-059 charges. Measure the count and byte cost of distinct keys in a long-lived `Writer.superseded` and check reclamation on exit against the [first-round measurement](validation/local.md#core-first-results). Use internal inspection for deployment sizing first. New public CLI, configuration or preallocation policies require separate requirements and acceptance criteria.
-- **Stage 7, execution.** Measure same-thread execution, cross-thread waits and timer lag before changing [shards](../../crates/runtime/src/shard.rs), [execution](../../crates/daemon/src/execution.rs), [IPC dispatch](../../crates/daemon/src/ipc_session.rs) and [cross-shard disconnect](../../crates/runtime/src/lib.rs). Verify admission closure and cleanup acknowledgements, then migrate all writers and snapshot reads. Evaluate route caching last. Removing locks or reducing lock counts alone cannot establish success.
-- **Stage 8, system validation.** Repeat package, external peer and ECU checks using [local validation](validation/local.md), [interoperability](validation/interop.md), [TC8](validation/tc8.md) and [performance](validation/performance.md). List unavailable environments under §4.1–4.3. Platform ports remain separate work.
 
 ---
 

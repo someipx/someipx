@@ -484,6 +484,20 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         self.machine.has_subscription(key, group)
     }
 
+    pub fn is_unsubscribing(&self, key: ServiceKey, group: u16) -> bool {
+        self.machine.is_unsubscribing(key, group)
+    }
+
+    pub fn subscription_attempt_state(
+        &self,
+        key: ServiceKey,
+        group: u16,
+        generation: someipx_protocol::id::SdSubscriptionGeneration,
+    ) -> Option<someipx_protocol::sd::SdSubscriptionAttemptState> {
+        self.machine
+            .subscription_attempt_state(key, group, generation)
+    }
+
     pub fn next_event(&mut self) -> Option<SdEvent> {
         self.machine.next_event()
     }
@@ -570,9 +584,9 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         ttl: u32,
         endpoints: Vec<OptionValue>,
         allow_multicast: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<someipx_protocol::id::SdSubscriptionGeneration, Error> {
         let now = self.now();
-        self.machine.subscribe(
+        let generation = self.machine.subscribe(
             now,
             key,
             group,
@@ -586,7 +600,7 @@ impl<S: SdSocket> DiscoveryDriver<S> {
             self.flush_outbound_with(&mut NoopSync)?;
         }
         self.emit_diagnostics();
-        Ok(())
+        Ok(generation)
     }
 
     pub fn request_initial_value(&mut self, key: ServiceKey, group: u16) -> Result<(), Error> {

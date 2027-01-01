@@ -1039,7 +1039,10 @@ async fn last_fragment_of_a_full_udp_burst_does_not_defer_completion() {
     socket.writable().await.unwrap();
     // Small datagrams keep the full burst below socket buffer limits.
     let size = 16 * NETWORK_DATAGRAM_BURST;
+    let origin = Instant::now();
     let job = SendJob {
+        job_id: 1,
+        origin,
         runtime_call: None,
         binding: Rc::new(definition(&ctx, address.port())),
         _permit: Rc::new(Reservation {
@@ -1120,21 +1123,30 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
                 return_code: return_code::OK,
                 payload: vec![7; 1024].into(),
             };
+            let origin = Instant::now();
             let sent = Rc::new(Cell::new(None));
             let permit = Rc::new(Reservation {
                 used: Rc::new(Cell::new(1024)),
                 bytes: 1024,
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = origin + Duration::from_secs(2);
             let (result, mut reply) = oneshot::channel();
-            let key = PendingKey::from_message(&request);
-            let mut pending = HashMap::from([(
+            let key = pending_key_of(&request);
+            let mut core =
+                OutboundAssociationCore::new(1, OUTBOUND_PENDING_CALLS, UDP_RETIRED_SOCKETS);
+            core.insert_pending(
                 key,
-                PendingRequest {
+                1,
+                request.interface_version,
+                false,
+                fine_from_instant(origin, deadline),
+                None,
+            );
+            let mut pending_res = HashMap::from([(
+                key,
+                PendingResources {
+                    job_id: 1,
                     result,
-                    header: request.clone(),
-                    deadline,
-                    ff: false,
                     sent: sent.clone(),
                     _permit: permit.clone(),
                 },
@@ -1145,6 +1157,8 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
                     .unwrap()
                     .writer
                     .send(SendJob {
+                        job_id: 1,
+                        origin,
                         runtime_call: None,
                         binding: Rc::new(def.clone()),
                         _permit: permit,
@@ -1189,15 +1203,18 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
             )
             .await
             .unwrap();
-            assert!(matches!(sent_event, Some(Event::Sent(k)) if k == key));
+            assert!(matches!(sent_event, Some(Event::Sent(k, 1)) if k == key));
             assert!(sent.get().is_some());
-            let mut ids = RequestIds {
-                next: 1,
-                ordinary_e2e_highest: HashMap::new(),
-                retired: VecDeque::new(),
-            };
-            handle_event(early, &def, &mut pending, &mut connection, &mut ids);
-            assert!(pending.contains_key(&key));
+            handle_event(
+                early,
+                &def,
+                origin,
+                &mut core,
+                &mut pending_res,
+                &mut connection,
+            );
+            assert!(pending_res.contains_key(&key));
+            assert_eq!(core.pending_len(), 1);
             assert!(matches!(
                 reply.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -1212,13 +1229,27 @@ async fn response_requires_completed_send_at_reception_not_event_processing() {
             .unwrap();
             // The writer's Sent event is still unprocessed. Its queue ordering
             // must not cause a valid response to be rejected.
-            handle_event(complete, &def, &mut pending, &mut connection, &mut ids);
+            handle_event(
+                complete,
+                &def,
+                origin,
+                &mut core,
+                &mut pending_res,
+                &mut connection,
+            );
             assert_eq!(
                 reply.await.unwrap().unwrap().unwrap().payload.as_ref(),
                 b"complete"
             );
-            assert!(pending.is_empty());
-            handle_event(sent_event, &def, &mut pending, &mut connection, &mut ids);
+            assert!(core.is_pending_empty());
+            handle_event(
+                sent_event,
+                &def,
+                origin,
+                &mut core,
+                &mut pending_res,
+                &mut connection,
+            );
         })
         .await;
 }
@@ -1288,12 +1319,15 @@ async fn queued_and_pending_writes_retire_on_network_generation_change() {
             let mut connection = stream(gate, diagnostic, None, Default::default()).await;
             let used = Rc::new(Cell::new(2));
             let mut completions = Vec::new();
+            let origin = Instant::now();
             for session_id in 1..=2 {
                 let sent = Rc::new(Cell::new(None));
                 completions.push(sent.clone());
                 connection
                     .writer
                     .send(SendJob {
+                        job_id: u64::from(session_id),
+                        origin,
                         runtime_call: None,
                         binding: definition.clone(),
                         _permit: Rc::new(Reservation {
@@ -1366,7 +1400,10 @@ async fn send_completion_is_per_job_and_not_set_for_cancelled_or_failed_writes()
             });
             let (socket, mut peer) = tokio::io::duplex(64);
             let mut connection = stream(socket, diagnostic, None, Default::default()).await;
+            let origin = Instant::now();
             let make_job = |id, cancelled| SendJob {
+                job_id: u64::from(id),
+                origin,
                 runtime_call: None,
                 binding: Rc::new(definition(&ctx, 12346)),
                 _permit: Rc::new(Reservation {
@@ -1404,7 +1441,7 @@ async fn send_completion_is_per_job_and_not_set_for_cancelled_or_failed_writes()
             assert_eq!(frame[16], 2); // The cancelled job sent no bytes.
             assert!(matches!(
                 connection.events.recv().await,
-                Some(Event::Sent(k)) if k.session_id == 2
+                Some(Event::Sent(k, 2)) if k.session_id == 2
             ));
             assert!(cancelled_sent.get().is_none());
             assert!(successful_sent.get().is_some());
@@ -2022,7 +2059,8 @@ async fn shared_association_uses_calling_service_ordinary_e2e_contract() {
 async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
     let ctx = test_ctx();
     let def = definition(&ctx, 12345);
-    let now = Instant::now();
+    let origin = Instant::now();
+    let now = origin;
     let deadline = now + Duration::from_secs(2);
     let used = Rc::new(Cell::new(0));
     let mk_permit = || {
@@ -2046,52 +2084,76 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
         message_type: message_type::REQUEST_NO_RETURN,
         ..rr_header.clone()
     };
-    let rr_key = PendingKey::from_message(&rr_header);
-    let ff_key = PendingKey::from_message(&ff_header);
+    let rr_key = pending_key_of(&rr_header);
+    let ff_key = pending_key_of(&ff_header);
     let (rr_tx, mut rr_rx) = oneshot::channel();
     let (ff_tx, ff_rx) = oneshot::channel();
-    let mut pending = HashMap::from([
+    let mut core = OutboundAssociationCore::new(1, OUTBOUND_PENDING_CALLS, UDP_RETIRED_SOCKETS);
+    let now_fine = fine_from_instant(origin, now);
+    let dl_fine = fine_from_instant(origin, deadline);
+    core.insert_pending(
+        rr_key,
+        1,
+        rr_header.interface_version,
+        false,
+        dl_fine,
+        Some(now_fine),
+    );
+    core.insert_pending(
+        ff_key,
+        2,
+        ff_header.interface_version,
+        true,
+        dl_fine,
+        Some(now_fine),
+    );
+    let mut pending_res = HashMap::from([
         (
             rr_key,
-            PendingRequest {
+            PendingResources {
+                job_id: 1,
                 result: rr_tx,
-                header: rr_header.clone(),
-                deadline,
-                ff: false,
-                sent: Rc::new(Cell::new(Some(now))),
+                sent: Rc::new(Cell::new(Some(now_fine))),
                 _permit: mk_permit(),
             },
         ),
         (
             ff_key,
-            PendingRequest {
+            PendingResources {
+                job_id: 2,
                 result: ff_tx,
-                header: ff_header.clone(),
-                deadline,
-                ff: true,
-                sent: Rc::new(Cell::new(Some(now))),
+                sent: Rc::new(Cell::new(Some(now_fine))),
                 _permit: mk_permit(),
             },
         ),
     ]);
     let mut connection = None;
-    let mut ids = RequestIds {
-        next: 1,
-        ordinary_e2e_highest: HashMap::new(),
-        retired: VecDeque::new(),
-    };
 
-    // Completing the FF send for method 2 must not touch the pending RR call on method 1.
+    // Completing the FF send with wrong job_id must be ignored.
     handle_event(
-        Some(Event::Sent(ff_key)),
+        Some(Event::Sent(ff_key, 99)),
         &def,
-        &mut pending,
+        origin,
+        &mut core,
+        &mut pending_res,
         &mut connection,
-        &mut ids,
+    );
+    assert!(pending_res.contains_key(&ff_key));
+    assert_eq!(core.pending_len(), 2);
+
+    // Completing the FF send for method 2 with exact job_id must not touch the pending RR call on method 1.
+    handle_event(
+        Some(Event::Sent(ff_key, 2)),
+        &def,
+        origin,
+        &mut core,
+        &mut pending_res,
+        &mut connection,
     );
     assert!(ff_rx.await.unwrap().unwrap().is_none());
-    assert!(pending.contains_key(&rr_key));
-    assert!(!pending.contains_key(&ff_key));
+    assert!(pending_res.contains_key(&rr_key));
+    assert!(!pending_res.contains_key(&ff_key));
+    assert_eq!(core.pending_len(), 1);
 
     // Responses with a wrong service_id or method_id (same client_id + session_id) must be ignored.
     let wrong_service = Message {
@@ -2108,18 +2170,21 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
     handle_event(
         Some(Event::Message(wrong_service, after)),
         &def,
-        &mut pending,
+        origin,
+        &mut core,
+        &mut pending_res,
         &mut connection,
-        &mut ids,
     );
     handle_event(
         Some(Event::Message(wrong_method, after)),
         &def,
-        &mut pending,
+        origin,
+        &mut core,
+        &mut pending_res,
         &mut connection,
-        &mut ids,
     );
-    assert!(pending.contains_key(&rr_key));
+    assert!(pending_res.contains_key(&rr_key));
+    assert_eq!(core.pending_len(), 1);
     assert!(matches!(
         rr_rx.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -2134,11 +2199,12 @@ async fn ff_sent_event_and_mismatched_response_only_match_exact_pending_key() {
     handle_event(
         Some(Event::Message(ok_reply, after)),
         &def,
-        &mut pending,
+        origin,
+        &mut core,
+        &mut pending_res,
         &mut connection,
-        &mut ids,
     );
-    assert!(pending.is_empty());
+    assert!(core.is_pending_empty());
     assert_eq!(
         rr_rx.await.unwrap().unwrap().unwrap().payload.as_ref(),
         b"matched"
@@ -2905,7 +2971,7 @@ async fn connected_udp_yields_across_short_batches_before_next_burst() {
 async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let runtime = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let runtime = std::sync::Arc::new(someipx_runtime::Runtime::with_shards(1, 2));
             let daemon = crate::context::DaemonContext::new(std::sync::Arc::clone(&runtime));
             let (configuration, config_worker) = crate::Configuration::new(
                 someipx_config::ConfigStore::new(),
@@ -2914,7 +2980,6 @@ async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
             .unwrap();
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let pool = crate::execution::WorkerPool::start(
-                2,
                 std::sync::Arc::clone(&daemon),
                 configuration.clone(),
                 crate::ipc_session::AdminPolicy::for_current_user(),
@@ -3003,7 +3068,7 @@ async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
 async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let runtime = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let runtime = std::sync::Arc::new(someipx_runtime::Runtime::with_shards(1, 2));
             let daemon = crate::context::DaemonContext::new(std::sync::Arc::clone(&runtime));
             let (configuration, config_worker) = crate::Configuration::new(
                 someipx_config::ConfigStore::new(),
@@ -3012,7 +3077,6 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
             .unwrap();
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let pool = crate::execution::WorkerPool::start(
-                2,
                 std::sync::Arc::clone(&daemon),
                 configuration.clone(),
                 crate::ipc_session::AdminPolicy::for_current_user(),
@@ -3070,6 +3134,7 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
             .await
             .unwrap();
 
+            let origin = Instant::now();
             for session_id in 1..=200u16 {
                 let sent = Rc::new(Cell::new(None));
                 let request = Message {
@@ -3082,24 +3147,22 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
                     return_code: return_code::OK,
                     payload: vec![session_id as u8; 8].into(),
                 };
-                let (result_tx, _result_rx) = oneshot::channel();
-                let pending = PendingRequest {
-                    header: Message {
-                        payload: Default::default(),
-                        ..request.clone()
-                    },
-                    ff: false,
-                    sent: sent.clone(),
-                    result: result_tx,
-                    deadline: Instant::now() + Duration::from_secs(2),
-                    _permit: Rc::new(Reservation {
-                        used: Rc::new(Cell::new(8)),
-                        bytes: 8,
-                    }),
-                };
+                let key = pending_key_of(&request);
+                let mut core =
+                    OutboundAssociationCore::new(1, OUTBOUND_PENDING_CALLS, UDP_RETIRED_SOCKETS);
+                core.insert_pending(
+                    key,
+                    u64::from(session_id),
+                    request.interface_version,
+                    false,
+                    fine_from_instant(origin, Instant::now() + Duration::from_secs(2)),
+                    None,
+                );
                 connection
                     .writer
                     .send(SendJob {
+                        job_id: u64::from(session_id),
+                        origin,
                         runtime_call: None,
                         binding: def.clone(),
                         _permit: Rc::new(Reservation {
@@ -3107,7 +3170,7 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
                             bytes: 8,
                         }),
                         cancelled: Rc::new(Cell::new(false)),
-                        sent,
+                        sent: sent.clone(),
                         message: request,
                         ff: false,
                         stream_offset: 0,
@@ -3126,9 +3189,15 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
                 let Event::Message(reply, received_at) = event else {
                     panic!("expected reply message");
                 };
+                if let Some(written_at) = sent.get() {
+                    core.mark_send_completed(key, u64::from(session_id), written_at);
+                }
                 assert_eq!(
-                    response_mismatch(&reply, received_at, &pending),
-                    None,
+                    core.check_response_match(
+                        &wire_header(&reply),
+                        fine_from_instant(origin, received_at),
+                    ),
+                    Ok(()),
                     "fast cross-core reply must not fail before_send_completed"
                 );
             }
@@ -3284,7 +3353,7 @@ struct OffloadTestHarness {
 #[cfg(unix)]
 impl OffloadTestHarness {
     fn start(workers: usize) -> Self {
-        let runtime = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+        let runtime = std::sync::Arc::new(someipx_runtime::Runtime::with_shards(1, workers));
         let daemon = crate::context::DaemonContext::new(std::sync::Arc::clone(&runtime));
         let (configuration, config_worker) = crate::Configuration::new(
             someipx_config::ConfigStore::new(),
@@ -3293,7 +3362,6 @@ impl OffloadTestHarness {
         .unwrap();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let pool = crate::execution::WorkerPool::start(
-            workers,
             std::sync::Arc::clone(&daemon),
             configuration.clone(),
             crate::ipc_session::AdminPolicy::for_current_user(),
@@ -3894,6 +3962,8 @@ async fn offloaded_udp_tp_partial_batch_would_block_and_errors_preserve_segments
             raw.connect(raw_peer.local_addr().unwrap()).unwrap();
             let err_handle = UdpSocketHandle::offloaded(Rc::new(raw));
             let err_job = SendJob {
+                job_id: 1,
+                origin: Instant::now(),
                 runtime_call: None,
                 binding: Rc::new(definition(
                     &harness.ctx,
@@ -4728,6 +4798,255 @@ async fn udp_expired_while_waiting_writable_does_not_transmit_and_keeps_connecti
                 echo_thread.join().unwrap();
                 harness.shutdown();
             }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn same_microsecond_opposite_order_and_different_peers_same_id_are_isolated() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // 1) Sub-microsecond opposite ordering on FineMonoTime: two instants inside the
+            // same microsecond (1000.001us vs 1000.002us) never collapse to admit an early reply.
+            let ctx = test_ctx();
+            let def = definition(&ctx, 12345);
+            let origin = Instant::now();
+            let mut core =
+                OutboundAssociationCore::new(1, OUTBOUND_PENDING_CALLS, UDP_RETIRED_SOCKETS);
+            let req = Message {
+                service_id: 0x1234,
+                method_id: 1,
+                client_id: 0x0010,
+                session_id: 7,
+                interface_version: 1,
+                message_type: message_type::REQUEST,
+                return_code: return_code::OK,
+                payload: Default::default(),
+            };
+            let key = pending_key_of(&req);
+            let dl = FineMonoTime::from_nanos(5_000_000);
+            core.insert_pending(
+                key,
+                1,
+                1,
+                false,
+                dl,
+                Some(FineMonoTime::from_nanos(1_000_002)),
+            );
+            let early_hdr = wire_header(&Message {
+                message_type: message_type::RESPONSE,
+                ..req.clone()
+            });
+            // Early reply 1ns before write within same microsecond -> ignored, slot preserved.
+            assert_eq!(
+                core.on_response(
+                    &early_hdr,
+                    FineMonoTime::from_nanos(1_000_001),
+                    FineMonoTime::from_nanos(1_500_000),
+                ),
+                OutboundResponseDecision::Ignored(
+                    someipx_protocol::outbound::ResponseMismatch::BeforeSendCompleted
+                )
+            );
+            assert_eq!(core.pending_len(), 1);
+            // Same microsecond, 1ns after write -> succeeds.
+            assert_eq!(
+                core.on_response(
+                    &early_hdr,
+                    FineMonoTime::from_nanos(1_000_003),
+                    FineMonoTime::from_nanos(1_500_000),
+                ),
+                OutboundResponseDecision::Complete {
+                    key,
+                    job_id: 1,
+                    terminal: TerminalKind::Response(someipx_protocol::call::ReplyKind::Response),
+                }
+            );
+            assert!(core.is_pending_empty());
+
+            // 2) Two distinct UDP peers serving the exact same (service, method) and receiving
+            // the same session_id=1 must remain strictly isolated by association/peer.
+            let peer_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port_a = peer_a.local_addr().unwrap().port();
+            let port_b = peer_b.local_addr().unwrap().port();
+            let client_a = client(&ctx, definition(&ctx, port_a), 1);
+            let client_b = client(&ctx, definition(&ctx, port_b), 1);
+
+            let task_a = tokio::task::spawn_local(async move {
+                client_a
+                    .call(
+                        None,
+                        1,
+                        b"for-a".to_vec(),
+                        None,
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+            });
+            let task_b = tokio::task::spawn_local(async move {
+                client_b
+                    .call(
+                        None,
+                        1,
+                        b"for-b".to_vec(),
+                        None,
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+            });
+
+            let mut buf_a = [0u8; 256];
+            let mut buf_b = [0u8; 256];
+            let (na, src_a) =
+                tokio::time::timeout(Duration::from_secs(2), peer_a.recv_from(&mut buf_a))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (nb, src_b) =
+                tokio::time::timeout(Duration::from_secs(2), peer_b.recv_from(&mut buf_b))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let msg_a = Message::decode(&buf_a[..na], usize::MAX, Default::default()).unwrap();
+            let msg_b = Message::decode(&buf_b[..nb], usize::MAX, Default::default()).unwrap();
+            assert_eq!(msg_a.session_id, 1);
+            assert_eq!(msg_b.session_id, 1);
+
+            // Reply from peer_b first, then peer_a; each caller must receive only its own peer's payload.
+            let reply_b = Message {
+                message_type: message_type::RESPONSE,
+                payload: b"from-b".to_vec().into(),
+                ..msg_b
+            };
+            peer_b
+                .send_to(&reply_b.encode().unwrap(), src_b)
+                .await
+                .unwrap();
+            let reply_a = Message {
+                message_type: message_type::RESPONSE,
+                payload: b"from-a".to_vec().into(),
+                ..msg_a
+            };
+            peer_a
+                .send_to(&reply_a.encode().unwrap(), src_a)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                task_a.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"from-a"
+            );
+            assert_eq!(
+                task_b.await.unwrap().unwrap().unwrap().payload.as_ref(),
+                b"from-b"
+            );
+            let _ = (def, origin);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn old_tcp_connection_late_reply_cannot_complete_new_connection_request() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let ctx = test_ctx();
+            let interface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let text = format!(
+                "schema_version=1\n[[domains]]\nname='d'\ninterface='{interface}'\naddress='127.0.0.1'\n[[remote_services]]\ndomain='d'\nservice_id=0x3199\ninstance_id=1\nmajor=1\naddress='127.0.0.1'\ntcp_port={port}\n[[remote_services.methods]]\nid=1\ntransport='tcp'\n[remote_services.methods.e2e]\nprofile='p04'\ndata_id=1\noffset=64\nmax_delta_counter=1\n"
+            );
+            let doc = someipx_config::ConfigDocument::parse("tcp-late.toml", &text).unwrap();
+            let route = crate::remote::Route::from_config(&doc.remote_services[0]).unwrap();
+            let outbound = Outbound::new(ctx.clone(), route, &doc.domains[0], None);
+            let client_id = 0x0063;
+            let p_max = ordinary_prefix(client_id, u16::MAX, message_type::REQUEST);
+            let p_wrap = ordinary_prefix(client_id, 1, message_type::REQUEST);
+
+            let server = tokio::task::spawn_local(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let mut hdr = [0u8; 16];
+                s1.read_exact(&mut hdr).await.unwrap();
+                let len1 = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize - 8;
+                let mut body1 = vec![0u8; len1];
+                s1.read_exact(&mut body1).await.unwrap();
+                let mut wire1 = hdr.to_vec();
+                wire1.extend_from_slice(&body1);
+                let req1 = Message::decode(&wire1, usize::MAX, Default::default()).unwrap();
+                assert_eq!(req1.session_id, u16::MAX);
+                let reply1 = Message {
+                    message_type: message_type::RESPONSE,
+                    return_code: return_code::OK,
+                    payload: b"conn1-ok".to_vec().into(),
+                    ..req1
+                };
+                s1.write_all(&reply1.encode().unwrap()).await.unwrap();
+
+                // Second call wraps session_id -> rotates to connection 2!
+                let (mut s2, _) = listener.accept().await.unwrap();
+                s2.read_exact(&mut hdr).await.unwrap();
+                let len2 = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize - 8;
+                let mut body2 = vec![0u8; len2];
+                s2.read_exact(&mut body2).await.unwrap();
+                let mut wire2 = hdr.to_vec();
+                wire2.extend_from_slice(&body2);
+                let req2 = Message::decode(&wire2, usize::MAX, Default::default()).unwrap();
+                assert_eq!(req2.session_id, 1);
+
+                // Attempt to inject a spoofed late reply with req2's exact IDs on OLD connection 1.
+                let stale = Message {
+                    message_type: message_type::RESPONSE,
+                    return_code: return_code::OK,
+                    payload: b"stale-conn1".to_vec().into(),
+                    ..req2.clone()
+                };
+                let _ = s1.write_all(&stale.encode().unwrap()).await;
+
+                // Send legitimate reply on NEW connection 2.
+                let fresh = Message {
+                    message_type: message_type::RESPONSE,
+                    return_code: return_code::OK,
+                    payload: b"fresh-conn2".to_vec().into(),
+                    ..req2
+                };
+                s2.write_all(&fresh.encode().unwrap()).await.unwrap();
+            });
+
+            let first = outbound
+                .call(
+                    None,
+                    1,
+                    b"one".to_vec(),
+                    Some(p_max),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.payload.as_ref(), b"conn1-ok");
+
+            let second = outbound
+                .call(
+                    None,
+                    1,
+                    b"two".to_vec(),
+                    Some(p_wrap),
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.payload.as_ref(), b"fresh-conn2");
+            server.await.unwrap();
         })
         .await;
 }

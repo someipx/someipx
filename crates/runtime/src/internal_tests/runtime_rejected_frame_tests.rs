@@ -45,7 +45,7 @@ fn rejected_reply_reports_resource_failure_to_both_sides_without_dispatch_or_rep
             },
         )
         .unwrap();
-    let token = *runtime.test_sole_shard().calls.keys().next().unwrap();
+    let token = *runtime.test_sole_shard().calls.iter().next().unwrap().0;
     let rejected = Request {
         id: 20,
         session: Some(provider.session()),
@@ -65,8 +65,8 @@ fn rejected_reply_reports_resource_failure_to_both_sides_without_dispatch_or_rep
         rejected.clone(),
         Error::new(ErrorCode::ResourceExhausted, "receive bytes"),
     );
-    assert!(!runtime.test_sole_shard().calls.contains_key(&token));
-    assert!(provider.0.admission.lock().seen.contains(20));
+    assert!(runtime.test_sole_shard().calls.get(token).is_none());
+    assert!(provider.0.admission.lock().highest_seen() >= 20);
     loop {
         if let ServerMessage::Result { id: 10, result } = consumer_rx.try_recv().unwrap() {
             assert_eq!(result.unwrap_err().code, ErrorCode::ResourceExhausted);

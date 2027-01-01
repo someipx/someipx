@@ -342,7 +342,7 @@ impl CallLedger {
 }
 
 struct SimWorld {
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
     contracts: SimContracts,
     clock: SharedVirtualClock,
     allow_direct: Arc<AtomicBool>,
@@ -366,7 +366,7 @@ impl SimWorld {
         let base = Instant::now();
         let clock = SharedVirtualClock::new();
         let allow_direct = Arc::new(AtomicBool::new(true));
-        let runtime = Runtime::with_config(
+        let runtime = Arc::new(Runtime::with_config(
             boot,
             RuntimeConfig {
                 worker_count: 4,
@@ -376,7 +376,7 @@ impl SimWorld {
                 clock: Some(clock.instant_adapter(base)),
                 ..RuntimeConfig::default()
             },
-        );
+        ));
         runtime.set_authorizer(Box::new(ToggleAuthorizer {
             allow_direct: Arc::clone(&allow_direct),
         }));
@@ -1310,7 +1310,7 @@ impl SimWorld {
                     }
                 }
                 let dom = &self.contracts.domains[rng.range(self.contracts.domains.len())];
-                let _ = self.runtime.take_network_publications(dom, 8);
+                let _ = self.runtime.take_network_publications(dom, 8, usize::MAX);
                 let _ = self
                     .runtime
                     .field_initial_values(&svc, &[EVENT_1, FIELD_NOTIFIER]);
@@ -1422,11 +1422,12 @@ impl SimWorld {
                 if inv.fire_and_forget && rng.bool_pct(80) {
                     return;
                 }
-                let (msg_type, rc) = match rng.range(5) {
+                let (msg_type, rc) = match rng.range(6) {
                     0..=2 => (message_type::RESPONSE, return_code::OK),
                     3 => (message_type::ERROR, return_code::NOT_OK),
+                    4 => (message_type::ERROR, return_code::OK),
                     // PRS_SOMEIP_00191: TIMEOUT/NOT_REACHABLE are rejected as application replies.
-                    _ => (message_type::RESPONSE, return_code::OK),
+                    _ => (message_type::RESPONSE, return_code::TIMEOUT),
                 };
                 let op = self.apps[idx].next_op();
                 self.apps[idx].handle.record_ipc_written(inv.token);
@@ -1451,24 +1452,48 @@ impl SimWorld {
     }
 
     fn direct_grant_step(&mut self, rng: &mut Prng) {
-        match rng.range(4) {
+        match rng.range(6) {
             0 => {
-                // Acknowledge or detach an active direct grant from a participant session.
-                for app in &mut self.apps {
-                    if let Some((&key, grant)) = app.direct_grants.iter().next() {
+                // Acknowledge (valid, duplicate, or wrong peer) or detach an active direct grant.
+                for idx in 0..self.apps.len() {
+                    if let Some((&key, grant)) = self.apps[idx].direct_grants.iter().next() {
                         let generation = grant.generation;
-                        let op = app.next_op();
-                        let cmd = if rng.bool_pct(60) {
-                            Command::DirectAttachAck { key, generation }
+                        let roll = rng.range(4);
+                        if roll == 0 && self.apps.len() > 1 {
+                            // Wrong-participant DirectAttachAck must be safely ignored.
+                            let other = (idx + 1) % self.apps.len();
+                            let op = self.apps[other].next_op();
+                            Self::send_command(
+                                &self.runtime,
+                                &self.apps[other].handle,
+                                op,
+                                Command::DirectAttachAck { key, generation },
+                            );
+                        } else if roll <= 2 {
+                            let op = self.apps[idx].next_op();
+                            Self::send_command(
+                                &self.runtime,
+                                &self.apps[idx].handle,
+                                op,
+                                Command::DirectAttachAck { key, generation },
+                            );
                         } else {
-                            app.direct_grants.remove(&key);
-                            Command::DirectDetach {
-                                key,
-                                generation,
-                                reason: Error::new(ErrorCode::Cancelled, "simulated peer detach"),
-                            }
-                        };
-                        Self::send_command(&self.runtime, &app.handle, op, cmd);
+                            self.apps[idx].direct_grants.remove(&key);
+                            let op = self.apps[idx].next_op();
+                            Self::send_command(
+                                &self.runtime,
+                                &self.apps[idx].handle,
+                                op,
+                                Command::DirectDetach {
+                                    key,
+                                    generation,
+                                    reason: Error::new(
+                                        ErrorCode::Cancelled,
+                                        "simulated peer detach",
+                                    ),
+                                },
+                            );
+                        }
                         break;
                     }
                 }
@@ -1482,8 +1507,32 @@ impl SimWorld {
             2 => {
                 let target_dom =
                     self.contracts.domains[rng.range(self.contracts.domains.len())].clone();
-                self.runtime
-                    .revoke_direct_grants(|info| info.service.domain == target_dom, "selective");
+                self.runtime.revoke_direct_grants(
+                    move |info| info.service.domain == target_dom,
+                    "selective",
+                );
+            }
+            3 => {
+                // Exercise trace `--include-direct` soft-drain + automatic resume on drop.
+                let svc =
+                    &self.contracts.sole_services[rng.range(self.contracts.sole_services.len())];
+                if let Ok(win) =
+                    self.runtime
+                        .start_request_trace(svc.service_id, METHOD_RR_1, 1, true)
+                {
+                    let _ = win.finish();
+                }
+            }
+            4 => {
+                // Exercise simulated socketpair failure during attachment plan finish.
+                let dom_idx = rng.range(self.contracts.domains.len());
+                let (_, plans) = self.runtime.resume_domain(&self.contracts.domains[dom_idx]);
+                for plan in plans {
+                    self.runtime.finish_direct_attachment(
+                        plan,
+                        Err(std::io::Error::other("simulated socketpair failure")),
+                    );
+                }
             }
             _ => {
                 self.allow_direct.store(true, Ordering::Release);
@@ -1837,7 +1886,9 @@ impl SimWorld {
 
         // 4. Drain any queued network publications across all domains and run final expiry.
         for dom in &self.contracts.domains {
-            let _ = self.runtime.take_network_publications(dom, usize::MAX);
+            let _ = self
+                .runtime
+                .take_network_publications(dom, usize::MAX, usize::MAX);
         }
         self.advance_time(10_000);
         self.runtime.expire();

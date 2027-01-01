@@ -86,51 +86,49 @@ impl DirectResultCommitter {
         );
     }
 
-    /// Reserve result payload capacity and commit the immutable response before
-    /// returning `Ok(())`. Only after this succeeds may the caller send `Accepted` ACK.
-    fn reserve_and_commit(
+    /// Commit an immutable response using a result-byte permit that was ALREADY
+    /// reserved before the atomic termination decision, so commit cannot fail.
+    fn commit_reserved(
         self,
         op_id: u64,
         response: MethodResponse,
         e2e: Option<super::super::E2eStatus>,
-    ) -> Result<(), (Error, IncomingLimit)> {
-        let weight = response
-            .payload
-            .len()
-            .saturating_add(CALLBACK_PAYLOAD_OVERHEAD);
-        match self.pool.reserve_result_bytes(weight) {
-            Ok(permit) => {
-                self.completion.deliver(
-                    MethodResult {
-                        e2e,
-                        request_id: op_id,
-                        context: self.context,
-                        outcome: RequestOutcome::Response(response),
-                    },
-                    &self.pool,
-                    self.reservation,
-                    Some(permit),
-                    self.accepted_work,
-                );
-                Ok(())
-            }
-            Err(limit) => {
-                let error = resource_error(limit.cause, "result callback byte budget exhausted");
-                self.completion.deliver(
-                    MethodResult {
-                        e2e,
-                        request_id: op_id,
-                        context: self.context,
-                        outcome: RequestOutcome::Failed(error.clone()),
-                    },
-                    &self.pool,
-                    self.reservation,
-                    None,
-                    self.accepted_work,
-                );
-                Err((error, limit))
-            }
-        }
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        self.completion.deliver(
+            MethodResult {
+                e2e,
+                request_id: op_id,
+                context: self.context,
+                outcome: RequestOutcome::Response(response),
+            },
+            &self.pool,
+            self.reservation,
+            Some(permit),
+            self.accepted_work,
+        );
+    }
+
+    /// Commit a result-budget exhaustion error without requiring result bytes.
+    fn commit_budget_exhausted(
+        self,
+        op_id: u64,
+        e2e: Option<super::super::E2eStatus>,
+        limit: &IncomingLimit,
+    ) {
+        let error = resource_error(limit.cause, "result callback byte budget exhausted");
+        self.completion.deliver(
+            MethodResult {
+                e2e,
+                request_id: op_id,
+                context: self.context,
+                outcome: RequestOutcome::Failed(error),
+            },
+            &self.pool,
+            self.reservation,
+            None,
+            self.accepted_work,
+        );
     }
 }
 
@@ -141,6 +139,14 @@ pub(super) enum DirectDeliver {
 }
 
 impl DirectDeliver {
+    pub(super) fn result_pool(&self) -> Option<Arc<Callbacks>> {
+        match self {
+            Self::Result(c) => Some(c.pool.clone()),
+            #[cfg(all(test, unix))]
+            Self::TestHook(_) => None,
+        }
+    }
+
     pub(super) fn commit_error(self, op_id: u64, error: Error) {
         match self {
             Self::Result(c) => c.commit_error(op_id, error),
@@ -149,19 +155,41 @@ impl DirectDeliver {
         }
     }
 
-    fn reserve_and_commit(
+    fn commit_reserved(
         self,
         op_id: u64,
         response: MethodResponse,
         e2e: Option<super::super::E2eStatus>,
-    ) -> Result<(), (Error, IncomingLimit)> {
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
         match self {
-            Self::Result(c) => c.reserve_and_commit(op_id, response, e2e),
+            Self::Result(c) => c.commit_reserved(
+                op_id,
+                response,
+                e2e,
+                permit.expect("reserved result permit"),
+            ),
             #[cfg(all(test, unix))]
-            Self::TestHook(f) => {
-                f(op_id, Ok(response));
-                Ok(())
-            }
+            Self::TestHook(f) => f(op_id, Ok(response)),
+        }
+    }
+
+    fn commit_budget_exhausted(
+        self,
+        op_id: u64,
+        e2e: Option<super::super::E2eStatus>,
+        limit: &IncomingLimit,
+    ) {
+        match self {
+            Self::Result(c) => c.commit_budget_exhausted(op_id, e2e, limit),
+            #[cfg(all(test, unix))]
+            Self::TestHook(f) => f(
+                op_id,
+                Err(resource_error(
+                    limit.cause,
+                    "result callback byte budget exhausted",
+                )),
+            ),
         }
     }
 }
@@ -172,18 +200,20 @@ pub(super) struct PendingDirectCall {
     pub(super) key: GrantKey,
     pub(super) generation: u64,
     pub(super) deadline: Instant,
-    // Set to true only when the full Request frame has been accepted by the
-    // kernel socket under `submit` lock. An early Reply arriving beforehand is
-    // ignored without consuming the waiter.
-    pub(super) sent: bool,
     pub(super) e2e_check: Option<DirectE2eCheck>,
     pub(super) deliver: DirectDeliver,
 }
 
 impl PendingDirectCall {
-    pub(super) fn timeout_error(&self, message: &str) -> Error {
+    pub(super) fn timeout_error_with_effect(
+        &self,
+        message: &str,
+        effect: E2eTimeoutEffect,
+    ) -> Error {
         let mut timeout = err(ErrorCode::Timeout, message);
-        if let Some(boxed) = &self.e2e_check {
+        if effect == E2eTimeoutEffect::StepNoNewDataOnce
+            && let Some(boxed) = &self.e2e_check
+        {
             let (inner, _, check) = boxed.as_ref();
             timeout.e2e = Some(inner.e2e.lock().record_reply_timeout(check));
         }
@@ -195,22 +225,11 @@ pub(super) struct ClaimedWaiter {
     conn: Arc<DirectConnection>,
     generation: u64,
     op_id: u64,
-    call: Option<PendingDirectCall>,
-}
-
-impl ClaimedWaiter {
-    pub(super) fn take(&mut self) -> Option<PendingDirectCall> {
-        self.call.take()
-    }
 }
 
 impl Drop for ClaimedWaiter {
     fn drop(&mut self) {
-        if let Some(call) = self.call.take() {
-            call.deliver
-                .commit_error(self.op_id, DirectConnection::disconnected_err());
-        }
-        self.conn.finish_claimed_reply(self.generation);
+        self.conn.abort_claimed_reply(self.generation, self.op_id);
     }
 }
 
@@ -231,7 +250,7 @@ pub(super) struct AckCompletion {
 }
 
 impl AckCompletion {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: Mutex::new(AckState {
                 result: None,
@@ -257,12 +276,6 @@ impl AckCompletion {
     }
 }
 
-pub(super) struct PendingDirectAck {
-    pub(super) generation: u64,
-    pub(super) sent: bool,
-    pub(super) completion: Arc<AckCompletion>,
-}
-
 /// Completion handle for a deferred direct `ResponseSender::respond` / `respond_blocking`.
 /// Dropping it before completion removes its pending acknowledgement entry.
 pub(in crate::engine::application) struct DirectReplyAck {
@@ -273,6 +286,19 @@ pub(in crate::engine::application) struct DirectReplyAck {
 }
 
 impl DirectReplyAck {
+    pub(super) fn new(
+        operation_id: u64,
+        completion: Arc<AckCompletion>,
+        conn: Weak<DirectConnection>,
+    ) -> Self {
+        Self {
+            operation_id,
+            completion,
+            conn,
+            done: false,
+        }
+    }
+
     pub(in crate::engine::application) fn wait(mut self, deadline: Duration) -> Result<(), Error> {
         let end = Instant::now().checked_add(deadline).ok_or_else(|| {
             err(
@@ -335,10 +361,12 @@ impl DirectConnection {
         self.submit.lock().remove_ack(op_id);
     }
 
-    /// Single-lock receive-time check & pop of a sent waiter at `Reply` header
-    /// decode time, before reading payload bytes. Early replies leave the waiter
-    /// untouched; legitimate sent replies pop it once so `handle_reply` never
-    /// acquires `self.submit` a second time.
+    /// Receive-time check & transition of a sent waiter from `Waiting` to
+    /// `Claimed` at `Reply` header decode time, before reading payload bytes.
+    /// The call remains in `pending_calls` and `pending_deliveries` with its
+    /// deadline timer intact so timeout, hard revocation, cancellation, and
+    /// disconnect retain full termination authority until [`Self::handle_reply`]
+    /// atomically commits an outcome.
     #[inline]
     pub(super) fn claim_reply_waiter(
         self: &Arc<Self>,
@@ -346,26 +374,14 @@ impl DirectConnection {
         op_id: u64,
     ) -> ClaimedReply {
         let mut submit = self.submit.lock();
-        let Some(call) = submit.pending.get(&op_id) else {
-            return ClaimedReply::Missing;
-        };
-        if call.generation != generation {
-            return ClaimedReply::Missing;
-        }
-        if !call.sent {
-            return ClaimedReply::Early;
-        }
-        match submit.remove_call(op_id) {
-            Some(call) => {
-                *submit.in_flight_replies.entry(generation).or_insert(0) += 1;
-                ClaimedReply::Waiter(ClaimedWaiter {
-                    conn: Arc::clone(self),
-                    generation,
-                    op_id,
-                    call: Some(call),
-                })
-            }
-            None => ClaimedReply::Missing,
+        match submit.core.claim_reply_waiter(generation, op_id) {
+            DirectClaimDecision::Early => ClaimedReply::Early,
+            DirectClaimDecision::Missing => ClaimedReply::Missing,
+            DirectClaimDecision::Claimed { .. } => ClaimedReply::Waiter(ClaimedWaiter {
+                conn: Arc::clone(self),
+                generation,
+                op_id,
+            }),
         }
     }
 
@@ -425,17 +441,23 @@ impl DirectConnection {
         )
         .map_err(io_error)?;
         let head = DirectHead(head_buf, head_len);
-        submit.insert_call(
-            op_id,
-            PendingDirectCall {
-                key,
-                generation,
-                deadline,
-                sent: false,
-                e2e_check,
-                deliver,
-            },
-        );
+        submit
+            .insert_call(
+                op_id,
+                PendingDirectCall {
+                    key,
+                    generation,
+                    deadline,
+                    e2e_check,
+                    deliver,
+                },
+            )
+            .map_err(|_| {
+                resource_error(
+                    ResourceCause::BytesExhausted,
+                    "direct pending record byte budget exhausted",
+                )
+            })?;
         let send_res = self.send_with_submit_locked(
             &mut submit,
             head,
@@ -448,8 +470,8 @@ impl DirectConnection {
         );
         match send_res {
             Ok(completed_sync) => {
-                if completed_sync && let Some(call) = submit.pending.get_mut(&op_id) {
-                    call.sent = true;
+                if completed_sync {
+                    submit.core.mark_call_sent(op_id, generation);
                 }
                 if let Some(client) = submit.client.upgrade() {
                     client.add_direct_deadline(deadline, op_id, Arc::downgrade(self));
@@ -475,11 +497,20 @@ impl DirectConnection {
     }
 
     pub(super) fn cancel_call(self: &Arc<Self>, op_id: u64) -> Result<(), Error> {
-        let removed = self.submit.lock().remove_call(op_id);
-        let Some(call) = removed else {
+        let removed = {
+            let mut submit = self.submit.lock();
+            let now = submit.mono_now();
+            submit.core.cancel_call(op_id, now).and_then(|generation| {
+                let call = submit.pending_deliveries.remove(&op_id)?;
+                if let Some(client) = submit.client.upgrade() {
+                    client.remove_direct_deadline(call.deadline, op_id);
+                }
+                Some((generation, call))
+            })
+        };
+        let Some((generation, call)) = removed else {
             return Err(err(ErrorCode::StaleHandle, "request is not pending"));
         };
-        let generation = call.generation;
         let _ = self.send_control(&DirectMessage::Cancel {
             generation,
             operation_id: op_id,
@@ -512,7 +543,7 @@ impl DirectConnection {
         claimed: ClaimedReply,
     ) {
         let confirm = flags & FLAG_CONFIRM != 0;
-        let (call, _waiter_guard) = match claimed {
+        let _waiter_guard = match claimed {
             ClaimedReply::Early => {
                 if confirm {
                     let _ = self.send_control(&DirectMessage::ReplyAck {
@@ -540,46 +571,206 @@ impl DirectConnection {
                 }
                 return;
             }
-            ClaimedReply::Waiter(mut waiter) => {
-                // Keep `_waiter_guard` alive until `handle_reply` finishes so
-                // `in_flight_replies` only decrements after delivery + ReplyAck.
-                let call = match waiter.take() {
-                    Some(call) => call,
-                    None => return,
-                };
-                (call, Some(waiter))
+            // Keep `_waiter_guard` alive until `handle_reply` finishes so
+            // `in_flight_replies` only decrements after delivery + ReplyAck.
+            ClaimedReply::Waiter(waiter) => waiter,
+        };
+
+        // Phase 1: non-removing pre-check under `submit.lock()`.
+        // If already terminated, body-rejected, expired, or invalid header,
+        // consume immediately. Otherwise KEEP the call in `pending_calls`,
+        // `pending_deliveries`, and the deadline table while E2E inspection
+        // and result-byte reservation run outside `submit.lock()`.
+        enum Phase1 {
+            Done(Option<ReplyAckStatus>),
+            ImmediateFail {
+                decision: DirectClaimedReplyDecision,
+                call: PendingDirectCall,
+            },
+            Prepare {
+                e2e_prep: Option<(Arc<Inner>, ServiceId, super::super::e2e::PendingReplyCheck)>,
+                result_pool: Option<Arc<Callbacks>>,
+            },
+        }
+        let phase1 = {
+            let mut submit = self.submit.lock();
+            let now = submit.mono_now();
+            match submit.core.inspect_claimed_reply(
+                generation,
+                op_id,
+                message_type,
+                return_code,
+                rejection.is_some(),
+                now,
+            ) {
+                DirectClaimedReplyDecision::AlreadyTerminated { ack } => {
+                    Phase1::Done(confirm.then(|| from_proto_ack_status(ack)))
+                }
+                DirectClaimedReplyDecision::ReadyToCommit { .. } => {
+                    let Some(call_ref) = submit.pending_deliveries.get(&op_id) else {
+                        let _ = submit.core.complete_claimed_reply(
+                            generation,
+                            op_id,
+                            message_type,
+                            return_code,
+                            rejection.is_some(),
+                            now,
+                        );
+                        return;
+                    };
+                    let e2e_prep = call_ref
+                        .e2e_check
+                        .as_ref()
+                        .map(|b| (Arc::clone(&b.0), b.1, b.2.clone()));
+                    let result_pool = call_ref.deliver.result_pool();
+                    Phase1::Prepare {
+                        e2e_prep,
+                        result_pool,
+                    }
+                }
+                _ => {
+                    let decision = submit.core.complete_claimed_reply(
+                        generation,
+                        op_id,
+                        message_type,
+                        return_code,
+                        rejection.is_some(),
+                        now,
+                    );
+                    if let DirectClaimedReplyDecision::AlreadyTerminated { ack } = decision {
+                        Phase1::Done(confirm.then(|| from_proto_ack_status(ack)))
+                    } else if let Some(call) = submit.pending_deliveries.remove(&op_id) {
+                        if let Some(client) = submit.client.upgrade() {
+                            client.remove_direct_deadline(call.deadline, op_id);
+                        }
+                        Phase1::ImmediateFail { decision, call }
+                    } else {
+                        Phase1::Done(confirm.then_some(ReplyAckStatus::StaleHandle))
+                    }
+                }
             }
         };
 
-        if let Some(rejection) = rejection {
-            let cause = if rejection.requested > rejection.limit {
-                ResourceCause::SingleItemTooLarge
-            } else {
-                ResourceCause::BytesExhausted
-            };
-            if cause == ResourceCause::BytesExhausted {
-                self.rejected_flags
-                    .fetch_or(REJ_RECEIVE_BYTES, Ordering::Release);
+        let (e2e_prep, result_pool) = match phase1 {
+            Phase1::Done(ack) => {
+                if let Some(status) = ack {
+                    let _ = self.send_control(&DirectMessage::ReplyAck {
+                        generation,
+                        operation_id: op_id,
+                        status,
+                    });
+                }
+                return;
             }
-            self.record_rejection(
-                ResourceKind::DirectReceiveBytes,
-                cause,
-                "receive_reply_bytes",
-                rejection.used as u64,
-                rejection.limit as u64,
-                rejection.requested as u64,
-            );
-            call.deliver
-                .commit_error(op_id, resource_error(cause, "direct receive byte budget"));
-            if confirm {
-                let _ = self.send_control(&DirectMessage::ReplyAck {
-                    generation,
-                    operation_id: op_id,
-                    status: ReplyAckStatus::ResourceExhausted,
-                });
+            Phase1::ImmediateFail { decision, call } => {
+                match decision {
+                    DirectClaimedReplyDecision::BodyRejected { ack } => {
+                        if let Some(rejection) = rejection {
+                            let cause = if rejection.requested > rejection.limit {
+                                ResourceCause::SingleItemTooLarge
+                            } else {
+                                ResourceCause::BytesExhausted
+                            };
+                            if cause == ResourceCause::BytesExhausted {
+                                self.rejected_flags
+                                    .fetch_or(REJ_RECEIVE_BYTES, Ordering::Release);
+                            }
+                            self.record_rejection(
+                                ResourceKind::DirectReceiveBytes,
+                                cause,
+                                "receive_reply_bytes",
+                                rejection.used as u64,
+                                rejection.limit as u64,
+                                rejection.requested as u64,
+                            );
+                            call.deliver.commit_error(
+                                op_id,
+                                resource_error(cause, "direct receive byte budget"),
+                            );
+                        } else {
+                            call.deliver.commit_error(
+                                op_id,
+                                resource_error(
+                                    ResourceCause::BytesExhausted,
+                                    "direct receive byte budget",
+                                ),
+                            );
+                        }
+                        if confirm {
+                            let _ = self.send_control(&DirectMessage::ReplyAck {
+                                generation,
+                                operation_id: op_id,
+                                status: from_proto_ack_status(ack),
+                            });
+                        }
+                    }
+                    DirectClaimedReplyDecision::Expired { e2e_effect, ack } => {
+                        if payload_len > 0 {
+                            self.maybe_recover_flag(
+                                REJ_RECEIVE_BYTES,
+                                ResourceKind::DirectReceiveBytes,
+                                ResourceCause::BytesExhausted,
+                            );
+                        }
+                        let timeout = call.timeout_error_with_effect(
+                            "application request deadline elapsed; execution may have occurred",
+                            e2e_effect,
+                        );
+                        call.deliver.commit_error(op_id, timeout);
+                        if confirm {
+                            let _ = self.send_control(&DirectMessage::ReplyAck {
+                                generation,
+                                operation_id: op_id,
+                                status: from_proto_ack_status(ack),
+                            });
+                        }
+                    }
+                    DirectClaimedReplyDecision::InvalidHeader { ack } => {
+                        if payload_len > 0 {
+                            self.maybe_recover_flag(
+                                REJ_RECEIVE_BYTES,
+                                ResourceKind::DirectReceiveBytes,
+                                ResourceCause::BytesExhausted,
+                            );
+                        }
+                        static BAD_REPLY_TYPE_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = BAD_REPLY_TYPE_RATE.check() {
+                            app_log::warn(
+                                "sdk.direct",
+                                format_args!(
+                                    "boot={} session={} app={} peer={} grant_id={} generation={generation} operation={op_id} stage=invalid_reply_header message_type=0x{message_type:02x} rc=0x{return_code:02x}{}",
+                                    self.owner_boot,
+                                    self.owner_session,
+                                    self.owner_app,
+                                    self.peer_app,
+                                    call.key.grant_id,
+                                    someipx_observability::Suppressed(suppressed)
+                                ),
+                            );
+                        }
+                        call.deliver.commit_error(
+                            op_id,
+                            err(ErrorCode::InvalidMessage, "invalid direct reply header"),
+                        );
+                        if confirm {
+                            let _ = self.send_control(&DirectMessage::ReplyAck {
+                                generation,
+                                operation_id: op_id,
+                                status: from_proto_ack_status(ack),
+                            });
+                        }
+                    }
+                    DirectClaimedReplyDecision::AlreadyTerminated { .. }
+                    | DirectClaimedReplyDecision::ReadyToCommit { .. } => unreachable!(),
+                }
+                return;
             }
-            return;
-        }
+            Phase1::Prepare {
+                e2e_prep,
+                result_pool,
+            } => (e2e_prep, result_pool),
+        };
 
         if payload_len > 0 {
             self.maybe_recover_flag(
@@ -589,86 +780,162 @@ impl DirectConnection {
             );
         }
 
-        if Instant::now() >= call.deadline {
-            let timeout = call
-                .timeout_error("application request deadline elapsed; execution may have occurred");
-            call.deliver.commit_error(op_id, timeout);
-            if confirm {
-                let _ = self.send_control(&DirectMessage::ReplyAck {
-                    generation,
-                    operation_id: op_id,
-                    status: ReplyAckStatus::StaleHandle,
-                });
-            }
-            return;
-        }
+        // Phase 2: pure lock-free E2E CRC/header inspection and result-byte
+        // reservation OUTSIDE `submit.lock()`, so timeout, hard revocation,
+        // cancellation, and disconnect retain full termination authority.
+        let (stripped_payload, e2e_profile) = if let Some((_, service, check)) = &e2e_prep {
+            let (body, profile) = super::super::e2e::inspect_reply(
+                check,
+                *service,
+                message_type,
+                wire_prefix,
+                payload,
+            );
+            (body, Some(profile))
+        } else {
+            (payload, None)
+        };
+        let result_weight = stripped_payload
+            .len()
+            .saturating_add(CALLBACK_PAYLOAD_OVERHEAD);
+        let reserved_result = result_pool
+            .as_ref()
+            .map(|pool| pool.reserve_result_bytes(result_weight));
 
-        let (response, e2e) = match message_type {
-            message_type::RESPONSE | message_type::ERROR => {
-                let (payload, e2e) = if let Some(boxed) = &call.e2e_check {
-                    let (inner, service, check) = boxed.as_ref();
-                    let (body, status) = super::super::e2e::verify_reply(
-                        &inner.e2e,
-                        check,
-                        *service,
-                        message_type,
-                        return_code,
-                        wire_prefix,
-                        payload,
-                    );
-                    (body, Some(status))
-                } else {
-                    (payload, None)
-                };
-                (
-                    MethodResponse {
-                        kind: if message_type == message_type::RESPONSE {
-                            ResponseKind::Response
-                        } else {
-                            ResponseKind::Error
-                        },
-                        return_code: ReturnCode::from(return_code),
-                        payload,
-                    },
-                    e2e,
-                )
-            }
-            bad_type => {
-                static BAD_REPLY_TYPE_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = BAD_REPLY_TYPE_RATE.check() {
-                    app_log::warn(
-                        "sdk.direct",
-                        format_args!(
-                            "boot={} session={} app={} peer={} grant_id={} generation={generation} operation={op_id} stage=invalid_reply_type message_type=0x{bad_type:02x}{}",
-                            self.owner_boot,
-                            self.owner_session,
-                            self.owner_app,
-                            self.peer_app,
-                            call.key.grant_id,
-                            someipx_observability::Suppressed(suppressed)
-                        ),
-                    );
+        // Phase 3: atomic commit decision. Lock order is strictly
+        // `inner.e2e -> conn.submit` (never reversed; `expire_call` drops
+        // `conn.submit` before touching `inner.e2e`), so while blocked on
+        // `inner.e2e` a timeout or hard revocation immediately wins under
+        // `conn.submit` and this path observes `AlreadyTerminated` without
+        // stepping the E2E reply state machine.
+        enum Phase3 {
+            AlreadyTerminated(DirectAckStatus),
+            Expired {
+                call: PendingDirectCall,
+                timeout: Error,
+                ack: DirectAckStatus,
+            },
+            Commit {
+                call: PendingDirectCall,
+                reply_kind: ReplyKind,
+                e2e: Option<super::super::E2eStatus>,
+            },
+        }
+        let phase3 = {
+            let mut e2e_guard = e2e_prep.as_ref().map(|(inner, _, _)| inner.e2e.lock());
+            let mut submit = self.submit.lock();
+            let now = submit.mono_now();
+            match submit.core.complete_claimed_reply(
+                generation,
+                op_id,
+                message_type,
+                return_code,
+                false,
+                now,
+            ) {
+                DirectClaimedReplyDecision::AlreadyTerminated { ack } => {
+                    Phase3::AlreadyTerminated(ack)
                 }
-                call.deliver.commit_error(
-                    op_id,
-                    err(ErrorCode::InvalidMessage, "invalid direct reply type"),
-                );
+                DirectClaimedReplyDecision::Expired { e2e_effect, ack } => {
+                    let Some(call) = submit.pending_deliveries.remove(&op_id) else {
+                        return;
+                    };
+                    if let Some(client) = submit.client.upgrade() {
+                        client.remove_direct_deadline(call.deadline, op_id);
+                    }
+                    let mut timeout = err(
+                        ErrorCode::Timeout,
+                        "application request deadline elapsed; execution may have occurred",
+                    );
+                    if e2e_effect == E2eTimeoutEffect::StepNoNewDataOnce
+                        && let (Some(guard), Some((_, _, check))) = (e2e_guard.as_mut(), &e2e_prep)
+                    {
+                        timeout.e2e = Some(guard.record_reply_timeout(check));
+                    }
+                    Phase3::Expired { call, timeout, ack }
+                }
+                DirectClaimedReplyDecision::ReadyToCommit { reply_kind } => {
+                    let Some(call) = submit.pending_deliveries.remove(&op_id) else {
+                        return;
+                    };
+                    if let Some(client) = submit.client.upgrade() {
+                        client.remove_direct_deadline(call.deadline, op_id);
+                    }
+                    let e2e = match (e2e_guard.as_mut(), &e2e_prep, e2e_profile) {
+                        (Some(guard), Some((_, service, check)), Some(profile)) => Some(
+                            super::super::e2e::finish_reply_check(guard, check, *service, profile),
+                        ),
+                        _ => None,
+                    };
+                    Phase3::Commit {
+                        call,
+                        reply_kind,
+                        e2e,
+                    }
+                }
+                DirectClaimedReplyDecision::BodyRejected { ack }
+                | DirectClaimedReplyDecision::InvalidHeader { ack } => {
+                    Phase3::AlreadyTerminated(ack)
+                }
+            }
+        };
+
+        let (call, reply_kind, e2e) = match phase3 {
+            Phase3::AlreadyTerminated(ack) => {
+                drop(reserved_result);
                 if confirm {
                     let _ = self.send_control(&DirectMessage::ReplyAck {
                         generation,
                         operation_id: op_id,
-                        status: ReplyAckStatus::Rejected,
+                        status: from_proto_ack_status(ack),
                     });
                 }
                 return;
             }
+            Phase3::Expired { call, timeout, ack } => {
+                drop(reserved_result);
+                call.deliver.commit_error(op_id, timeout);
+                if confirm {
+                    let _ = self.send_control(&DirectMessage::ReplyAck {
+                        generation,
+                        operation_id: op_id,
+                        status: from_proto_ack_status(ack),
+                    });
+                }
+                return;
+            }
+            Phase3::Commit {
+                call,
+                reply_kind,
+                e2e,
+            } => (call, reply_kind, e2e),
         };
 
-        // Reserve result storage capacity and commit the immutable outcome BEFORE
-        // sending `ReplyAckStatus::Accepted`. Never wait for user callback execution.
-        match call.deliver.reserve_and_commit(op_id, response, e2e) {
-            Ok(()) => {
+        let response = MethodResponse {
+            kind: match reply_kind {
+                ReplyKind::Response => ResponseKind::Response,
+                ReplyKind::Error => ResponseKind::Error,
+            },
+            return_code: ReturnCode::from(return_code),
+            payload: stripped_payload,
+        };
+
+        // Commit the already-reserved immutable outcome BEFORE sending
+        // `ReplyAckStatus::Accepted`. Never wait for user callback execution.
+        match reserved_result {
+            None => {
+                call.deliver.commit_reserved(op_id, response, e2e, None);
+                if confirm {
+                    let _ = self.send_control(&DirectMessage::ReplyAck {
+                        generation,
+                        operation_id: op_id,
+                        status: ReplyAckStatus::Accepted,
+                    });
+                }
+            }
+            Some(Ok(permit)) => {
+                call.deliver
+                    .commit_reserved(op_id, response, e2e, Some(permit));
                 self.maybe_recover_flag(
                     REJ_RESULT_BYTES,
                     ResourceKind::CallbackResultBytes,
@@ -723,7 +990,8 @@ impl DirectConnection {
                     }
                 }
             }
-            Err((_error, limit)) => {
+            Some(Err(limit)) => {
+                call.deliver.commit_budget_exhausted(op_id, e2e, &limit);
                 if limit.cause == ResourceCause::BytesExhausted {
                     self.rejected_flags
                         .fetch_or(REJ_RESULT_BYTES, Ordering::Release);
@@ -748,57 +1016,57 @@ impl DirectConnection {
     }
 
     pub(super) fn handle_reply_ack(&self, generation: u64, op_id: u64, status: ReplyAckStatus) {
-        let ack = {
+        let (decision, ack) = {
             let mut submit = self.submit.lock();
-            let matches = submit
-                .pending_acks
-                .get(&op_id)
-                .is_some_and(|a| a.generation == generation);
-            if matches {
-                submit.remove_ack(op_id)
-            } else {
+            let decision = submit
+                .core
+                .on_reply_ack(generation, op_id, to_proto_ack_status(status));
+            let ack = if decision == DirectReplyAckDecision::Ignored {
                 None
-            }
+            } else {
+                submit.pending_acks.remove(&op_id)
+            };
+            (decision, ack)
         };
         let Some(ack) = ack else { return };
-        if !ack.sent {
-            static EARLY_ACK_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::protocol();
-            if let Some(suppressed) = EARLY_ACK_RATE.check() {
-                app_log::warn(
-                    "sdk.direct",
-                    format_args!(
-                        "boot={} session={} app={} peer={} generation={generation} operation={op_id} stage=premature_reply_ack status={status:?}{}",
-                        self.owner_boot,
-                        self.owner_session,
-                        self.owner_app,
-                        self.peer_app,
-                        someipx_observability::Suppressed(suppressed)
-                    ),
-                );
+        let result = match decision {
+            DirectReplyAckDecision::Ignored => return,
+            DirectReplyAckDecision::PrematureAck => {
+                static EARLY_ACK_RATE: someipx_observability::RateLimiter =
+                    someipx_observability::RateLimiter::protocol();
+                if let Some(suppressed) = EARLY_ACK_RATE.check() {
+                    app_log::warn(
+                        "sdk.direct",
+                        format_args!(
+                            "boot={} session={} app={} peer={} generation={generation} operation={op_id} stage=premature_reply_ack status={status:?}{}",
+                            self.owner_boot,
+                            self.owner_session,
+                            self.owner_app,
+                            self.peer_app,
+                            someipx_observability::Suppressed(suppressed)
+                        ),
+                    );
+                }
+                Err(err(
+                    ErrorCode::InvalidMessage,
+                    "direct reply acknowledgement arrived before reply write completed",
+                ))
             }
-            ack.completion.finish(Err(err(
-                ErrorCode::InvalidMessage,
-                "direct reply acknowledgement arrived before reply write completed",
-            )));
-            return;
-        }
-        let result = match status {
-            ReplyAckStatus::Accepted => Ok(()),
-            ReplyAckStatus::StaleHandle => Err(err(
+            DirectReplyAckDecision::Accepted => Ok(()),
+            DirectReplyAckDecision::StaleHandle => Err(err(
                 ErrorCode::StaleHandle,
                 "direct reply is stale or cancelled",
             )),
-            ReplyAckStatus::ResourceExhausted => Err(resource_error(
+            DirectReplyAckDecision::ResourceExhausted => Err(resource_error(
                 ResourceCause::BytesExhausted,
                 "peer result storage exhausted; reply not accepted",
             )),
-            ReplyAckStatus::Rejected => Err(err(
+            DirectReplyAckDecision::Rejected => Err(err(
                 ErrorCode::InvalidMessage,
                 "direct reply rejected by peer",
             )),
         };
-        ack.completion.finish(result);
+        ack.finish(result);
     }
 }
 
@@ -886,7 +1154,7 @@ impl DirectReplyTarget {
         .map_err(io_error)?;
         let completion = Arc::new(AckCompletion::new());
         let mut submit = self.conn.submit.lock();
-        if submit.closed || self.conn.closed.load(Ordering::Acquire) {
+        if submit.core.is_closed() || self.conn.closed.load(Ordering::Acquire) {
             return Err(DirectConnection::disconnected_err());
         }
         if let Err((used, limit, requested)) = submit.can_admit(DIRECT_PENDING_ACK_WEIGHT) {
@@ -906,14 +1174,14 @@ impl DirectReplyTarget {
                 "direct pending record byte budget exhausted",
             ));
         }
-        submit.insert_ack(
-            self.operation_id,
-            PendingDirectAck {
-                generation: self.generation,
-                sent: false,
-                completion: completion.clone(),
-            },
-        );
+        submit
+            .insert_ack(self.operation_id, self.generation, completion.clone())
+            .map_err(|_| {
+                resource_error(
+                    ResourceCause::BytesExhausted,
+                    "direct pending record byte budget exhausted",
+                )
+            })?;
         let send_res = self.conn.send_with_submit_locked(
             &mut submit,
             DirectHead(head_buf, head_len),
@@ -926,9 +1194,10 @@ impl DirectReplyTarget {
         );
         match send_res {
             Ok(completed_sync) => {
-                if completed_sync && let Some(ack) = submit.pending_acks.get_mut(&self.operation_id)
-                {
-                    ack.sent = true;
+                if completed_sync {
+                    submit
+                        .core
+                        .mark_ack_sent(self.operation_id, self.generation);
                 }
                 drop(submit);
                 self.conn.maybe_recover_flag(
@@ -936,12 +1205,11 @@ impl DirectReplyTarget {
                     ResourceKind::DirectPendingRecords,
                     ResourceCause::BytesExhausted,
                 );
-                Ok(DirectReplyAck {
-                    operation_id: self.operation_id,
+                Ok(DirectReplyAck::new(
+                    self.operation_id,
                     completion,
-                    conn: Arc::downgrade(&self.conn),
-                    done: false,
-                })
+                    Arc::downgrade(&self.conn),
+                ))
             }
             Err(error) => {
                 let _ = submit.remove_ack(self.operation_id);
@@ -1051,22 +1319,30 @@ impl DirectManager {
                 // `conn.submit`.
                 {
                     let submit = route.conn.submit.lock();
-                    let slot = submit.slots.get(&route.generation);
-                    if submit.closed
-                        || route.conn.closed.load(Ordering::Acquire)
-                        || slot.is_none_or(|s| s.draining)
-                    {
+                    if route.conn.closed.load(Ordering::Acquire) {
                         drop(submit);
                         drop(tx_guard);
                         return Err(DirectMiss::NoRoute(payload, completion));
                     }
-                    if !slot.is_some_and(|s| {
-                        s.active && s.key == route.key && s.methods.contains(&method)
-                    }) {
-                        return Err(DirectMiss::Err(err(
-                            ErrorCode::StaleHandle,
-                            "inactive method authorization",
-                        )));
+                    match submit.core.check_caller_route(
+                        route.generation,
+                        to_proto_grant_key(route.key),
+                        method,
+                        false,
+                    ) {
+                        DirectRouteDecision::Admit { .. } => {}
+                        DirectRouteDecision::FallbackCentralized => {
+                            drop(submit);
+                            drop(tx_guard);
+                            return Err(DirectMiss::NoRoute(payload, completion));
+                        }
+                        DirectRouteDecision::RejectClosedAfterE2e
+                        | DirectRouteDecision::RejectInactive => {
+                            return Err(DirectMiss::Err(err(
+                                ErrorCode::StaleHandle,
+                                "inactive method authorization",
+                            )));
+                        }
                     }
                 }
                 let is_ff = interface
@@ -1083,12 +1359,7 @@ impl DirectManager {
         // Retain ownership until the route is validated under the same lock as
         // admission. After this point no write error or overload can be replayed.
         let submit = route.conn.submit.lock();
-        let slot = submit.slots.get(&route.generation);
-        if submit.closed
-            || route.conn.closed.load(Ordering::Acquire)
-            || slot.is_none()
-            || (!has_e2e && slot.is_some_and(|s| s.draining))
-        {
+        if route.conn.closed.load(Ordering::Acquire) {
             drop(submit);
             drop(tx_guard);
             if has_e2e {
@@ -1099,19 +1370,36 @@ impl DirectManager {
             }
             return Err(DirectMiss::NoRoute(protected_payload, completion));
         }
-        if !slot.is_some_and(|s| s.active && s.key == route.key && s.methods.contains(&method)) {
-            drop(submit);
-            drop(tx_guard);
-            return Err(DirectMiss::Err(err(
-                ErrorCode::StaleHandle,
-                "inactive method authorization",
-            )));
-        }
+        let is_ff = match submit.core.check_caller_route(
+            route.generation,
+            to_proto_grant_key(route.key),
+            method,
+            has_e2e,
+        ) {
+            DirectRouteDecision::Admit { is_ff } => is_ff,
+            DirectRouteDecision::FallbackCentralized => {
+                drop(submit);
+                drop(tx_guard);
+                return Err(DirectMiss::NoRoute(protected_payload, completion));
+            }
+            DirectRouteDecision::RejectClosedAfterE2e => {
+                drop(submit);
+                drop(tx_guard);
+                return Err(DirectMiss::Err(err(
+                    ErrorCode::Unavailable,
+                    "direct route closed before send",
+                )));
+            }
+            DirectRouteDecision::RejectInactive => {
+                drop(submit);
+                drop(tx_guard);
+                return Err(DirectMiss::Err(err(
+                    ErrorCode::StaleHandle,
+                    "inactive method authorization",
+                )));
+            }
+        };
         let accepted_work = callbacks.acquire();
-        let is_ff = submit
-            .grants
-            .get(&route.generation)
-            .is_some_and(|g| g.fire_and_forget.contains(&method));
         if is_ff {
             let (id, sync_committer) = route
                 .conn
@@ -1162,18 +1450,15 @@ impl DirectManager {
     pub(in crate::engine::application) fn cancel(&self, request_id: u64) -> Result<(), Error> {
         let conns: Vec<Arc<DirectConnection>> = {
             let state = self.state.lock();
+            let mut seen = HashSet::new();
             state
                 .grants
                 .values()
-                .filter(|g| g.role == DirectRole::Caller)
+                .chain(state.draining.values())
+                .filter(|g| {
+                    g.role == DirectRole::Caller && seen.insert(Arc::as_ptr(&g.conn) as usize)
+                })
                 .map(|g| g.conn.clone())
-                .chain(
-                    state
-                        .soft_draining
-                        .iter()
-                        .filter(|c| c.role == DirectRole::Caller)
-                        .cloned(),
-                )
                 .collect()
         };
         for conn in conns {

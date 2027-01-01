@@ -723,6 +723,7 @@ fn dropped_subscribe_ack_retries_exhaustion_late_ack_and_stop_subscribe_recovery
             key,
             group: 1,
             state: SubscriptionState::Pending,
+            ..
         }) if key == svc
     ));
 
@@ -775,6 +776,7 @@ fn dropped_subscribe_ack_retries_exhaustion_late_ack_and_stop_subscribe_recovery
             key,
             group: 1,
             state: SubscriptionState::Active,
+            ..
         }) if key == svc
     ));
 
@@ -795,6 +797,7 @@ fn dropped_subscribe_ack_retries_exhaustion_late_ack_and_stop_subscribe_recovery
             key,
             group: 1,
             state: SubscriptionState::Expired,
+            ..
         }) if key == svc
     ));
     assert_eq!(
@@ -836,6 +839,7 @@ fn dropped_subscribe_ack_retries_exhaustion_late_ack_and_stop_subscribe_recovery
             key,
             group: 1,
             state: SubscriptionState::Closed,
+            ..
         }) if key == svc
     ));
 
@@ -869,6 +873,7 @@ fn dropped_subscribe_ack_retries_exhaustion_late_ack_and_stop_subscribe_recovery
             key,
             group: 1,
             state: SubscriptionState::Active,
+            ..
         }) if key == svc
     ));
 

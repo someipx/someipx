@@ -3479,6 +3479,186 @@ fn io_workers_gt_one_distributes_lanes_and_direct_connections() {
     provider.shutdown_blocking().unwrap();
 }
 
+#[test]
+fn queued_field_and_event_publications_cannot_cross_daemon_restart_or_stop_offer() {
+    let sock = unique_path("sx-queued-restart", "sock");
+    let svc = ServiceId {
+        service_id: 0x1234,
+        instance_id: 1,
+        major: 1,
+        minor: 0,
+    };
+    let iface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let base_toml = format!(
+        r#"schema_version = 1
+[[domains]]
+name = "local"
+interface = "{iface}"
+address = "127.0.0.1"
+[[services]]
+domain = "local"
+service_id = 4660
+instance_id = 1
+major = 1
+udp_port = {udp_port}
+groups = [1]
+[[services.methods]]
+id = 1
+transport = "udp"
+fire_and_forget = true
+[[services.methods]]
+id = 2
+transport = "udp"
+[[services.events]]
+id = 32769
+transport = "udp"
+groups = [1]
+[[services.events]]
+id = 32770
+transport = "udp"
+groups = [1]
+[[services.fields]]
+name = "value"
+getter = 2
+notifier = 32769
+"#
+    );
+    let provider_cfg =
+        Config::from_toml(format!("{base_toml}\n[sdk]\nbusiness_workers = 1\n")).unwrap();
+    let consumer_cfg = Config::from_toml(base_toml).unwrap();
+    let call_getter = |app: &Application, tok: &ServiceToken| -> Vec<u8> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.call_with(
+            tok,
+            2,
+            Payload::new(),
+            WAIT,
+            0,
+            Some(move |r: MethodResult| {
+                let _ = tx.send(r);
+            }),
+        )
+        .unwrap();
+        match rx.recv_timeout(WAIT).unwrap().outcome {
+            RequestOutcome::Response(resp) => resp.payload.as_slice().to_vec(),
+            other => panic!("getter failed: {other:?}"),
+        }
+    };
+
+    let daemon1 = daemon_spawn(&sock);
+    let provider = Application::connect_blocking(&sock, "provider", provider_cfg).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let release_gate = Arc::new(std::sync::Barrier::new(2));
+    let worker_gate = release_gate.clone();
+    provider
+        .register_request_handler(svc, 1, move |req| {
+            let _ = entered_tx.send(());
+            worker_gate.wait();
+            MethodResponse::response(ReturnCode::Ok, req.payload)
+        })
+        .unwrap();
+    let field = FieldAccessors {
+        getter: Some(2),
+        setter: None,
+        notifier: Some(32769),
+    };
+    provider
+        .register_field(svc, field, Some(vec![41u8].into()), None)
+        .unwrap();
+    provider.offer_service(svc).unwrap();
+
+    // Occupy the single business worker with a blocked FF request so subsequent
+    // publish_field / publish_event stay queued in the old session.
+    let c1 = Application::connect_blocking(&sock, "consumer-1", consumer_cfg.clone()).unwrap();
+    let tok1 = c1.resolve_service_blocking(svc.into(), WAIT).unwrap();
+    c1.call_with(&tok1, 1, vec![7u8].into(), WAIT, 0, Some(|_| {}))
+        .unwrap();
+    entered_rx.recv_timeout(WAIT).unwrap();
+
+    let old_field_pub = provider
+        .publish_field(svc, field, vec![99u8].into())
+        .unwrap();
+    let old_event_pub = provider
+        .publish_event(svc, 32770, vec![87u8].into())
+        .unwrap();
+    c1.shutdown_blocking().unwrap();
+
+    // Restart daemon (new daemon allocates identical numeric handles 32/64/96).
+    drop(daemon1);
+    let deadline = Instant::now() + WAIT;
+    while provider.is_connected() {
+        assert!(Instant::now() < deadline, "provider never saw disconnect");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _daemon2 = daemon_spawn(&sock);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !provider.is_connected() {
+        assert!(Instant::now() < deadline, "provider never reconnected");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let c2 = Application::connect_blocking(&sock, "consumer-2", consumer_cfg).unwrap();
+    let tok2 = c2.resolve_service_blocking(svc.into(), WAIT).unwrap();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let sub2 = c2
+        .subscribe(
+            &tok2,
+            32770,
+            move |ev| {
+                let _ = ev_tx.send(ev.payload.as_slice().to_vec());
+            },
+            |_| {},
+        )
+        .unwrap();
+    sub2.wait_active_blocking(WAIT).unwrap();
+
+    // Confirmed recovery value [41] is restored before releasing the blocked worker.
+    assert_eq!(call_getter(&c2, &tok2), vec![41u8]);
+
+    // Unblock worker -> queued old-session publications must fail with StaleHandle
+    // and never mutate the new daemon or deliver [87] to consumer-2!
+    release_gate.wait();
+    assert_eq!(
+        old_field_pub.wait_blocking(WAIT).unwrap_err().code,
+        ErrorCode::StaleHandle
+    );
+    assert_eq!(
+        old_event_pub.wait_blocking(WAIT).unwrap_err().code,
+        ErrorCode::StaleHandle
+    );
+    assert!(
+        ev_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "stale pre-restart event must never reach new consumer"
+    );
+    assert_eq!(call_getter(&c2, &tok2), vec![41u8]);
+
+    // Fresh publications in the new session work cleanly.
+    provider
+        .publish_field(svc, field, vec![55u8].into())
+        .unwrap()
+        .wait_blocking(WAIT)
+        .unwrap();
+    provider
+        .publish_event(svc, 32770, vec![66u8].into())
+        .unwrap()
+        .wait_blocking(WAIT)
+        .unwrap();
+    assert_eq!(ev_rx.recv_timeout(WAIT).unwrap(), vec![66u8]);
+    assert_eq!(call_getter(&c2, &tok2), vec![55u8]);
+
+    c2.shutdown_blocking().unwrap();
+    provider.shutdown_blocking().unwrap();
+}
+
 #[path = "review_boundaries.rs"]
 mod review_boundaries;
 

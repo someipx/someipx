@@ -8,6 +8,47 @@ use core::time::Duration;
 
 const MICROS_PER_MILLI: u64 = 1_000;
 const MICROS_PER_SEC: u64 = 1_000_000;
+const NANOS_PER_MICRO: u128 = 1_000;
+
+/// Fine-grained nanosecond monotonic timestamp relative to a single shared origin.
+///
+/// Preserves exact sub-microsecond ordering between send-completion and
+/// packet-reception timestamps so two distinct instants within the same
+/// microsecond can never collapse and admit an early response.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FineMonoTime(u128);
+
+impl FineMonoTime {
+    pub const ZERO: Self = Self(0);
+    pub const MAX: Self = Self(u128::MAX);
+
+    #[inline]
+    pub const fn from_nanos(nanos: u128) -> Self {
+        Self(nanos)
+    }
+
+    #[inline]
+    pub const fn from_mono_time(time: MonoTime) -> Self {
+        Self((time.as_micros() as u128).saturating_mul(NANOS_PER_MICRO))
+    }
+
+    #[inline]
+    pub const fn as_nanos(self) -> u128 {
+        self.0
+    }
+}
+
+impl fmt::Debug for FineMonoTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FineMonoTime({}ns)", self.0)
+    }
+}
+
+impl fmt::Display for FineMonoTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}ns", self.0)
+    }
+}
 
 /// Monotonic timestamp expressed in integer microseconds from an arbitrary origin.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

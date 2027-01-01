@@ -508,6 +508,7 @@ impl Drop for ThreadCallbacks {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct IncomingLimit {
     pub(super) kind: ResourceKind,
     pub(super) cause: ResourceCause,
@@ -520,11 +521,14 @@ pub(super) struct IncomingLimit {
 pub(super) struct Callbacks {
     serial: Arc<SerialQueue>,
     pub(super) ready: Arc<ThreadCallbacks>,
+    slots_limit: usize,
+    incoming_bytes_limit: usize,
+    result_bytes_limit: usize,
     pub(super) loss_slots: Arc<tokio::sync::Semaphore>,
     pub(super) incoming_slots: Arc<tokio::sync::Semaphore>,
     pub(super) incoming_bytes: Arc<tokio::sync::Semaphore>,
-    pub(super) slots: Arc<tokio::sync::Semaphore>,
-    pub(super) bytes: Arc<tokio::sync::Semaphore>,
+    pub(in crate::engine) slots: Arc<tokio::sync::Semaphore>,
+    pub(in crate::engine) bytes: Arc<tokio::sync::Semaphore>,
 }
 
 impl Callbacks {
@@ -532,6 +536,9 @@ impl Callbacks {
         Arc::new(Self {
             serial: Arc::new(Mutex::new(HashMap::new())),
             ready,
+            slots_limit: CALLBACK_SLOTS,
+            incoming_bytes_limit: CALLBACK_INCOMING_BYTES,
+            result_bytes_limit: CALLBACK_RESULT_BYTES,
             loss_slots: Arc::new(tokio::sync::Semaphore::new(CALLBACK_SLOTS)),
             incoming_slots: Arc::new(tokio::sync::Semaphore::new(CALLBACK_SLOTS)),
             incoming_bytes: Arc::new(tokio::sync::Semaphore::new(CALLBACK_INCOMING_BYTES)),
@@ -549,6 +556,9 @@ impl Callbacks {
         Arc::new(Self {
             serial: Arc::new(Mutex::new(HashMap::new())),
             ready,
+            slots_limit: slots,
+            incoming_bytes_limit: bytes,
+            result_bytes_limit: bytes,
             loss_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             incoming_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             incoming_bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
@@ -576,7 +586,7 @@ impl Callbacks {
                 )
             })?)
             .map_err(|_| {
-                let cause = if bytes > CALLBACK_RESULT_BYTES {
+                let cause = if bytes > self.result_bytes_limit {
                     ResourceCause::SingleItemTooLarge
                 } else {
                     ResourceCause::BytesExhausted
@@ -593,15 +603,17 @@ impl Callbacks {
         let bytes_u32 = u32::try_from(response_bytes).map_err(|_| IncomingLimit {
             kind: ResourceKind::CallbackResultBytes,
             cause: ResourceCause::SingleItemTooLarge,
-            used: CALLBACK_RESULT_BYTES.saturating_sub(self.bytes.available_permits()) as u64,
-            limit: CALLBACK_RESULT_BYTES as u64,
+            used: self
+                .result_bytes_limit
+                .saturating_sub(self.bytes.available_permits()) as u64,
+            limit: self.result_bytes_limit as u64,
             requested: response_bytes as u64,
         })?;
         self.bytes
             .clone()
             .try_acquire_many_owned(bytes_u32)
             .map_err(|_| {
-                let cause = if response_bytes > CALLBACK_RESULT_BYTES {
+                let cause = if response_bytes > self.result_bytes_limit {
                     ResourceCause::SingleItemTooLarge
                 } else {
                     ResourceCause::BytesExhausted
@@ -609,9 +621,11 @@ impl Callbacks {
                 IncomingLimit {
                     kind: ResourceKind::CallbackResultBytes,
                     cause,
-                    used: CALLBACK_RESULT_BYTES.saturating_sub(self.bytes.available_permits())
+                    used: self
+                        .result_bytes_limit
+                        .saturating_sub(self.bytes.available_permits())
                         as u64,
-                    limit: CALLBACK_RESULT_BYTES as u64,
+                    limit: self.result_bytes_limit as u64,
                     requested: response_bytes as u64,
                 }
             })
@@ -627,7 +641,29 @@ impl Callbacks {
     ) {
         let response_bytes = match &result {
             Ok(Reply::Response { payload, .. }) => {
-                payload.len().saturating_add(CALLBACK_PAYLOAD_OVERHEAD)
+                match payload.len().checked_add(CALLBACK_PAYLOAD_OVERHEAD) {
+                    Some(total) => total,
+                    None => {
+                        let limit = IncomingLimit {
+                            kind: ResourceKind::CallbackResultBytes,
+                            cause: ResourceCause::SingleItemTooLarge,
+                            used: self
+                                .result_bytes_limit
+                                .saturating_sub(self.bytes.available_permits())
+                                as u64,
+                            limit: self.result_bytes_limit as u64,
+                            requested: u64::MAX,
+                        };
+                        return (
+                            Err(resource_error(
+                                limit.cause,
+                                "result callback byte budget exhausted",
+                            )),
+                            None,
+                            Some(limit),
+                        );
+                    }
+                }
             }
             Err(error) => error.message.capacity(),
             _ => 0,
@@ -681,9 +717,21 @@ impl Callbacks {
         &self,
         payload_len: usize,
     ) -> Result<(CallbackReservation, CallbackReservation), IncomingLimit> {
-        let bytes = payload_len
-            .saturating_add(CALLBACK_PAYLOAD_OVERHEAD)
-            .saturating_mul(2);
+        let Some(bytes) = payload_len
+            .checked_add(CALLBACK_PAYLOAD_OVERHEAD)
+            .and_then(|n| n.checked_mul(2))
+        else {
+            return Err(IncomingLimit {
+                kind: ResourceKind::CallbackIncomingBytes,
+                cause: ResourceCause::SingleItemTooLarge,
+                used: self
+                    .incoming_bytes_limit
+                    .saturating_sub(self.incoming_bytes.available_permits())
+                    as u64,
+                limit: self.incoming_bytes_limit as u64,
+                requested: u64::MAX,
+            });
+        };
         let (mut slots, mut bytes) = self.reserve_incoming_slots(2, bytes)?;
         let response = (
             slots.split(1).unwrap(),
@@ -704,16 +752,20 @@ impl Callbacks {
             .map_err(|_| IncomingLimit {
                 kind: ResourceKind::CallbackIncomingSlots,
                 cause: ResourceCause::ItemsExhausted,
-                used: CALLBACK_SLOTS.saturating_sub(self.incoming_slots.available_permits()) as u64,
-                limit: CALLBACK_SLOTS as u64,
+                used: self
+                    .slots_limit
+                    .saturating_sub(self.incoming_slots.available_permits())
+                    as u64,
+                limit: self.slots_limit as u64,
                 requested: slots as u64,
             })?;
         let bytes_u32 = u32::try_from(bytes).map_err(|_| IncomingLimit {
             kind: ResourceKind::CallbackIncomingBytes,
             cause: ResourceCause::SingleItemTooLarge,
-            used: CALLBACK_INCOMING_BYTES.saturating_sub(self.incoming_bytes.available_permits())
-                as u64,
-            limit: CALLBACK_INCOMING_BYTES as u64,
+            used: self
+                .incoming_bytes_limit
+                .saturating_sub(self.incoming_bytes.available_permits()) as u64,
+            limit: self.incoming_bytes_limit as u64,
             requested: bytes as u64,
         })?;
         let bytes = self
@@ -721,7 +773,7 @@ impl Callbacks {
             .clone()
             .try_acquire_many_owned(bytes_u32)
             .map_err(|_| {
-                let cause = if bytes > CALLBACK_INCOMING_BYTES {
+                let cause = if bytes > self.incoming_bytes_limit {
                     ResourceCause::SingleItemTooLarge
                 } else {
                     ResourceCause::BytesExhausted
@@ -729,10 +781,11 @@ impl Callbacks {
                 IncomingLimit {
                     kind: ResourceKind::CallbackIncomingBytes,
                     cause,
-                    used: CALLBACK_INCOMING_BYTES
+                    used: self
+                        .incoming_bytes_limit
                         .saturating_sub(self.incoming_bytes.available_permits())
                         as u64,
-                    limit: CALLBACK_INCOMING_BYTES as u64,
+                    limit: self.incoming_bytes_limit as u64,
                     requested: bytes as u64,
                 }
             })?;

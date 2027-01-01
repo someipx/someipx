@@ -112,16 +112,58 @@ notifier=32769
                 Some(&mut driver),
             );
             let receiver = bridge.lanes[0].receivers.get_mut(&key).unwrap();
-            let previous = receiver.period;
-            receiver.active.insert(1);
+            let previous = (
+                receiver.ledger.interest_period(),
+                receiver.ledger.subscription_period(),
+            );
+            let specs = event_member_specs(&remote.contract);
+            let mut init_actions = Vec::new();
+            receiver.ledger = ConsumerGroupLedger::new(
+                previous.0,
+                previous.1,
+                true,
+                someipx_ipc::IPC_QUEUE_BYTES,
+            );
+            let g1_dp = state
+                .eventgroup_demand_period(&api(&key), 1)
+                .unwrap_or(EventgroupDemandPeriod(1));
+            receiver.ledger.sync_groups_and_events(
+                &specs,
+                BTreeSet::from([32769]),
+                &BTreeSet::from([1]),
+                &BTreeMap::from([(1, g1_dp)]),
+                &BTreeSet::from([HandleId(old)]),
+                &mut init_actions,
+            );
+            receiver.ledger.bind_dynamic_group(
+                1,
+                g1_dp,
+                SdSubscriptionGeneration(1),
+                Some(SdSubscriptionAttemptState {
+                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                    pre_ack_eligible: true,
+                }),
+                &mut init_actions,
+            );
+            receiver.ledger.on_sd_subscription_state(
+                &specs,
+                1,
+                SdSubscriptionGeneration(1),
+                someipx_protocol::id::SdSubscriptionAttempt(1),
+                WireState::Active,
+                &BTreeSet::from([HandleId(old)]),
+                &mut init_actions,
+            );
             receiver.static_endpoint = Some(receiver.source);
             receiver.notification(
                 &key,
+                &remote.contract,
                 &remote.contract.events[0],
                 true,
                 None,
                 vec![7].into(),
                 &state,
+                MonoTime::ZERO,
             );
             assert_eq!(receiver.known_fields.len(), 1);
             command(
@@ -143,18 +185,20 @@ notifier=32769
             ) else {
                 panic!()
             };
-            assert_ne!(current_period(&state, &key), Some(previous));
+            assert_ne!(current_periods(&state, &key), Some(previous));
             while rx.try_recv().is_ok() {}
             // No reconcile has run: even the immediately arriving old packet or
             // queued ACK cannot activate/deliver to the replacement subscriber.
             let receiver = bridge.lanes[0].receivers.get_mut(&key).unwrap();
             receiver.notification(
                 &key,
+                &remote.contract,
                 &remote.contract.events[0],
                 true,
                 None,
                 vec![8].into(),
                 &state,
+                MonoTime::ZERO,
             );
             assert_eq!(receiver.known_fields[&32769].1.as_slice(), &[7]);
             bridge.event(
@@ -165,6 +209,8 @@ notifier=32769
                 &SdEvent::Subscription {
                     key: wire(&key),
                     group: 1,
+                    generation: SdSubscriptionGeneration(1),
+                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
                     state: WireState::Active,
                 },
             );
@@ -244,7 +290,13 @@ notifier=32769
             while machine.next_event().is_some() {}
             bridge.subscriptions.insert(
                 (key.clone(), 1),
-                vec![OptionValue::ipv4([127, 0, 0, 1], 30522, false, false)],
+                LiveSubscription {
+                    demand_period: state
+                        .eventgroup_demand_period(&api(&key), 1)
+                        .unwrap_or(EventgroupDemandPeriod(1)),
+                    sd_generation: SdSubscriptionGeneration(1),
+                    endpoints: vec![OptionValue::ipv4([127, 0, 0, 1], 30522, false, false)],
+                },
             );
             bridge.sync_wanted_readiness(&domain.name, &state, &mut machine);
             let ack = someipx_wire::sd::Entry::eventgroup(
@@ -291,10 +343,16 @@ notifier=32769
                 Some(&mut driver),
             );
             let receiver = &bridge.lanes[0].receivers[&key];
-            assert_ne!(receiver.period, previous);
+            assert_ne!(
+                (
+                    receiver.ledger.interest_period(),
+                    receiver.ledger.subscription_period(),
+                ),
+                previous
+            );
             assert!(receiver.known_fields.is_empty());
             assert!(receiver.pending.is_empty());
-            assert!(receiver.active.is_empty());
+            assert!(receiver.ledger.active_groups().is_empty());
         })
         .await;
 }
@@ -323,39 +381,60 @@ address="127.0.0.1"
             declaration.remote_services.push(someipx_config::ConsumedServiceConfig { address: Some("127.0.0.1".parse().unwrap()), contract: interface.clone(), static_subscription: None });
             let (tx, mut rx) = someipx_runtime::runtime_channel(64);
             let session = state.attach_configured("cache".into(), tx, &declaration).unwrap();
+            use someipx_protocol::subscription::{
+                STATIC_FIELD_CACHE_BYTES, STATIC_FIELD_CACHE_ENTRY_BYTES,
+            };
             state.handle(&session,someipx_ipc::Request {id:1,session:Some(*session),command:someipx_ipc::Command::Use {service:api(&interface.key())}});
-            let period = current_period(&state,&interface.key()).unwrap();
-            let mut receiver = Receiver { period, udp, source, static_endpoint: Some(source), events: BTreeSet::from([32769,32770]), groups: BTreeSet::from([1]), field_subscribers: BTreeMap::new(), initial_consumers: BTreeMap::new(), active: BTreeSet::from([1]), consumers: BTreeSet::new(), known_fields: BTreeMap::new(), uncached_fields: BTreeSet::new(), missing_initials: BTreeMap::new(), field_events: BTreeSet::from([32769,32770]), confirmed_events: BTreeSet::from([32769,32770]), other_missing: BTreeSet::new(), retry_initial_at: BTreeMap::new(), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0, failed_multicast: BTreeSet::new() };
-            receiver.notification(&interface.key(), &interface.events[0], true, None, vec![1; STATIC_FIELD_CACHE_BYTES - STATIC_FIELD_CACHE_ENTRY_BYTES].into(), &state);
+            let (seed_tx, mut seed_rx) = someipx_runtime::runtime_channel(64);
+            let seed_session = state.attach_configured("cache-seed".into(), seed_tx, &declaration).unwrap();
+            let someipx_ipc::Reply::Handle { handle: seed_sub } = command(&state, &seed_session, &mut seed_rx, 100, someipx_ipc::Command::Subscribe { service: api(&interface.key()), events: vec![32769, 32770] }) else { panic!() };
+            let (interest_period, sub_period) = current_periods(&state, &interface.key()).unwrap();
+            let specs = event_member_specs(&interface);
+            let mut ledger = ConsumerGroupLedger::new(interest_period, sub_period, true, someipx_ipc::IPC_QUEUE_BYTES);
+            let mut init_actions = Vec::new();
+            let g1_dp = state
+                .eventgroup_demand_period(&api(&interface.key()), 1)
+                .unwrap_or(EventgroupDemandPeriod(1));
+            let demand_map = BTreeMap::from([(1, g1_dp)]);
+            ledger.sync_groups_and_events(&specs, BTreeSet::from([32769, 32770]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(seed_sub)]), &mut init_actions);
+            let att1 = SdSubscriptionAttemptState { attempt: someipx_protocol::id::SdSubscriptionAttempt(1), pre_ack_eligible: true };
+            ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(1), Some(att1), &mut init_actions);
+            ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(1), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(seed_sub)]), &mut init_actions);
+            let mut receiver = Receiver { ledger, udp, source, static_endpoint: Some(source), known_fields: BTreeMap::new(), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0 };
+            receiver.notification(&interface.key(), &interface, &interface.events[0], true, None, vec![1; STATIC_FIELD_CACHE_BYTES - STATIC_FIELD_CACHE_ENTRY_BYTES].into(), &state, MonoTime::ZERO);
             assert_eq!(receiver.known_fields.len(), 1);
-            receiver.notification(&interface.key(), &interface.events[1], true, None, vec![2].into(), &state);
+            receiver.notification(&interface.key(), &interface, &interface.events[1], true, None, vec![2].into(), &state, MonoTime::ZERO);
             assert_eq!(receiver.known_fields.len(), 1);
             // Replacing a known value with one that cannot fit must discard
             // the old value; a late consumer must never see the stale sample.
-            receiver.notification(&interface.key(), &interface.events[0], true, None, vec![3; STATIC_FIELD_CACHE_BYTES].into(), &state);
+            receiver.notification(&interface.key(), &interface, &interface.events[0], true, None, vec![3; STATIC_FIELD_CACHE_BYTES].into(), &state, MonoTime::ZERO);
             assert!(receiver.known_fields.is_empty());
-            receiver.notification(&interface.key(), &interface.events[0], true, None, vec![4].into(), &state);
-            receiver.active.clear();
-            receiver.retain_current_fields(&interface);
+            receiver.notification(&interface.key(), &interface, &interface.events[0], true, None, vec![4].into(), &state, MonoTime::ZERO);
+            receiver.ledger.deactivate_group(1);
+            receiver.retain_current_fields(&interface.key(), &interface, &state);
             assert!(receiver.known_fields.is_empty());
-            receiver.notification(&interface.key(), &interface.events[0], true, None, vec![5].into(), &state);
+            receiver.notification(&interface.key(), &interface, &interface.events[0], true, None, vec![5].into(), &state, MonoTime::ZERO);
             assert!(receiver.known_fields.is_empty(), "unconfirmed relationship cannot seed a replay");
-            receiver.active.insert(1);
-            receiver.events.insert(32771);
-            receiver.retain_current_fields(&interface);
+            let mut reactivate = Vec::new();
+            receiver.ledger.sync_groups_and_events(&specs, BTreeSet::from([32769, 32770, 32771]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(seed_sub)]), &mut reactivate);
+            receiver.ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(1), Some(att1), &mut reactivate);
+            receiver.ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(1), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(seed_sub)]), &mut reactivate);
+            receiver.apply_consumer_actions(&interface.key(), &state, reactivate, None);
             let someipx_ipc::Reply::Handle {handle:subscription} = command(&state, &session,&mut rx,2,someipx_ipc::Command::Subscribe {service:api(&interface.key()),events:vec![32769,32770,32771]}) else {panic!()};
-            receiver.known_fields.clear();
-            receiver.uncached_fields = BTreeSet::from([32769,32770]);
-            receiver.project_consumers(&interface.key(),&interface,&BTreeMap::from([(subscription,vec![32769,32770,32771])]),&state,true);
+            // Force both fields into uncached state via oversized payloads before projecting the new consumer.
+            receiver.notification(&interface.key(), &interface, &interface.events[0], true, None, vec![1; STATIC_FIELD_CACHE_BYTES + 1].into(), &state, MonoTime::ZERO);
+            receiver.notification(&interface.key(), &interface, &interface.events[1], true, None, vec![1; STATIC_FIELD_CACHE_BYTES + 1].into(), &state, MonoTime::ZERO);
+            while rx.try_recv().is_ok() {}
+            receiver.project_consumers(&interface.key(),&interface,&BTreeMap::from([(HandleId(subscription),vec![32769,32770,32771])]),&state);
             let rejected:Vec<_>=std::iter::from_fn(||rx.try_recv().ok()).collect();
             assert!(rejected.iter().any(|message| matches!(message,someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Subscription{state:SubscriptionState::Rejected,..}))));
             // An oversized first Field cannot be retained while the second is
             // missing. Merely seeing both once is not a complete initial set.
-            receiver.notification(&interface.key(),&interface.events[0],true,None,vec![1;STATIC_FIELD_CACHE_BYTES+1].into(),&state);
-            receiver.notification(&interface.key(),&interface.events[1],true,None,vec![2].into(),&state);
-            assert!(receiver.missing_initials.contains_key(&subscription));
+            receiver.notification(&interface.key(),&interface,&interface.events[0],true,None,vec![1;STATIC_FIELD_CACHE_BYTES+1].into(),&state, MonoTime::ZERO);
+            receiver.notification(&interface.key(),&interface,&interface.events[1],true,None,vec![2].into(),&state, MonoTime::ZERO);
+            assert!(receiver.ledger.missing_initials().contains_key(&HandleId(subscription)));
             assert!(rx.try_recv().is_err());
-            receiver.notification(&interface.key(),&interface.events[0],true,None,vec![3].into(),&state);
+            receiver.notification(&interface.key(),&interface,&interface.events[0],true,None,vec![3].into(),&state, MonoTime::ZERO);
             let messages:Vec<_>=std::iter::from_fn(||rx.try_recv().ok()).collect();
             assert!(messages.iter().any(|message|matches!(message,someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Subscription{state:SubscriptionState::Active,..}))));
             let samples:Vec<_>=messages.iter().filter_map(|message|match message {someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Notification{event,payload,..})=>Some((*event,payload.as_slice())),_=>None}).collect();
@@ -364,13 +443,31 @@ address="127.0.0.1"
             assert!(rx.try_recv().is_err(),"a recovered Field cannot activate another unconfirmed eventgroup");
             // Dynamic recovery follows the actual 8 MiB stream allowance,
             // rather than the optional 2 MiB static replay cache.
-            receiver.static_endpoint=None;
+            receiver.static_endpoint = None;
             receiver.known_fields.clear();
-            receiver.missing_initials.insert(subscription,BTreeSet::from([32769]));
+            let mut dyn_ledger = ConsumerGroupLedger::new(interest_period, sub_period, false, someipx_ipc::IPC_QUEUE_BYTES);
+            let mut dyn_actions = Vec::new();
+            dyn_ledger.sync_groups_and_events(&specs, BTreeSet::from([32769]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(subscription)]), &mut dyn_actions);
+            dyn_ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(2), Some(att1), &mut dyn_actions);
+            // Simulate pending-buffer overflow so subscription enters missing_initials cleanly.
+            let mut overflow_specs = specs.clone();
+            for extra in 0u16..32 {
+                overflow_specs.push(EventMemberSpec { id: 0x9000 + extra, transport: ProviderTransport::Udp, groups: BTreeSet::from([1]), is_field_notifier: false });
+            }
+            let mut overflow_events: Vec<u16> = (0u16..32).map(|extra| 0x9000 + extra).collect();
+            overflow_events.push(32769);
+            let overflow_consumers = BTreeMap::from([(HandleId(subscription), overflow_events)]);
+            for extra in 0u16..32 {
+                dyn_ledger.on_notification(MonoTime::ZERO, &overflow_specs[specs.len() + extra as usize], 1, &overflow_consumers, &mut dyn_actions);
+            }
+            dyn_ledger.on_notification(MonoTime::ZERO, &specs[0], 1, &overflow_consumers, &mut dyn_actions);
+            dyn_ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(2), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut dyn_actions);
+            receiver.ledger = dyn_ledger;
+            assert!(receiver.ledger.missing_initials().contains_key(&HandleId(subscription)));
             state.network_subscription_status(&api(&interface.key()),&[32769],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
             while rx.try_recv().is_ok() {}
-            receiver.notification(&interface.key(),&interface.events[0],true,None,vec![6;3*1024*1024].into(),&state);
-            assert!(!receiver.missing_initials.contains_key(&subscription));
+            receiver.notification(&interface.key(),&interface,&interface.events[0],true,None,vec![6;3*1024*1024].into(),&state, MonoTime::ZERO);
+            assert!(!receiver.ledger.missing_initials().contains_key(&HandleId(subscription)));
             assert!(std::iter::from_fn(||rx.try_recv().ok()).any(|message|matches!(message,someipx_ipc::ServerMessage::Event(someipx_ipc::Event::Notification{payload,..}) if payload.len()==3*1024*1024)));
             assert!(receiver.known_fields.is_empty(),"recovery-only dynamic samples are released after delivery");
             let mut other_route=route.clone();
@@ -378,10 +475,29 @@ address="127.0.0.1"
             other_route.interface.events[1].transport=Transport::Tcp;
             other_route.tcp=Some("127.0.0.1:30502".parse().unwrap());
             let udp = secure_events::Receiver::unicast(ctx.clone(), domain,&other_route,None,Transport::Tcp,Rc::new(tokio::sync::Notify::new())).unwrap();
-            let other = Receiver {period,udp,source,static_endpoint:None,events:BTreeSet::from([32770,32771]),groups:BTreeSet::from([1]),field_subscribers:BTreeMap::new(),initial_consumers:BTreeMap::new(),active:BTreeSet::from([1]),consumers:BTreeSet::new(),known_fields:BTreeMap::from([(32770,(None,vec![8].into()))]),uncached_fields:BTreeSet::new(),missing_initials:BTreeMap::new(),field_events:BTreeSet::from([32769,32770]),confirmed_events:BTreeSet::from([32770,32771]),other_missing:BTreeSet::new(),retry_initial_at:BTreeMap::new(),pending:BTreeMap::new(),multicast:BTreeMap::new(),last_multicast_group:0,failed_multicast:BTreeSet::new()};
-            receiver.events=BTreeSet::from([32769]);
-            receiver.confirmed_events=BTreeSet::from([32769]);
-            receiver.missing_initials.insert(subscription,BTreeSet::from([32769,32770]));
+            let other_specs = event_member_specs(&other_route.interface);
+            let mut other_ledger = ConsumerGroupLedger::new(interest_period, sub_period, false, someipx_ipc::IPC_QUEUE_BYTES);
+            let mut other_actions = Vec::new();
+            other_ledger.sync_groups_and_events(&other_specs, BTreeSet::from([32770, 32771]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(subscription)]), &mut other_actions);
+            other_ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(2), Some(att1), &mut other_actions);
+            other_ledger.on_sd_subscription_state(&other_specs, 1, SdSubscriptionGeneration(2), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut other_actions);
+            other_ledger.record_cache_field(32770, 1, &mut other_actions);
+            let other = Receiver { ledger: other_ledger, udp, source, static_endpoint: None, known_fields: BTreeMap::from([(32770, (None, vec![8].into()))]), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0 };
+
+            // Put UDP lane receiver into missing_initials for both 32769 and 32770.
+            let mut udp_ledger = ConsumerGroupLedger::new(interest_period, sub_period, false, someipx_ipc::IPC_QUEUE_BYTES);
+            let mut udp_actions = Vec::new();
+            udp_ledger.sync_groups_and_events(&specs, BTreeSet::from([32769]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(subscription)]), &mut udp_actions);
+            udp_ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(2), Some(att1), &mut udp_actions);
+            let mut udp_overflow_events: Vec<u16> = (0u16..32).map(|extra| 0x9000 + extra).collect();
+            udp_overflow_events.extend([32769, 32770]);
+            let udp_overflow_consumers = BTreeMap::from([(HandleId(subscription), udp_overflow_events)]);
+            for extra in 0u16..32 {
+                udp_ledger.on_notification(MonoTime::ZERO, &overflow_specs[specs.len() + extra as usize], 1, &udp_overflow_consumers, &mut udp_actions);
+            }
+            udp_ledger.on_notification(MonoTime::ZERO, &specs[0], 1, &udp_overflow_consumers, &mut udp_actions);
+            udp_ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(2), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut udp_actions);
+            receiver.ledger = udp_ledger;
             state.network_subscription_status(&api(&interface.key()),&[32769,32770,32771],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
             while rx.try_recv().is_ok() {}
             let mut bridge=Bridge::new(ctx.clone());
@@ -389,10 +505,10 @@ address="127.0.0.1"
             bridge.lanes[1].receivers.insert(interface.key(),other);
             bridge.project_other_initial_failures(1);
             let mut mixed=interface.clone(); mixed.events[2].groups=vec![1];
-            bridge.lanes[1].receivers.get_mut(&interface.key()).unwrap().project_consumers(&interface.key(),&mixed,&BTreeMap::from([(subscription,vec![32769,32770,32771])]),&state,false);
+            bridge.lanes[1].receivers.get_mut(&interface.key()).unwrap().project_consumers(&interface.key(),&mixed,&BTreeMap::from([(HandleId(subscription),vec![32769,32770,32771])]),&state);
             bridge.restore_shared_initials(&state);
             assert!(rx.try_recv().is_err(),"ordinary Events in another transport cannot mask a missing Field initial");
-            bridge.lanes[0].receivers.get_mut(&interface.key()).unwrap().notification(&interface.key(),&interface.events[0],true,None,vec![7].into(),&state);
+            bridge.lanes[0].receivers.get_mut(&interface.key()).unwrap().notification(&interface.key(),&interface,&interface.events[0],true,None,vec![7].into(),&state, MonoTime::ZERO);
             assert!(rx.try_recv().is_err(),"one transport cannot complete a multi-transport Field initial set");
             bridge.restore_shared_initials(&state);
             let messages:Vec<_>=std::iter::from_fn(||rx.try_recv().ok()).collect();
@@ -424,6 +540,7 @@ async fn receiver_capacity_rejects_only_the_new_interest_and_recovers_after_rele
             drop(endpoints);
             let mut store = someipx_config::ConfigStore::new(); store.attach("receiver-capacity",vec![document.clone()]).unwrap();
             let effective = store.effective().clone();
+            state.sync_effective_event_groups(&effective).unwrap();
             ctx.endpoints().prepare(&effective).unwrap();
 
             let domain = &effective.domains["receiver-capacity"];
@@ -490,7 +607,7 @@ async fn exhausted_client_prefix_rejects_a_new_notification_interest() {
             let(tx,_proxy_rx)=someipx_runtime::runtime_channel(32);
             let service=api(&remote.contract.key());
             state.handle(&session,someipx_ipc::Request {id:1,session:Some(*session),command:someipx_ipc::Command::Use {service:service.clone()}});
-            let period=current_period(&state,&remote.contract.key()).unwrap();
+            let period=current_interest_period(&state,&remote.contract.key()).unwrap().raw();
             let proxy=state.attach_remote_proxy("proxy".into(),tx,&declaration,period).unwrap();
             state.set_domain_online(&domain.name,true);
             state.discovery_status(service.clone(),true);
@@ -640,7 +757,7 @@ fn ack_multicast_requires_real_plain_udp() {
 }
 #[test]
 fn selecting_one_transport_preserves_all_endpoints_of_the_shared_group() {
-    let members = vec![
+    let members = [
         someipx_config::Event {
             e2e: None,
             id: 0x8001,
@@ -665,9 +782,21 @@ fn selecting_one_transport_preserves_all_endpoints_of_the_shared_group() {
     ];
     // Releasing the UDP event consumer must not release its endpoint:
     // the remaining TCP consumer still holds the same network eventgroup.
+    let specs: Vec<EventMemberSpec> = members
+        .iter()
+        .map(|e| EventMemberSpec {
+            id: e.id,
+            transport: proto_transport(&e.transport),
+            groups: e.groups.iter().copied().collect(),
+            is_field_notifier: false,
+        })
+        .collect();
     for transport in [Transport::Udp, Transport::Tcp] {
-        let (supported, groups) =
-            subscription_selection(&members, &BTreeSet::from([0x8002]), &transport);
+        let (supported, groups) = select_transport_events(
+            &specs,
+            &BTreeSet::from([0x8002]),
+            proto_transport(&transport),
+        );
         assert_eq!(groups, BTreeSet::from([1]));
         assert_eq!(
             supported,
@@ -678,7 +807,7 @@ fn selecting_one_transport_preserves_all_endpoints_of_the_shared_group() {
             }])
         );
         assert!(
-            subscription_selection(&members, &BTreeSet::new(), &transport)
+            select_transport_events(&specs, &BTreeSet::new(), proto_transport(&transport))
                 .0
                 .is_empty()
         );
@@ -686,23 +815,23 @@ fn selecting_one_transport_preserves_all_endpoints_of_the_shared_group() {
 }
 #[test]
 fn overlapping_events_do_not_expand_network_groups() {
-    let event = |id, groups| someipx_config::Event {
-        e2e: None,
+    let event = |id, groups: Vec<u16>| EventMemberSpec {
         id,
-        groups,
-        transport: Transport::Udp,
-        tp_separation_time_us: None,
+        groups: groups.into_iter().collect(),
+        transport: ProviderTransport::Udp,
+        is_field_notifier: false,
     };
-    let members = vec![
+    let specs = vec![
         event(0x8001, vec![1]),
         event(0x8002, vec![1, 2]),
         event(0x8003, vec![2]),
     ];
     let (supported, groups) =
-        subscription_selection(&members, &BTreeSet::from([0x8001]), &Transport::Udp);
+        select_transport_events(&specs, &BTreeSet::from([0x8001]), ProviderTransport::Udp);
     assert_eq!(groups, BTreeSet::from([1]));
     assert_eq!(supported, BTreeSet::from([0x8001, 0x8002]));
-    let (_, groups) = subscription_selection(&members, &BTreeSet::from([0x8002]), &Transport::Udp);
+    let (_, groups) =
+        select_transport_events(&specs, &BTreeSet::from([0x8002]), ProviderTransport::Udp);
     assert_eq!(groups, BTreeSet::from([1, 2]));
 }
 
@@ -951,7 +1080,8 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
                     },
                 },
             );
-            let pubs = state.take_network_publications(&domain.name, 8);
+            let pubs = state.take_network_publications(&domain.name, 8, usize::MAX)
+                .0;
             let validity = pubs
                 .into_iter()
                 .next()
@@ -1274,7 +1404,8 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
         },
     );
     let validity = state
-        .take_network_publications(&domain.name, 8)
+        .take_network_publications(&domain.name, 8, usize::MAX)
+        .0
         .into_iter()
         .next()
         .unwrap()
@@ -1651,7 +1782,8 @@ async fn mixed_transport_eventgroup_reverse_udp_loss_and_unregister_block_actual
                     },
                 );
                 let validity = state
-                    .take_network_publications(&domain.name, 8)
+                    .take_network_publications(&domain.name, 8, usize::MAX)
+                    .0
                     .into_iter()
                     .next()
                     .unwrap()
@@ -1977,7 +2109,8 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                     },
                 );
                 state
-                    .take_network_publications(&domain.name, 8)
+                    .take_network_publications(&domain.name, 8, usize::MAX)
+                    .0
                     .into_iter()
                     .next()
                     .unwrap()
@@ -2380,7 +2513,8 @@ async fn assert_mixed_transport_pending_udp_write_cancels(retire_first: bool) {
         },
     );
     let validity = state
-        .take_network_publications(&domain.name, 8)
+        .take_network_publications(&domain.name, 8, usize::MAX)
+        .0
         .into_iter()
         .next()
         .unwrap()
@@ -2779,7 +2913,8 @@ async fn mixed_transport_late_refresh_cannot_rollback_or_resurrect_generation() 
                 },
             );
             let validity = state
-                .take_network_publications(&domain.name, 8)
+                .take_network_publications(&domain.name, 8, usize::MAX)
+                .0
                 .into_iter()
                 .next()
                 .unwrap()
@@ -3205,7 +3340,8 @@ async fn mixed_transport_late_refresh_on_shared_writer_preserves_unrelated_servi
                 },
             );
             let val_b = state
-                .take_network_publications(&domain.name, 8)
+                .take_network_publications(&domain.name, 8, usize::MAX)
+                .0
                 .into_iter()
                 .next()
                 .unwrap()
@@ -3548,7 +3684,8 @@ async fn mixed_transport_filtered_service_taken_over_then_newer_exits_blocks_lat
                 );
                 while prov_rx.try_recv().is_ok() {}
                 state
-                    .take_network_publications(&domain.name, 8)
+                    .take_network_publications(&domain.name, 8, usize::MAX)
+                    .0
                     .into_iter()
                     .find(|p| p.service == *svc)
                     .unwrap()
@@ -3981,7 +4118,8 @@ async fn mixed_transport_shared_writer_partial_takeover_after_filter_and_legitim
                 },
             );
             let val_b = state
-                .take_network_publications(&domain.name, 8)
+                .take_network_publications(&domain.name, 8, usize::MAX)
+                .0
                 .into_iter()
                 .next()
                 .unwrap()
@@ -4087,6 +4225,1017 @@ async fn mixed_transport_shared_writer_partial_takeover_after_filter_and_legitim
             ctx.gateway().unregister_for_test(1);
             ctx.gateway().unregister_for_test(10);
             assert_eq!(ctx.gateway().active_task_count_for_test(), 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn last_unsubscribe_and_immediate_resubscribe_under_live_use_isolates_old_state_and_ack() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use someipx_ipc::{Command, Reply};
+            let document = someipx_config::ConfigDocument::parse(
+                "live-use-resub",
+                &format!(
+                    r#"schema_version=1
+[[domains]]
+name="live-use-resub"
+interface="{}"
+address="127.0.0.1"
+[[remote_services]]
+address="127.0.0.1"
+domain="live-use-resub"
+service_id=4660
+instance_id=1
+major=1
+udp_port=30541
+groups=[1, 2]
+[[remote_services.events]]
+id=32769
+transport="udp"
+groups=[1]
+[[remote_services.events]]
+id=32770
+transport="udp"
+groups=[2]
+[[remote_services.fields]]
+name="f1"
+notifier=32769
+"#,
+                    if cfg!(target_os = "macos") {
+                        "lo0"
+                    } else {
+                        "lo"
+                    }
+                ),
+            )
+            .unwrap();
+            let domain = &document.domains[0];
+            let remote = &document.remote_services[0];
+            let key = remote.contract.key();
+            let service = api(&key);
+            let mut store = someipx_config::ConfigStore::new();
+            store
+                .attach("live-use-resub", vec![document.clone()])
+                .unwrap();
+            let state = std::sync::Arc::new(someipx_runtime::Runtime::new(1));
+            let ctx = WorkerContext::for_test(state.clone());
+            ctx.host().sample_interfaces().unwrap();
+            let (tx, mut rx) = someipx_runtime::runtime_channel(128);
+            let session = state
+                .attach_configured("consumer".into(), tx, &document)
+                .unwrap();
+            state.set_domain_online(&domain.name, true);
+
+            // Keep a Use handle alive across ALL subscribe/unsubscribe cycles so
+            // RemoteInterestPeriod NEVER changes!
+            let Reply::Handle { handle: _live_use } = command(
+                &state,
+                &session,
+                &mut rx,
+                1,
+                Command::Use {
+                    service: service.clone(),
+                },
+            ) else {
+                panic!()
+            };
+            let initial_interest = current_interest_period(&state, &key).unwrap();
+
+            let Reply::Handle { handle: sub1 } = command(
+                &state,
+                &session,
+                &mut rx,
+                2,
+                Command::Subscribe {
+                    service: service.clone(),
+                    events: vec![32769],
+                },
+            ) else {
+                panic!()
+            };
+            let routes = BTreeMap::from([(key.clone(), Route::from_config(remote).unwrap())]);
+            let mut bridge = Bridge::new(ctx.clone());
+            let mut driver = DiscoveryDriver::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                "239.255.48.9:30490".parse().unwrap(),
+                32,
+            )
+            .unwrap();
+            bridge.reconcile(
+                domain,
+                store.effective(),
+                &routes,
+                &state,
+                Some(&mut driver),
+            );
+            tokio::task::yield_now().await;
+            bridge.reconcile(
+                domain,
+                store.effective(),
+                &routes,
+                &state,
+                Some(&mut driver),
+            );
+
+            let old_sub_period = {
+                let receiver = bridge.lanes[0].receivers.get_mut(&key).unwrap();
+                assert_eq!(receiver.ledger.interest_period(), initial_interest);
+                let sub_p = receiver.ledger.subscription_period();
+                // Seed active state + static field cache on old receiver.
+                let specs = event_member_specs(&remote.contract);
+                let mut acts = Vec::new();
+                receiver.ledger = ConsumerGroupLedger::new(
+                    initial_interest,
+                    sub_p,
+                    true,
+                    someipx_ipc::IPC_QUEUE_BYTES,
+                );
+                let g1_dp = state
+                    .eventgroup_demand_period(&api(&key), 1)
+                    .unwrap_or(EventgroupDemandPeriod(1));
+                receiver.ledger.sync_groups_and_events(
+                    &specs,
+                    BTreeSet::from([32769]),
+                    &BTreeSet::from([1]),
+                    &BTreeMap::from([(1, g1_dp)]),
+                    &BTreeSet::from([HandleId(sub1)]),
+                    &mut acts,
+                );
+                receiver.ledger.bind_dynamic_group(
+                    1,
+                    g1_dp,
+                    SdSubscriptionGeneration(1),
+                    Some(SdSubscriptionAttemptState {
+                        attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                        pre_ack_eligible: true,
+                    }),
+                    &mut acts,
+                );
+                receiver.ledger.on_sd_subscription_state(
+                    &specs,
+                    1,
+                    SdSubscriptionGeneration(1),
+                    someipx_protocol::id::SdSubscriptionAttempt(1),
+                    WireState::Active,
+                    &BTreeSet::from([HandleId(sub1)]),
+                    &mut acts,
+                );
+                receiver.static_endpoint = Some(receiver.source);
+                receiver.notification(
+                    &key,
+                    &remote.contract,
+                    &remote.contract.events[0],
+                    true,
+                    None,
+                    vec![0xAA].into(),
+                    &state,
+                    MonoTime::ZERO,
+                );
+                assert_eq!(receiver.known_fields.len(), 1);
+                sub_p
+            };
+
+            // Case 1: Driver has NOT observed unsubscribe yet.
+            // Release last subscription and IMMEDIATELY resubscribe while _live_use stays alive!
+            command(
+                &state,
+                &session,
+                &mut rx,
+                3,
+                Command::Release { handle: sub1 },
+            );
+            let Reply::Handle { handle: sub2 } = command(
+                &state,
+                &session,
+                &mut rx,
+                4,
+                Command::Subscribe {
+                    service: service.clone(),
+                    events: vec![32769],
+                },
+            ) else {
+                panic!()
+            };
+            // RemoteInterestPeriod is UNCHANGED, but SubscriptionPeriod MUST advance!
+            assert_eq!(
+                current_interest_period(&state, &key),
+                Some(initial_interest)
+            );
+            let new_sub_period = current_subscription_period(&state, &key).unwrap();
+            assert_ne!(new_sub_period, old_sub_period);
+            while rx.try_recv().is_ok() {}
+
+            // Old Receiver packet & old SD ACK before reconcile MUST NOT reach sub2!
+            bridge.lanes[0]
+                .receivers
+                .get_mut(&key)
+                .unwrap()
+                .notification(
+                    &key,
+                    &remote.contract,
+                    &remote.contract.events[0],
+                    true,
+                    None,
+                    vec![0xBB].into(),
+                    &state,
+                    MonoTime::ZERO,
+                );
+            bridge.event(
+                domain,
+                store.effective(),
+                &state,
+                &mut driver,
+                &SdEvent::Subscription {
+                    key: wire(&key),
+                    group: 1,
+                    generation: SdSubscriptionGeneration(1),
+                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                    state: WireState::Active,
+                },
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "stale packet and stale ACK must be dropped"
+            );
+
+            // sync_wanted_readiness must mark group 1 unready for the retired subscription period.
+            let mut machine = SdMachine::new(
+                "127.0.0.1:30490".parse().unwrap(),
+                "239.255.48.9:30490".parse().unwrap(),
+                0,
+                32,
+            )
+            .unwrap();
+            let mut sampler = someipx_protocol::sd::FixedDelaySampler::min();
+            let peer: SocketAddr = "127.0.0.2:30490".parse().unwrap();
+            machine
+                .find(
+                    MonoTime::ZERO,
+                    key.service_id,
+                    key.instance_id,
+                    key.major,
+                    0,
+                    &mut sampler,
+                )
+                .unwrap();
+            let mut offer = someipx_wire::sd::Entry::service(
+                someipx_wire::sd::entry_type::OFFER_SERVICE,
+                key.service_id,
+                key.instance_id,
+                key.major,
+                0,
+                10,
+            );
+            offer.first_count = 1;
+            machine
+                .apply_message(
+                    MonoTime::ZERO,
+                    someipx_protocol::sd::DecodedSdMessage::from_packet(
+                        someipx_wire::sd::Packet {
+                            reboot: true,
+                            unicast: true,
+                            entries: vec![offer],
+                            options: vec![OptionValue::ipv4([127, 0, 0, 2], 30541, false, false)],
+                        },
+                        peer,
+                        1,
+                        false,
+                    ),
+                    &mut sampler,
+                )
+                .unwrap();
+            while machine.next_event().is_some() {}
+            machine
+                .subscribe(
+                    MonoTime::ZERO,
+                    wire(&key),
+                    1,
+                    0,
+                    10,
+                    vec![OptionValue::ipv4([127, 0, 0, 1], 30542, false, false)],
+                    true,
+                    &mut sampler,
+                )
+                .unwrap();
+            if let Some(attempt) = machine.prepare_transmit(MonoTime::ZERO).unwrap() {
+                machine
+                    .complete_transmit(
+                        attempt.id,
+                        someipx_protocol::sd::TransmitOutcome::Sent,
+                        MonoTime::ZERO,
+                    )
+                    .unwrap();
+            }
+            while machine.next_event().is_some() {}
+            bridge.subscriptions.insert(
+                (key.clone(), 1),
+                LiveSubscription {
+                    demand_period: EventgroupDemandPeriod(1),
+                    sd_generation: SdSubscriptionGeneration(1),
+                    endpoints: vec![OptionValue::ipv4([127, 0, 0, 1], 30542, false, false)],
+                },
+            );
+            bridge.sync_wanted_readiness(&domain.name, &state, &mut machine);
+            let ack = someipx_wire::sd::Entry::eventgroup(
+                someipx_wire::sd::entry_type::SUBSCRIBE_EVENTGROUP_ACK,
+                key.service_id,
+                key.instance_id,
+                key.major,
+                1,
+                0,
+                10,
+            )
+            .unwrap();
+            machine
+                .apply_message(
+                    MonoTime::ZERO,
+                    someipx_protocol::sd::DecodedSdMessage::from_packet(
+                        someipx_wire::sd::Packet {
+                            reboot: true,
+                            unicast: true,
+                            entries: vec![ack],
+                            options: vec![],
+                        },
+                        peer,
+                        2,
+                        false,
+                    ),
+                    &mut sampler,
+                )
+                .unwrap();
+            assert!(matches!(
+                machine.next_event(),
+                Some(SdEvent::Subscription {
+                    state: WireState::Rejected(
+                        someipx_protocol::sd::SubscriptionRejection::InvalidAck
+                    ),
+                    ..
+                })
+            ));
+
+            // Reconcile retires old receiver completely and starts fresh for new_sub_period.
+            bridge.reconcile(
+                domain,
+                store.effective(),
+                &routes,
+                &state,
+                Some(&mut driver),
+            );
+            let receiver = &bridge.lanes[0].receivers[&key];
+            assert_eq!(receiver.ledger.subscription_period(), new_sub_period);
+            assert!(receiver.known_fields.is_empty());
+            assert!(receiver.pending.is_empty());
+            assert!(receiver.ledger.active_groups().is_empty());
+
+            // Case 2: Driver observes unsubscribe first, then resubscribe arrives.
+            command(
+                &state,
+                &session,
+                &mut rx,
+                5,
+                Command::Release { handle: sub2 },
+            );
+            bridge.reconcile(
+                domain,
+                store.effective(),
+                &routes,
+                &state,
+                Some(&mut driver),
+            );
+            // Complete the queued StopSubscribe transmission before Case 3 opens a
+            // fresh group 1 subscription so the old unsubscribe obligation finishes first.
+            let _ = driver.flush_outbound();
+            assert!(!driver.is_unsubscribing(wire(&key), 1));
+            assert!(!bridge.lanes[0].receivers.contains_key(&key));
+            assert_eq!(
+                current_interest_period(&state, &key),
+                Some(initial_interest)
+            );
+            assert_eq!(current_subscription_period(&state, &key), None);
+
+            // Case 3: Group 1 and Group 2 both subscribed; Group 1 restarts while Group 2 stays alive.
+            // Seed a discovered Offer in `driver` so real SD subscriptions and
+            // SdSubscriptionGeneration bindings are created through `bridge.reconcile`.
+            {
+                let mut offer = someipx_wire::sd::Entry::service(
+                    someipx_wire::sd::entry_type::OFFER_SERVICE,
+                    key.service_id,
+                    key.instance_id,
+                    key.major,
+                    0,
+                    60,
+                );
+                offer.first_count = 1;
+                driver
+                    .machine_mut()
+                    .find(
+                        MonoTime::ZERO,
+                        key.service_id,
+                        key.instance_id,
+                        key.major,
+                        0,
+                        &mut sampler,
+                    )
+                    .unwrap();
+                driver
+                    .machine_mut()
+                    .apply_message(
+                        MonoTime::ZERO,
+                        someipx_protocol::sd::DecodedSdMessage::from_packet(
+                            someipx_wire::sd::Packet {
+                                reboot: true,
+                                unicast: true,
+                                entries: vec![offer],
+                                options: vec![OptionValue::ipv4(
+                                    [127, 0, 0, 2],
+                                    30541,
+                                    false,
+                                    false,
+                                )],
+                            },
+                            peer,
+                            1,
+                            false,
+                        ),
+                        &mut sampler,
+                    )
+                    .unwrap();
+                while driver.machine_mut().next_event().is_some() {}
+            }
+            let Reply::Handle { handle: g1_old } = command(
+                &state,
+                &session,
+                &mut rx,
+                6,
+                Command::Subscribe {
+                    service: service.clone(),
+                    events: vec![32769],
+                },
+            ) else {
+                panic!()
+            };
+            let Reply::Handle { handle: _g2_keep } = command(
+                &state,
+                &session,
+                &mut rx,
+                7,
+                Command::Subscribe {
+                    service: service.clone(),
+                    events: vec![32770],
+                },
+            ) else {
+                panic!()
+            };
+            bridge.reconcile(
+                domain,
+                store.effective(),
+                &routes,
+                &state,
+                Some(&mut driver),
+            );
+            tokio::task::yield_now().await;
+            bridge.reconcile(
+                domain,
+                store.effective(),
+                &routes,
+                &state,
+                Some(&mut driver),
+            );
+            let shared_sub_period = current_subscription_period(&state, &key).unwrap();
+            // Mark both groups active via SdEvent using their live SD generations.
+            let g1_gen = bridge.lanes[0].receivers[&key]
+                .ledger
+                .group_binding(1)
+                .expect("group 1 must have a fresh SD binding after StopSubscribe completes")
+                .sd_generation;
+            for grp in [1u16, 2u16] {
+                let binding = bridge.lanes[0].receivers[&key]
+                    .ledger
+                    .group_binding(grp)
+                    .expect("group must have an active SD binding");
+                bridge.event(
+                    domain,
+                    store.effective(),
+                    &state,
+                    &mut driver,
+                    &SdEvent::Subscription {
+                        key: wire(&key),
+                        group: grp,
+                        generation: binding.sd_generation,
+                        attempt: binding.attempt,
+                        state: WireState::Active,
+                    },
+                );
+            }
+            assert!(
+                bridge.lanes[0].receivers[&key]
+                    .ledger
+                    .active_groups()
+                    .contains(&1)
+            );
+            assert!(
+                bridge.lanes[0].receivers[&key]
+                    .ledger
+                    .active_groups()
+                    .contains(&2)
+            );
+
+            // Unsubscribe group 1's sole consumer and immediately resubscribe group 1;
+            // service_subscription_period stays unchanged because group 2 is still live!
+            command(
+                &state,
+                &session,
+                &mut rx,
+                8,
+                Command::Release { handle: g1_old },
+            );
+            let Reply::Handle { handle: _g1_new } = command(
+                &state,
+                &session,
+                &mut rx,
+                9,
+                Command::Subscribe {
+                    service: service.clone(),
+                    events: vec![32769],
+                },
+            ) else {
+                panic!()
+            };
+            assert_eq!(
+                current_subscription_period(&state, &key),
+                Some(shared_sub_period)
+            );
+            while rx.try_recv().is_ok() {}
+            // Late ACK for group 1 before reconcile must be ignored while group 2 remains active!
+            bridge.event(
+                domain,
+                store.effective(),
+                &state,
+                &mut driver,
+                &SdEvent::Subscription {
+                    key: wire(&key),
+                    group: 1,
+                    generation: g1_gen,
+                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                    state: WireState::Active,
+                },
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "stale ACK for restarted group 1 must not activate new consumer"
+            );
+            bridge.reconcile(
+                domain,
+                store.effective(),
+                &routes,
+                &state,
+                Some(&mut driver),
+            );
+            let receiver = &bridge.lanes[0].receivers[&key];
+            assert!(
+                !receiver.ledger.active_groups().contains(&1),
+                "restarted group 1 must drop old active state"
+            );
+            assert!(
+                receiver.ledger.active_groups().contains(&2),
+                "unrelated sibling group 2 must remain active"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_transport_three_gen_alternation_and_long_lived_writer_superseded_accounting() {
+    use someipx_config::{ConfigStore, Transport};
+    use someipx_protocol::id::{AssociationGeneration, AssociationKey, ProviderTransport};
+    use someipx_runtime::Runtime;
+    use std::sync::Arc;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let state = Arc::new(Runtime::new(71));
+            let iface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let base_cfg = format!(
+                r#"
+schema_version = 1
+[[domains]]
+name = "ecu"
+interface = "{iface}"
+address = "127.0.0.1"
+[[services]]
+domain = "ecu"
+service_id = 0x1001
+instance_id = 1
+major = 1
+tcp_port = 31001
+groups = [1]
+[[services.events]]
+id = 0x8001
+transport = "tcp"
+groups = [1]
+[[services]]
+domain = "ecu"
+service_id = 0x1002
+instance_id = 1
+major = 1
+tcp_port = 31001
+groups = [1]
+[[services.events]]
+id = 0x8001
+transport = "tcp"
+groups = [1]
+"#
+            );
+            let mut store = ConfigStore::new();
+            let doc = someipx_config::ConfigDocument::parse("p2-stage2", &base_cfg).unwrap();
+            store.attach("p2-stage2", vec![doc]).unwrap();
+            let domain = store.effective().domains.get("ecu").unwrap().clone();
+            let ctx = crate::context::WorkerContext::for_test(Arc::clone(&state));
+            let peer: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+
+            let cfg_a = store
+                .effective()
+                .services
+                .values()
+                .find(|s| s.contract.service_id == 0x1001)
+                .unwrap()
+                .clone();
+            let cfg_b = store
+                .effective()
+                .services
+                .values()
+                .find(|s| s.contract.service_id == 0x1002)
+                .unwrap()
+                .clone();
+            let both = vec![cfg_a.clone(), cfg_b.clone()];
+            let assoc_a = AssociationKey {
+                service: someipx_protocol::id::ServiceKey {
+                    service: 0x1001,
+                    instance: 1,
+                    major: 1,
+                },
+                peer,
+                transport: ProviderTransport::Tcp,
+            };
+            let assoc_b = AssociationKey {
+                service: someipx_protocol::id::ServiceKey {
+                    service: 0x1002,
+                    instance: 1,
+                    major: 1,
+                },
+                peer,
+                transport: ProviderTransport::Tcp,
+            };
+
+            // Part 1: Three-generation Writer alternation on same (peer, Tcp) with
+            // interleaved A/B invalidation, out-of-order refresh, and exit.
+            let (w1, _rx1) = crate::async_gateway::Writer::channel_for_test();
+            let (w2, _rx2) = crate::async_gateway::Writer::channel_for_test();
+            let (w3, _rx3) = crate::async_gateway::Writer::channel_for_test();
+
+            // Gen 1 owns both A and B.
+            ctx.gateway()
+                .register_for_test(&both, peer, &Transport::Tcp, &w1, 1);
+            // Gen 2 takes over A only; B remains with Gen 1.
+            ctx.gateway()
+                .register_for_test(std::slice::from_ref(&cfg_a), peer, &Transport::Tcp, &w2, 2);
+            let active = ctx.gateway().active_associations_for_domain(&domain.name);
+            assert_eq!(active.get(&assoc_a), Some(&AssociationGeneration(2)));
+            assert_eq!(active.get(&assoc_b), Some(&AssociationGeneration(1)));
+            assert_eq!(w1.superseded_len_for_test(), 1);
+
+            // Gen 3 takes over B only; Gen 1 now superseded on both A & B, Gen 2 still owns A.
+            ctx.gateway()
+                .register_for_test(std::slice::from_ref(&cfg_b), peer, &Transport::Tcp, &w3, 3);
+            let active = ctx.gateway().active_associations_for_domain(&domain.name);
+            assert_eq!(active.get(&assoc_a), Some(&AssociationGeneration(2)));
+            assert_eq!(active.get(&assoc_b), Some(&AssociationGeneration(3)));
+            // Gen 3 registers B -> proactively marks every older live task on (peer, Tcp)
+            // (both Gen 1 and Gen 2) as superseded for B so neither can later steal B.
+            assert_eq!(w1.superseded_len_for_test(), 2);
+            assert_eq!(w2.superseded_len_for_test(), 1);
+
+            // Gen 2 exits; out-of-order late refresh by Gen 1 MUST NOT reclaim A or steal B.
+            w2.mark_inactive_for_test();
+            ctx.gateway().unregister_for_test(2);
+            ctx.gateway()
+                .register_for_test(&both, peer, &Transport::Tcp, &w1, 1);
+            let active = ctx.gateway().active_associations_for_domain(&domain.name);
+            assert!(
+                !active.contains_key(&assoc_a),
+                "superseded gen 1 must not resurrect service A after gen 2 exits"
+            );
+            assert_eq!(
+                active.get(&assoc_b),
+                Some(&AssociationGeneration(3)),
+                "superseded gen 1 must not disturb sibling service B owned by gen 3"
+            );
+
+            // Gen 3 takes over A as well, then exits; late refresh by Gen 2 MUST NOT reclaim A.
+            ctx.gateway()
+                .register_for_test(&both, peer, &Transport::Tcp, &w3, 3);
+            w3.mark_inactive_for_test();
+            ctx.gateway().unregister_for_test(3);
+            ctx.gateway()
+                .register_for_test(std::slice::from_ref(&cfg_a), peer, &Transport::Tcp, &w2, 2);
+            assert!(
+                ctx.gateway()
+                    .active_associations_for_domain(&domain.name)
+                    .is_empty()
+            );
+            w1.mark_inactive_for_test();
+            ctx.gateway().unregister_for_test(1);
+
+            // Part 2: Long-lived connection Writer measuring `Writer.superseded`:
+            // (a) Repeating the SAME service key 128 times stays strictly at 1 key.
+            let (long_same, _rx_same) = crate::async_gateway::Writer::channel_for_test();
+            ctx.gateway()
+                .register_for_test(std::slice::from_ref(&cfg_a), peer, &Transport::Tcp, &long_same, 100);
+            for gen_id in 101..229u64 {
+                let (ephemeral, _rx_e) = crate::async_gateway::Writer::channel_for_test();
+                ctx.gateway().register_for_test(
+                    std::slice::from_ref(&cfg_a),
+                    peer,
+                    &Transport::Tcp,
+                    &ephemeral,
+                    gen_id,
+                );
+                ephemeral.mark_inactive_for_test();
+                ctx.gateway().unregister_for_test(gen_id);
+            }
+            assert_eq!(
+                long_same.superseded_len_for_test(),
+                1,
+                "repeating the same service key on a long-lived Writer deduplicates in superseded set"
+            );
+            long_same.mark_inactive_for_test();
+            ctx.gateway().unregister_for_test(100);
+            drop(long_same);
+
+            // (b) Rotating 128 DISTINCT service keys on a long-lived Writer records
+            // peak = 128 keys (1 per distinct superseded service key) and reclaims
+            // completely when the long-lived Writer exits.
+            let (long_rot, _rx_rot) = crate::async_gateway::Writer::channel_for_test();
+            ctx.gateway()
+                .register_for_test(std::slice::from_ref(&cfg_b), peer, &Transport::Tcp, &long_rot, 500);
+            let mut peak_superseded = 0usize;
+            for idx in 0..128u16 {
+                let mut distinct_cfg = cfg_a.clone();
+                distinct_cfg.contract.service_id = 0x2000 + idx;
+                let (ephemeral, _rx_e) = crate::async_gateway::Writer::channel_for_test();
+                let gen_id = 501 + u64::from(idx);
+                ctx.gateway().register_for_test(
+                    std::slice::from_ref(&distinct_cfg),
+                    peer,
+                    &Transport::Tcp,
+                    &ephemeral,
+                    gen_id,
+                );
+                peak_superseded = peak_superseded.max(long_rot.superseded_len_for_test());
+                ephemeral.mark_inactive_for_test();
+                ctx.gateway().unregister_for_test(gen_id);
+            }
+            assert_eq!(peak_superseded, 128);
+            assert_eq!(long_rot.superseded_len_for_test(), 128);
+            long_rot.mark_inactive_for_test();
+            ctx.gateway().unregister_for_test(500);
+            assert!(
+                ctx.gateway()
+                    .active_associations_for_domain(&domain.name)
+                    .is_empty()
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn b2_writer_superseded_long_lived_rotation_restores_only_untaken_services() {
+    use crate::async_gateway::MAX_WRITER_SUPERSEDED_KEYS;
+    use someipx_config::{ConfigStore, Transport};
+    use someipx_protocol::id::{AssociationGeneration, AssociationKey, ProviderTransport};
+    use someipx_runtime::Runtime;
+    use std::sync::Arc;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let state = Arc::new(Runtime::new(72));
+            let iface = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let base_cfg = format!(
+                r#"
+schema_version = 1
+[[domains]]
+name = "ecu"
+interface = "{iface}"
+address = "127.0.0.1"
+[[services]]
+domain = "ecu"
+service_id = 0x1001
+instance_id = 1
+major = 1
+tcp_port = 31002
+groups = [1]
+[[services.events]]
+id = 0x8001
+transport = "tcp"
+groups = [1]
+[[services]]
+domain = "ecu"
+service_id = 0x1002
+instance_id = 1
+major = 1
+tcp_port = 31002
+groups = [1]
+[[services.events]]
+id = 0x8001
+transport = "tcp"
+groups = [1]
+"#
+            );
+            let mut store = ConfigStore::new();
+            let doc = someipx_config::ConfigDocument::parse("writer-history", &base_cfg).unwrap();
+            store.attach("writer-history", vec![doc]).unwrap();
+            let domain = store.effective().domains.get("ecu").unwrap().clone();
+            let ctx = crate::context::WorkerContext::for_test(Arc::clone(&state));
+            let peer: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+            let cfg_a = store
+                .effective()
+                .services
+                .values()
+                .find(|s| s.contract.service_id == 0x1001)
+                .unwrap()
+                .clone();
+            let cfg_b = store
+                .effective()
+                .services
+                .values()
+                .find(|s| s.contract.service_id == 0x1002)
+                .unwrap()
+                .clone();
+            let assoc_b = AssociationKey {
+                service: someipx_protocol::id::ServiceKey {
+                    service: 0x1002,
+                    instance: 1,
+                    major: 1,
+                },
+                peer,
+                transport: ProviderTransport::Tcp,
+            };
+
+            let (long_writer, _rx_long) = crate::async_gateway::Writer::channel_for_test();
+            let weak_superseded = long_writer.superseded_weak_for_test();
+            ctx.gateway().register_for_test(
+                std::slice::from_ref(&cfg_b),
+                peer,
+                &Transport::Tcp,
+                &long_writer,
+                1000,
+            );
+            let both = [cfg_a.clone(), cfg_b.clone()];
+            let only_b = std::slice::from_ref(&cfg_b);
+            let refresh = |table: &[someipx_config::EffectiveProvidedService]| {
+                ctx.gateway()
+                    .register_for_test(table, peer, &Transport::Tcp, &long_writer, 1000);
+            };
+            refresh(&both);
+            refresh(only_b);
+            for idx in 0..1024u16 {
+                let mut distinct = cfg_a.clone();
+                distinct.contract.service_id = 0x3000 + idx;
+                let (ephemeral, _rx_e) = crate::async_gateway::Writer::channel_for_test();
+                let gen_id = 1001 + u64::from(idx);
+                ctx.gateway().register_for_test(
+                    std::slice::from_ref(&distinct),
+                    peer,
+                    &Transport::Tcp,
+                    &ephemeral,
+                    gen_id,
+                );
+                ephemeral.mark_inactive_for_test();
+                ctx.gateway().unregister_for_test(gen_id);
+                if matches!(idx, 255 | 256 | 1023) {
+                    refresh(&both);
+                    let current = ctx.gateway().active_associations_for_domain(&domain.name);
+                    assert_eq!(current.len(), 2, "filtered service was never taken over");
+                    assert_eq!(current.get(&assoc_b), Some(&AssociationGeneration(1000)));
+                    refresh(only_b);
+                }
+            }
+            assert_eq!(long_writer.superseded_len_for_test(), 1024);
+            let (capacity, bytes) = long_writer.superseded_storage_for_test();
+            assert_eq!(bytes, 1024 * domain.name.len());
+            eprintln!("writer history keys=1024 capacity={capacity} domain_bytes={bytes}");
+            assert_eq!(ctx.gateway().active_task_count_for_test(), 1);
+
+            let mut probe_table = vec![cfg_b.clone()];
+            for sid in [0x3000u16, 0x30ff, 0x3100, 0x33ff] {
+                let mut c = cfg_a.clone();
+                c.contract.service_id = sid;
+                probe_table.push(c);
+            }
+            ctx.gateway().register_for_test(
+                &probe_table,
+                peer,
+                &Transport::Tcp,
+                &long_writer,
+                1000,
+            );
+            let active = ctx.gateway().active_associations_for_domain(&domain.name);
+            assert_eq!(
+                active.len(),
+                1,
+                "long-lived writer cannot resurrect a taken-over key"
+            );
+            assert_eq!(
+                active.get(&assoc_b),
+                Some(&AssociationGeneration(1000)),
+                "healthy sibling must stay registered"
+            );
+
+            // A real takeover of B bars even a later same-generation refresh.
+            let (takeover_b, _rx_tb) = crate::async_gateway::Writer::channel_for_test();
+            ctx.gateway().register_for_test(
+                std::slice::from_ref(&cfg_b),
+                peer,
+                &Transport::Tcp,
+                &takeover_b,
+                3000,
+            );
+            assert_eq!(long_writer.superseded_len_for_test(), 1025);
+            takeover_b.mark_inactive_for_test();
+            ctx.gateway().unregister_for_test(3000);
+
+            // Late refresh by long_writer cannot resurrect cfg_b either!
+            ctx.gateway().register_for_test(
+                std::slice::from_ref(&cfg_b),
+                peer,
+                &Transport::Tcp,
+                &long_writer,
+                1000,
+            );
+            assert!(
+                ctx.gateway()
+                    .active_associations_for_domain(&domain.name)
+                    .is_empty()
+            );
+
+            // Exact history is bounded even when every new registration is distinct.
+            let (newer, _r) = crate::async_gateway::Writer::channel_for_test();
+            let keys: Vec<_> = (1025..MAX_WRITER_SUPERSEDED_KEYS)
+                .map(|i| {
+                    let mut c = cfg_a.clone();
+                    c.contract.service_id = 0x3000 + i as u16;
+                    c
+                })
+                .collect();
+            ctx.gateway()
+                .register_for_test(&keys, peer, &Transport::Tcp, &newer, 4000);
+            assert_eq!(
+                long_writer.superseded_len_for_test(),
+                MAX_WRITER_SUPERSEDED_KEYS
+            );
+            refresh(std::slice::from_ref(&cfg_a));
+            assert!(long_writer.ready());
+            ctx.gateway().register_for_test(
+                &[probe_table[1].clone()],
+                peer,
+                &Transport::Tcp,
+                &newer,
+                4000,
+            );
+            assert!(long_writer.ready(), "duplicate at the limit");
+            let mut extra = cfg_a.clone();
+            extra.contract.service_id = 0x5000;
+            ctx.gateway()
+                .register_for_test(&[extra], peer, &Transport::Tcp, &newer, 4000);
+            assert!(!long_writer.ready());
+            ctx.gateway().unregister_for_test(4000);
+            refresh(&both);
+            assert!(
+                ctx.gateway()
+                    .active_associations_for_domain(&domain.name)
+                    .is_empty()
+            );
+            // Final teardown releases strong & weak references completely.
+            long_writer.mark_inactive_for_test();
+            ctx.gateway().unregister_for_test(1000);
+            assert_eq!(ctx.gateway().active_task_count_for_test(), 0);
+            assert_eq!(weak_superseded.strong_count(), 1);
+            drop(long_writer);
+            assert_eq!(
+                weak_superseded.strong_count(),
+                0,
+                "dropping last Writer handle must free SupersessionState completely"
+            );
         })
         .await;
 }

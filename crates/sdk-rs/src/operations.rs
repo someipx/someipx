@@ -237,6 +237,7 @@ impl Application {
                 .business
                 .serial_busy(Arc::as_ptr(&self.inner) as usize)
         });
+        let client = self.inner.client();
         let (offer, handle) = {
             let book = self.inner.book.lock();
             let offer = *book
@@ -250,10 +251,11 @@ impl Application {
             app.inner.client().inner.warn(
                 "sdk.publish",
                 format_args!(
-                    "stage=execute svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} offer={offer} error={:?} reason={}",
+                    "stage=execute svc=0x{:04x} inst=0x{:04x} major={} event=0x{event:04x} offer={} error={:?} reason={}",
                     service.service_id,
                     service.instance_id,
                     service.major,
+                    offer.handle,
                     e.code,
                     local_cause(e)
                 ),
@@ -261,6 +263,8 @@ impl Application {
         };
         let mut pre_protected = None;
         if administration.is_some()
+            && !client.is_closed()
+            && Arc::ptr_eq(&self.inner.client(), &client)
             && let Some(handle) = handle
         {
             let (wire_prefix, protected) =
@@ -292,7 +296,7 @@ impl Application {
         }
         drop(administration);
         self.queue_publication(publish, payload.len(), move |app| {
-            app.publish_in_generation(service, event, payload, offer, pre_protected)
+            app.publish_in_generation(client, service, event, payload, offer, pre_protected)
                 .inspect_err(|e| log_error(app, e))
         })
     }
@@ -324,8 +328,9 @@ impl Application {
     ) -> Result<Publish, Error> {
         accessors.validate()?;
         let (service, _) = self.interface(service)?;
+        let client = self.inner.client();
         let book = self.inner.book.lock();
-        let handle = *book
+        let field_binding = *book
             .fields
             .get(&(service, accessors))
             .ok_or_else(|| err(ErrorCode::StaleHandle, "field not registered"))?;
@@ -334,31 +339,41 @@ impl Application {
         let publish = self.reserve_publication()?;
         self.queue_publication(publish, payload.len(), move |app| {
             let _administration = app.inner.administration.lock();
+            if client.is_closed() || !Arc::ptr_eq(&app.inner.client(), &client) {
+                app.inner.client().inner.warn(
+                    "sdk.publish",
+                    format_args!(
+                        "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={} reason=session_disconnected",
+                        service.service_id, service.instance_id, service.major, field_binding.handle
+                    ),
+                );
+                return Err(err(ErrorCode::StaleHandle, "publication session disconnected"));
+            }
             let book = app.inner.book.lock();
             if book.offers.get(&service).copied() != offer
-                || book.fields.get(&(service, accessors)) != Some(&handle)
+                || book.fields.get(&(service, accessors)) != Some(&field_binding)
             {
                 app.inner.client().inner.warn(
                     "sdk.publish",
                     format_args!(
-                        "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={handle} reason=registration_changed",
-                        service.service_id, service.instance_id, service.major
+                        "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={} reason=registration_changed",
+                        service.service_id, service.instance_id, service.major, field_binding.handle
                     ),
                 );
                 return Err(err(ErrorCode::StaleHandle, "publication incarnation changed"));
             }
             drop(book);
             let result = (|| -> Result<(), Error> {
-                let (seq, operation) = {
+                let (token, operation) = {
                     // Hold `field_serial` strictly for non-blocking E2E numbering
                     // and FIFO enqueue; never hold it while waiting for daemon ack.
                     let _serial = app.inner.field_serial.lock();
-                    let (seq, wire_prefix, protected) = if let Some(cfg) = accessors
+                    let (wire_prefix, protected) = if let Some(cfg) = accessors
                         .notifier
                         .and_then(|n| app.inner.e2e_configs.get(&(service, n)))
                     {
                         let notifier = accessors.notifier.unwrap();
-                        super::e2e::prepare_field_notification(
+                        super::e2e::prepare_notification(
                             &app.inner.e2e,
                             service,
                             cfg,
@@ -366,27 +381,34 @@ impl Application {
                             payload.clone(),
                         )?
                     } else {
-                        let seq = app.inner.e2e.lock().next_field_seq();
-                        (seq, None, payload.clone())
+                        (None, payload.clone())
                     };
-                    let op = app.inner.client().submit(Command::UpdateField {
-                        handle,
+                    let token = app
+                        .inner
+                        .e2e
+                        .lock()
+                        .begin_field_commit(
+                            service,
+                            accessors,
+                            field_binding.reg_id,
+                            field_binding.binding_id,
+                            field_binding.handle,
+                        )
+                        .ok_or_else(|| err(ErrorCode::StaleHandle, "field registration changed"))?;
+                    // Submit strictly on the captured session `client` so a concurrent
+                    // reconnect can never transmit this pre-disconnect update to a new daemon.
+                    let op = client.submit(Command::UpdateField {
+                        handle: field_binding.handle,
                         payload: protected,
                         notify: true,
                         wire_prefix,
                     })?;
-                    app.inner
-                        .e2e
-                        .lock()
-                        .record_field_submission(service, accessors, seq);
-                    (seq, op)
+                    app.inner.e2e.lock().record_field_submitted(token);
+                    (token, op)
                 };
                 drop(_administration);
                 operation.wait(app.inner.control_timeout).map(|_| ())?;
-                app.inner
-                    .e2e
-                    .lock()
-                    .cache_field_value_if_newer(service, accessors, seq, payload);
+                app.inner.e2e.lock().confirm_field_value(token, payload);
                 Ok(())
             })();
             result.inspect_err(|e| {
@@ -396,10 +418,11 @@ impl Application {
                     app.inner.client().inner.warn(
                         "sdk.publish",
                         format_args!(
-                            "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={handle} error={:?} reason={}{}",
+                            "stage=execute svc=0x{:04x} inst=0x{:04x} major={} field={} error={:?} reason={}{}",
                             service.service_id,
                             service.instance_id,
                             service.major,
+                            field_binding.handle,
                             e.code,
                             local_cause(e),
                             someipx_observability::Suppressed(suppressed)

@@ -15,8 +15,8 @@ pub use timing::{
 };
 
 use crate::id::{
-    AssociationGeneration, AssociationKey, ProviderRegistration, ProviderTransport, ServiceKey,
-    TransmitId,
+    AssociationGeneration, AssociationKey, ProviderRegistration, ProviderTransport,
+    SdSubscriptionAttempt, SdSubscriptionGeneration, ServiceKey, TransmitId,
 };
 use crate::time::{MonoDuration, MonoTime};
 use someipx_wire::protocol::ip_protocol;
@@ -117,11 +117,14 @@ pub enum SdEvent {
     MulticastEndpoint {
         key: ServiceKey,
         group: u16,
+        generation: SdSubscriptionGeneration,
         endpoint: Option<SocketAddr>,
     },
     Subscription {
         key: ServiceKey,
         group: u16,
+        generation: SdSubscriptionGeneration,
+        attempt: SdSubscriptionAttempt,
         state: SubscriptionState,
     },
     Subscribed {
@@ -138,6 +141,14 @@ pub enum SdEvent {
         group: u16,
         peer: SocketAddr,
     },
+}
+
+/// Snapshot of a live consumer-side SD subscription's current protocol attempt
+/// and whether that attempt has completed wire transmission while awaiting ACK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdSubscriptionAttemptState {
+    pub attempt: SdSubscriptionAttempt,
+    pub pre_ack_eligible: bool,
 }
 
 /// Explicit transport requirements for admitting a remote Offer for a service.
@@ -548,7 +559,8 @@ enum SubscriptionClose {
 }
 
 struct WantedSubscription {
-    generation: u64,
+    generation: SdSubscriptionGeneration,
+    attempt: SdSubscriptionAttempt,
     peer: SocketAddr,
     group: u16,
     counter: u8,
@@ -560,6 +572,7 @@ struct WantedSubscription {
     lease: Lease,
     next_retry: Option<MonoTime>,
     sent_once: bool,
+    pre_ack_eligible: bool,
     retries: u32,
     retry_exhausted_logged: bool,
     awaiting_ack: bool,
@@ -613,7 +626,7 @@ type FindSchedule = (MonoTime, u32, u64, u32);
 
 enum Delayed {
     Offer(ServiceKey, u64, SocketAddr, bool),
-    Subscribe(ServiceKey, u16, u8, u64, bool),
+    Subscribe(ServiceKey, u16, u8, SdSubscriptionGeneration, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -621,8 +634,15 @@ enum SentTimer {
     Offer(ServiceKey, u64, OfferTrigger),
     StopOffer(ServiceKey, u64),
     Find(FindIdentity, u64, FindSchedule),
-    Subscribe(ServiceKey, u16, u8, u64, bool),
-    StopSubscribe(ServiceKey, u16, u8, u64),
+    Subscribe(
+        ServiceKey,
+        u16,
+        u8,
+        SdSubscriptionGeneration,
+        SdSubscriptionAttempt,
+        bool,
+    ),
+    StopSubscribe(ServiceKey, u16, u8, SdSubscriptionGeneration),
 }
 
 struct PendingPacket {
@@ -1627,17 +1647,19 @@ impl SdMachine {
                         && wanted.closing == Some(SubscriptionClose::Queued)
                     {
                         wanted.closing = Some(SubscriptionClose::Sent);
-                        Some(wanted.closing_notify)
+                        Some((wanted.closing_notify, wanted.attempt))
                     } else {
                         None
                     }
                 });
-                if let Some(notify) = finalize
+                if let Some((notify, attempt)) = finalize
                     && (!notify
                         || self
                             .emit(SdEvent::Subscription {
                                 key,
                                 group,
+                                generation,
+                                attempt,
                                 state: SubscriptionState::Closed,
                             })
                             .is_ok())
@@ -1645,14 +1667,16 @@ impl SdMachine {
                     self.wanted.remove(&(key, group));
                 }
             }
-            SentTimer::Subscribe(key, group, counter, generation, retry) => {
+            SentTimer::Subscribe(key, group, counter, generation, attempt, retry) => {
                 if let Some(wanted) = self.wanted.get_mut(&(key, group))
                     && wanted.generation == generation
+                    && wanted.attempt == attempt
                     && wanted.counter == counter
                     && wanted.awaiting_ack
                     && wanted.closing.is_none()
                 {
                     wanted.sent_once = true;
+                    wanted.pre_ack_eligible = true;
                     if retry {
                         wanted.retries = wanted.retries.saturating_add(1);
                     }
@@ -1703,9 +1727,10 @@ impl SdMachine {
                     wanted.next_retry = Some(retry_at);
                 }
             }
-            SentTimer::Subscribe(key, group, counter, generation, _) => {
+            SentTimer::Subscribe(key, group, counter, generation, attempt, _) => {
                 if let Some(wanted) = self.wanted.get_mut(&(key, group))
                     && wanted.generation == generation
+                    && wanted.attempt == attempt
                     && wanted.counter == counter
                     && wanted.awaiting_ack
                     && wanted.closing.is_none()
@@ -1779,9 +1804,10 @@ impl SdMachine {
                         cancelled_indices.insert(*idx);
                     }
                 }
-                SentTimer::Subscribe(key, group, counter, generation, _) => {
+                SentTimer::Subscribe(key, group, counter, generation, attempt, _) => {
                     let active = wanted.get(&(*key, *group)).is_some_and(|w| {
                         w.generation == *generation
+                            && w.attempt == *attempt
                             && w.counter == *counter
                             && w.awaiting_ack
                             && w.closing.is_none()
@@ -2431,6 +2457,38 @@ impl SdMachine {
             .is_some_and(|subscription| subscription.closing.is_none())
     }
 
+    /// Whether `(key, group)` currently holds a closing `StopSubscribe` slot
+    /// that has not yet completed wire transmission and closure notification.
+    pub fn is_unsubscribing(&self, key: ServiceKey, group: u16) -> bool {
+        self.wanted
+            .get(&(key, group))
+            .is_some_and(|subscription| subscription.closing.is_some())
+    }
+
+    /// Return the current protocol attempt and pre-ACK sample admission
+    /// eligibility for `(key, group, generation)`, or `None` if no live
+    /// non-closing subscription matches `generation`.
+    ///
+    /// `pre_ack_eligible` is `true` only after the current `(generation,
+    /// attempt)` has completed wire transmission and while it is actively
+    /// awaiting its ACK. It is `false` before send completion, after NACK /
+    /// InvalidAck / TTL expiry / remote loss / closing, and after confirmation.
+    pub fn subscription_attempt_state(
+        &self,
+        key: ServiceKey,
+        group: u16,
+        generation: SdSubscriptionGeneration,
+    ) -> Option<SdSubscriptionAttemptState> {
+        self.wanted.get(&(key, group)).and_then(|subscription| {
+            (subscription.closing.is_none() && subscription.generation == generation).then_some(
+                SdSubscriptionAttemptState {
+                    attempt: subscription.attempt,
+                    pre_ack_eligible: subscription.awaiting_ack && subscription.pre_ack_eligible,
+                },
+            )
+        })
+    }
+
     /// Bind an eventgroup to local receive endpoints for this remote boot.
     /// After a reboot, wait for Available and verify the new receive endpoints
     /// before binding again, even if the service still advertises the same IP.
@@ -2445,7 +2503,7 @@ impl SdMachine {
         endpoints: Vec<OptionValue>,
         allow_multicast: bool,
         sampler: &mut impl DelaySampler,
-    ) -> Result<(), SdError> {
+    ) -> Result<SdSubscriptionGeneration, SdError> {
         if ttl == 0 || ttl > MAX_TTL || counter > 15 || endpoints.len() > 15 {
             return Err(WireError::Configuration.into());
         }
@@ -2486,12 +2544,14 @@ impl SdMachine {
         {
             return Err(SdError::ResourceExhausted);
         }
-        let wanted_generation = self.next_wanted_generation;
-        self.next_wanted_generation = self.next_wanted_generation.wrapping_add(1);
+        let wanted_generation = SdSubscriptionGeneration(self.next_wanted_generation);
+        self.next_wanted_generation = self.next_wanted_generation.wrapping_add(1).max(1);
+        let initial_attempt = SdSubscriptionAttempt(1);
         self.wanted.insert(
             (key, group),
             WantedSubscription {
                 generation: wanted_generation,
+                attempt: initial_attempt,
                 peer,
                 group,
                 counter,
@@ -2503,6 +2563,7 @@ impl SdMachine {
                 lease: Lease::Expired,
                 next_retry: Some(now),
                 sent_once: false,
+                pre_ack_eligible: false,
                 retries: 0,
                 retry_exhausted_logged: false,
                 awaiting_ack: true,
@@ -2524,8 +2585,11 @@ impl SdMachine {
         self.emit(SdEvent::Subscription {
             key,
             group,
+            generation: wanted_generation,
+            attempt: initial_attempt,
             state: SubscriptionState::Pending,
-        })
+        })?;
+        Ok(wanted_generation)
     }
 
     fn trigger_subscription(
@@ -2612,11 +2676,11 @@ impl SdMachine {
         } else {
             vec![entry]
         };
-        let (counter, generation) = (s.counter, s.generation);
+        let (counter, generation, attempt) = (s.counter, s.generation, s.attempt);
         self.queue_normal(entries, opts, peer)?;
         self.track_send(
             peer,
-            SentTimer::Subscribe(key, group, counter, generation, retry),
+            SentTimer::Subscribe(key, group, counter, generation, attempt, retry),
         );
         self.wanted.get_mut(&(key, group)).unwrap().next_retry = None;
         Ok(())
@@ -2639,13 +2703,17 @@ impl SdMachine {
             s.retries,
             s.next_retry,
             s.sent_once,
+            s.pre_ack_eligible,
+            s.attempt,
             s.initial_requested,
         );
         let (counter, peer) = (s.counter, s.peer);
+        s.attempt = s.attempt.next();
         s.awaiting_ack = true;
         s.retries = 0;
         s.retry_exhausted_logged = false;
         s.sent_once = false;
+        s.pre_ack_eligible = false;
         s.initial_requested = true;
         s.next_retry = Some(now);
         self.cancel_queued_subscription(key, group, counter, peer);
@@ -2659,6 +2727,8 @@ impl SdMachine {
                 s.retries,
                 s.next_retry,
                 s.sent_once,
+                s.pre_ack_eligible,
+                s.attempt,
                 s.initial_requested,
             ) = previous;
             if s.awaiting_ack && s.next_retry.is_none() {
@@ -2686,7 +2756,7 @@ impl SdMachine {
                 .filter_map(|(index, timer)| {
                     if matches!(
                         timer,
-                        SentTimer::Subscribe(k, g, c, _, _)
+                        SentTimer::Subscribe(k, g, c, _, _, _)
                             if *k == key && *g == group && *c == counter
                     ) && *index > 0
                     {
@@ -2736,6 +2806,8 @@ impl SdMachine {
         }
         wanted.closing = Some(SubscriptionClose::Pending);
         wanted.awaiting_ack = false;
+        wanted.pre_ack_eligible = false;
+        wanted.attempt = wanted.attempt.next();
         wanted.next_retry = None;
         wanted.lease = Lease::Expired;
         wanted.multicast_endpoint = None;
@@ -2785,15 +2857,18 @@ impl SdMachine {
             wanted.closing = Some(SubscriptionClose::Queued);
             wanted.next_retry = None;
         }
-        if self
+        if let Some((generation, attempt)) = self
             .wanted
             .get(&(key, group))
-            .is_some_and(|wanted| wanted.closing == Some(SubscriptionClose::Sent))
+            .filter(|wanted| wanted.closing == Some(SubscriptionClose::Sent))
+            .map(|wanted| (wanted.generation, wanted.attempt))
         {
             if notify {
                 self.emit(SdEvent::Subscription {
                     key,
                     group,
+                    generation,
+                    attempt,
                     state: SubscriptionState::Closed,
                 })?;
             }
@@ -3141,15 +3216,24 @@ impl SdMachine {
                 s.lease = Lease::Expired;
                 s.multicast_endpoint = None;
                 s.awaiting_ack = false;
+                s.sent_once = false;
+                s.pre_ack_eligible = false;
+                s.attempt = s.attempt.next();
             }
         }
         for group in groups {
-            if self.wanted[&(key, group)].state == SubscriptionState::Recovering {
+            let (state_now, generation, attempt) = {
+                let wanted = &self.wanted[&(key, group)];
+                (wanted.state.clone(), wanted.generation, wanted.attempt)
+            };
+            if state_now == SubscriptionState::Recovering {
                 continue;
             }
             self.emit(SdEvent::Subscription {
                 key,
                 group,
+                generation,
+                attempt,
                 state: SubscriptionState::Recovering,
             })?;
             self.wanted.get_mut(&(key, group)).unwrap().state = SubscriptionState::Recovering;
@@ -3351,14 +3435,26 @@ impl SdMachine {
             self.record_diagnostic(diag);
         }
         for (key, group) in expired_client {
+            let (generation, attempt) = {
+                let s = &self.wanted[&(key, group)];
+                (s.generation, s.attempt)
+            };
             self.emit(SdEvent::Subscription {
                 key,
                 group,
+                generation,
+                attempt,
                 state: SubscriptionState::Expired,
             })?;
             // The lease is already unusable. Record the reported state only
             // after queue admission, so resource pressure cannot lose expiry.
-            self.wanted.get_mut(&(key, group)).unwrap().state = SubscriptionState::Expired;
+            let s = self.wanted.get_mut(&(key, group)).unwrap();
+            s.state = SubscriptionState::Expired;
+            s.pre_ack_eligible = false;
+            if !s.awaiting_ack {
+                s.sent_once = false;
+                s.attempt = s.attempt.next();
+            }
         }
         for (key, group, initial, repeated) in retry {
             self.queue_subscription(now, key, group, initial, repeated)?;
@@ -3856,12 +3952,14 @@ impl SdMachine {
                     // cause a Stop pair on the first following multicast Offer.
                     let initial = s.awaiting_ack
                         && (s.initial_requested || (s.sent_once && multicast && s.monitor_ack));
+                    s.attempt = s.attempt.next();
                     s.monitor_ack = multicast;
                     s.peer = source;
                     s.awaiting_ack = true;
                     s.retries = 0;
                     s.retry_exhausted_logged = false;
                     s.sent_once = false;
+                    s.pre_ack_eligible = false;
                     s.next_retry = Some(now);
                     self.trigger_subscription(now, key, group, initial, multicast, sampler)?;
                 }
@@ -4180,8 +4278,13 @@ impl SdMachine {
                 self.cancel_queued_subscription(key, group, e.counter(), source);
                 if let Some(s) = self.wanted.get_mut(&(key, group)) {
                     s.awaiting_ack = false;
+                    s.pre_ack_eligible = false;
                     s.initial_requested = false;
                     s.next_retry = None;
+                    if rejection.is_some() {
+                        s.sent_once = false;
+                        s.attempt = s.attempt.next();
+                    }
                     s.lease = if usable {
                         Lease::from_ttl(now, e.ttl)?
                     } else {
@@ -4198,14 +4301,23 @@ impl SdMachine {
                     } else {
                         None
                     };
+                    let generation = s.generation;
+                    let attempt = s.attempt;
                     if e.ttl > 0 && usable && endpoint_event {
                         self.emit(SdEvent::MulticastEndpoint {
                             key,
                             group,
+                            generation,
                             endpoint: multicast_endpoint,
                         })?;
                     }
-                    self.emit(SdEvent::Subscription { key, group, state })?;
+                    self.emit(SdEvent::Subscription {
+                        key,
+                        group,
+                        generation,
+                        attempt,
+                        state,
+                    })?;
                 }
             }
             _ => {}

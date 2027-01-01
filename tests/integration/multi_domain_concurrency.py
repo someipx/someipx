@@ -378,6 +378,9 @@ groups = [1]
             status = ctl_snapshot(ctl_bin, sock_path)
             shards = status["diagnostics"]["runtime_lock"]["shards"]
             assert len(shards) == 4, shards
+            assert status["diagnostics"]["runtime_lock"]["consistency"] == "per_shard"
+            assert sum(s["execution"]["inline"] for s in shards) > 0, shards
+            assert sum(s["execution"]["ipc_received"] for s in shards) > 0, shards
             for s_idx, entry in enumerate(shards):
                 assert entry["shard"] == s_idx
                 assert entry["lock_calls"] > 0, f"shard {s_idx} saw 0 lock calls: {shards}"

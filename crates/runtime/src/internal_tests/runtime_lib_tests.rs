@@ -1,5 +1,8 @@
 use super::*;
-use std::collections::HashMap;
+use crate::registry::{from_proto_service, to_proto_service};
+use someipx_protocol::id::HandleId;
+use someipx_protocol::service::{RegistrationKind, SubscriptionStatus};
+use std::collections::{BTreeSet, HashMap};
 struct Receiver(std::sync::Mutex<RuntimeReceiver>);
 impl Receiver {
     fn recv(&self) -> Option<ServerMessage> {
@@ -62,7 +65,12 @@ fn observer_queries_at_application_capacity_do_not_allocate_a_session() {
 fn proxy(r: &Runtime, name: &str) -> (SessionHandle, Receiver) {
     let (tx, rx) = sync_channel(32);
     let interest = r.attach(format!("{name}-interest"), tx.clone()).unwrap();
-    r.alloc(interest.id, Resource::Use(service())).unwrap();
+    r.alloc_kind(
+        interest.id,
+        RegistrationKind::Use(to_proto_service(&service())),
+        None,
+    )
+    .unwrap();
     let period = r
         .used_services()
         .into_iter()
@@ -190,7 +198,7 @@ fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
         .unwrap();
     r.execute(client.id, 2, Command::RequireServiceTokens)
         .unwrap();
-    let resources = r.test_sole_shard().resources.len();
+    let resources = r.test_sole_shard().registry.registrations().len();
     assert_eq!(
         r.execute(
             client.id,
@@ -204,7 +212,10 @@ fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
         .code,
         ErrorCode::Unavailable
     );
-    assert_eq!(r.test_sole_shard().resources.len(), resources);
+    assert_eq!(
+        r.test_sole_shard().registry.registrations().len(),
+        resources
+    );
     let one = acquire(&r, &client);
     let two = acquire(&r, &client);
     assert_ne!(one, two);
@@ -282,15 +293,37 @@ fn service_tokens_enforce_owner_strict_mode_and_independent_lifetimes() {
         r.execute(other.id, 99, Command::Release { handle: a })
             .is_err()
     );
-    assert_eq!(r.test_sole_shard().access_children.get(&a), Some(&one));
+    assert_eq!(
+        r.test_sole_shard()
+            .registry
+            .access_children()
+            .get(&HandleId(a)),
+        Some(&HandleId(one))
+    );
     r.execute(client.id, 7, Command::Release { handle: one })
         .unwrap();
-    assert!(!r.test_sole_shard().resources.contains_key(&a));
-    assert!(r.test_sole_shard().resources.contains_key(&b));
+    assert!(
+        !r.test_sole_shard()
+            .registry
+            .registrations()
+            .contains_key(&HandleId(a))
+    );
+    assert!(
+        r.test_sole_shard()
+            .registry
+            .registrations()
+            .contains_key(&HandleId(b))
+    );
     assert_eq!(r.test_sole_shard().calls.len(), 1);
     assert_eq!(
-        r.test_sole_shard().calls.values().next().unwrap().access,
-        Some(two)
+        r.test_sole_shard()
+            .calls
+            .iter()
+            .next()
+            .unwrap()
+            .1
+            .access_token,
+        Some(HandleId(two))
     );
     assert!(r.access_service(client.id, one).is_err());
     assert!(r.access_service(client.id, two).is_ok());
@@ -498,7 +531,7 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         &proxy_rx,
     );
     assert!(r.used_services().iter().all(|(key, _)| key != &service()));
-    assert_eq!(r.test_sole_shard().service_interests.len(), 1);
+    assert_eq!(r.test_sole_shard().registry.service_interests().len(), 1);
     assert!(!r.available(&service()));
     assert!(!r.ready(&service()));
     // No manager/Bridge snapshot occurs between the old last interest and
@@ -585,7 +618,7 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
     r.disconnect(&b);
     r.disconnect(&subscriber);
     assert!(r.used_services().is_empty());
-    assert!(r.test_sole_shard().service_interests.is_empty());
+    assert!(r.test_sole_shard().registry.service_interests().is_empty());
 }
 #[test]
 fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion() {
@@ -657,7 +690,7 @@ fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion(
         }
         assert!(!r.request_pending(token));
         assert!(r.used_services().is_empty());
-        assert!(r.test_sole_shard().service_interests.is_empty());
+        assert!(r.test_sole_shard().registry.service_interests().is_empty());
         assert!(!r.available(&service()));
     }
 }
@@ -698,8 +731,8 @@ fn token_ff_uses_configuration_for_local_and_remote_completion() {
             .unwrap();
         if remote {
             assert!(result.is_none());
-            let call = *r.test_sole_shard().calls.keys().next().unwrap();
-            assert!(r.test_sole_shard().calls[&call].send_only);
+            let call = *r.test_sole_shard().calls.iter().next().unwrap().0;
+            assert!(r.test_sole_shard().calls.get(call).unwrap().is_send_only());
             r.complete_send(call, Ok(()));
             assert!(replies.try_recv().is_ok());
         } else {
@@ -816,7 +849,7 @@ fn token_notifications_are_scoped_and_event_only_offer_does_not_claim_event() {
     let mut expected = vec![a, b];
     expected.sort_unstable();
     assert_eq!(got, expected);
-    r.take_network_publications("local", usize::MAX);
+    r.take_network_publications("local", usize::MAX, usize::MAX);
     assert!(
         r.execute(
             p.id,
@@ -842,7 +875,12 @@ fn token_notifications_are_scoped_and_event_only_offer_does_not_claim_event() {
         }
     }
     assert_eq!(remaining, vec![b]);
-    assert_eq!(r.take_network_publications("local", usize::MAX).len(), 1);
+    assert_eq!(
+        r.take_network_publications("local", usize::MAX, usize::MAX)
+            .0
+            .len(),
+        1
+    );
     r.execute(c.id, 4, Command::Release { handle: one })
         .unwrap();
     r.publish(
@@ -918,7 +956,12 @@ fn use_snapshot_and_domain_edges_support_discovery_without_polling() {
     r.execute(c.id, 1, Command::Use { service: service() })
         .unwrap();
     assert_eq!(service_events(&rx), vec![(true, true)]);
-    assert!(r.test_sole_shard().transport_ready.is_empty()); // No transport success is needed for local edge delivery.
+    assert!(
+        r.test_sole_shard()
+            .registry
+            .transport_ready_map()
+            .is_empty()
+    ); // No transport success is needed for local edge delivery.
     r.set_domain_online("local", false);
     assert_eq!(service_events(&rx), vec![(false, false)]);
     assert!(
@@ -1035,11 +1078,22 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
     let (owner, _rx) = app(&runtime, "publisher");
     let publisher = handle(Some(
         runtime
-            .alloc(owner.id, Resource::Event(service(), 0x8001))
+            .alloc_kind(
+                owner.id,
+                RegistrationKind::Event {
+                    service: to_proto_service(&service()),
+                    event: 0x8001,
+                },
+                None,
+            )
             .unwrap(),
     ));
     runtime
-        .alloc(owner.id, Resource::Provide(service()))
+        .alloc_kind(
+            owner.id,
+            RegistrationKind::Provide(to_proto_service(&service())),
+            None,
+        )
         .unwrap();
     let validity = runtime.publication_validity(publisher, &service());
     let publication = |domain: &str, payload: Payload| {
@@ -1051,7 +1105,6 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
             payload,
             validity: validity.clone(),
             wire_prefix: None,
-            global_charged_bytes: 0,
             _session_memory: None,
         }
     };
@@ -1062,7 +1115,7 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
             vec![(n / 2) as u8].into()
         )));
     }
-    assert_eq!((queue.items, queue.bytes), (4096, 4096));
+    assert_eq!((queue.items, queue.bytes), (4096, 4096 * 64));
     assert!(!queue.push(publication("overflow", Payload::new())));
     let other_head = queue.domains["b"]
         .front()
@@ -1083,7 +1136,7 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
         other_head
     );
     assert!(!queue.domains.contains_key("a"));
-    assert_eq!((queue.items, queue.bytes), (2048, 2048));
+    assert_eq!((queue.items, queue.bytes), (2048, 2048 * 64));
     queue.clear();
     let large: Payload = vec![0; 4 * 1024 * 1024].into();
     assert!(queue.push(publication("a", large.clone())));
@@ -1104,11 +1157,22 @@ async fn publication_wakeups_are_domain_scoped_coalesced_and_rearmed_for_backlog
     let (owner, _rx) = app(&runtime, "publisher");
     let publisher = handle(Some(
         runtime
-            .alloc(owner.id, Resource::Event(service(), 0x8001))
+            .alloc_kind(
+                owner.id,
+                RegistrationKind::Event {
+                    service: to_proto_service(&service()),
+                    event: 0x8001,
+                },
+                None,
+            )
             .unwrap(),
     ));
     runtime
-        .alloc(owner.id, Resource::Provide(service()))
+        .alloc_kind(
+            owner.id,
+            RegistrationKind::Provide(to_proto_service(&service())),
+            None,
+        )
         .unwrap();
     let wake = runtime.network_publication_wakeup("local");
     let other = runtime.network_publication_wakeup("other");
@@ -1133,7 +1197,7 @@ async fn publication_wakeups_are_domain_scoped_coalesced_and_rearmed_for_backlog
         tokio::time::timeout(Duration::from_millis(50), wake.notified())
             .await
             .unwrap();
-        let publications = runtime.take_network_publications("local", 1);
+        let publications = runtime.take_network_publications("local", 1, usize::MAX).0;
         assert_eq!(publications.len(), 1);
         assert_eq!(publications[0].payload.as_slice(), &[value]);
     }
@@ -1142,7 +1206,12 @@ async fn publication_wakeups_are_domain_scoped_coalesced_and_rearmed_for_backlog
             .await
             .is_err()
     );
-    assert!(runtime.take_network_publications("local", 1).is_empty());
+    assert!(
+        runtime
+            .take_network_publications("local", 1, usize::MAX)
+            .0
+            .is_empty()
+    );
     drop(other);
     let replacement = runtime.network_publication_wakeup("replacement");
     assert!(
@@ -1166,14 +1235,45 @@ fn fanout_and_field_cache_share_one_payload_allocation() {
     let r = Runtime::new(1);
     let (a, ra) = app(&r, "a");
     let (b, rb) = app(&r, "b");
-    r.alloc(a.id, Resource::Subscribe(service(), vec![0x8001]))
-        .unwrap();
-    r.alloc(b.id, Resource::Subscribe(service(), vec![0x8001]))
-        .unwrap();
+    r.alloc_kind(
+        a.id,
+        RegistrationKind::Subscribe {
+            service: to_proto_service(&service()),
+            events: BTreeSet::from([0x8001]),
+            groups: BTreeSet::new(),
+            parent_token: None,
+        },
+        None,
+    )
+    .unwrap();
+    r.alloc_kind(
+        b.id,
+        RegistrationKind::Subscribe {
+            service: to_proto_service(&service()),
+            events: BTreeSet::from([0x8001]),
+            groups: BTreeSet::new(),
+            parent_token: None,
+        },
+        None,
+    )
+    .unwrap();
     let publisher = handle(Some(
-        r.alloc(a.id, Resource::Event(service(), 0x8001)).unwrap(),
+        r.alloc_kind(
+            a.id,
+            RegistrationKind::Event {
+                service: to_proto_service(&service()),
+                event: 0x8001,
+            },
+            None,
+        )
+        .unwrap(),
     ));
-    r.alloc(a.id, Resource::Provide(service())).unwrap();
+    r.alloc_kind(
+        a.id,
+        RegistrationKind::Provide(to_proto_service(&service())),
+        None,
+    )
+    .unwrap();
     let payload: Payload = vec![7; 64 * 1024].into();
     let ptr = payload.as_slice().as_ptr();
     r.publish(
@@ -1193,23 +1293,28 @@ fn fanout_and_field_cache_share_one_payload_allocation() {
             _ => panic!(),
         }
     }
-    r.alloc(
+    r.execute(
         a.id,
-        Resource::Field {
+        1,
+        Command::RegisterField {
             service: service(),
-            field_id: 1,
-
+            field: 1,
             getter: Some(1),
             setter: None,
-            notifier: Some(0x8001),
-            value: Some(payload),
-            value_wire_prefix: None,
+            notifier: Some(0x8002),
+            initial: Some(payload),
+            initial_wire_prefix: None,
         },
     )
     .unwrap();
-    r.alloc(a.id, Resource::Provide(service())).unwrap();
+    r.alloc_kind(
+        a.id,
+        RegistrationKind::Provide(to_proto_service(&service())),
+        None,
+    )
+    .unwrap();
     assert_eq!(
-        r.field_initial_values(&service(), &[0x8001])[0]
+        r.field_initial_values(&service(), &[0x8002])[0]
             .payload
             .as_slice()
             .as_ptr(),
@@ -1310,8 +1415,8 @@ fn reordered_operations_are_unique_and_cancel_before_call_prevents_dispatch() {
         );
         rx.recv().unwrap();
     }
-    assert!(s.0.admission.lock().seen.count() <= 4096);
-    assert!(s.0.admission.lock().cancelled.len() <= 4096);
+    assert!(s.0.admission.lock().highest_seen() >= 4999);
+    assert!(s.0.admission.lock().pending_cancel_count() <= 4096);
     invoke(&r, &s, 2, Command::Snapshot);
     assert!(matches!(
         rx.recv().unwrap(),
@@ -1366,13 +1471,35 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
     let (handler, _hrx) = app(&r, "dummy-handler");
     let tok10 = crate::shard::encode_shard_id(10, 0);
     let tok11 = crate::shard::encode_shard_id(11, 0);
+    let deadline10 = r
+        .global
+        .mono_from_instant(Instant::now() + Duration::from_millis(30));
     r.test_sole_shard().insert_call_for_test(
         &r.global,
-        tok10,
-        Pending {
+        someipx_protocol::call::CentralizedCallRecord {
+            token: tok10,
+            caller: someipx_protocol::id::SessionId(client.0.id()),
+            operation: 1,
+            handler: someipx_protocol::id::SessionId(handler.0.id()),
+            handler_handle: HandleId(999),
+            handler_is_remote: false,
+            service: to_proto_service(&service()),
+            method: 1,
+            access_token: None,
+            field_handle: None,
+            field_e2e: false,
+            deadline: deadline10,
+            slot: someipx_protocol::call::CallSlotState::new(
+                someipx_protocol::call::CallMode::RequestResponse,
+                someipx_protocol::call::SendGate::NotRequired,
+                someipx_protocol::time::FineMonoTime::from_mono_time(deadline10),
+                false,
+            ),
+        },
+        PendingCallResources {
             charged_bytes: 0,
             session_memory: None,
-            session_call_counted: false,
+            session_call: None,
             site: CallSite {
                 progress: Default::default(),
                 service: Some(service()),
@@ -1382,15 +1509,8 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
                 origin: RequestOrigin::Unknown,
                 outbound: None,
             },
-            access: None,
-            send_only: false,
             caller: std::sync::Arc::clone(&client.0),
-            operation: 1,
             handler: std::sync::Arc::clone(&handler.0),
-            handler_handle: 999,
-            deadline: Instant::now() + Duration::from_millis(30),
-            field: None,
-            field_e2e: false,
         },
     );
     assert!(r.request_remaining(tok10).unwrap() <= Duration::from_millis(30));
@@ -1411,13 +1531,33 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
     assert!(r.request_remaining(tok10).is_none());
     r.fail_request(tok10, Error::new(ErrorCode::Transport, "late duplicate"));
     assert!(rx.try_recv().is_err());
+    let deadline11 = someipx_protocol::time::MonoTime::ZERO;
     r.test_sole_shard().insert_call_for_test(
         &r.global,
-        tok11,
-        Pending {
+        someipx_protocol::call::CentralizedCallRecord {
+            token: tok11,
+            caller: someipx_protocol::id::SessionId(client.0.id()),
+            operation: 2,
+            handler: someipx_protocol::id::SessionId(handler.0.id()),
+            handler_handle: HandleId(999),
+            handler_is_remote: false,
+            service: to_proto_service(&service()),
+            method: 1,
+            access_token: None,
+            field_handle: None,
+            field_e2e: false,
+            deadline: deadline11,
+            slot: someipx_protocol::call::CallSlotState::new(
+                someipx_protocol::call::CallMode::RequestResponse,
+                someipx_protocol::call::SendGate::NotRequired,
+                someipx_protocol::time::FineMonoTime::from_mono_time(deadline11),
+                false,
+            ),
+        },
+        PendingCallResources {
             charged_bytes: 0,
             session_memory: None,
-            session_call_counted: false,
+            session_call: None,
             site: CallSite {
                 progress: Default::default(),
                 service: Some(service()),
@@ -1427,15 +1567,8 @@ fn local_request_failure_has_unique_terminal_and_remaining_deadline() {
                 origin: RequestOrigin::Unknown,
                 outbound: None,
             },
-            access: None,
-            send_only: false,
             caller: std::sync::Arc::clone(&client.0),
-            operation: 2,
             handler: std::sync::Arc::clone(&handler.0),
-            handler_handle: 999,
-            deadline: Instant::now() - Duration::from_millis(1),
-            field: None,
-            field_e2e: false,
         },
     );
     assert!(r.request_remaining(tok11).is_none());
@@ -1457,22 +1590,31 @@ fn snapshot_objects_are_bounded_redacted_and_track_recovery() {
     let (a, _) = app(&r, "provider");
     let (b, _) = app(&r, "consumer");
     let secret = b"SECRET_FIELD_PAYLOAD_NEVER_EXPORT".to_vec();
-    r.alloc(
+    r.execute(
         a.id,
-        Resource::Field {
+        1,
+        Command::RegisterField {
             service: service(),
-            field_id: 1,
-
+            field: 1,
             getter: Some(1),
             setter: None,
             notifier: Some(0x8001),
-            value: Some(secret.into()),
-            value_wire_prefix: None,
+            initial: Some(secret.into()),
+            initial_wire_prefix: None,
         },
     )
     .unwrap();
     let Reply::Handle { handle } = r
-        .alloc(b.id, Resource::Subscribe(service(), vec![0x8001]))
+        .alloc_kind(
+            b.id,
+            RegistrationKind::Subscribe {
+                service: to_proto_service(&service()),
+                events: BTreeSet::from([0x8001]),
+                groups: BTreeSet::new(),
+                parent_token: None,
+            },
+            None,
+        )
         .unwrap()
     else {
         panic!()
@@ -1527,10 +1669,10 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         key.domain = format!("removed-{index}");
         // Unknown/withdrawn traffic must not create permanent false rows.
         r.discovery_status(key.clone(), false);
-        assert!(r.test_sole_shard().discovery.is_empty());
+        assert!(r.test_sole_shard().registry.discovery_map().is_empty());
         r.discovered(key.clone(), 0, true).unwrap();
         r.discovery_status(key.clone(), true);
-        assert_eq!(r.test_sole_shard().discovery.len(), 1);
+        assert_eq!(r.test_sole_shard().registry.discovery_map().len(), 1);
         let method = handle(
             r.execute(
                 owner.id,
@@ -1569,7 +1711,10 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         r.execute(owner.id, 4, Command::Release { handle: offer })
             .unwrap();
         assert!(
-            r.test_sole_shard().suspended_services.contains(&key),
+            r.test_sole_shard()
+                .registry
+                .suspended_services()
+                .contains(&to_proto_service(&key)),
             "temporary outage preserves an active Use"
         );
         r.execute(owner.id, 5, Command::Release { handle: method })
@@ -1579,17 +1724,28 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         r.discovered(key.clone(), 0, false).unwrap();
         r.discovery_status(key.clone(), false);
         r.forget_domain(&key.domain);
-        assert!(r.test_sole_shard().discovery.is_empty());
-        assert!(r.test_sole_shard().transport_ready.is_empty());
-        assert!(r.test_sole_shard().found.is_empty());
-        assert!(r.test_sole_shard().service_epochs.is_empty());
-        assert!(r.test_sole_shard().suspended_services.is_empty());
-        assert!(r.test_sole_shard().live_services.is_empty());
-        assert!(r.test_sole_shard().service_interests.is_empty());
-        assert_eq!(r.test_sole_shard().offline_domains.len(), 1);
+        assert!(r.test_sole_shard().registry.discovery_map().is_empty());
         assert!(
             r.test_sole_shard()
-                .offline_domains
+                .registry
+                .transport_ready_map()
+                .is_empty()
+        );
+        assert!(r.test_sole_shard().registry.found().is_empty());
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .service_incarnations()
+                .is_empty()
+        );
+        assert!(r.test_sole_shard().registry.suspended_services().is_empty());
+        assert!(r.test_sole_shard().registry.live_services().is_empty());
+        assert!(r.test_sole_shard().registry.service_interests().is_empty());
+        assert_eq!(r.test_sole_shard().registry.offline_domains().len(), 1);
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .offline_domains()
                 .contains("still-configured")
         );
         assert_eq!(
@@ -1599,8 +1755,8 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         while rx.try_recv().is_ok() {}
     }
     r.forget_domain("still-configured");
-    assert!(r.test_sole_shard().offline_domains.is_empty());
-    assert!(r.test_sole_shard().resources.is_empty());
+    assert!(r.test_sole_shard().registry.offline_domains().is_empty());
+    assert!(r.test_sole_shard().registry.registrations().is_empty());
 }
 #[test]
 fn discovery_version_change_revokes_old_access_before_new_minor_is_visible() {
@@ -1699,7 +1855,13 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
     let error = runtime.discovered(target.clone(), 2, true).unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourceExhausted);
     assert!(events.try_recv().is_err());
-    assert!(!runtime.test_sole_shard().found.contains_key(&target));
+    assert!(
+        !runtime
+            .test_sole_shard()
+            .registry
+            .found()
+            .contains_key(&to_proto_service(&target))
+    );
     // A later Find cannot report a rejected announcement either.
     invoke(
         &runtime,
@@ -1717,8 +1879,8 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
     assert!(events.try_recv().is_err());
     let (released, minor) = {
         let shard = runtime.test_sole_shard();
-        let (k, v) = shard.found.first_key_value().unwrap();
-        (k.clone(), *v)
+        let (k, v) = shard.registry.found().first_key_value().unwrap();
+        (from_proto_service(k), *v)
     };
     runtime.discovered(released, minor, false).unwrap();
     runtime.discovered(target.clone(), 2, true).unwrap();
@@ -1862,8 +2024,21 @@ fn withdrawal_blocks_proxy_before_worker_removal() {
     let r = Runtime::new(1);
     let (remote, _) = proxy(&r, "remote-test");
     let (client, rx) = app(&r, "client");
-    r.alloc(remote.id, Resource::Method(service(), 1)).unwrap();
-    r.alloc(remote.id, Resource::Provide(service())).unwrap();
+    r.alloc_kind(
+        remote.id,
+        RegistrationKind::Method {
+            service: to_proto_service(&service()),
+            method: 1,
+        },
+        None,
+    )
+    .unwrap();
+    r.alloc_kind(
+        remote.id,
+        RegistrationKind::Provide(to_proto_service(&service())),
+        None,
+    )
+    .unwrap();
     r.discovery_status(service(), false);
     r.set_transport_ready(service(), true);
     assert!(!r.ready(&service()));
@@ -1915,13 +2090,35 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
     // >128 and >1024 ordinary calls must not be capped by the removed count limits.
     for seq in 1..=1025u64 {
         let token = crate::shard::encode_shard_id(seq, 0);
+        let dl = r
+            .global
+            .mono_from_instant(Instant::now() + Duration::from_secs(10));
         r.test_sole_shard().insert_call_for_test(
             &r.global,
-            token,
-            Pending {
+            someipx_protocol::call::CentralizedCallRecord {
+                token,
+                caller: someipx_protocol::id::SessionId(a.0.id()),
+                operation: seq,
+                handler: someipx_protocol::id::SessionId(p.0.id()),
+                handler_handle: HandleId(1),
+                handler_is_remote: false,
+                service: to_proto_service(&service()),
+                method: 1,
+                access_token: None,
+                field_handle: None,
+                field_e2e: false,
+                deadline: dl,
+                slot: someipx_protocol::call::CallSlotState::new(
+                    someipx_protocol::call::CallMode::RequestResponse,
+                    someipx_protocol::call::SendGate::NotRequired,
+                    someipx_protocol::time::FineMonoTime::from_mono_time(dl),
+                    false,
+                ),
+            },
+            PendingCallResources {
                 charged_bytes: 0,
                 session_memory: None,
-                session_call_counted: false,
+                session_call: None,
                 site: CallSite {
                     progress: Default::default(),
                     service: Some(service()),
@@ -1931,15 +2128,8 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
                     origin: RequestOrigin::Unknown,
                     outbound: None,
                 },
-                access: None,
-                send_only: false,
                 caller: std::sync::Arc::clone(&a.0),
-                operation: seq,
                 handler: std::sync::Arc::clone(&p.0),
-                handler_handle: 1,
-                deadline: Instant::now() + Duration::from_secs(10),
-                field: None,
-                field_e2e: false,
             },
         );
     }
@@ -2007,12 +2197,19 @@ fn registry_scales_past_old_counts_and_enforces_byte_budget() {
     let (a, _) = app(&r, "a");
     let mut handles = Vec::with_capacity(4097);
     for _ in 0..4097 {
-        let Reply::Handle { handle } = r.alloc(a.id, Resource::Use(service())).unwrap() else {
+        let Reply::Handle { handle } = r
+            .alloc_kind(
+                a.id,
+                RegistrationKind::Use(to_proto_service(&service())),
+                None,
+            )
+            .unwrap()
+        else {
             panic!("handle");
         };
         handles.push(handle);
     }
-    assert_eq!(r.test_sole_shard().resources.len(), 4097);
+    assert_eq!(r.test_sole_shard().registry.registrations().len(), 4097);
     let used = r.test_sole_shard().registry_lease.used();
     let leased = r.global.registry_quota.leased();
     assert!(used > 0 && used < REGISTRY_MEMORY_BYTES);
@@ -2024,7 +2221,11 @@ fn registry_scales_past_old_counts_and_enforces_byte_budget() {
     let slack = saved_reserved - used;
     let mut filler = Vec::new();
     while r.test_sole_shard().registry_lease.used() + 64 <= saved_reserved {
-        if let Ok(Reply::Handle { handle }) = r.alloc(a.id, Resource::Use(service())) {
+        if let Ok(Reply::Handle { handle }) = r.alloc_kind(
+            a.id,
+            RegistrationKind::Use(to_proto_service(&service())),
+            None,
+        ) {
             filler.push(handle);
         } else {
             break;
@@ -2032,17 +2233,28 @@ fn registry_scales_past_old_counts_and_enforces_byte_budget() {
     }
     let _ = slack;
     assert_eq!(
-        r.alloc(a.id, Resource::Use(service())).unwrap_err().code,
+        r.alloc_kind(
+            a.id,
+            RegistrationKind::Use(to_proto_service(&service())),
+            None,
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::ResourceExhausted
     );
     r.global.registry_quota.set_leased_for_test(leased);
     for h in filler.into_iter().chain(handles) {
-        assert!(r.remove_resource(h, "test_release").is_some());
+        assert!(r.remove_resource(h, "test_release"));
     }
     assert_eq!(r.test_sole_shard().registry_lease.used(), 0);
     assert_eq!(r.global.registry_quota.leased(), 0);
     // Verify disconnect also returns registry bytes to zero.
-    r.alloc(a.id, Resource::Use(service())).unwrap();
+    r.alloc_kind(
+        a.id,
+        RegistrationKind::Use(to_proto_service(&service())),
+        None,
+    )
+    .unwrap();
     assert!(r.test_sole_shard().registry_lease.used() > 0);
     r.disconnect(&a);
     assert_eq!(r.test_sole_shard().registry_lease.used(), 0);
@@ -2059,10 +2271,33 @@ fn callback_probe_history_is_bounded_independently() {
         .require_service_tokens
         .store(true, std::sync::atomic::Ordering::Release);
     for i in 1..=(CALLBACK_PROBE_HISTORY as u64 + 5) {
-        let pending = Pending {
+        let dl = r
+            .global
+            .mono_from_instant(Instant::now() + Duration::from_secs(1));
+        let rec = someipx_protocol::call::CentralizedCallRecord {
+            token: i,
+            caller: someipx_protocol::id::SessionId(caller.0.id()),
+            operation: i,
+            handler: someipx_protocol::id::SessionId(handler.0.id()),
+            handler_handle: HandleId(1),
+            handler_is_remote: false,
+            service: to_proto_service(&service()),
+            method: 1,
+            access_token: None,
+            field_handle: None,
+            field_e2e: false,
+            deadline: dl,
+            slot: someipx_protocol::call::CallSlotState::new(
+                someipx_protocol::call::CallMode::RequestResponse,
+                someipx_protocol::call::SendGate::NotRequired,
+                someipx_protocol::time::FineMonoTime::from_mono_time(dl),
+                false,
+            ),
+        };
+        let res = PendingCallResources {
             charged_bytes: 0,
             session_memory: None,
-            session_call_counted: false,
+            session_call: None,
             site: CallSite {
                 progress: Default::default(),
                 service: Some(service()),
@@ -2072,19 +2307,13 @@ fn callback_probe_history_is_bounded_independently() {
                 origin: RequestOrigin::Unknown,
                 outbound: None,
             },
-            access: None,
-            send_only: false,
             caller: std::sync::Arc::clone(&caller.0),
-            operation: i,
             handler: std::sync::Arc::clone(&handler.0),
-            handler_handle: 1,
-            deadline: Instant::now() + Duration::from_secs(1),
-            field: None,
-            field_e2e: false,
         };
         r.test_sole_shard().finish_call(
             &r.global,
-            &pending,
+            &rec,
+            &res,
             Err(Error::new(ErrorCode::Timeout, "timeout")),
             "timeout",
         );
@@ -2384,8 +2613,21 @@ fn remote_ff_waits_for_local_send_result_and_has_one_terminal() {
     let r = Runtime::new(1);
     let (remote, rr) = proxy(&r, "remote-test");
     let (client, cr) = app(&r, "client");
-    r.alloc(remote.id, Resource::Method(service(), 1)).unwrap();
-    r.alloc(remote.id, Resource::Provide(service())).unwrap();
+    r.alloc_kind(
+        remote.id,
+        RegistrationKind::Method {
+            service: to_proto_service(&service()),
+            method: 1,
+        },
+        None,
+    )
+    .unwrap();
+    r.alloc_kind(
+        remote.id,
+        RegistrationKind::Provide(to_proto_service(&service())),
+        None,
+    )
+    .unwrap();
     for (id, outcome) in [
         (
             1,
@@ -2634,7 +2876,11 @@ fn remote_proxy_cannot_complete_or_preserve_a_local_offer() {
             ),
             "an independent remote route cannot enable an incomplete local publisher"
         );
-        assert!(r.take_network_publications("local", usize::MAX).is_empty());
+        assert!(
+            r.take_network_publications("local", usize::MAX, usize::MAX)
+                .0
+                .is_empty()
+        );
         assert!(user_rx.try_recv().is_err());
         r.execute(
             proxy.id,
@@ -2674,7 +2920,8 @@ fn remote_proxy_cannot_complete_or_preserve_a_local_offer() {
         )
         .unwrap();
         let queued = r
-            .take_network_publications("local", usize::MAX)
+            .take_network_publications("local", usize::MAX, usize::MAX)
+            .0
             .pop()
             .unwrap();
         let initial = r.field_initial_values(&service(), &[0x8001]).pop();
@@ -2849,7 +3096,11 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
             .any(|message| matches!(message, ServerMessage::Event(Event::Notification { .. }))),
         "an inactive subscription must not receive the late Setter notification"
     );
-    assert!(r.take_network_publications("local", usize::MAX).is_empty());
+    assert!(
+        r.take_network_publications("local", usize::MAX, usize::MAX)
+            .0
+            .is_empty()
+    );
     public_reply(
         &r,
         &methods,
@@ -2878,21 +3129,30 @@ fn deferred_setter_does_not_notify_a_withdrawn_cooperative_offer() {
 fn withdrawing_provider_preserves_field_value_for_reoffer() {
     let r = Runtime::new(1);
     let (a, _) = app(&r, "provider");
-    r.alloc(
-        a.id,
-        Resource::Field {
-            service: service(),
-            field_id: 1,
-
-            getter: Some(1),
-            setter: None,
-            notifier: Some(0x8001),
-            value: Some(vec![42].into()),
-            value_wire_prefix: None,
-        },
-    )
-    .unwrap();
-    let Reply::Handle { handle } = r.alloc(a.id, Resource::Provide(service())).unwrap() else {
+    let field_handle = handle(
+        r.execute(
+            a.id,
+            10,
+            Command::RegisterField {
+                service: service(),
+                field: 1,
+                getter: Some(1),
+                setter: None,
+                notifier: Some(0x8001),
+                initial: Some(vec![42].into()),
+                initial_wire_prefix: None,
+            },
+        )
+        .unwrap(),
+    );
+    let Reply::Handle { handle } = r
+        .alloc_kind(
+            a.id,
+            RegistrationKind::Provide(to_proto_service(&service())),
+            None,
+        )
+        .unwrap()
+    else {
         panic!()
     };
     assert_eq!(
@@ -2903,9 +3163,14 @@ fn withdrawing_provider_preserves_field_value_for_reoffer() {
         vec![(0x8001, vec![42].into())]
     );
     invoke(&r, &a, 1, Command::Release { handle });
-    assert!(r.test_sole_shard().resources.values().any(
-        |r| matches!(&r.resource, Resource::Field { value: Some(v), .. } if v.as_slice() == [42])
-    ));
+    assert_eq!(
+        r.test_sole_shard()
+            .field_payloads
+            .get(&field_handle)
+            .and_then(|v| v.value.as_ref())
+            .map(|v| v.as_slice()),
+        Some(&[42][..])
+    );
     assert!(!r.available(&service()));
     invoke(&r, &a, 2, Command::Provide { service: service() });
     assert!(r.available(&service()));
@@ -3444,13 +3709,31 @@ fn shared_subscription_intents_preserve_consumers_and_release_each_owner() {
     let (a, ra) = app(&r, "first");
     let (b, rb) = app(&r, "second");
     let Reply::Handle { handle: first } = r
-        .alloc(a.id, Resource::Subscribe(service(), vec![0x8001]))
+        .alloc_kind(
+            a.id,
+            RegistrationKind::Subscribe {
+                service: to_proto_service(&service()),
+                events: BTreeSet::from([0x8001]),
+                groups: BTreeSet::new(),
+                parent_token: None,
+            },
+            None,
+        )
         .unwrap()
     else {
         panic!("subscription handle")
     };
     let Reply::Handle { handle: second } = r
-        .alloc(b.id, Resource::Subscribe(service(), vec![0x8001]))
+        .alloc_kind(
+            b.id,
+            RegistrationKind::Subscribe {
+                service: to_proto_service(&service()),
+                events: BTreeSet::from([0x8001]),
+                groups: BTreeSet::new(),
+                parent_token: None,
+            },
+            None,
+        )
         .unwrap()
     else {
         panic!("subscription handle")
@@ -3523,7 +3806,8 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
     );
     assert!(
         runtime
-            .take_network_publications("other", usize::MAX)
+            .take_network_publications("other", usize::MAX, usize::MAX)
+            .0
             .is_empty()
     );
     // Keep an old record outside the queue to verify the final consumption
@@ -3540,7 +3824,13 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
         Command::Release { handle: offer },
         &replies,
     );
-    assert!(runtime.test_sole_shard().provider_epochs.is_empty());
+    assert!(
+        runtime
+            .test_sole_shard()
+            .registry
+            .provider_periods()
+            .is_empty()
+    );
     public_reply(
         &runtime,
         &provider,
@@ -3551,7 +3841,8 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
     runtime.test_sole_shard().network_publications.push(old);
     assert!(
         runtime
-            .take_network_publications("local", usize::MAX)
+            .take_network_publications("local", usize::MAX, usize::MAX)
+            .0
             .is_empty()
     );
     public_reply(
@@ -3565,7 +3856,9 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
         },
         &replies,
     );
-    let current = runtime.take_network_publications("local", usize::MAX);
+    let current = runtime
+        .take_network_publications("local", usize::MAX, usize::MAX)
+        .0;
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].payload.as_slice(), &[9]);
 }
@@ -3646,7 +3939,10 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &first_rx,
     );
     assert_eq!(
-        runtime.take_network_publications("local", usize::MAX).len(),
+        runtime
+            .take_network_publications("local", usize::MAX, usize::MAX)
+            .0
+            .len(),
         2,
         "another Provide reference keeps the same owner period alive"
     );
@@ -3702,7 +3998,9 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         },
         &first_rx,
     );
-    let current = runtime.take_network_publications("local", usize::MAX);
+    let current = runtime
+        .take_network_publications("local", usize::MAX, usize::MAX)
+        .0;
     assert_eq!(
         current
             .iter()
@@ -3733,10 +4031,15 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
         &second_rx,
     );
     runtime.disconnect(&first);
-    let current = runtime.take_network_publications("local", usize::MAX);
+    let current = runtime
+        .take_network_publications("local", usize::MAX, usize::MAX)
+        .0;
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].payload.as_slice(), &[7]);
-    assert_eq!(runtime.test_sole_shard().provider_epochs.len(), 1);
+    assert_eq!(
+        runtime.test_sole_shard().registry.provider_periods().len(),
+        1
+    );
 }
 #[test]
 fn releasing_the_last_use_reclaims_subscription_state_without_touching_another_application() {
@@ -3795,7 +4098,11 @@ fn releasing_the_last_use_reclaims_subscription_state_without_touching_another_a
             &replies,
         )));
         assert_eq!(
-            runtime.test_sole_shard().local_subscription_periods.len(),
+            runtime
+                .test_sole_shard()
+                .registry
+                .local_subscription_periods()
+                .len(),
             2
         );
         public_reply(
@@ -3808,50 +4115,60 @@ fn releasing_the_last_use_reclaims_subscription_state_without_touching_another_a
         assert!(
             !runtime
                 .test_sole_shard()
-                .resources
-                .contains_key(&subscription)
+                .registry
+                .registrations()
+                .contains_key(&HandleId(subscription))
+        );
+        assert!(
+            runtime
+                .test_sole_shard()
+                .registry
+                .subscription_status(HandleId(subscription))
+                .is_none()
         );
         assert!(
             !runtime
                 .test_sole_shard()
-                .subscription_states
-                .contains_key(&subscription)
+                .registry
+                .local_subscription_periods()
+                .contains_key(&HandleId(subscription))
+        );
+        assert!(
+            runtime
+                .test_sole_shard()
+                .registry
+                .network_active_events(HandleId(subscription))
+                .is_none()
         );
         assert!(
             !runtime
                 .test_sole_shard()
-                .local_subscription_periods
-                .contains_key(&subscription)
-        );
-        assert!(
-            !runtime
-                .test_sole_shard()
-                .network_active
-                .contains_key(&subscription)
-        );
-        assert!(
-            !runtime
-                .test_sole_shard()
-                .access_children
-                .contains_key(&subscription)
+                .registry
+                .access_children()
+                .contains_key(&HandleId(subscription))
         );
         assert_eq!(
-            runtime.test_sole_shard().local_subscription_periods.len(),
+            runtime
+                .test_sole_shard()
+                .registry
+                .local_subscription_periods()
+                .len(),
             1
         );
         assert_eq!(
             runtime
                 .test_sole_shard()
-                .subscription_states
-                .get(&other_sub),
-            Some(&SubscriptionState::Active)
+                .registry
+                .subscription_status(HandleId(other_sub)),
+            Some(SubscriptionStatus::Active)
         );
     }
     runtime.disconnect(&other);
     assert!(
         runtime
             .test_sole_shard()
-            .local_subscription_periods
+            .registry
+            .local_subscription_periods()
             .is_empty()
     );
 }
@@ -4003,24 +4320,31 @@ notifier=32769
                 .any(|message| matches!(message, ServerMessage::Event(Event::Notification { .. }))),
             "unchanged provider state is not a new subscription"
         );
-        let original_period = runtime.test_sole_shard().local_subscription_periods[&subscription];
-        let offer = *runtime
+        let original_period = runtime
             .test_sole_shard()
-            .resources
+            .registry
+            .local_subscription_periods()[&HandleId(subscription)];
+        let offer = runtime
+            .test_sole_shard()
+            .registry
+            .registrations()
             .iter()
-            .find(|(_, owned)| {
-                owned.owner.id() == provider.id && matches!(owned.resource, Resource::Provide(_))
+            .find(|(_, reg)| {
+                reg.owner.0 == provider.id && matches!(reg.kind, RegistrationKind::Provide(_))
             })
             .unwrap()
+            .0
             .0;
-        let field = *runtime
+        let field = runtime
             .test_sole_shard()
-            .resources
+            .registry
+            .registrations()
             .iter()
-            .find(|(_, owned)| {
-                owned.owner.id() == provider.id && matches!(owned.resource, Resource::Field { .. })
+            .find(|(_, reg)| {
+                reg.owner.0 == provider.id && matches!(reg.kind, RegistrationKind::Field { .. })
             })
             .unwrap()
+            .0
             .0;
         public_reply(
             &runtime,
@@ -4050,7 +4374,10 @@ notifier=32769
             &provider_replies,
         );
         assert_ne!(
-            runtime.test_sole_shard().local_subscription_periods[&subscription],
+            runtime
+                .test_sole_shard()
+                .registry
+                .local_subscription_periods()[&HandleId(subscription)],
             original_period
         );
         let replay: Vec<_> = std::iter::from_fn(|| consumer_replies.try_recv().ok())
@@ -4136,7 +4463,9 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
         },
         &replies,
     );
-    let current = runtime.take_network_publications("local", usize::MAX);
+    let current = runtime
+        .take_network_publications("local", usize::MAX, usize::MAX)
+        .0;
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].payload.as_slice(), &[12]);
     drop(current);
@@ -4194,7 +4523,8 @@ fn queued_field_notifications_are_bound_to_the_registration_and_release_payloads
     public_reply(&runtime, &provider, 9, field_command(20), &replies);
     assert!(
         runtime
-            .take_network_publications("local", usize::MAX)
+            .take_network_publications("local", usize::MAX, usize::MAX)
+            .0
             .is_empty()
     );
     assert_eq!(provider.0.retained_payloads.used(), 1 + 128);
@@ -4271,7 +4601,8 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
     );
     let first = runtime.offered_services()[0].1;
     let old_publication = runtime
-        .take_network_publications("local", usize::MAX)
+        .take_network_publications("local", usize::MAX, usize::MAX)
+        .0
         .pop()
         .unwrap();
     let old_initial = runtime
@@ -4410,10 +4741,10 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
     runtime.disconnect(&member);
     assert_eq!(runtime.offered_services(), vec![(service(), fourth)]);
     runtime.disconnect(&owner);
-    assert!(runtime.test_sole_shard().local_offers.is_empty());
+    assert!(runtime.test_sole_shard().registry.local_offers().is_empty());
     assert_eq!(runtime.provider_generation(&service()), aggregate);
     runtime.disconnect(&proxy);
-    assert!(runtime.test_sole_shard().local_offers.is_empty());
+    assert!(runtime.test_sole_shard().registry.local_offers().is_empty());
     assert!(runtime.test_sole_shard().publication_lifetimes.is_empty());
 }
 #[test]
@@ -4500,7 +4831,13 @@ fn public_commands_reject_reserved_identifiers_without_allocating_resources_or_c
             }
         ));
     }
-    assert!(runtime.test_sole_shard().resources.is_empty());
+    assert!(
+        runtime
+            .test_sole_shard()
+            .registry
+            .registrations()
+            .is_empty()
+    );
     assert!(runtime.test_sole_shard().calls.is_empty());
     assert_eq!(session.0.retained_payloads.used(), 0);
     for (id, method) in [(100, 1), (101, 0x7ffe)] {
@@ -4527,7 +4864,7 @@ fn public_commands_reject_reserved_identifiers_without_allocating_resources_or_c
             &replies,
         );
     }
-    assert_eq!(runtime.test_sole_shard().resources.len(), 4);
+    assert_eq!(runtime.test_sole_shard().registry.registrations().len(), 4);
     let (field_owner, field_replies) = app(&runtime, "boundary-field");
     let mut second = service();
     second.instance_id = 2;
@@ -4746,11 +5083,17 @@ fn proxy_provide_and_ack_order_preserve_each_group_state_and_shared_alternative(
             vec![SubscriptionState::PendingAck, SubscriptionState::Active]
         );
         for (id, expected) in handles.iter().zip([
-            SubscriptionState::Active,
-            SubscriptionState::Rejected,
-            SubscriptionState::Active,
+            SubscriptionStatus::Active,
+            SubscriptionStatus::Rejected,
+            SubscriptionStatus::Active,
         ]) {
-            assert_eq!(runtime.test_sole_shard().subscription_states[id], expected);
+            assert_eq!(
+                runtime
+                    .test_sole_shard()
+                    .registry
+                    .subscription_status(HandleId(*id)),
+                Some(expected)
+            );
         }
     }
 }
@@ -4825,11 +5168,29 @@ fn shared_network_subscription_status_is_scoped_and_projected_once() {
     let (second, second_rx) = app(&runtime, "second");
     let first_handle = handle(Some(
         runtime
-            .alloc(first.id, Resource::Subscribe(service(), vec![0x8001]))
+            .alloc_kind(
+                first.id,
+                RegistrationKind::Subscribe {
+                    service: to_proto_service(&service()),
+                    events: BTreeSet::from([0x8001]),
+                    groups: BTreeSet::new(),
+                    parent_token: None,
+                },
+                None,
+            )
             .unwrap(),
     ));
     runtime
-        .alloc(second.id, Resource::Subscribe(service(), vec![0x8001]))
+        .alloc_kind(
+            second.id,
+            RegistrationKind::Subscribe {
+                service: to_proto_service(&service()),
+                events: BTreeSet::from([0x8001]),
+                groups: BTreeSet::new(),
+                parent_token: None,
+            },
+            None,
+        )
         .unwrap();
     let selected = std::collections::BTreeSet::from([first_handle]);
     runtime.network_subscription_status(
@@ -4876,8 +5237,17 @@ fn shared_network_subscription_status_is_scoped_and_projected_once() {
 fn remote_notifications_require_matching_ack_and_queue_is_bounded() {
     let r = Runtime::new(1);
     let (a, rx) = app(&r, "consumer");
-    r.alloc(a.id, Resource::Subscribe(service(), vec![0x8001, 0x8002]))
-        .unwrap();
+    r.alloc_kind(
+        a.id,
+        RegistrationKind::Subscribe {
+            service: to_proto_service(&service()),
+            events: BTreeSet::from([0x8001, 0x8002]),
+            groups: BTreeSet::new(),
+            parent_token: None,
+        },
+        None,
+    )
+    .unwrap();
     r.network_subscription_status(&service(), &[0x8001], SubscriptionState::Active, None);
     while rx.try_recv().is_ok() {}
     r.deliver_network_notification(service(), 0x8002, None, vec![1].into(), None);
@@ -4889,9 +5259,22 @@ fn remote_notifications_require_matching_ack_and_queue_is_bounded() {
     ));
     let (p, _) = app(&r, "provider");
     let publisher = handle(Some(
-        r.alloc(p.id, Resource::Event(service(), 0x8001)).unwrap(),
+        r.alloc_kind(
+            p.id,
+            RegistrationKind::Event {
+                service: to_proto_service(&service()),
+                event: 0x8001,
+            },
+            None,
+        )
+        .unwrap(),
     ));
-    r.alloc(p.id, Resource::Provide(service())).unwrap();
+    r.alloc_kind(
+        p.id,
+        RegistrationKind::Provide(to_proto_service(&service())),
+        None,
+    )
+    .unwrap();
     for _ in 0..4100 {
         r.publish(
             publisher,
@@ -4903,8 +5286,18 @@ fn remote_notifications_require_matching_ack_and_queue_is_bounded() {
             &[],
         );
     }
-    assert_eq!(r.take_network_publications("other", usize::MAX).len(), 0);
-    assert_eq!(r.take_network_publications("local", usize::MAX).len(), 4096);
+    assert_eq!(
+        r.take_network_publications("other", usize::MAX, usize::MAX)
+            .0
+            .len(),
+        0
+    );
+    assert_eq!(
+        r.take_network_publications("local", usize::MAX, usize::MAX)
+            .0
+            .len(),
+        4096
+    );
 }
 #[test]
 fn exclusive_owner_and_disconnect_isolation() {
@@ -5016,7 +5409,11 @@ fn shutdown_finishes_pending_before_closed_and_rejects_new_work() {
     assert!(caller_rx.try_recv().is_err());
     assert!(
         runtime.global.sessions.read().apps.is_empty()
-            && runtime.test_sole_shard().resources.is_empty()
+            && runtime
+                .test_sole_shard()
+                .registry
+                .registrations()
+                .is_empty()
             && runtime.test_sole_shard().calls.is_empty()
     );
     assert_eq!(runtime.snapshot()["core_ready"], false);
@@ -5079,7 +5476,7 @@ fn internal_return_codes_cannot_complete_a_business_reply() {
                 )
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidMessage);
-            assert!(r.test_sole_shard().calls.contains_key(&token));
+            assert!(r.test_sole_shard().calls.get(token).is_some());
         }
     }
     r.execute(
@@ -5109,7 +5506,7 @@ fn internal_return_codes_cannot_complete_a_business_reply() {
         }
     }
     assert_eq!(completions, 1);
-    assert!(!r.test_sole_shard().calls.contains_key(&token));
+    assert!(r.test_sole_shard().calls.get(token).is_none());
 }
 #[test]
 fn implicit_reply_only_omits_its_own_success_acknowledgement() {
@@ -5283,36 +5680,43 @@ fn new_session_rejects_old_generation() {
 }
 #[test]
 fn client_id_prefix_ranges_exhaust_without_reuse_across_overlapping_changes() {
-    let mut ids = ClientIds::new();
-    let now = Instant::now();
+    let mut ids = someipx_protocol::outbound::ClientIdLedger::new();
+    let now = someipx_protocol::time::MonoTime::from_micros(1_000);
+    let alloc = |ids: &mut someipx_protocol::outbound::ClientIdLedger,
+                 p: someipx_config::ClientIdPrefix| {
+        let (first, last) = p.bounds().unwrap();
+        ids.allocate_at(first, last, now)
+    };
     let prefix = someipx_config::ClientIdPrefix {
         value: 0x1234,
         bits: 15,
     };
-    assert_eq!(ids.allocate_at(prefix, now).unwrap(), 0x2468);
-    assert_eq!(ids.allocate_at(prefix, now).unwrap(), 0x2469);
+    assert_eq!(alloc(&mut ids, prefix).unwrap(), 0x2468);
+    assert_eq!(alloc(&mut ids, prefix).unwrap(), 0x2469);
     assert_eq!(
-        ids.allocate_at(prefix, now).unwrap_err().kind(),
-        std::io::ErrorKind::OutOfMemory
+        alloc(&mut ids, prefix),
+        Err(someipx_protocol::outbound::ClientIdError::Exhausted)
     );
     let broader = someipx_config::ClientIdPrefix {
         value: 0x91a,
         bits: 14,
     };
-    assert_eq!(ids.allocate_at(broader, now).unwrap(), 0x246a);
-    assert_eq!(ids.allocate_at(broader, now).unwrap(), 0x246b);
+    assert_eq!(alloc(&mut ids, broader).unwrap(), 0x246a);
+    assert_eq!(alloc(&mut ids, broader).unwrap(), 0x246b);
     assert!(
-        ids.allocate_at(prefix, now).is_err(),
+        alloc(&mut ids, prefix).is_err(),
         "restoring a prefix cannot restore consumed identifiers"
     );
     assert_eq!(
-        ids.allocate_at(someipx_config::ClientIdPrefix::default(), now)
-            .unwrap(),
+        alloc(&mut ids, someipx_config::ClientIdPrefix::default()).unwrap(),
         1
     );
     assert!(
-        ids.allocate_at(someipx_config::ClientIdPrefix { value: 0, bits: 15 }, now)
-            .is_err(),
+        alloc(
+            &mut ids,
+            someipx_config::ClientIdPrefix { value: 0, bits: 15 }
+        )
+        .is_err(),
         "CID zero is not allocated"
     );
     let byte = someipx_config::ClientIdPrefix {
@@ -5320,9 +5724,9 @@ fn client_id_prefix_ranges_exhaust_without_reuse_across_overlapping_changes() {
         bits: 8,
     };
     for expected in 0x5600..=0x56ff {
-        assert_eq!(ids.allocate_at(byte, now).unwrap(), expected);
+        assert_eq!(alloc(&mut ids, byte).unwrap(), expected);
     }
-    assert!(ids.allocate_at(byte, now).is_err());
+    assert!(alloc(&mut ids, byte).is_err());
 }
 
 #[test]
@@ -5726,9 +6130,11 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
         ServerMessage::Event(Event::Invocation { token, .. }) => token,
         other => panic!("unexpected {other:?}"),
     };
-    let short_deadline = r.test_sole_shard().calls[&short_token].deadline;
-    let long_deadline = r.test_sole_shard().calls[&long_token].deadline;
-    assert!(short_deadline < long_deadline);
+    let short_deadline_mono = r.test_sole_shard().calls.get(short_token).unwrap().deadline;
+    let long_deadline_mono = r.test_sole_shard().calls.get(long_token).unwrap().deadline;
+    assert!(short_deadline_mono < long_deadline_mono);
+    let short_deadline = r.global.origin + Duration::from_micros(short_deadline_mono.as_micros());
+    let long_deadline = r.global.origin + Duration::from_micros(long_deadline_mono.as_micros());
 
     // Expiring just before short_deadline expires neither call.
     r.expire_at(short_deadline - Duration::from_millis(1));
@@ -5736,8 +6142,8 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
 
     // Expiring at short_deadline expires only the shorter call despite later insertion order.
     r.expire_at(short_deadline);
-    assert!(!r.test_sole_shard().calls.contains_key(&short_token));
-    assert!(r.test_sole_shard().calls.contains_key(&long_token));
+    assert!(r.test_sole_shard().calls.get(short_token).is_none());
+    assert!(r.test_sole_shard().calls.get(long_token).is_some());
     assert!(matches!(
         crx.recv().unwrap(),
         ServerMessage::Result {
@@ -5787,15 +6193,15 @@ fn expire_deadline_heap_handles_out_of_order_deadlines_and_lazy_compaction() {
     }
     assert_eq!(r.test_sole_shard().calls.len(), 1);
     assert!(
-        r.test_sole_shard().call_deadlines.len() <= 256,
+        r.test_sole_shard().calls.deadline_heap_len() <= 256,
         "stale heap entries should compact: {}",
-        r.test_sole_shard().call_deadlines.len()
+        r.test_sole_shard().calls.deadline_heap_len()
     );
 
     // Finally expire the long call and verify the deadline heap drains cleanly.
     r.expire_at(long_deadline);
     assert!(r.test_sole_shard().calls.is_empty());
-    assert!(r.test_sole_shard().call_deadlines.is_empty());
+    assert_eq!(r.test_sole_shard().calls.deadline_heap_len(), 0);
 }
 
 #[test]
@@ -5910,8 +6316,13 @@ fn take_network_publications_drains_in_bounded_batches_and_notifies_backlog() {
         );
         let _ = prx.recv();
     }
-    let first_batch = r.take_network_publications("local", NETWORK_PUBLICATION_BATCH);
+    let (first_batch, has_more) = r.take_network_publications(
+        "local",
+        NETWORK_PUBLICATION_BATCH,
+        NETWORK_PUBLICATION_BATCH_BYTES,
+    );
     assert_eq!(first_batch.len(), NETWORK_PUBLICATION_BATCH);
+    assert!(has_more);
     // Backlog remains, so a wakeup permit must have been signaled.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -5922,11 +6333,21 @@ fn take_network_publications_drains_in_bounded_batches_and_notifies_backlog() {
             .await
             .expect("backlog wakeup must be signaled");
     });
-    let second_batch = r.take_network_publications("local", NETWORK_PUBLICATION_BATCH);
+    let (second_batch, has_more) = r.take_network_publications(
+        "local",
+        NETWORK_PUBLICATION_BATCH,
+        NETWORK_PUBLICATION_BATCH_BYTES,
+    );
     assert_eq!(second_batch.len(), 5);
+    assert!(!has_more);
     assert!(
-        r.take_network_publications("local", NETWORK_PUBLICATION_BATCH)
-            .is_empty()
+        r.take_network_publications(
+            "local",
+            NETWORK_PUBLICATION_BATCH,
+            NETWORK_PUBLICATION_BATCH_BYTES,
+        )
+        .0
+        .is_empty()
     );
 }
 
@@ -6378,7 +6799,9 @@ fn per_session_pending_calls_and_memory_quotas_isolate_noisy_neighbor_and_zero_o
         panic!("second publish should hit per-session memory limit");
     };
     assert_eq!(pub_err.code, ErrorCode::ResourceExhausted);
-    let drained = runtime.take_network_publications("local", usize::MAX);
+    let drained = runtime
+        .take_network_publications("local", usize::MAX, usize::MAX)
+        .0;
     assert_eq!(drained.len(), 1);
     drop(drained);
     assert_eq!(prov.0.session_quota.memory_used(), 0);
@@ -6604,7 +7027,9 @@ fn global_centralized_memory_bounds_multi_session_calls_and_publications_and_cro
         mid_pub.calls_quota.total_shard_used_bytes,
         mid_pub.calls_quota.exact_live_charged_bytes
     );
-    let drained = runtime.take_network_publications("local", usize::MAX);
+    let drained = runtime
+        .take_network_publications("local", usize::MAX, usize::MAX)
+        .0;
     assert_eq!(drained.len(), 1);
     drop(drained);
     runtime.disconnect(&app_b);
@@ -6798,4 +7223,996 @@ fn global_centralized_memory_bounds_multi_session_calls_and_publications_and_cro
     rt_cross.disconnect(&dual);
     assert_eq!(dual.0.session_quota.memory_used(), 0);
     assert_eq!(dual.0.session_quota.pending_calls_used(), 0);
+}
+
+#[test]
+fn field_registration_single_authoritative_validation_and_budget_preservation() {
+    let cfg = RuntimeConfig {
+        max_session_memory_bytes: 320,
+        ..Default::default()
+    };
+    let runtime = Runtime::with_config(1, cfg);
+    let (tx, mut rx) = runtime_channel(64);
+    let app = runtime.attach("field-validator".into(), tx).unwrap();
+    let s1 = ServiceKey {
+        domain: "dom-a".into(),
+        service_id: 0x1234,
+        instance_id: 1,
+        major: 1,
+    };
+    let s2 = ServiceKey {
+        domain: "dom-b".into(),
+        service_id: 0x1234,
+        instance_id: 1,
+        major: 1,
+    };
+
+    // Empty capability -> InvalidConfig (even with oversized payload, validation wins before budget).
+    invoke(
+        &runtime,
+        &app,
+        1,
+        Command::RegisterField {
+            service: s1.clone(),
+            field: 1,
+            getter: None,
+            setter: None,
+            notifier: None,
+            initial: Some(vec![0u8; 512].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    let ServerMessage::Result {
+        id: 1,
+        result: Err(e),
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected InvalidConfig");
+    };
+    assert_eq!(e.code, ErrorCode::InvalidConfig);
+
+    // Getter == Setter -> Conflict.
+    invoke(
+        &runtime,
+        &app,
+        2,
+        Command::RegisterField {
+            service: s1.clone(),
+            field: 1,
+            getter: Some(5),
+            setter: Some(5),
+            notifier: None,
+            initial: Some(vec![1u8; 8].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    let ServerMessage::Result {
+        id: 2,
+        result: Err(e),
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected Conflict");
+    };
+    assert_eq!(e.code, ErrorCode::Conflict);
+
+    // Register ordinary method 10 and event 0x8010 -> Field colliding with either fails with Conflict.
+    invoke(
+        &runtime,
+        &app,
+        3,
+        Command::RegisterMethod {
+            service: s1.clone(),
+            method: 10,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result {
+            id: 3,
+            result: Ok(Reply::Handle { .. })
+        }
+    ));
+    invoke(
+        &runtime,
+        &app,
+        4,
+        Command::RegisterEvent {
+            service: s1.clone(),
+            event: 0x8010,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result {
+            id: 4,
+            result: Ok(Reply::Handle { .. })
+        }
+    ));
+    invoke(
+        &runtime,
+        &app,
+        5,
+        Command::RegisterField {
+            service: s1.clone(),
+            field: 1,
+            getter: Some(10),
+            setter: None,
+            notifier: None,
+            initial: Some(vec![1u8; 8].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result { id: 5, result: Err(e) } if e.code == ErrorCode::Conflict
+    ));
+    invoke(
+        &runtime,
+        &app,
+        6,
+        Command::RegisterField {
+            service: s1.clone(),
+            field: 1,
+            getter: None,
+            setter: None,
+            notifier: Some(0x8010),
+            initial: Some(vec![1u8; 8].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result { id: 6, result: Err(e) } if e.code == ErrorCode::Conflict
+    ));
+
+    // Valid Field exceeding retained_field_bytes fails cleanly with ResourceExhausted and leaks nothing.
+    invoke(
+        &runtime,
+        &app,
+        7,
+        Command::RegisterField {
+            service: s1.clone(),
+            field: 1,
+            getter: Some(20),
+            setter: Some(21),
+            notifier: Some(0x8020),
+            initial: Some(vec![9u8; 512].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result { id: 7, result: Err(e) } if e.code == ErrorCode::ResourceExhausted
+    ));
+
+    // Same Field with fitting payload now succeeds (proving prior failure left zero stale ownership).
+    invoke(
+        &runtime,
+        &app,
+        8,
+        Command::RegisterField {
+            service: s1.clone(),
+            field: 1,
+            getter: Some(20),
+            setter: Some(21),
+            notifier: Some(0x8020),
+            initial: Some(vec![42u8; 16].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result {
+            id: 8,
+            result: Ok(Reply::Handle { .. })
+        }
+    ));
+
+    // Duplicate Field ID on s1 -> Conflict; identical identifiers on s2 -> Ok!
+    invoke(
+        &runtime,
+        &app,
+        9,
+        Command::RegisterField {
+            service: s1.clone(),
+            field: 1,
+            getter: Some(30),
+            setter: None,
+            notifier: None,
+            initial: Some(vec![1u8; 8].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result { id: 9, result: Err(e) } if e.code == ErrorCode::Conflict
+    ));
+    invoke(
+        &runtime,
+        &app,
+        10,
+        Command::RegisterField {
+            service: s2,
+            field: 1,
+            getter: Some(20),
+            setter: Some(21),
+            notifier: Some(0x8020),
+            initial: Some(vec![7u8; 16].into()),
+            initial_wire_prefix: None,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result {
+            id: 10,
+            result: Ok(Reply::Handle { .. })
+        }
+    ));
+
+    runtime.disconnect(&app);
+    assert_eq!(app.0.session_quota.memory_used(), 0);
+}
+
+#[test]
+fn subscription_group_set_is_budgeted_before_admission_and_reclaimed_on_release_and_disconnect() {
+    let groups_1024: Vec<u16> = (1..=1024).collect();
+    let iface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let make_doc = |groups: &[u16]| {
+        let cfg = format!(
+            "schema_version=1\n[[domains]]\nname=\"secure\"\ninterface=\"{iface}\"\naddress=\"127.0.0.1\"\n[[remote_services]]\naddress=\"127.0.0.1\"\ndomain=\"secure\"\nservice_id=4660\ninstance_id=1\nmajor=1\nudp_port=30280\nttl_seconds=60\ngroups={groups:?}\n[[remote_services.events]]\nid=32769\ntransport=\"udp\"\ngroups={groups:?}\n"
+        );
+        someipx_config::ConfigDocument::parse("test", &cfg).unwrap()
+    };
+    let svc = ServiceKey {
+        domain: "secure".into(),
+        service_id: 4660,
+        instance_id: 1,
+        major: 1,
+    };
+
+    // 1. Small registry quota (1024 B) MUST reject a first-command Subscribe spanning 1024 groups
+    // without mutating demand periods or leaking registry bytes.
+    let doc_many = make_doc(&groups_1024);
+    let tight = Runtime::with_config(
+        1,
+        RuntimeConfig {
+            registry_quota_bytes: 1024,
+            quota_chunk_bytes: 128,
+            ..RuntimeConfig::default()
+        },
+    );
+    let (tx, mut rx) = crate::runtime_channel(32);
+    let s = tight
+        .attach_configured("tight".into(), tx, &doc_many)
+        .unwrap();
+    tight.handle(
+        &s,
+        Request {
+            id: 1,
+            session: Some(s.session()),
+            command: Command::Subscribe {
+                service: svc.clone(),
+                events: vec![32769],
+            },
+        },
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerMessage::Result {
+            id: 1,
+            result: Err(Error {
+                code: ErrorCode::ResourceExhausted,
+                resource_cause: Some(ResourceCause::SingleItemTooLarge),
+                ..
+            }),
+            ..
+        }
+    ));
+    assert!(tight.service_group_demand_periods(&svc).is_empty());
+    let Reply::Snapshot { value } = tight.observer_snapshot(1).unwrap() else {
+        panic!()
+    };
+    assert_eq!(value["capacity"]["registry_bytes_used"].as_u64(), Some(0));
+    tight.disconnect(&s);
+    assert!(tight.service_group_demand_periods(&svc).is_empty());
+
+    // 2. Compare per-subscription registry byte charge for 1 group vs 1024 groups and
+    // verify exact symmetric return to baseline on release and disconnect.
+    let measure = |groups: &[u16]| -> u64 {
+        let doc = make_doc(groups);
+        let rt = Runtime::new(1);
+        let (tx, mut rx) = crate::runtime_channel(64);
+        let s = rt.attach_configured("budget".into(), tx, &doc).unwrap();
+        let used = || {
+            let Reply::Snapshot { value } = rt.observer_snapshot(1).unwrap() else {
+                panic!()
+            };
+            value["capacity"]["registry_bytes_used"].as_u64().unwrap()
+        };
+        let before = used();
+        let mut handles = Vec::new();
+        for seq in 1..=4u64 {
+            rt.handle(
+                &s,
+                Request {
+                    id: seq,
+                    session: Some(s.session()),
+                    command: Command::Subscribe {
+                        service: svc.clone(),
+                        events: vec![32769],
+                    },
+                },
+            );
+            while let Ok(msg) = rx.try_recv() {
+                if let ServerMessage::Result {
+                    id,
+                    result: Ok(Reply::Handle { handle }),
+                } = msg
+                    && id == seq
+                {
+                    handles.push(handle);
+                }
+            }
+        }
+        assert_eq!(handles.len(), 4);
+        assert_eq!(rt.service_group_demand_periods(&svc).len(), groups.len());
+        let during = used();
+        // Release 3 handles explicitly, disconnect the 4th.
+        for (idx, h) in handles.iter().take(3).enumerate() {
+            rt.handle(
+                &s,
+                Request {
+                    id: 100 + idx as u64,
+                    session: Some(s.session()),
+                    command: Command::Release { handle: *h },
+                },
+            );
+        }
+        assert_eq!(rt.service_group_demand_periods(&svc).len(), groups.len());
+        rt.disconnect(&s);
+        assert_eq!(used(), before);
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+        during - before
+    };
+
+    let charge_1 = measure(&[1]);
+    let charge_1024 = measure(&groups_1024);
+    assert!(
+        charge_1024 > charge_1,
+        "1024-group subscriptions ({charge_1024}) must charge strictly more than 1-group ({charge_1})"
+    );
+}
+
+#[test]
+fn effective_config_expansion_shared_index_budget_and_local_to_remote_transition() {
+    let iface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let make_doc = |groups: &[u16]| -> someipx_config::ConfigDocument {
+        let cfg = format!(
+            r#"schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port=30280
+ttl_seconds=60
+groups={groups:?}
+[[remote_services.events]]
+id=32769
+transport="udp"
+groups={groups:?}
+"#
+        );
+        someipx_config::ConfigDocument::parse("test", &cfg).unwrap()
+    };
+    let make_effective = |groups: &[u16]| -> someipx_config::EffectiveConfig {
+        let mut store = someipx_config::ConfigStore::new();
+        if !groups.is_empty() {
+            store.attach("cfg", vec![make_doc(groups)]).unwrap();
+        }
+        store.effective().clone()
+    };
+    let svc = ServiceKey {
+        domain: "secure".into(),
+        service_id: 4660,
+        instance_id: 1,
+        major: 1,
+    };
+    let invoke_handle = |rt: &Runtime,
+                         s: &SessionHandle,
+                         rx: &mut crate::RuntimeReceiver,
+                         id: u64,
+                         command: Command|
+     -> Result<u64, Error> {
+        rt.handle(
+            s,
+            Request {
+                id,
+                session: Some(s.session()),
+                command,
+            },
+        );
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMessage::Result { id: rid, result } = msg
+                && rid == id
+            {
+                return match result {
+                    Ok(Reply::Handle { handle }) => Ok(handle),
+                    Ok(other) => panic!("unexpected reply: {other:?}"),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+        panic!("missing reply for {id}")
+    };
+    let invoke_ok = |rt: &Runtime,
+                     s: &SessionHandle,
+                     rx: &mut crate::RuntimeReceiver,
+                     id: u64,
+                     command: Command| {
+        rt.handle(
+            s,
+            Request {
+                id,
+                session: Some(s.session()),
+                command,
+            },
+        );
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMessage::Result { id: rid, result } = msg
+                && rid == id
+            {
+                result.unwrap();
+                return;
+            }
+        }
+        panic!("missing reply for {id}")
+    };
+    let used = |rt: &Runtime| -> u64 {
+        let Reply::Snapshot { value } = rt.observer_snapshot(1).unwrap() else {
+            panic!()
+        };
+        value["capacity"]["registry_bytes_used"].as_u64().unwrap()
+    };
+
+    // 1. 8 KiB budget admits 1-group subscription cleanly and rejects 128- and 1024-group subscriptions.
+    for count in [1u16, 128, 1024] {
+        let groups: Vec<u16> = (1..=count).collect();
+        let doc = make_doc(&groups);
+        let rt = Runtime::with_config(
+            1,
+            RuntimeConfig {
+                registry_quota_bytes: 8192,
+                quota_chunk_bytes: 128,
+                ..RuntimeConfig::default()
+            },
+        );
+        let (tx, mut rx) = crate::runtime_channel(32);
+        let s = rt.attach_configured("app".into(), tx, &doc).unwrap();
+        let _use_h = invoke_handle(
+            &rt,
+            &s,
+            &mut rx,
+            1,
+            Command::Use {
+                service: svc.clone(),
+            },
+        )
+        .unwrap();
+        let base = used(&rt);
+        let res = invoke_handle(
+            &rt,
+            &s,
+            &mut rx,
+            2,
+            Command::Subscribe {
+                service: svc.clone(),
+                events: vec![32769],
+            },
+        );
+        if count == 1 {
+            let h = res.unwrap();
+            assert_eq!(rt.service_group_demand_periods(&svc).len(), 1);
+            assert!(used(&rt) > base);
+            invoke_ok(&rt, &s, &mut rx, 3, Command::Release { handle: h });
+            assert_eq!(used(&rt), base);
+            assert!(rt.service_group_demand_periods(&svc).is_empty());
+        } else {
+            assert!(matches!(
+                res,
+                Err(Error {
+                    code: ErrorCode::ResourceExhausted,
+                    resource_cause: Some(ResourceCause::SingleItemTooLarge),
+                    ..
+                })
+            ));
+            assert_eq!(used(&rt), base);
+            assert!(rt.service_group_demand_periods(&svc).is_empty());
+        }
+        rt.disconnect(&s);
+        assert_eq!(used(&rt), 0);
+    }
+
+    // 2. Late effective config expansion hitting 8 KiB budget keeps handle & billing consistent.
+    {
+        let rt = Runtime::with_config(
+            1,
+            RuntimeConfig {
+                registry_quota_bytes: 8192,
+                quota_chunk_bytes: 128,
+                ..RuntimeConfig::default()
+            },
+        );
+        let (tx, mut rx) = crate::runtime_channel(32);
+        let s = rt.attach("unconfigured".into(), tx).unwrap();
+        let h = invoke_handle(
+            &rt,
+            &s,
+            &mut rx,
+            1,
+            Command::Subscribe {
+                service: svc.clone(),
+                events: vec![32769],
+            },
+        )
+        .unwrap();
+        let before_expand = used(&rt);
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+
+        let huge_groups: Vec<u16> = (1..=1024).collect();
+        let err = rt
+            .sync_effective_event_groups(&make_effective(&huge_groups))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceExhausted);
+        assert_eq!(used(&rt), before_expand);
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+
+        // Small contract expansion succeeds, then replacement preserves group 1, then removal reclaims all.
+        rt.sync_effective_event_groups(&make_effective(&[1, 2]))
+            .unwrap();
+        let p1 = rt.service_group_demand_periods(&svc)[&1];
+        assert_eq!(rt.service_group_demand_periods(&svc).len(), 2);
+        assert!(used(&rt) > before_expand);
+
+        rt.sync_effective_event_groups(&make_effective(&[1, 3]))
+            .unwrap();
+        let periods_after_replace = rt.service_group_demand_periods(&svc);
+        assert_eq!(periods_after_replace.get(&1), Some(&p1));
+        assert!(!periods_after_replace.contains_key(&2));
+        assert!(periods_after_replace.contains_key(&3));
+
+        rt.sync_effective_event_groups(&make_effective(&[]))
+            .unwrap();
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+        assert_eq!(used(&rt), before_expand);
+
+        invoke_ok(&rt, &s, &mut rx, 2, Command::Release { handle: h });
+        assert_eq!(used(&rt), 0);
+        rt.disconnect(&s);
+    }
+
+    // 3. Shared group demand index budget is owned by group lifecycle (not bound to 1st subscriber)
+    // and survives releasing the 1st subscriber before disconnecting the 2nd.
+    {
+        let groups: Vec<u16> = (1..=128).collect();
+        let doc = make_doc(&groups);
+        let rt = Runtime::with_config(
+            1,
+            RuntimeConfig {
+                registry_quota_bytes: 256 * 1024,
+                quota_chunk_bytes: 128,
+                ..RuntimeConfig::default()
+            },
+        );
+        let (tx1, mut rx1) = crate::runtime_channel(32);
+        let (tx2, mut rx2) = crate::runtime_channel(32);
+        let s1 = rt.attach_configured("c1".into(), tx1, &doc).unwrap();
+        let s2 = rt.attach_configured("c2".into(), tx2, &doc).unwrap();
+        let h1 = invoke_handle(
+            &rt,
+            &s1,
+            &mut rx1,
+            1,
+            Command::Subscribe {
+                service: svc.clone(),
+                events: vec![32769],
+            },
+        )
+        .unwrap();
+        let after_first = used(&rt);
+        let periods_first = rt.service_group_demand_periods(&svc);
+        assert_eq!(periods_first.len(), 128);
+
+        let h2 = invoke_handle(
+            &rt,
+            &s2,
+            &mut rx2,
+            1,
+            Command::Subscribe {
+                service: svc.clone(),
+                events: vec![32769],
+            },
+        )
+        .unwrap();
+        let after_second = used(&rt);
+        let second_handle_only = after_second - after_first;
+        // Second subscriber pays only its own handle metadata + BTreeSet<u16>, NOT a duplicate shared index!
+        assert!(second_handle_only < after_first);
+
+        // Release 1st subscriber FIRST -> only 1st handle metadata is freed; shared index & periods remain intact!
+        invoke_ok(&rt, &s1, &mut rx1, 2, Command::Release { handle: h1 });
+        assert_eq!(used(&rt), after_first);
+        assert_eq!(rt.service_group_demand_periods(&svc), periods_first);
+
+        // Disconnect 2nd subscriber -> both 2nd handle and shared index are reclaimed cleanly.
+        let _ = h2;
+        rt.disconnect(&s2);
+        assert_eq!(used(&rt), 0);
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+        rt.disconnect(&s1);
+    }
+
+    // 4. Local-to-remote transition assigns EventgroupDemandPeriods inline without extra quota consumption.
+    {
+        let groups: Vec<u16> = (1..=64).collect();
+        let doc = make_doc(&groups);
+        let rt = Runtime::with_config(
+            1,
+            RuntimeConfig {
+                registry_quota_bytes: 256 * 1024,
+                quota_chunk_bytes: 128,
+                ..RuntimeConfig::default()
+            },
+        );
+        let (ptx, mut prx) = crate::runtime_channel(32);
+        let (ctx, mut crx) = crate::runtime_channel(32);
+        let prov = rt.attach("provider".into(), ptx).unwrap();
+        let cons = rt.attach_configured("consumer".into(), ctx, &doc).unwrap();
+        let provide_h = invoke_handle(
+            &rt,
+            &prov,
+            &mut prx,
+            1,
+            Command::Provide {
+                service: svc.clone(),
+            },
+        )
+        .unwrap();
+        let _event_h = invoke_handle(
+            &rt,
+            &prov,
+            &mut prx,
+            2,
+            Command::RegisterEvent {
+                service: svc.clone(),
+                event: 32769,
+            },
+        )
+        .unwrap();
+        let sub_h = invoke_handle(
+            &rt,
+            &cons,
+            &mut crx,
+            1,
+            Command::Subscribe {
+                service: svc.clone(),
+                events: vec![32769],
+            },
+        )
+        .unwrap();
+        // Locally offered -> no remote demand periods yet, but group demand index is already budgeted.
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+        let used_with_provider = used(&rt);
+
+        // Provider withdraws -> service becomes remote and all 64 groups receive fresh periods with zero extra charge.
+        invoke_ok(
+            &rt,
+            &prov,
+            &mut prx,
+            3,
+            Command::Release { handle: provide_h },
+        );
+        assert_eq!(rt.service_group_demand_periods(&svc).len(), 64);
+        assert!(used(&rt) < used_with_provider);
+
+        invoke_ok(&rt, &cons, &mut crx, 2, Command::Release { handle: sub_h });
+        rt.disconnect(&prov);
+        assert_eq!(used(&rt), 0);
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+        rt.disconnect(&cons);
+    }
+}
+
+#[test]
+fn partial_effective_config_expansion_isolates_rejected_consumer_and_recovers_after_capacity_frees()
+{
+    let iface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let groups: Vec<u16> = (1..=80).collect();
+    let cfg = format!(
+        r#"schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port=30280
+ttl_seconds=60
+groups={groups:?}
+[[remote_services.events]]
+id=32769
+transport="udp"
+groups={groups:?}
+"#
+    );
+    let doc = someipx_config::ConfigDocument::parse("test", &cfg).unwrap();
+    let mut store = someipx_config::ConfigStore::new();
+    store.attach("cfg", vec![doc]).unwrap();
+    let effective = store.effective().clone();
+    let svc = ServiceKey {
+        domain: "secure".into(),
+        service_id: 4660,
+        instance_id: 1,
+        major: 1,
+    };
+    let used = |rt: &Runtime| -> u64 {
+        let Reply::Snapshot { value } = rt.observer_snapshot(1).unwrap() else {
+            panic!()
+        };
+        value["capacity"]["registry_bytes_used"].as_u64().unwrap()
+    };
+
+    // 1. Tight 8 KiB budget: first app expands (80 groups), second app is budget-rejected,
+    // receives Rejected (never Active or Notification), and recovers after first app releases.
+    {
+        let rt = Runtime::with_config(
+            1,
+            RuntimeConfig {
+                registry_quota_bytes: 8192,
+                quota_chunk_bytes: 128,
+                ..RuntimeConfig::default()
+            },
+        );
+        let mut apps = Vec::new();
+        for name in ["one", "two"] {
+            let (tx, mut rx) = crate::runtime_channel(32);
+            let s = rt.attach(name.into(), tx).unwrap();
+            let mut sub = 0;
+            for (id, cmd) in [
+                (
+                    1,
+                    Command::Use {
+                        service: svc.clone(),
+                    },
+                ),
+                (
+                    2,
+                    Command::Subscribe {
+                        service: svc.clone(),
+                        events: vec![32769],
+                    },
+                ),
+            ] {
+                rt.handle(
+                    &s,
+                    Request {
+                        id,
+                        session: Some(s.session()),
+                        command: cmd,
+                    },
+                );
+                while let Ok(m) = rx.try_recv() {
+                    if let ServerMessage::Result {
+                        id: 2,
+                        result: Ok(Reply::Handle { handle }),
+                    } = m
+                    {
+                        sub = handle;
+                    }
+                }
+            }
+            apps.push((s, rx, sub));
+        }
+        let err = rt.sync_effective_event_groups(&effective).unwrap_err();
+        assert!(rt.global.registry_quota.rejections.has_active());
+        assert!(!rt.global.calls_quota.rejections.has_active());
+        assert_eq!(err.code, ErrorCode::ResourceExhausted);
+        assert_eq!(rt.service_group_demand_periods(&svc).len(), 80);
+
+        let intents: std::collections::BTreeSet<u64> = rt
+            .subscription_intents()
+            .into_iter()
+            .filter(|(_, s, evs)| s == &svc && evs.contains(&32769))
+            .map(|(h, _, _)| h)
+            .collect();
+        assert_eq!(intents, std::collections::BTreeSet::from([apps[0].2]));
+
+        rt.network_subscription_status(&svc, &[32769], SubscriptionState::Active, Some(&intents));
+        rt.deliver_network_notification(svc.clone(), 32769, None, vec![42].into(), None);
+
+        let drain_events = |rx: &mut crate::RuntimeReceiver| -> (Vec<SubscriptionState>, usize) {
+            let mut states = Vec::new();
+            let mut notifs = 0;
+            while let Ok(m) = rx.try_recv() {
+                match m {
+                    ServerMessage::Event(Event::Subscription { state, .. }) => states.push(state),
+                    ServerMessage::Event(Event::Notification { .. }) => notifs += 1,
+                    _ => {}
+                }
+            }
+            (states, notifs)
+        };
+        let (s1, n1) = drain_events(&mut apps[0].1);
+        let (s2, n2) = drain_events(&mut apps[1].1);
+        assert!(s1.contains(&SubscriptionState::Active));
+        assert_eq!(n1, 1);
+        assert_eq!(s2, vec![SubscriptionState::Rejected]);
+        assert_eq!(n2, 0);
+
+        // Release app 1 -> demand drops to 0 and frees registry budget; re-syncing effective
+        // config cleanly recovers app 2 (Rejected -> WaitingService -> Active + Notification).
+        let h1 = apps[0].2;
+        rt.handle(
+            &apps[0].0,
+            Request {
+                id: 3,
+                session: Some(apps[0].0.session()),
+                command: Command::Release { handle: h1 },
+            },
+        );
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+        rt.sync_effective_event_groups(&effective).unwrap();
+        assert!(!rt.global.registry_quota.rejections.has_active());
+        assert_eq!(rt.service_group_demand_periods(&svc).len(), 80);
+        let recovered_intents: std::collections::BTreeSet<u64> = rt
+            .subscription_intents()
+            .into_iter()
+            .filter(|(_, s, evs)| s == &svc && evs.contains(&32769))
+            .map(|(h, _, _)| h)
+            .collect();
+        assert_eq!(
+            recovered_intents,
+            std::collections::BTreeSet::from([apps[1].2])
+        );
+        rt.network_subscription_status(
+            &svc,
+            &[32769],
+            SubscriptionState::Active,
+            Some(&recovered_intents),
+        );
+        rt.deliver_network_notification(svc.clone(), 32769, None, vec![99].into(), None);
+        let (s2_rec, n2_rec) = drain_events(&mut apps[1].1);
+        assert!(s2_rec.contains(&SubscriptionState::WaitingService));
+        assert!(s2_rec.contains(&SubscriptionState::Active));
+        assert_eq!(n2_rec, 1);
+
+        for (s, _, _) in apps {
+            rt.disconnect(&s);
+        }
+        assert_eq!(used(&rt), 0);
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+    }
+
+    // 2. Ample 16 KiB budget: both consumers expand, both receive Active + Notification,
+    // and releasing consumer 1 preserves all 80 demand periods and consumer 2 delivery.
+    {
+        let rt = Runtime::with_config(
+            1,
+            RuntimeConfig {
+                registry_quota_bytes: 16384,
+                quota_chunk_bytes: 128,
+                ..RuntimeConfig::default()
+            },
+        );
+        let mut apps = Vec::new();
+        for name in ["one", "two"] {
+            let (tx, mut rx) = crate::runtime_channel(32);
+            let s = rt.attach(name.into(), tx).unwrap();
+            let mut sub = 0;
+            for (id, cmd) in [
+                (
+                    1,
+                    Command::Use {
+                        service: svc.clone(),
+                    },
+                ),
+                (
+                    2,
+                    Command::Subscribe {
+                        service: svc.clone(),
+                        events: vec![32769],
+                    },
+                ),
+            ] {
+                rt.handle(
+                    &s,
+                    Request {
+                        id,
+                        session: Some(s.session()),
+                        command: cmd,
+                    },
+                );
+                while let Ok(m) = rx.try_recv() {
+                    if let ServerMessage::Result {
+                        id: 2,
+                        result: Ok(Reply::Handle { handle }),
+                    } = m
+                    {
+                        sub = handle;
+                    }
+                }
+            }
+            apps.push((s, rx, sub));
+        }
+        rt.sync_effective_event_groups(&effective).unwrap();
+        let periods = rt.service_group_demand_periods(&svc);
+        assert_eq!(periods.len(), 80);
+        let intents: std::collections::BTreeSet<u64> = rt
+            .subscription_intents()
+            .into_iter()
+            .filter(|(_, s, evs)| s == &svc && evs.contains(&32769))
+            .map(|(h, _, _)| h)
+            .collect();
+        assert_eq!(
+            intents,
+            std::collections::BTreeSet::from([apps[0].2, apps[1].2])
+        );
+        rt.network_subscription_status(&svc, &[32769], SubscriptionState::Active, Some(&intents));
+        rt.deliver_network_notification(svc.clone(), 32769, None, vec![42].into(), None);
+        for (_, rx, _) in &mut apps {
+            let mut got = 0;
+            while let Ok(m) = rx.try_recv() {
+                if matches!(m, ServerMessage::Event(Event::Notification { .. })) {
+                    got += 1;
+                }
+            }
+            assert_eq!(got, 1);
+        }
+        // Release consumer 1 -> periods unchanged, consumer 2 continues receiving notifications!
+        let h1 = apps[0].2;
+        rt.handle(
+            &apps[0].0,
+            Request {
+                id: 3,
+                session: Some(apps[0].0.session()),
+                command: Command::Release { handle: h1 },
+            },
+        );
+        assert_eq!(rt.service_group_demand_periods(&svc), periods);
+        rt.deliver_network_notification(svc.clone(), 32769, None, vec![77].into(), None);
+        let mut got2 = 0;
+        while let Ok(m) = apps[1].1.try_recv() {
+            if matches!(m, ServerMessage::Event(Event::Notification { .. })) {
+                got2 += 1;
+            }
+        }
+        assert_eq!(got2, 1);
+
+        for (s, _, _) in apps {
+            rt.disconnect(&s);
+        }
+        assert_eq!(used(&rt), 0);
+        assert!(rt.service_group_demand_periods(&svc).is_empty());
+    }
 }

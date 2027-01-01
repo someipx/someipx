@@ -402,6 +402,710 @@ notifier=32770
     print(f'PASS {len(results)} SD subscription cells retry_max={retry_max}, retry_delay_ms={delay}; local independent bytes')
 
 
+def verify_shared_eventgroup_overlap_and_gap():
+    """Formal regression for continuous Eventgroup demand (overlap A->A+C->C)
+    and SD generation/wire-sent isolation across zero-demand gaps (A->empty->A)."""
+    import select
+    from contextlib import closing
+    from dynamic_field_capacity import Native, KEY, multicast_peer, unicast_peer, entry, endpoint, sd_endpoint, packet, options, frame, recv
+    import ipc
+
+    for mode in ('overlap', 'gap'):
+        with (
+            tempfile.TemporaryDirectory(prefix=f'sx-eg-{mode}-') as tmp,
+            multicast_peer(group='239.255.43.95' if mode == 'overlap' else '239.255.43.96') as multicast,
+            unicast_peer(exclude_ports=(multicast.getsockname()[1],)) as control,
+            unicast_peer() as data,
+        ):
+            sd_port = multicast.getsockname()[1]
+            iface = 'lo0' if os.uname().sysname == 'Darwin' else 'lo'
+            cfg = f'''schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[domains.discovery]
+local_port={sd_port}
+target="{'239.255.43.95' if mode == 'overlap' else '239.255.43.96'}:{sd_port}"
+[domains.discovery.subscription]
+retry_delay_ms=5000
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port={data.getsockname()[1]}
+ttl_seconds=60
+groups=[1,2]
+''' + ''.join(
+                f'[[remote_services.events]]\nid={32768 + n}\ntransport="udp"\ngroups=[{g}]\n'
+                for n, g in [(1, 1), (2, 2), (3, 1)]
+            )
+            if mode == 'gap':
+                cfg += '[[remote_services.fields]]\nname="state"\nnotifier=32769\n'
+            with closing(Native(pathlib.Path(tmp), cfg)) as node:
+                node.command({'Use': dict(service=KEY)})
+
+                def sub(n):
+                    return {'Subscribe': dict(service=KEY, events=[32768 + n])}
+
+                a = node.command(sub(1))['Handle']['handle']
+                b = node.command(sub(2))['Handle']['handle']
+
+                def receive(seconds):
+                    end = time.monotonic() + seconds
+                    while time.monotonic() < end:
+                        control.settimeout(max(0.001, end - time.monotonic()))
+                        try:
+                            m, p = control.recvfrom(65535)
+                        except socket.timeout:
+                            break
+                        for i in range(24, 24 + int.from_bytes(m[20:24], 'big'), 16):
+                            if m[i] != 6:
+                                continue
+                            group = int.from_bytes(m[i + 14 : i + 16], 'big')
+                            counter = m[i + 13] & 15
+                            ttl = int.from_bytes(m[i + 9 : i + 12], 'big')
+                            dest = next(
+                                ((ip, port) for kind, proto, ip, port in options(m) if (kind, proto) == (4, 17)),
+                                None,
+                            )
+                            yield group, counter, ttl, dest, p
+
+                subs = {}
+                for seq in range(1, 12):
+                    control.sendto(
+                        packet(
+                            entry(1, count=2, ttl=60),
+                            endpoint(data.getsockname()[1]) + sd_endpoint(control),
+                            session=seq,
+                        ),
+                        multicast.getsockname(),
+                    )
+                    for g, c, t, dest, p in receive(0.12):
+                        if t:
+                            subs[g] = (c, dest, p)
+                    if len(subs) == 2:
+                        break
+                assert len(subs) == 2, f'{mode}: expected 2 group subscribes, got {subs}'
+
+                def ack(g, c, p, s):
+                    control.sendto(packet(entry(7, ttl=60, counter=c, eventgroup=g), session=s), p)
+
+                ack(2, subs[2][0], subs[2][2], 1)
+                if mode == 'overlap':
+                    ack(1, subs[1][0], subs[1][2], 2)
+
+                def drain():
+                    out = []
+                    while select.select([node.app, ipc.PEERS[node.app]['data']], [], [], 0.1)[0]:
+                        out.append(recv(node.app))
+                    return out
+
+                initial = drain()
+                active = {
+                    x['Event']['Subscription']['handle']
+                    for x in initial
+                    if x.get('Event', {}).get('Subscription', {}).get('state') == 'Active'
+                }
+                assert b in active and (a in active) == (mode == 'overlap')
+
+                release = {'Release': dict(handle=a)}
+                commands = [release, sub(1)] if mode == 'gap' else [sub(3), release]
+                raw = b''
+                for cmd in commands:
+                    node.sequence += 1
+                    chunk, lane = ipc.frame(dict(id=node.sequence, session=node.session, command=cmd))
+                    assert not lane
+                    raw += chunk
+                node.app.sendall(raw)
+
+                injected = False
+                rows = list(receive(0.065))
+                if (
+                    mode == 'gap'
+                    and any(g == 1 and t == 0 for g, _, t, *_ in rows)
+                    and not any(g == 1 and t for g, _, t, *_ in rows)
+                ):
+                    injected = True
+                    data.sendto(frame(b'GAP', method=32769, session=2), subs[1][1])
+                rows += list(receive(1.15))
+
+                if mode == 'overlap':
+                    assert not any(
+                        g == 1 and t == 0 for g, _, t, *_ in rows
+                    ), f'overlap emitted StopSubscribe: {rows}'
+                    messages = drain()
+                    c_handle = next(
+                        x['Result']['result']['Ok']['Handle']['handle']
+                        for x in messages
+                        if x.get('Result', {}).get('id') == 5
+                    )
+                    c_states = [
+                        x['Event']['Subscription']['state']
+                        for x in messages
+                        if x.get('Event', {}).get('Subscription', {}).get('handle') == c_handle
+                    ]
+                    assert 'Active' in c_states and 'Closed' not in c_states and 'Recovering' not in c_states, c_states
+                    # Verify the surviving consumer C receives live notifications on the unbroken group.
+                    data.sendto(frame(b'LIVE-C', method=32771, session=5), subs[1][1])
+                    after = drain()
+                    assert any(
+                        x.get('Event', {}).get('Notification', {}).get('event') == 32771
+                        and x.get('Event', {}).get('Notification', {}).get('payload') == list(b'LIVE-C')
+                        for x in after
+                    ), f'surviving consumer C did not receive live notification: {after}'
+                else:
+                    assert injected, 'expected gap window between StopSubscribe and replacement Subscribe'
+                    repl = next((r for r in rows if r[0] == 1 and r[2] > 0 and r[1] != subs[1][0]), None)
+                    assert repl is not None, f'no replacement Subscribe seen: {rows}'
+                    _, new_counter, _, new_dest, new_peer = repl
+                    # Send legitimate pre-ACK Field initial AFTER replacement Subscribe, BEFORE ACK!
+                    data.sendto(frame(b'FRESH', method=32769, session=3), new_dest)
+                    time.sleep(0.02)
+                    ack(1, new_counter, new_peer, 3)
+                    messages = drain()
+                    new_handle = next(
+                        x['Result']['result']['Ok']['Handle']['handle']
+                        for x in messages
+                        if x.get('Result', {}).get('id') == 6
+                    )
+                    states = [
+                        x['Event']['Subscription']['state']
+                        for x in messages
+                        if x.get('Event', {}).get('Subscription', {}).get('handle') == new_handle
+                    ]
+                    assert 'Active' in states and 'Closed' not in states and 'Recovering' not in states, states
+                    payloads = [
+                        x['Event']['Notification']['payload']
+                        for x in messages
+                        if 'Notification' in x.get('Event', {})
+                    ]
+                    assert list(b'GAP') not in payloads, f'stale GAP sample delivered: {payloads}'
+                    assert list(b'FRESH') in payloads, f'legitimate pre-ACK initial missing: {payloads}'
+    print('PASS shared eventgroup continuous demand (overlap) and zero-demand gap/pre-ACK isolation')
+
+
+def verify_platform_configured_eventgroup_demand():
+    """Verify --config platform configuration + --allow-unconfigured clients share
+    the exact same authoritative EventgroupDemandPeriod lifecycle (both overlap and gap)."""
+    from contextlib import closing
+    import ipc
+    import select
+    from dynamic_field_capacity import Native, KEY, frame, entry, options, packet, endpoint, sd_endpoint, multicast_peer, unicast_peer, recv
+    from secure_events import ROOT, connect, request
+
+    class PlatformDaemon(Native):
+        def __init__(self, directory, config):
+            self.path = directory / 'ipc.sock'
+            cfg_path = directory / 'config.toml'
+            cfg_path.write_text(config)
+            self.log = (directory / 'daemon.log').open('w+')
+            self.process = subprocess.Popen(
+                [str(ROOT / 'target/debug/someipxd'), '--socket', str(self.path), '--config', str(cfg_path), '--allow-unconfigured'],
+                stdout=self.log, stderr=self.log,
+            )
+            self.app = connect(str(self.path), self.process)
+            self.app.settimeout(10)
+            self.session = request(self.app, None, 1, {'Attach': {'name': 'unconfigured-app', 'config': ''}})['Attached']['session']
+            self.sequence = 1
+
+    for mode in ('overlap', 'gap'):
+        with tempfile.TemporaryDirectory() as tmp, multicast_peer(group='239.255.43.92') as multicast, unicast_peer(exclude_ports=(multicast.getsockname()[1],)) as control, unicast_peer() as data:
+            sd_port = multicast.getsockname()[1]
+            iface = 'lo0' if os.uname().sysname == 'Darwin' else 'lo'
+            cfg = f'''schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[domains.discovery]
+local_port={sd_port}
+target="239.255.43.92:{sd_port}"
+[domains.discovery.subscription]
+retry_delay_ms=5000
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port={data.getsockname()[1]}
+ttl_seconds=60
+groups=[1,2]
+''' + ''.join(f'[[remote_services.events]]\nid={32768+n}\ntransport="udp"\ngroups=[{g}]\n' for n, g in [(1, 1), (2, 2), (3, 1)])
+            if mode == 'gap':
+                cfg += '[[remote_services.fields]]\nname="state"\nnotifier=32769\n'
+            with closing(PlatformDaemon(pathlib.Path(tmp), cfg)) as node:
+                node.command({'Use': dict(service=KEY)})
+                def sub(n): return {'Subscribe': dict(service=KEY, events=[32768 + n])}
+                a = node.command(sub(1))['Handle']['handle']
+                b = node.command(sub(2))['Handle']['handle']
+
+                def receive(seconds):
+                    end = time.monotonic() + seconds
+                    while time.monotonic() < end:
+                        control.settimeout(max(0.001, end - time.monotonic()))
+                        try:
+                            m, p = control.recvfrom(65535)
+                        except socket.timeout:
+                            break
+                        for i in range(24, 24 + int.from_bytes(m[20:24], 'big'), 16):
+                            if m[i] != 6:
+                                continue
+                            group = int.from_bytes(m[i + 14:i + 16], 'big')
+                            counter = m[i + 13] & 15
+                            ttl = int.from_bytes(m[i + 9:i + 12], 'big')
+                            dest = next(((ip, pt) for kind, proto, ip, pt in options(m) if (kind, proto) == (4, 17)), None)
+                            yield group, counter, ttl, dest, p
+
+                subs = {}
+                for i in range(1, 12):
+                    control.sendto(packet(entry(1, count=2, ttl=60), endpoint(data.getsockname()[1]) + sd_endpoint(control), session=i), multicast.getsockname())
+                    for g, c, t, dest, p in receive(0.12):
+                        if t:
+                            subs[g] = (c, dest, p)
+                    if len(subs) == 2:
+                        break
+                assert len(subs) == 2
+
+                def ack(g, c, p, s):
+                    control.sendto(packet(entry(7, ttl=60, counter=c, eventgroup=g), session=s), p)
+
+                ack(2, subs[2][0], subs[2][2], 1)
+                if mode == 'overlap':
+                    ack(1, subs[1][0], subs[1][2], 2)
+
+                def drain():
+                    out = []
+                    while select.select([node.app, ipc.PEERS[node.app]['data']], [], [], 0.1)[0]:
+                        out.append(recv(node.app))
+                    return out
+
+                init_msgs = drain()
+                active = {x['Event']['Subscription']['handle'] for x in init_msgs if x.get('Event', {}).get('Subscription', {}).get('state') == 'Active'}
+                assert b in active and (a in active) == (mode == 'overlap')
+                if mode == 'gap':
+                    data.sendto(frame(b'OLD', method=32769, session=1), subs[1][1])
+                    assert not any('Notification' in x.get('Event', {}) for x in drain())
+                commands = [{'Release': dict(handle=a)}, sub(1)] if mode == 'gap' else [sub(3), {'Release': dict(handle=a)}]
+                raw = b''
+                for cmd in commands:
+                    node.sequence += 1
+                    chunk, lane = ipc.frame(dict(id=node.sequence, session=node.session, command=cmd))
+                    assert not lane
+                    raw += chunk
+                node.app.sendall(raw)
+                rows = list(receive(0.065))
+                if mode == 'gap' and any(g == 1 and t == 0 for g, c, t, *_ in rows) and not any(g == 1 and t for g, c, t, *_ in rows):
+                    data.sendto(frame(b'GAP', method=32769, session=2), subs[1][1])
+                rows += list(receive(0.8))
+                if mode == 'overlap':
+                    assert not any(g == 1 and t == 0 for g, c, t, *_ in rows), f'platform overlap StopSubscribe: {rows}'
+                else:
+                    ack(1, subs[1][0], subs[1][2], 3)
+                    old = drain()
+                    assert not any('Notification' in x.get('Event', {}) for x in old), old
+                    assert not any(x.get('Event', {}).get('Subscription', {}).get('state') == 'Active' for x in old), old
+                    repl = next((r for r in rows if r[0] == 1 and r[2] > 0 and r[1] != subs[1][0]), None)
+                    assert repl is not None, rows
+                    ack(1, repl[1], repl[4], 4)
+                    msgs = old + drain()
+                    new_handle = next(x['Result']['result']['Ok']['Handle']['handle'] for x in msgs if x.get('Result', {}).get('id') == 6)
+                    states = [x['Event']['Subscription']['state'] for x in msgs if x.get('Event', {}).get('Subscription', {}).get('handle') == new_handle]
+                    assert 'Active' in states and 'Closed' not in states
+                    assert not any(x.get('Event', {}).get('Notification', {}).get('payload') in (list(b'OLD'), list(b'GAP')) for x in msgs)
+    print('PASS platform-configured eventgroup demand period overlap and gap isolation')
+
+
+def verify_sd_interval_and_consumer_bound_pending_samples():
+    """Verify (1) NACK/InvalidAck/TTL-expiry intervals drop samples for both Event and Field
+    while post-Subscribe pre-ACK initials still deliver, and (2) pending samples are strictly
+    bound to consumers alive at admission across same-app sibling and cross-app successor handoffs."""
+    from contextlib import closing
+    import ipc
+    import select
+    from dynamic_field_capacity import Native, KEY, frame, entry, options, packet, endpoint, sd_endpoint, multicast_peer, unicast_peer, recv
+    from service_tokens import Peer
+
+    iface = 'lo0' if os.uname().sysname == 'Darwin' else 'lo'
+    # Part 1: NACK / InvalidAck / TTL expire intervals (event, field, positive control)
+    for termination in ('nack', 'invalid', 'expire'):
+        for mode in ('event', 'field', 'positive'):
+            is_field = mode != 'event'
+            positive = mode == 'positive'
+            with tempfile.TemporaryDirectory() as tmp, multicast_peer(group='239.255.43.91') as multicast, unicast_peer(exclude_ports=(multicast.getsockname()[1],)) as control, unicast_peer() as data:
+                sd_port = multicast.getsockname()[1]
+                cfg = f'''schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[domains.discovery]
+local_port={sd_port}
+target="239.255.43.91:{sd_port}"
+[domains.discovery.subscription]
+retry_delay_ms=5000
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port={data.getsockname()[1]}
+ttl_seconds=60
+groups=[1,2]
+[[remote_services.events]]
+id=32769
+transport="udp"
+groups=[1]
+[[remote_services.events]]
+id=32770
+transport="udp"
+groups=[2]
+''' + ('[[remote_services.fields]]\nname="state"\nnotifier=32769\n' if is_field else '')
+                with closing(Native(pathlib.Path(tmp), cfg)) as node:
+                    node.command({'Use': dict(service=KEY)})
+                    a = node.command({'Subscribe': dict(service=KEY, events=[32769])})['Handle']['handle']
+                    b = node.command({'Subscribe': dict(service=KEY, events=[32770])})['Handle']['handle']
+
+                    def receive(seconds):
+                        end = time.monotonic() + seconds
+                        while time.monotonic() < end:
+                            control.settimeout(max(0.001, end - time.monotonic()))
+                            try:
+                                m, p = control.recvfrom(65535)
+                            except socket.timeout:
+                                break
+                            for i in range(24, 24 + int.from_bytes(m[20:24], 'big'), 16):
+                                if m[i] != 6:
+                                    continue
+                                g = int.from_bytes(m[i + 14:i + 16], 'big')
+                                c = m[i + 13] & 15
+                                t = int.from_bytes(m[i + 9:i + 12], 'big')
+                                dest = next(((ip, pt) for kind, proto, ip, pt in options(m) if (kind, proto) == (4, 17)), None)
+                                yield g, c, t, dest, p
+
+                    subs = {}
+                    for i in range(1, 12):
+                        control.sendto(packet(entry(1, count=2, ttl=60), endpoint(data.getsockname()[1]) + sd_endpoint(control), session=i), multicast.getsockname())
+                        for g, c, t, dest, p in receive(0.12):
+                            if t:
+                                subs[g] = (c, dest, p)
+                        if len(subs) == 2:
+                            break
+                    assert len(subs) == 2
+
+                    def ack(g, c, p, s):
+                        control.sendto(packet(entry(7, ttl=60, counter=c, eventgroup=g), session=s), p)
+
+                    def drain():
+                        out = []
+                        while select.select([node.app, ipc.PEERS[node.app]['data']], [], [], 0.08)[0]:
+                            out.append(recv(node.app))
+                        return out
+
+                    ack(2, subs[2][0], subs[2][2], 1)
+                    assert any(x.get('Event', {}).get('Subscription') == dict(handle=b, state='Active') for x in drain())
+                    c, dest, p = subs[1]
+                    if termination == 'invalid':
+                        control.sendto(packet(entry(7, count=1, ttl=60, counter=c, eventgroup=1), endpoint(data.getsockname()[1]), session=2), p)
+                    else:
+                        control.sendto(packet(entry(7, ttl=1 if termination == 'expire' else 0, counter=c, eventgroup=1), session=2), p)
+                    seen = drain()
+                    if termination == 'expire':
+                        assert any(m.get('Event', {}).get('Subscription') == dict(handle=a, state='Active') for m in seen)
+                        time.sleep(1.15)
+                        seen = drain()
+                    expected = 'Expired' if termination == 'expire' else 'Rejected'
+                    assert any(m.get('Event', {}).get('Subscription') == dict(handle=a, state=expected) for m in seen)
+                    if not positive:
+                        data.sendto(frame(b'BETWEEN', method=32769, session=3), dest)
+                    assert not any('Notification' in m.get('Event', {}) for m in drain())
+                    control.sendto(packet(entry(1, count=2, ttl=60), endpoint(data.getsockname()[1]) + sd_endpoint(control), session=i + 1), multicast.getsockname())
+                    resubs = list(receive(0.4))
+                    assert any(g == 1 and t for g, c, t, d, p in resubs)
+                    if positive:
+                        data.sendto(frame(b'VALID', method=32769, session=3), dest)
+                        time.sleep(0.05)
+                    for j, (g, c, t, d, p) in enumerate(resubs):
+                        if t:
+                            ack(g, c, p, 3 + j)
+                    msgs = drain()
+                    assert any(m.get('Event', {}).get('Subscription') == dict(handle=a, state='Active') for m in msgs)
+                    assert not any(m.get('Event', {}).get('Notification', {}).get('payload') == list(b'BETWEEN') for m in msgs)
+                    if positive:
+                        assert any(m.get('Event', {}).get('Notification', {}).get('payload') == list(b'VALID') for m in msgs)
+
+    # Part 2: Cross-app successor consumer must not inherit pre-attach pending sample
+    for is_field in (False, True):
+        with tempfile.TemporaryDirectory() as tmp, multicast_peer(group='239.255.43.90') as multicast, unicast_peer(exclude_ports=(multicast.getsockname()[1],)) as control, unicast_peer() as data:
+            sd_port = multicast.getsockname()[1]
+            cfg = f'''schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[domains.discovery]
+local_port={sd_port}
+target="239.255.43.90:{sd_port}"
+[domains.discovery.subscription]
+retry_delay_ms=5000
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port={data.getsockname()[1]}
+ttl_seconds=60
+groups=[1,2]
+''' + ''.join(f'[[remote_services.events]]\nid={32768+n}\ntransport="udp"\ngroups=[{g}]\n' for n, g in [(1, 1), (2, 2), (3, 1)]) + ('[[remote_services.fields]]\nname="state"\nnotifier=32769\n' if is_field else '')
+            with closing(Native(pathlib.Path(tmp), cfg)) as node:
+                node.command({'Use': dict(service=KEY)})
+                a = node.command({'Subscribe': dict(service=KEY, events=[32769])})['Handle']['handle']
+                _b = node.command({'Subscribe': dict(service=KEY, events=[32770])})['Handle']['handle']
+                _sibling = node.command({'Subscribe': dict(service=KEY, events=[32771])})['Handle']['handle']
+
+                def receive(seconds):
+                    end = time.monotonic() + seconds
+                    while time.monotonic() < end:
+                        control.settimeout(max(0.001, end - time.monotonic()))
+                        try:
+                            m, p = control.recvfrom(65535)
+                        except socket.timeout:
+                            break
+                        for i in range(24, 24 + int.from_bytes(m[20:24], 'big'), 16):
+                            if m[i] != 6:
+                                continue
+                            g = int.from_bytes(m[i + 14:i + 16], 'big')
+                            c = m[i + 13] & 15
+                            t = int.from_bytes(m[i + 9:i + 12], 'big')
+                            dest = next(((ip, pt) for kind, proto, ip, pt in options(m) if (kind, proto) == (4, 17)), None)
+                            yield g, c, t, dest, p
+
+                subs = {}
+                for i in range(1, 12):
+                    control.sendto(packet(entry(1, count=2, ttl=60), endpoint(data.getsockname()[1]) + sd_endpoint(control), session=i), multicast.getsockname())
+                    for g, c, t, dest, p in receive(0.12):
+                        if t:
+                            subs[g] = (c, dest, p)
+                    if len(subs) == 2:
+                        break
+                assert len(subs) == 2
+                control.sendto(packet(entry(7, ttl=60, counter=subs[2][0], eventgroup=2), session=1), subs[2][2])
+                while select.select([node.app, ipc.PEERS[node.app]['data']], [], [], 0.08)[0]:
+                    recv(node.app)
+                data.sendto(frame(b'OLD', method=32769, session=1), subs[1][1])
+                node.command({'Release': dict(handle=a)})
+                assert not any(g == 1 and not t for g, c, t, d, p in receive(0.15))
+                consumer = Peer(str(node.path), 'successor-app', cfg)
+                with closing(consumer.socket):
+                    consumer.ok({'Use': dict(service=KEY)})
+                    new_h = consumer.ok({'Subscribe': dict(service=KEY, events=[32769])})['Handle']['handle']
+                    list(receive(0.25))
+                    control.sendto(packet(entry(7, ttl=60, counter=subs[1][0], eventgroup=1), session=3), subs[1][2])
+                    while select.select([consumer.socket, ipc.PEERS[consumer.socket]['data']], [], [], 0.2)[0]:
+                        consumer.read()
+                    assert any(x.get('Subscription') == dict(handle=new_h, state='Active') for x in consumer.events)
+                    assert not any(x.get('Notification', {}).get('payload') == list(b'OLD') for x in consumer.events)
+                    data.sendto(frame(b'NEW', method=32769, session=2), subs[1][1])
+                    while select.select([consumer.socket, ipc.PEERS[consumer.socket]['data']], [], [], 0.2)[0]:
+                        consumer.read()
+                    assert any(x.get('Notification', {}).get('payload') == list(b'NEW') for x in consumer.events)
+    print('PASS SD interval sample isolation and consumer-bound pending sample handoff')
+
+
+def verify_late_contract_and_superseded_attempt_isolation():
+    """Verify (1) subscriptions accepted before effective contract arrival automatically
+    acquire EventgroupDemandPeriods when the contract attaches, and (2) pre-ACK samples
+    admitted during an earlier SD Subscribe attempt are dropped when a replacement Offer
+    supersedes that attempt (both Event and Field), while samples arriving after the
+    replacement Subscribe completes wire send still deliver."""
+    from contextlib import closing
+    import ipc
+    import select
+    from dynamic_field_capacity import Native, KEY, frame, entry, options, packet, endpoint, sd_endpoint, multicast_peer, unicast_peer, recv
+    from secure_events import ROOT, connect, request
+    from service_tokens import Peer
+
+    iface = 'lo0' if os.uname().sysname == 'Darwin' else 'lo'
+
+    # Part 1: Late contract arrival under --allow-unconfigured
+    class UnconfiguredPlatformDaemon(Native):
+        def __init__(self, directory, config):
+            self.path = directory / 'ipc.sock'
+            cfg_file = directory / 'config.toml'
+            cfg_file.write_text(config)
+            self.log = (directory / 'daemon.log').open('w+')
+            self.process = subprocess.Popen(
+                [str(ROOT / 'target/debug/someipxd'), '--socket', str(self.path), '--config', str(cfg_file), '--allow-unconfigured'],
+                stdout=self.log, stderr=self.log,
+            )
+            self.app = connect(str(self.path), self.process)
+            self.app.settimeout(10)
+            self.session = request(self.app, None, 1, {'Attach': {'name': 'application', 'config': ''}})['Attached']['session']
+            self.sequence = 1
+
+    with tempfile.TemporaryDirectory() as tmp, multicast_peer(group='239.255.43.94') as multicast, unicast_peer(exclude_ports=(multicast.getsockname()[1],)) as control, unicast_peer() as data:
+        sd_port = multicast.getsockname()[1]
+        cfg = f'''schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[domains.discovery]
+local_port={sd_port}
+target="239.255.43.94:{sd_port}"
+[domains.discovery.subscription]
+retry_delay_ms=5000
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port={data.getsockname()[1]}
+ttl_seconds=60
+groups=[1,2]
+[[remote_services.events]]
+id=32769
+transport="udp"
+groups=[1]
+[[remote_services.events]]
+id=32770
+transport="udp"
+groups=[2]
+'''
+        with closing(UnconfiguredPlatformDaemon(pathlib.Path(tmp), cfg.split('[[remote_services]]')[0])) as node:
+            node.command({'Use': dict(service=KEY)})
+            node.command({'Subscribe': dict(service=KEY, events=[32769])})['Handle']['handle']
+            decl = Peer(str(node.path), 'declaration', cfg)
+            try:
+                node.command({'Subscribe': dict(service=KEY, events=[32770])})['Handle']['handle']
+                subs = {}
+                for i in range(1, 9):
+                    control.sendto(packet(entry(1, count=2, ttl=60), endpoint(data.getsockname()[1]) + sd_endpoint(control), session=i), multicast.getsockname())
+                    end = time.monotonic() + 0.2
+                    while time.monotonic() < end:
+                        control.settimeout(max(0.001, end - time.monotonic()))
+                        try:
+                            m, p = control.recvfrom(65535)
+                        except socket.timeout:
+                            break
+                        for off in range(24, 24 + int.from_bytes(m[20:24], 'big'), 16):
+                            if m[off] != 6:
+                                continue
+                            g = int.from_bytes(m[off + 14:off + 16], 'big')
+                            t = int.from_bytes(m[off + 9:off + 12], 'big')
+                            if t:
+                                subs[g] = True
+                    if len(subs) == 2:
+                        break
+                assert set(subs) == {1, 2}, f'late contract did not populate Eventgroup 1: {subs}'
+            finally:
+                decl.socket.close()
+
+    # Part 2: Superseded SD Subscribe attempt isolation (event, field, positive)
+    for mode in ('event', 'field', 'positive'):
+        is_field = mode != 'event'
+        positive = mode == 'positive'
+        with tempfile.TemporaryDirectory() as tmp, multicast_peer(group='239.255.43.94') as multicast, unicast_peer(exclude_ports=(multicast.getsockname()[1],)) as control, unicast_peer() as data:
+            sd_port = multicast.getsockname()[1]
+            cfg = f'''schema_version=1
+[[domains]]
+name="secure"
+interface="{iface}"
+address="127.0.0.1"
+[domains.discovery]
+local_port={sd_port}
+target="239.255.43.94:{sd_port}"
+[domains.discovery.subscription]
+retry_delay_ms=5000
+[[remote_services]]
+address="127.0.0.1"
+domain="secure"
+service_id=4660
+instance_id=1
+major=1
+udp_port={data.getsockname()[1]}
+ttl_seconds=60
+groups=[1,2]
+[[remote_services.events]]
+id=32769
+transport="udp"
+groups=[1]
+[[remote_services.events]]
+id=32770
+transport="udp"
+groups=[2]
+''' + ('[[remote_services.fields]]\nname="state"\nnotifier=32769\n' if is_field else '')
+            with closing(Native(pathlib.Path(tmp), cfg)) as node:
+                node.command({'Use': dict(service=KEY)})
+                a = node.command({'Subscribe': dict(service=KEY, events=[32769])})['Handle']['handle']
+                b = node.command({'Subscribe': dict(service=KEY, events=[32770])})['Handle']['handle']
+
+                def receive(seconds):
+                    end = time.monotonic() + seconds
+                    while time.monotonic() < end:
+                        control.settimeout(max(0.001, end - time.monotonic()))
+                        try:
+                            m, p = control.recvfrom(65535)
+                        except socket.timeout:
+                            break
+                        for off in range(24, 24 + int.from_bytes(m[20:24], 'big'), 16):
+                            if m[off] != 6:
+                                continue
+                            g = int.from_bytes(m[off + 14:off + 16], 'big')
+                            c = m[off + 13] & 15
+                            t = int.from_bytes(m[off + 9:off + 12], 'big')
+                            dest = next(((ip, port) for kind, proto, ip, port in options(m) if (kind, proto) == (4, 17)), None)
+                            yield g, c, t, dest, p
+
+                def drain():
+                    out = []
+                    while select.select([node.app, ipc.PEERS[node.app]['data']], [], [], 0.1)[0]:
+                        out.append(recv(node.app))
+                    return out
+
+                subs = {}
+                last_session = 1
+                for i in range(1, 12):
+                    last_session = i
+                    control.sendto(packet(entry(1, count=2, ttl=60), endpoint(data.getsockname()[1]) + sd_endpoint(control), session=i), multicast.getsockname())
+                    for g, c, t, dest, p in receive(0.12):
+                        if t:
+                            subs[g] = (c, dest, p)
+                    if len(subs) == 2:
+                        break
+                assert len(subs) == 2
+                control.sendto(packet(entry(7, ttl=60, counter=subs[2][0], eventgroup=2), session=1), subs[2][2])
+                active = {x['Event']['Subscription']['handle'] for x in drain() if x.get('Event', {}).get('Subscription', {}).get('state') == 'Active'}
+                assert b in active and a not in active
+                dest = subs[1][1]
+                if not positive:
+                    data.sendto(frame(b'FIRST', method=32769, session=1), dest)
+                assert not any('Notification' in m.get('Event', {}) for m in drain())
+                control.sendto(packet(entry(1, count=2, ttl=60), endpoint(data.getsockname()[1]) + sd_endpoint(control), session=last_session + 1), multicast.getsockname())
+                resubs = list(receive(0.45))
+                assert [t > 0 for g, c, t, d, p in resubs if g == 1] == [False, True], f'expected Stop+Subscribe for replacement: {resubs}'
+                if positive:
+                    data.sendto(frame(b'VALID', method=32769, session=3), dest)
+                    time.sleep(0.08)
+                for j, (g, c, t, d, p) in enumerate(resubs):
+                    if t:
+                        control.sendto(packet(entry(7, ttl=60, counter=c, eventgroup=g), session=3 + j), p)
+                msgs = drain()
+                assert any(m.get('Event', {}).get('Subscription') == dict(handle=a, state='Active') for m in msgs)
+                assert not any(m.get('Event', {}).get('Notification', {}).get('payload') == list(b'FIRST') for m in msgs), f'stale attempt sample delivered ({mode})'
+                if positive:
+                    assert any(m.get('Event', {}).get('Notification', {}).get('payload') == list(b'VALID') for m in msgs)
+                data.sendto(frame(b'FRESH', method=32769, session=4), dest)
+                assert any(m.get('Event', {}).get('Notification', {}).get('payload') == list(b'FRESH') for m in drain())
+    print('PASS late effective contract reconciliation and superseded attempt isolation')
+
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('--output',type=pathlib.Path);args=p.parse_args()
     if args.output:
@@ -409,4 +1113,8 @@ def main():
     else:
         with tempfile.TemporaryDirectory(prefix='sx-renewal-evidence-') as tmp:
             for n,d in [(2,80),(0,120),(2,140)]:run(pathlib.Path(tmp)/f'{n}-{d}',n,d)
+    verify_shared_eventgroup_overlap_and_gap()
+    verify_platform_configured_eventgroup_demand()
+    verify_sd_interval_and_consumer_bound_pending_samples()
+    verify_late_contract_and_superseded_attempt_isolation()
 if __name__=='__main__':main()

@@ -3361,3 +3361,213 @@ fn full_datagram_reserves_every_nack_beyond_a_saturated_normal_queue() {
     assert!(h.m.events.is_empty());
     assert!(!h.m.status().receive_paused);
 }
+
+#[test]
+fn subscription_pre_ack_eligibility_clears_on_nack_invalid_ack_and_expiry_and_isolates_late_attempt_send()
+ {
+    let mut h = Harness::new(32);
+    h.auto_flush = false;
+    let k = ServiceKey {
+        service: 0x1234,
+        instance: 1,
+        major: 1,
+    };
+    let p = peer_a();
+    h.m.find(h.now, k.service, k.instance, k.major, 0, &mut h.sampler)
+        .unwrap();
+    let offer_pkt = || Packet {
+        reboot: true,
+        unicast: true,
+        entries: vec![Entry {
+            first_count: 1,
+            ..Entry::service(
+                entry_type::OFFER_SERVICE,
+                k.service,
+                k.instance,
+                k.major,
+                0,
+                60,
+            )
+        }],
+        options: vec![OptionValue::ipv4([127, 0, 0, 2], 30510, false, false)],
+    };
+    h.receive(offer_pkt(), p, 1, false).unwrap();
+    while h.m.next_event().is_some() {}
+
+    let sd_gen =
+        h.m.subscribe(
+            h.now,
+            k,
+            1,
+            0,
+            60,
+            vec![OptionValue::ipv4([127, 0, 0, 1], 30520, false, false)],
+            true,
+            &mut h.sampler,
+        )
+        .unwrap();
+    // Before Subscribe completes wire transmission -> NOT eligible (attempt 1).
+    let st0 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert_eq!(st0.attempt, SdSubscriptionAttempt(1));
+    assert!(!st0.pre_ack_eligible);
+    let attempt1 = h.m.prepare_transmit(h.now).unwrap().unwrap();
+    h.m.complete_transmit(attempt1.id, TransmitOutcome::Sent, h.now)
+        .unwrap();
+    let st1 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert_eq!(st1.attempt, SdSubscriptionAttempt(1));
+    assert!(st1.pre_ack_eligible);
+
+    // 1. Peer NACK clears eligibility immediately and advances attempt.
+    h.receive(
+        Packet {
+            reboot: true,
+            unicast: true,
+            entries: vec![
+                Entry::eventgroup(
+                    entry_type::SUBSCRIBE_EVENTGROUP_ACK,
+                    k.service,
+                    k.instance,
+                    k.major,
+                    1,
+                    0,
+                    0,
+                )
+                .unwrap(),
+            ],
+            options: vec![],
+        },
+        p,
+        2,
+        false,
+    )
+    .unwrap();
+    let st_nack = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(!st_nack.pre_ack_eligible);
+    assert!(st_nack.attempt > st1.attempt);
+    while h.m.next_event().is_some() {}
+
+    // New Offer starts a new attempt -> NOT eligible until it actually transmits!
+    h.receive(offer_pkt(), p, 3, false).unwrap();
+    let st_o1 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(!st_o1.pre_ack_eligible);
+    assert!(st_o1.attempt > st_nack.attempt);
+    let attempt2 = h.m.prepare_transmit(h.now).unwrap().unwrap();
+    // A second Offer supersedes that attempt while it is in flight -> attempt advances again.
+    h.receive(offer_pkt(), p, 4, false).unwrap();
+    let st_o2 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(!st_o2.pre_ack_eligible);
+    assert!(st_o2.attempt > st_o1.attempt);
+    // Late Sent completion of superseded attempt MUST NOT flip eligibility on the newer attempt!
+    h.m.complete_transmit(attempt2.id, TransmitOutcome::Sent, h.now)
+        .unwrap();
+    let st_late = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(
+        !st_late.pre_ack_eligible,
+        "stale send completion from superseded attempt must not open pre-ACK eligibility"
+    );
+    assert_eq!(st_late.attempt, st_o2.attempt);
+    // Actual Sent completion of the newer attempt DOES open pre-ACK eligibility.
+    let attempt3 = h.m.prepare_transmit(h.now).unwrap().unwrap();
+    h.m.complete_transmit(attempt3.id, TransmitOutcome::Sent, h.now)
+        .unwrap();
+    let st_sent3 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(st_sent3.pre_ack_eligible);
+    assert_eq!(st_sent3.attempt, st_o2.attempt);
+
+    // 2. Invalid ACK (unicast endpoint option in ACK) clears eligibility and advances attempt.
+    h.receive(
+        Packet {
+            reboot: true,
+            unicast: true,
+            entries: vec![Entry {
+                first_count: 1,
+                ..Entry::eventgroup(
+                    entry_type::SUBSCRIBE_EVENTGROUP_ACK,
+                    k.service,
+                    k.instance,
+                    k.major,
+                    1,
+                    0,
+                    60,
+                )
+                .unwrap()
+            }],
+            options: vec![OptionValue::ipv4([127, 0, 0, 2], 30510, false, false)],
+        },
+        p,
+        5,
+        false,
+    )
+    .unwrap();
+    let st_inv = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(!st_inv.pre_ack_eligible);
+    assert!(st_inv.attempt > st_sent3.attempt);
+    while h.m.next_event().is_some() {}
+
+    // 3. New Offer -> Subscribe sent -> short TTL=1 ACK -> Active (same attempt, eligible=false) -> TTL expire (attempt advances, eligible=false).
+    h.receive(offer_pkt(), p, 6, false).unwrap();
+    let attempt4 = h.m.prepare_transmit(h.now).unwrap().unwrap();
+    h.m.complete_transmit(attempt4.id, TransmitOutcome::Sent, h.now)
+        .unwrap();
+    let st_sent4 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(st_sent4.pre_ack_eligible);
+    h.receive(
+        Packet {
+            reboot: true,
+            unicast: true,
+            entries: vec![
+                Entry::eventgroup(
+                    entry_type::SUBSCRIBE_EVENTGROUP_ACK,
+                    k.service,
+                    k.instance,
+                    k.major,
+                    1,
+                    0,
+                    1,
+                )
+                .unwrap(),
+            ],
+            options: vec![],
+        },
+        p,
+        7,
+        false,
+    )
+    .unwrap();
+    let st_act = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(!st_act.pre_ack_eligible);
+    assert_eq!(st_act.attempt, st_sent4.attempt);
+    let mut saw_active_attempt = false;
+    while let Some(ev) = h.m.next_event() {
+        if let SdEvent::Subscription {
+            group: 1,
+            attempt,
+            state: SubscriptionState::Active,
+            ..
+        } = ev
+        {
+            assert_eq!(attempt, st_sent4.attempt);
+            saw_active_attempt = true;
+        }
+    }
+    assert!(saw_active_attempt);
+    h.advance_ms(2000);
+    h.m.tick(h.now, &mut h.sampler).unwrap();
+    let st_exp = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(!st_exp.pre_ack_eligible);
+    assert!(st_exp.attempt > st_act.attempt);
+    let mut saw_expired = false;
+    while let Some(event) = h.m.next_event() {
+        if matches!(
+            event,
+            SdEvent::Subscription {
+                group: 1,
+                state: SubscriptionState::Expired,
+                ..
+            }
+        ) {
+            saw_expired = true;
+        }
+    }
+    assert!(saw_expired);
+}

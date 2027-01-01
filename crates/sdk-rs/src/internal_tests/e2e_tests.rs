@@ -925,14 +925,15 @@ fn pure_local_ordinary_field_uses_local_client_id() {
     let local_client = Mutex::new(E2eState::default());
     local_client.lock().set_client_ids(42, BTreeMap::new());
     let server = Mutex::new(E2eState::default());
-    server.lock().cache_field_value(
+    server.lock().register_field(
         service_id(),
         FieldAccessors {
             getter: Some(3),
             setter: Some(4),
             notifier: Some(0x8001),
         },
-        Payload::from([19u8].as_slice()),
+        1,
+        Some(Payload::from([19u8].as_slice())),
     );
 
     let (g_prefix, g_req, g_check) = prepare_request(
@@ -1168,6 +1169,8 @@ fn field_e2e_matrix_and_notifier_overflow_conversion() {
                             setter: Some(4),
                             notifier: Some(0x8001),
                         },
+                        registration_id: someipx_protocol::field::FieldRegistrationId(1),
+                        binding_id: someipx_protocol::id::SessionBindingId(1),
                         handle: 99,
                         notifier: Some(0x8001),
                         notifier_e2e: Some(n_cfg),

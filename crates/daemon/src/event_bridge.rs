@@ -1,17 +1,28 @@
-//! Shared UDP event subscriptions and provider notification delivery through SD-owned leases.
+//! Shared event subscriptions and provider notification delivery through SD-owned leases
+//! and `someipx_protocol::subscription` ledgers.
 //! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Service Discovery Protocol.
 use crate::async_gateway::{NotificationFailure, NotificationTarget};
 use crate::context::WorkerContext;
 use crate::remote::Route;
 use someipx_config::{Domain, EffectiveConfig, ServiceKey, Transport};
 use someipx_ipc::{ServiceKey as ApiService, SubscriptionState};
+use someipx_protocol::id::{
+    EventgroupDemandPeriod, HandleId, ProviderRegistration, ProviderTransport,
+    RemoteInterestPeriod, SdSubscriptionGeneration, ServiceKey as WireService, SubscriptionPeriod,
+};
+use someipx_protocol::sd::{
+    RemoteLoss, SdEvent, SdMachine, SdSubscriptionAttemptState, SubscriptionState as WireState,
+};
+use someipx_protocol::service::SubscriptionStatus;
+use someipx_protocol::subscription::{
+    ConsumerAction, ConsumerGroupLedger, EventMemberSpec, ProviderInitialTracker,
+    select_transport_events, selected_groups_and_transports,
+};
+use someipx_protocol::time::MonoTime;
 use someipx_runtime::limits::*;
+use someipx_transport::discovery::DiscoveryDriver;
 use someipx_wire::protocol::{message_type, return_code};
 use someipx_wire::sd::option_type;
-
-use someipx_protocol::id::{ProviderRegistration, ServiceKey as WireService};
-use someipx_protocol::sd::{RemoteLoss, SdEvent, SdMachine, SubscriptionState as WireState};
-use someipx_transport::discovery::DiscoveryDriver;
 use someipx_wire::{Message, sd::OptionValue};
 use std::{
     cell::RefCell,
@@ -19,6 +30,7 @@ use std::{
     net::SocketAddr,
     rc::Rc,
 };
+
 fn api(k: &ServiceKey) -> ApiService {
     ApiService {
         domain: k.domain.clone(),
@@ -42,39 +54,59 @@ fn key(d: &str, k: WireService) -> ServiceKey {
         major: k.major,
     }
 }
+fn proto_transport(transport: &Transport) -> ProviderTransport {
+    match transport {
+        Transport::Udp => ProviderTransport::Udp,
+        Transport::Tcp => ProviderTransport::Tcp,
+        Transport::Tls => ProviderTransport::Tls,
+        Transport::Dtls => ProviderTransport::Dtls,
+    }
+}
+fn config_transport(transport: ProviderTransport) -> Transport {
+    match transport {
+        ProviderTransport::Udp => Transport::Udp,
+        ProviderTransport::Tcp => Transport::Tcp,
+        ProviderTransport::Tls => Transport::Tls,
+        ProviderTransport::Dtls => Transport::Dtls,
+    }
+}
+fn from_proto_sub_status(status: SubscriptionStatus) -> SubscriptionState {
+    match status {
+        SubscriptionStatus::WaitingService => SubscriptionState::WaitingService,
+        SubscriptionStatus::PendingAck => SubscriptionState::PendingAck,
+        SubscriptionStatus::Active => SubscriptionState::Active,
+        SubscriptionStatus::Rejected => SubscriptionState::Rejected,
+        SubscriptionStatus::Expired => SubscriptionState::Expired,
+        SubscriptionStatus::Recovering => SubscriptionState::Recovering,
+        SubscriptionStatus::Closed => SubscriptionState::Closed,
+    }
+}
+fn event_member_specs(contract: &someipx_config::ServiceContract) -> Vec<EventMemberSpec> {
+    let field_notifiers: BTreeSet<u16> =
+        contract.fields.iter().filter_map(|f| f.notifier).collect();
+    contract
+        .events
+        .iter()
+        .map(|e| EventMemberSpec {
+            id: e.id,
+            transport: proto_transport(&e.transport),
+            groups: e.groups.iter().copied().collect(),
+            is_field_notifier: field_notifiers.contains(&e.id),
+        })
+        .collect()
+}
+fn mono_now(origin: tokio::time::Instant) -> MonoTime {
+    let micros = tokio::time::Instant::now()
+        .saturating_duration_since(origin)
+        .as_micros()
+        .min(u64::MAX as u128) as u64;
+    MonoTime::from_micros(micros)
+}
+
 #[path = "secure_events.rs"]
 mod secure_events;
 type ReceiverSocket = secure_events::Receiver;
-// Network groups come only from explicitly selected events. Other group members
-// may be received, but must never expand the set of network subscriptions.
-fn subscription_selection(
-    members: &[someipx_config::Event],
-    events: &BTreeSet<u16>,
-    transport: &Transport,
-) -> (BTreeSet<u16>, BTreeSet<u16>) {
-    // PRS_SOMEIPSD_00130 / product PR-023: a subscription belongs to the
-    // whole eventgroup, not just the transport of the locally selected event.
-    // Keep every transport endpoint required by that group until its last
-    // local consumer leaves; otherwise one transport can Stop the shared group
-    // while another still has active consumers.
-    let selected_groups: BTreeSet<_> = members
-        .iter()
-        .filter(|e| events.contains(&e.id))
-        .flat_map(|e| e.groups.iter().copied())
-        .collect();
-    let groups: BTreeSet<_> = members
-        .iter()
-        .filter(|e| &e.transport == transport)
-        .flat_map(|e| e.groups.iter().copied())
-        .filter(|group| selected_groups.contains(group))
-        .collect();
-    let supported = members
-        .iter()
-        .filter(|e| &e.transport == transport && e.groups.iter().any(|g| groups.contains(g)))
-        .map(|e| e.id)
-        .collect();
-    (supported, groups)
-}
+
 fn static_subscriber_active(
     domain: &Domain,
     key: &ServiceKey,
@@ -110,23 +142,57 @@ fn subscription_admission_reason(error: &someipx_transport::Error) -> String {
         someipx_transport::Error::Closed => "Closed".into(),
     }
 }
-fn period_in(runtime: &someipx_runtime::Runtime, key: &ServiceKey) -> Option<u64> {
-    runtime.used_service_period(&api(key))
+fn current_interest_period(
+    runtime: &someipx_runtime::Runtime,
+    key: &ServiceKey,
+) -> Option<RemoteInterestPeriod> {
+    runtime
+        .used_service_period(&api(key))
+        .map(RemoteInterestPeriod)
 }
-fn current_period(runtime: &someipx_runtime::Runtime, key: &ServiceKey) -> Option<u64> {
-    period_in(runtime, key)
+fn current_subscription_period(
+    runtime: &someipx_runtime::Runtime,
+    key: &ServiceKey,
+) -> Option<SubscriptionPeriod> {
+    runtime.service_subscription_period(&api(key))
 }
+fn current_periods(
+    runtime: &someipx_runtime::Runtime,
+    key: &ServiceKey,
+) -> Option<(RemoteInterestPeriod, SubscriptionPeriod)> {
+    let api_key = api(key);
+    let interest = RemoteInterestPeriod(runtime.used_service_period(&api_key)?);
+    let sub = runtime.service_subscription_period(&api_key)?;
+    Some((interest, sub))
+}
+fn service_consumers_map(
+    runtime: &someipx_runtime::Runtime,
+    key: &ServiceKey,
+) -> BTreeMap<HandleId, Vec<u16>> {
+    let target = api(key);
+    runtime
+        .subscription_intents_in_shard(runtime.shard_for_domain(&key.domain))
+        .into_iter()
+        .filter(|(_, service, _)| *service == target)
+        .map(|(handle, _, events)| (HandleId(handle), events))
+        .collect()
+}
+
 fn drain_one_receiver(
     k: &ServiceKey,
     receiver: &mut Receiver,
     routes: &BTreeMap<ServiceKey, Route>,
     state: &std::sync::Arc<someipx_runtime::Runtime>,
+    clock_origin: tokio::time::Instant,
     failed: &mut Vec<(ServiceKey, SubscriptionState)>,
 ) {
-    let expected_period = receiver.period;
+    let expected_interest = receiver.ledger.interest_period();
+    let expected_sub = receiver.ledger.subscription_period();
     let mut period_ok: Option<bool> = None;
     let check_period = |cache: &mut Option<bool>| {
-        *cache.get_or_insert_with(|| current_period(state, k) == Some(expected_period))
+        *cache.get_or_insert_with(|| {
+            current_periods(state, k) == Some((expected_interest, expected_sub))
+        })
     };
 
     if !receiver.multicast.is_empty() {
@@ -141,7 +207,7 @@ fn drain_one_receiver(
             for (&group, (_, socket)) in receiver.multicast.range_mut(range).take(remaining) {
                 receiver.last_multicast_group = group;
                 remaining -= 1;
-                if !receiver.active.contains(&group) {
+                if !receiver.ledger.active_groups().contains(&group) {
                     continue;
                 }
                 match socket.try_recv() {
@@ -150,7 +216,7 @@ fn drain_one_receiver(
                             && m.service_id == k.service_id
                             && m.interface_version == k.major
                             && m.message_type == message_type::NOTIFICATION
-                            && receiver.events.contains(&m.method_id) =>
+                            && receiver.ledger.events().contains(&m.method_id) =>
                     {
                         if check_period(&mut period_ok) {
                             multicast_messages.push((m, group));
@@ -198,7 +264,7 @@ fn drain_one_receiver(
         }
         for group in failed_multicast {
             receiver.multicast.remove(&group);
-            receiver.active.remove(&group);
+            receiver.ledger.deactivate_group(group);
             failed.push((k.clone(), SubscriptionState::Recovering));
         }
         for (message, group) in multicast_messages {
@@ -218,7 +284,16 @@ fn drain_one_receiver(
                     .member_e2e(member.id)
                     .is_some_and(|c| !c.protection.profile.method())
                     .then(|| message.protection_prefix());
-                receiver.notification(k, member, field, wire_prefix, message.payload.into(), state);
+                receiver.notification(
+                    k,
+                    &remote.interface,
+                    member,
+                    field,
+                    wire_prefix,
+                    message.payload.into(),
+                    state,
+                    mono_now(clock_origin),
+                );
             }
         }
     }
@@ -230,7 +305,7 @@ fn drain_one_receiver(
                     && m.service_id == k.service_id
                     && m.interface_version == k.major
                     && m.message_type == message_type::NOTIFICATION
-                    && receiver.events.contains(&m.method_id) =>
+                    && receiver.ledger.events().contains(&m.method_id) =>
             {
                 if !check_period(&mut period_ok) {
                     break;
@@ -252,7 +327,16 @@ fn drain_one_receiver(
                     .member_e2e(member.id)
                     .is_some_and(|c| !c.protection.profile.method())
                     .then(|| m.protection_prefix());
-                receiver.notification(k, member, field, wire_prefix, m.payload.into(), state);
+                receiver.notification(
+                    k,
+                    &remote.interface,
+                    member,
+                    field,
+                    wire_prefix,
+                    m.payload.into(),
+                    state,
+                    mono_now(clock_origin),
+                );
             }
             Ok(_) => continue,
             Err(e)
@@ -289,408 +373,343 @@ fn drain_one_receiver(
         }
     }
 }
-const STATIC_FIELD_CACHE_BYTES: usize = 2 * 1024 * 1024;
-const STATIC_FIELD_CACHE_ENTRY_BYTES: usize = 128;
+
 struct PendingSample {
     wire_prefix: Option<[u8; 8]>,
     payload: someipx_ipc::Payload,
-    recipients: Option<BTreeSet<u64>>,
 }
+
 struct Receiver {
-    period: u64,
+    ledger: ConsumerGroupLedger,
     udp: ReceiverSocket,
     source: SocketAddr,
     static_endpoint: Option<SocketAddr>,
-    events: BTreeSet<u16>,
-    groups: BTreeSet<u16>,
-    field_subscribers: BTreeMap<u16, BTreeSet<u64>>,
-    initial_consumers: BTreeMap<u16, BTreeSet<u64>>,
-    active: BTreeSet<u16>,
-    consumers: BTreeSet<u64>,
     known_fields: BTreeMap<u16, (Option<[u8; 8]>, someipx_ipc::Payload)>,
-    uncached_fields: BTreeSet<u16>,
-    missing_initials: BTreeMap<u64, BTreeSet<u16>>,
-    field_events: BTreeSet<u16>,
-    confirmed_events: BTreeSet<u16>,
-    other_missing: BTreeSet<u64>,
-    retry_initial_at: BTreeMap<u16, tokio::time::Instant>,
     pending: BTreeMap<u16, PendingSample>,
     multicast: BTreeMap<u16, (SocketAddr, ReceiverSocket)>,
     last_multicast_group: u16,
-    failed_multicast: BTreeSet<u16>,
 }
+
 impl Receiver {
-    fn retain_current_fields(&mut self, interface: &someipx_config::ServiceContract) {
-        self.confirmed_events = interface
-            .events
-            .iter()
-            .filter(|member| {
-                self.events.contains(&member.id)
-                    && member
-                        .groups
-                        .iter()
-                        .any(|group| self.active.contains(group))
-            })
-            .map(|member| member.id)
-            .collect();
-        if self.static_endpoint.is_none()
-            && self.missing_initials.is_empty()
-            && self.other_missing.is_empty()
-        {
-            self.known_fields.clear();
-            self.uncached_fields.clear();
+    fn apply_consumer_actions(
+        &mut self,
+        key: &ServiceKey,
+        runtime: &someipx_runtime::Runtime,
+        actions: Vec<ConsumerAction>,
+        live_sample: Option<(u16, Option<[u8; 8]>, &someipx_ipc::Payload)>,
+    ) {
+        let api_key = api(key);
+        for action in actions {
+            match action {
+                ConsumerAction::SetStatus {
+                    events,
+                    state,
+                    recipients,
+                } => {
+                    let raw_recipients: Option<BTreeSet<u64>> =
+                        recipients.map(|set| set.into_iter().map(HandleId::raw).collect());
+                    runtime.network_subscription_status(
+                        &api_key,
+                        &events,
+                        from_proto_sub_status(state),
+                        raw_recipients.as_ref(),
+                    );
+                }
+                ConsumerAction::DeliverCachedField {
+                    event_id,
+                    recipients,
+                } => {
+                    if let Some((wire_prefix, payload)) = self.known_fields.get(&event_id).cloned()
+                    {
+                        let raw: BTreeSet<u64> =
+                            recipients.into_iter().map(HandleId::raw).collect();
+                        runtime.deliver_network_notification(
+                            api_key.clone(),
+                            event_id,
+                            wire_prefix,
+                            payload,
+                            Some(&raw),
+                        );
+                    }
+                }
+                ConsumerAction::DeliverLive { event_id } => {
+                    if let Some((sample_event, wire_prefix, payload)) = live_sample
+                        && sample_event == event_id
+                    {
+                        runtime.deliver_network_notification(
+                            api_key.clone(),
+                            event_id,
+                            wire_prefix,
+                            payload.clone(),
+                            None,
+                        );
+                    }
+                }
+                ConsumerAction::StoreCachedField { event_id } => {
+                    if let Some((sample_event, wire_prefix, payload)) = live_sample
+                        && sample_event == event_id
+                    {
+                        self.known_fields
+                            .insert(event_id, (wire_prefix, payload.clone()));
+                    }
+                }
+                ConsumerAction::EvictCachedFields { event_ids } => {
+                    for event_id in event_ids {
+                        self.known_fields.remove(&event_id);
+                    }
+                }
+                ConsumerAction::FieldCacheExhausted { event_id } => {
+                    self.known_fields.remove(&event_id);
+                    runtime.record_failure(
+                        "subscription_failures",
+                        serde_json::json!({
+                            "service": api_key,
+                            "event": event_id,
+                            "stage": "field_cache",
+                            "error": "ResourceExhausted",
+                        }),
+                    );
+                }
+                ConsumerAction::StorePendingSample { event_id } => {
+                    if let Some((sample_event, wire_prefix, payload)) = live_sample
+                        && sample_event == event_id
+                    {
+                        self.pending.insert(
+                            event_id,
+                            PendingSample {
+                                wire_prefix,
+                                payload: payload.clone(),
+                            },
+                        );
+                    }
+                }
+                ConsumerAction::PendingBufferExhausted { event_id } => {
+                    runtime.record_failure(
+                        "subscription_failures",
+                        serde_json::json!({
+                            "service": api_key,
+                            "event": event_id,
+                            "stage": "pending_notification",
+                            "error": "ResourceExhausted",
+                        }),
+                    );
+                }
+                ConsumerAction::FlushPendingSample {
+                    event_id,
+                    recipients,
+                    cache_field,
+                } => {
+                    if let Some(sample) = self.pending.remove(&event_id) {
+                        if cache_field {
+                            let mut sub_actions = Vec::new();
+                            self.ledger.record_cache_field(
+                                event_id,
+                                sample.payload.len(),
+                                &mut sub_actions,
+                            );
+                            self.apply_consumer_actions(
+                                key,
+                                runtime,
+                                sub_actions,
+                                Some((event_id, sample.wire_prefix, &sample.payload)),
+                            );
+                        }
+                        let raw: BTreeSet<u64> =
+                            recipients.into_iter().map(HandleId::raw).collect();
+                        runtime.deliver_network_notification(
+                            api_key.clone(),
+                            event_id,
+                            sample.wire_prefix,
+                            sample.payload,
+                            Some(&raw),
+                        );
+                    }
+                }
+                ConsumerAction::DropPendingSamples { event_ids } => {
+                    for event_id in event_ids {
+                        self.pending.remove(&event_id);
+                    }
+                }
+                ConsumerAction::DropMulticast { group } => {
+                    if let Some((_, socket)) = self.multicast.remove(&group) {
+                        socket.abandon();
+                    }
+                }
+            }
         }
-        self.field_events = interface
-            .fields
-            .iter()
-            .filter_map(|field| field.notifier)
-            .collect();
-        self.missing_initials.retain(|_, fields| {
-            fields.retain(|id| self.field_events.contains(id));
-            !fields.is_empty()
-        });
-        self.uncached_fields.retain(|id| {
-            self.confirmed_events.contains(id)
-                && interface
-                    .fields
-                    .iter()
-                    .any(|field| field.notifier == Some(*id))
-        });
-        self.known_fields.retain(|id, _| {
-            interface
-                .fields
-                .iter()
-                .any(|field| field.notifier == Some(*id))
-                && interface.events.iter().any(|member| {
-                    member.id == *id
-                        && self.events.contains(id)
-                        && member
-                            .groups
-                            .iter()
-                            .any(|group| self.active.contains(group))
-                })
-        });
     }
+
+    #[cfg(test)]
+    fn retain_current_fields(
+        &mut self,
+        key: &ServiceKey,
+        interface: &someipx_config::ServiceContract,
+        runtime: &someipx_runtime::Runtime,
+    ) {
+        let specs = event_member_specs(interface);
+        let mut actions = Vec::new();
+        self.ledger.retain_current_fields(&specs, &mut actions);
+        self.apply_consumer_actions(key, runtime, actions, None);
+    }
+
     fn project_consumers(
         &mut self,
         key: &ServiceKey,
         interface: &someipx_config::ServiceContract,
-        consumers: &BTreeMap<u64, Vec<u16>>,
+        consumers: &BTreeMap<HandleId, Vec<u16>>,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
-        static_subscription: bool,
     ) {
         let runtime = state.as_ref();
-        if period_in(runtime, key) != Some(self.period) {
+        if !self.ledger.periods_match(
+            current_interest_period(runtime, key),
+            current_subscription_period(runtime, key),
+        ) {
             return;
         }
-        self.missing_initials
-            .retain(|handle, _| consumers.contains_key(handle));
-        if self.missing_initials.is_empty() {
-            self.retry_initial_at.clear();
-        }
+        let specs = event_member_specs(interface);
+        let mut actions = Vec::new();
+        self.ledger
+            .project_consumers(&specs, consumers, &mut actions);
+        self.apply_consumer_actions(key, runtime, actions, None);
+    }
 
-        let mut added: BTreeSet<_> = consumers
-            .keys()
-            .filter(|handle| !self.consumers.contains(handle))
-            .copied()
-            .collect();
-        self.consumers = consumers.keys().copied().collect();
-        if added.is_empty() {
-            return;
-        }
-        let events: Vec<_> = interface.events.iter().filter(|member|
-            self.events.contains(&member.id)
-                && member.groups.iter().any(|group| self.active.contains(group))
-                // Dynamic Field consumers use the existing tracked initial-value
-                // exchange; only ordinary Events inherit an established ACK.
-                && (static_subscription || !interface.fields.iter().any(|field| field.notifier == Some(member.id))))
-            .map(|member| member.id).collect();
-        if static_subscription {
-            for handle in added.clone() {
-                let fields: BTreeSet<_> = interface
-                    .fields
-                    .iter()
-                    .filter_map(|field| field.notifier)
-                    .filter(|id| consumers[&handle].contains(id))
-                    .collect();
-                if fields.iter().any(|id| self.uncached_fields.contains(id)) {
-                    let missing: Vec<_> = fields.iter().copied().collect();
-                    self.missing_initials.insert(handle, fields);
-                    runtime.network_subscription_status(
-                        &api(key),
-                        &missing,
-                        SubscriptionState::Rejected,
-                        Some(&BTreeSet::from([handle])),
-                    );
-                    added.remove(&handle);
-                }
-            }
-        }
-        added.retain(|handle| {
-            !self.missing_initials.contains_key(handle) && !self.other_missing.contains(handle)
-        });
-        runtime.network_subscription_status(
-            &api(key),
-            &events,
-            SubscriptionState::Active,
-            Some(&added),
-        );
-        if static_subscription {
-            // This is the latest value actually received in this still-valid
-            // static relationship, not a fresh read from the remote provider.
-            for (event, (wire_prefix, payload)) in &self.known_fields {
-                runtime.deliver_network_notification(
-                    api(key),
-                    *event,
-                    *wire_prefix,
-                    payload.clone(),
-                    Some(&added),
-                );
-            }
-        }
-    }
-    fn cache_field(
-        &mut self,
-        key: &ServiceKey,
-        event: u16,
-        wire_prefix: Option<[u8; 8]>,
-        payload: &someipx_ipc::Payload,
-        runtime: &someipx_runtime::Runtime,
-    ) {
-        self.known_fields.remove(&event);
-        // Dynamic recovery retains the original, receive-budgeted Payload,
-        // not another encoded body. Its bound follows the stream decoder's
-        // IPC_QUEUE_BYTES allowance, not the optional static replay cache.
-        let (capacity, overhead) = if self.static_endpoint.is_some() {
-            (STATIC_FIELD_CACHE_BYTES, STATIC_FIELD_CACHE_ENTRY_BYTES)
-        } else {
-            (someipx_ipc::IPC_QUEUE_BYTES, 0)
-        };
-        let bytes: usize = self
-            .known_fields
-            .values()
-            .map(|(_, value)| value.len().saturating_add(overhead))
-            .sum();
-        if payload.len().saturating_add(overhead) <= capacity.saturating_sub(bytes) {
-            self.known_fields
-                .insert(event, (wire_prefix, payload.clone()));
-            self.uncached_fields.remove(&event);
-        } else if self.uncached_fields.insert(event) {
-            runtime.record_failure("subscription_failures",serde_json::json!({"service":api(key),"event":event,"stage":"field_cache","error":"ResourceExhausted"}));
-        }
-    }
-    fn restore_fresh_initials(
-        &mut self,
-        key: &ServiceKey,
-        fresh: u16,
-        runtime: &someipx_runtime::Runtime,
-    ) {
-        let restored: Vec<_> = self
-            .missing_initials
-            .iter()
-            .filter(|(handle, fields)| {
-                !self.other_missing.contains(handle)
-                    && !self
-                        .initial_consumers
-                        .values()
-                        .any(|pending| pending.contains(handle))
-                    && fields.iter().all(|id| {
-                        self.confirmed_events.contains(id)
-                            && (*id == fresh || self.known_fields.contains_key(id))
-                    })
-            })
-            .map(|(handle, fields)| (*handle, fields.clone()))
-            .collect();
-        for (handle, fields) in restored {
-            let recipients = BTreeSet::from([handle]);
-            runtime.network_subscription_status(
-                &api(key),
-                &self.confirmed_events.iter().copied().collect::<Vec<_>>(),
-                SubscriptionState::Active,
-                Some(&recipients),
-            );
-            for id in fields.into_iter().filter(|id| *id != fresh) {
-                let (wire_prefix, payload) = self.known_fields[&id].clone();
-                runtime.deliver_network_notification(
-                    api(key),
-                    id,
-                    wire_prefix,
-                    payload,
-                    Some(&recipients),
-                );
-            }
-            self.missing_initials.remove(&handle);
-        }
-        if self.static_endpoint.is_none()
-            && self.missing_initials.is_empty()
-            && self.other_missing.is_empty()
-        {
-            self.known_fields.clear();
-            self.uncached_fields.clear();
-        }
-    }
+    #[allow(clippy::too_many_arguments)]
     fn notification(
         &mut self,
         key: &ServiceKey,
+        _interface: &someipx_config::ServiceContract,
         member: &someipx_config::Event,
         field: bool,
         wire_prefix: Option<[u8; 8]>,
         payload: someipx_ipc::Payload,
         state: &std::sync::Arc<someipx_runtime::Runtime>,
+        now: MonoTime,
     ) {
-        let deliver = || {
-            // Identity check and delivery share Runtime's lock: a different reactor
-            // cannot replace the last consumer between validation and dispatch.
-            let runtime = state.as_ref();
-            if period_in(runtime, key) != Some(self.period) {
-                return;
-            }
-            let active = member
-                .groups
-                .iter()
-                .any(|group| self.active.contains(group));
-            if active
-                && field
-                && (self.static_endpoint.is_some()
-                    || !self.missing_initials.is_empty()
-                    || !self.other_missing.is_empty())
-            {
-                self.cache_field(key, member.id, wire_prefix, &payload, runtime);
-                self.restore_fresh_initials(key, member.id, runtime);
-            }
-            if active {
-                runtime.deliver_network_notification(
-                    api(key),
-                    member.id,
-                    wire_prefix,
-                    payload.clone(),
-                    None,
-                );
-            }
-            let recipients: BTreeSet<_> = if field {
-                member
-                    .groups
-                    .iter()
-                    .filter_map(|group| self.initial_consumers.get(group))
-                    .flat_map(|handles| handles.iter().copied())
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
-            // One bounded latest sample per Event, sharing the original byte owner.
-            // An active group's old consumers keep receiving; only new consumers
-            // receive the buffered initial sample after their matching ACK.
-            if !active || !recipients.is_empty() {
-                self.pending.remove(&member.id);
-                if self.pending.len() < 32 {
-                    self.pending.insert(
-                        member.id,
-                        PendingSample {
-                            wire_prefix,
-                            payload,
-                            recipients: active.then_some(recipients),
-                        },
-                    );
-                } else {
-                    runtime.record_failure("subscription_failures",serde_json::json!({"service":api(key),"event":member.id,"stage":"pending_notification","error":"ResourceExhausted"}));
-                    let affected: BTreeSet<_> = runtime
-                        .subscription_intents_in_shard(runtime.shard_for_domain(&key.domain))
-                        .into_iter()
-                        .filter(|(handle, service, events)| {
-                            *service == api(key)
-                                && events.contains(&member.id)
-                                && (!active || recipients.contains(handle))
-                        })
-                        .map(|(handle, _, events)| {
-                            if field {
-                                self.missing_initials.insert(
-                                    handle,
-                                    events
-                                        .into_iter()
-                                        .filter(|id| self.field_events.contains(id))
-                                        .collect(),
-                                );
-                            }
-                            handle
-                        })
-                        .collect();
-                    runtime.network_subscription_status(
-                        &api(key),
-                        &[member.id],
-                        SubscriptionState::Rejected,
-                        Some(&affected),
-                    );
-                    if field {
-                        for group in &member.groups {
-                            self.retry_initial_at.entry(*group).or_insert(
-                                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-                            );
-                        }
-                    }
-                }
-            }
+        let runtime = state.as_ref();
+        if !self.ledger.periods_match(
+            current_interest_period(runtime, key),
+            current_subscription_period(runtime, key),
+        ) {
+            return;
+        }
+        let current_demand = runtime.service_group_demand_periods(&api(key));
+        if !current_demand.is_empty()
+            && member.groups.iter().all(|g| {
+                self.ledger
+                    .group_binding(*g)
+                    .is_some_and(|b| current_demand.get(g) != Some(&b.demand_period))
+            })
+        {
+            return;
+        }
+        let spec = EventMemberSpec {
+            id: member.id,
+            transport: proto_transport(&member.transport),
+            groups: member.groups.iter().copied().collect(),
+            is_field_notifier: field,
         };
-        deliver();
+        let all_consumers = service_consumers_map(runtime, key);
+        let mut actions = Vec::new();
+        self.ledger
+            .on_notification(now, &spec, payload.len(), &all_consumers, &mut actions);
+        self.apply_consumer_actions(
+            key,
+            runtime,
+            actions,
+            Some((member.id, wire_prefix, &payload)),
+        );
     }
 }
+
 // All transport receivers share these group decisions during one pass, so a
 // new Field consumer requests initial values once even in a mixed group.
 struct SubscriptionPass<'a> {
-    active: &'a BTreeSet<Group>,
+    active: &'a BTreeMap<
+        Group,
+        (
+            EventgroupDemandPeriod,
+            SdSubscriptionGeneration,
+            Option<SdSubscriptionAttemptState>,
+        ),
+    >,
     initial_requests: BTreeMap<Group, bool>,
-    other_initials: BTreeMap<ServiceKey, BTreeSet<u64>>,
+    other_initials: BTreeMap<ServiceKey, BTreeSet<HandleId>>,
 }
+
 struct TransportBridge {
     ctx: Rc<WorkerContext>,
     wake: Rc<tokio::sync::Notify>,
     transport: Transport,
     publications: bool,
+    clock_origin: tokio::time::Instant,
     receivers: BTreeMap<ServiceKey, Receiver>,
     reconnect_after: BTreeMap<ServiceKey, tokio::time::Instant>,
     notification_intents: BTreeSet<ServiceKey>,
     cursor: usize,
-    static_initial: BTreeMap<
-        (ServiceKey, u16, someipx_config::StaticSubscriber, u64),
-        someipx_runtime::PublicationValidity,
-    >,
-    // Only failed notifier IDs, never retained payloads. Every entry belongs
-    // to one still-active SD provider registration, so SD admission bounds it.
-    pending_initials: BTreeMap<(ServiceKey, ProviderRegistration), BTreeSet<u16>>,
+    initial_tracker: ProviderInitialTracker,
+    static_subscriber_ids: BTreeMap<(ServiceKey, someipx_config::StaticSubscriber), u64>,
+    next_static_subscriber_id: u64,
+    static_validities: BTreeMap<(ServiceKey, u16, u64, u64), someipx_runtime::PublicationValidity>,
     target_cache: std::collections::HashMap<(u16, u16, u8, u16), CachedEventTargets>,
     pending_publications: std::collections::VecDeque<someipx_runtime::NetworkPublication>,
     runtime_publications_more: bool,
     publication_wakeup: Option<(String, std::sync::Arc<tokio::sync::Notify>)>,
 }
+
 struct CachedEventTargets {
     config_revision: u64,
     subscription_revision: u64,
     transport: Transport,
     targets: Rc<[NotificationTarget]>,
 }
+
 impl TransportBridge {
     fn new(
         ctx: Rc<WorkerContext>,
         transport: Transport,
         publications: bool,
         wake: Rc<tokio::sync::Notify>,
+        clock_origin: tokio::time::Instant,
     ) -> Self {
         Self {
             ctx,
             wake,
             transport,
             publications,
+            clock_origin,
             receivers: BTreeMap::new(),
             reconnect_after: BTreeMap::new(),
             notification_intents: BTreeSet::new(),
             cursor: 0,
-            static_initial: BTreeMap::new(),
-            pending_initials: BTreeMap::new(),
+            initial_tracker: ProviderInitialTracker::new(),
+            static_subscriber_ids: BTreeMap::new(),
+            next_static_subscriber_id: 1,
+            static_validities: BTreeMap::new(),
             target_cache: std::collections::HashMap::new(),
             pending_publications: std::collections::VecDeque::new(),
             runtime_publications_more: false,
             publication_wakeup: None,
         }
     }
+
+    fn static_subscriber_id(
+        &mut self,
+        service: &ServiceKey,
+        subscriber: &someipx_config::StaticSubscriber,
+    ) -> u64 {
+        if let Some(&id) = self
+            .static_subscriber_ids
+            .get(&(service.clone(), subscriber.clone()))
+        {
+            return id;
+        }
+        let id = self.next_static_subscriber_id;
+        self.next_static_subscriber_id = self.next_static_subscriber_id.saturating_add(1);
+        self.static_subscriber_ids
+            .insert((service.clone(), subscriber.clone()), id);
+        id
+    }
+
     pub fn reconcile(
         &mut self,
         domain: &Domain,
@@ -700,14 +719,30 @@ impl TransportBridge {
         mut driver: Option<&mut DiscoveryDriver>,
         subscriptions: &mut SubscriptionPass<'_>,
     ) {
-        self.pending_initials.retain(|(service, registration), _| {
-            effective.services.contains_key(service)
-                && driver
+        // Prune dynamic initial-value retries whose service or SD registration is no longer active.
+        let active_services: BTreeSet<WireService> = effective
+            .services
+            .keys()
+            .filter(|s| s.domain == domain.name)
+            .map(wire)
+            .collect();
+        let active_regs: BTreeSet<ProviderRegistration> = self
+            .initial_tracker
+            .pending_dynamic_keys()
+            .into_iter()
+            .filter_map(|(_, reg)| {
+                driver
                     .as_deref()
-                    .is_some_and(|d| d.provider_subscription_active(*registration))
-        });
+                    .is_some_and(|d| d.provider_subscription_active(reg))
+                    .then_some(reg)
+            })
+            .collect();
+        self.initial_tracker
+            .retain_dynamic(&active_services, &active_regs);
+
+        let proto_tr = proto_transport(&self.transport);
         let mut intents: BTreeMap<ServiceKey, BTreeSet<u16>> = BTreeMap::new();
-        let mut subscribers: BTreeMap<ServiceKey, BTreeMap<u64, Vec<u16>>> = BTreeMap::new();
+        let mut subscribers: BTreeMap<ServiceKey, BTreeMap<HandleId, Vec<u16>>> = BTreeMap::new();
         for (handle, k, events) in
             state.subscription_intents_in_shard(state.shard_for_domain(&domain.name))
         {
@@ -723,12 +758,13 @@ impl TransportBridge {
             subscribers
                 .entry(k.clone())
                 .or_default()
-                .insert(handle, events.clone());
+                .insert(HandleId(handle), events.clone());
             intents.entry(k).or_default().extend(events);
         }
         intents.retain(|k, events| {
             effective.remote_contract(k).is_some_and(|interface| {
-                !subscription_selection(&interface.events, events, &self.transport)
+                let specs = event_member_specs(interface);
+                !select_transport_events(&specs, events, proto_tr)
                     .0
                     .is_empty()
             })
@@ -754,14 +790,15 @@ impl TransportBridge {
             if let Some(receiver) = self.receivers.remove(&k) {
                 state.network_subscription_status(
                     &api(&k),
-                    &receiver.events.into_iter().collect::<Vec<_>>(),
+                    &receiver.ledger.events().iter().copied().collect::<Vec<_>>(),
                     SubscriptionState::Recovering,
                     None,
                 );
             }
         }
+        let now_mono = mono_now(self.clock_origin);
         for (k, events) in intents {
-            let Some(period) = current_period(state, &k) else {
+            let Some((interest_period, sub_period)) = current_periods(state, &k) else {
                 continue;
             };
             let Some(remote) = routes.get(&k) else {
@@ -774,8 +811,8 @@ impl TransportBridge {
             let Ok(source) = someipx_platform::scope_socket_addr(source, &domain.interface) else {
                 continue;
             };
-            let (supported, groups) =
-                subscription_selection(&remote.interface.events, &events, &selected);
+            let specs = event_member_specs(&remote.interface);
+            let (supported, groups) = select_transport_events(&specs, &events, proto_tr);
             if supported.is_empty() {
                 continue;
             }
@@ -789,11 +826,13 @@ impl TransportBridge {
                     )
                     .ok()
                 });
-            if self
-                .receivers
-                .get(&k)
-                .is_some_and(|r| r.source != source || r.static_endpoint != static_endpoint)
-                && let Some(old) = self.receivers.remove(&k)
+            if self.receivers.get(&k).is_some_and(|r| {
+                r.source != source
+                    || r.static_endpoint != static_endpoint
+                    || !r
+                        .ledger
+                        .periods_match(Some(interest_period), Some(sub_period))
+            }) && let Some(old) = self.receivers.remove(&k)
             {
                 old.udp.abandon();
                 for (_, socket) in old.multicast.values() {
@@ -809,12 +848,20 @@ impl TransportBridge {
                     continue;
                 }
                 if self.receivers.len() >= EVENT_RECEIVERS {
-                    state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"receiver_capacity","error":"ResourceExhausted"}));
+                    state.record_failure(
+                        "subscription_failures",
+                        serde_json::json!({
+                            "service": api(&k),
+                            "stage": "receiver_capacity",
+                            "error": "ResourceExhausted",
+                        }),
+                    );
+                    let raw_subs: BTreeSet<u64> = subscribers[&k].keys().map(|h| h.raw()).collect();
                     state.network_subscription_status(
                         &api(&k),
                         &supported.iter().copied().collect::<Vec<_>>(),
                         SubscriptionState::Rejected,
-                        Some(&subscribers[&k].keys().copied().collect()),
+                        Some(&raw_subs),
                     );
                     self.reconnect_after.insert(
                         k.clone(),
@@ -851,7 +898,14 @@ impl TransportBridge {
                     }) {
                         Ok(receiver) => receiver,
                         Err(error) => {
-                            state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"static_receiver","error":format!("{:?}",error.kind())}));
+                            state.record_failure(
+                                "subscription_failures",
+                                serde_json::json!({
+                                    "service": api(&k),
+                                    "stage": "static_receiver",
+                                    "error": format!("{:?}", error.kind()),
+                                }),
+                            );
                             state.network_subscription_status(
                                 &api(&k),
                                 &supported.iter().copied().collect::<Vec<_>>(),
@@ -876,7 +930,14 @@ impl TransportBridge {
                     ) {
                         Ok(receiver) => receiver,
                         Err(error) => {
-                            state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"stage":"notification_association","error":format!("{:?}",error.kind())}));
+                            state.record_failure(
+                                "subscription_failures",
+                                serde_json::json!({
+                                    "service": api(&k),
+                                    "stage": "notification_association",
+                                    "error": format!("{:?}", error.kind()),
+                                }),
+                            );
                             self.reconnect_after.insert(
                                 k.clone(),
                                 tokio::time::Instant::now() + std::time::Duration::from_secs(1),
@@ -898,209 +959,159 @@ impl TransportBridge {
                 self.receivers.insert(
                     k.clone(),
                     Receiver {
-                        period,
+                        ledger: ConsumerGroupLedger::new(
+                            interest_period,
+                            sub_period,
+                            static_endpoint.is_some(),
+                            someipx_ipc::IPC_QUEUE_BYTES,
+                        ),
                         udp,
                         source,
                         static_endpoint,
-                        events: BTreeSet::new(),
-                        groups: BTreeSet::new(),
-                        field_subscribers: BTreeMap::new(),
-                        initial_consumers: BTreeMap::new(),
-                        active: BTreeSet::new(),
-                        consumers: BTreeSet::new(),
                         known_fields: BTreeMap::new(),
-                        uncached_fields: BTreeSet::new(),
-                        missing_initials: BTreeMap::new(),
-                        field_events: BTreeSet::new(),
-                        confirmed_events: BTreeSet::new(),
-                        other_missing: BTreeSet::new(),
-                        retry_initial_at: BTreeMap::new(),
                         pending: BTreeMap::new(),
                         multicast: BTreeMap::new(),
                         last_multicast_group: 0,
-                        failed_multicast: BTreeSet::new(),
                     },
                 );
             }
             let receiver = self.receivers.get_mut(&k).unwrap();
-            receiver.other_missing = subscriptions
-                .other_initials
-                .get(&k)
-                .cloned()
-                .unwrap_or_default();
+            receiver.ledger.set_other_missing(
+                subscriptions
+                    .other_initials
+                    .get(&k)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
 
-            let removed: Vec<_> = receiver.groups.difference(&groups).copied().collect();
-            for g in removed {
-                receiver.groups.remove(&g);
-                receiver.field_subscribers.remove(&g);
-                receiver.initial_consumers.remove(&g);
-                receiver.active.remove(&g);
-                if let Some((_, socket)) = receiver.multicast.remove(&g) {
-                    socket.abandon();
-                }
-            }
-            receiver
-                .missing_initials
-                .retain(|handle, _| subscribers[&k].contains_key(handle));
-            receiver.events = supported;
-            receiver.retain_current_fields(&remote.interface);
-            receiver.pending.retain(|id, sample| {
-                if let Some(handles) = &mut sample.recipients {
-                    handles.retain(|handle| subscribers[&k].contains_key(handle));
-                    if handles.is_empty() {
-                        return false;
-                    }
-                }
-                receiver.events.contains(id)
-            });
+            let live_consumers: BTreeSet<HandleId> = subscribers[&k].keys().copied().collect();
+            let demand_periods = state.service_group_demand_periods(&api(&k));
+            let mut actions = Vec::new();
+            receiver.ledger.sync_groups_and_events(
+                &specs,
+                supported,
+                &groups,
+                &demand_periods,
+                &live_consumers,
+                &mut actions,
+            );
+            receiver.apply_consumer_actions(&k, state.as_ref(), actions, None);
+
             if let Some(static_subscription) = &remote.static_subscription {
-                let active_groups: BTreeSet<_> = groups
+                let active_groups: BTreeSet<u16> = groups
                     .intersection(&static_subscription.groups.iter().copied().collect())
                     .copied()
                     .collect();
-                let events: Vec<_> = remote
-                    .interface
-                    .events
-                    .iter()
-                    .filter(|e| {
-                        receiver.events.contains(&e.id)
-                            && e.groups.iter().any(|g| active_groups.contains(g))
-                    })
-                    .map(|e| e.id)
-                    .collect();
-                receiver.groups = active_groups.clone();
-                receiver.active = active_groups;
-                receiver.retain_current_fields(&remote.interface);
-                receiver.project_consumers(&k, &remote.interface, &subscribers[&k], state, true);
-                // A fixed transport is active, but cannot promise a Field
-                // initial which local cache capacity has prevented retaining.
-                {
-                    let runtime = state.as_ref();
-                    if period_in(runtime, &k) == Some(receiver.period) {
-                        let accepted: BTreeSet<_> = subscribers[&k]
-                            .keys()
-                            .filter(|handle| {
-                                !receiver.missing_initials.contains_key(handle)
-                                    && !receiver.other_missing.contains(handle)
-                            })
-                            .copied()
-                            .collect();
-                        runtime.network_subscription_status(
-                            &api(&k),
-                            &events,
-                            SubscriptionState::Active,
-                            Some(&accepted),
-                        );
-                    }
+                if receiver.ledger.periods_match(
+                    current_interest_period(state.as_ref(), &k),
+                    current_subscription_period(state.as_ref(), &k),
+                ) {
+                    let mut actions = Vec::new();
+                    receiver.ledger.reconcile_static(
+                        &specs,
+                        active_groups,
+                        &subscribers[&k],
+                        &mut actions,
+                    );
+                    receiver.apply_consumer_actions(&k, state.as_ref(), actions, None);
                 }
                 continue;
             }
             let Ok(_) = receiver.udp.local_addr() else {
                 continue;
             };
-            for group in &groups {
-                if !subscriptions.active.contains(&(k.clone(), *group)) {
+            for &group in &groups {
+                let Some(&(demand_period, sd_generation, attempt_state)) =
+                    subscriptions.active.get(&(k.clone(), group))
+                else {
                     continue;
-                }
-                // PRS_SOMEIPSD_00862 / product PR-035: group reception includes
-                // unrequested members, so new local Field consumers must be
-                // detected by subscription handles, not by received Event IDs.
-                let field_consumers: BTreeSet<_> = subscribers[&k]
-                    .iter()
-                    .filter(|(_, events)| {
-                        remote
-                            .interface
-                            .fields
-                            .iter()
-                            .filter_map(|field| field.notifier)
-                            .any(|id| {
-                                events.contains(&id)
-                                    && remote.interface.events.iter().any(|member| {
-                                        member.id == id
-                                            && member.transport == selected
-                                            && member.groups.contains(group)
-                                    })
-                            })
-                    })
-                    .map(|(handle, _)| *handle)
-                    .collect();
-                if let Some(pending) = receiver.initial_consumers.get_mut(group) {
-                    pending.retain(|handle| field_consumers.contains(handle));
-                    if pending.is_empty() {
-                        receiver.initial_consumers.remove(group);
-                    }
-                }
-                if receiver.groups.contains(group)
-                    && driver
-                        .as_deref()
-                        .is_some_and(|d| d.has_subscription(wire(&k), *group))
+                };
+                let mut bind_actions = Vec::new();
+                receiver.ledger.bind_dynamic_group(
+                    group,
+                    demand_period,
+                    sd_generation,
+                    attempt_state,
+                    &mut bind_actions,
+                );
+                receiver.apply_consumer_actions(&k, state.as_ref(), bind_actions, None);
+                let sd_has_sub = driver
+                    .as_deref()
+                    .is_some_and(|d| d.has_subscription(wire(&k), group));
+                if let Some((field_consumers, added, retry)) =
+                    receiver.ledger.check_dynamic_group_initial_need(
+                        now_mono,
+                        group,
+                        proto_tr,
+                        &specs,
+                        &subscribers[&k],
+                        sd_has_sub,
+                    )
                 {
-                    let retry = receiver
-                        .retry_initial_at
-                        .get(group)
-                        .is_some_and(|at| *at <= tokio::time::Instant::now());
-                    let previous = receiver.field_subscribers.get(group);
-                    let added: BTreeSet<_> = field_consumers
-                        .iter()
-                        .filter(|handle| {
-                            previous.is_none_or(|old| !old.contains(handle))
-                                || (retry && receiver.missing_initials.contains_key(handle))
-                        })
-                        .copied()
-                        .collect();
                     let requested = added.is_empty()
                         || *subscriptions
                             .initial_requests
-                            .entry((k.clone(), *group))
+                            .entry((k.clone(), group))
                             .or_insert_with(|| {
                                 let Some(driver) = driver.as_deref_mut() else {
                                     return false;
                                 };
-                                match driver.request_initial_value(wire(&k), *group) {
+                                match driver.request_initial_value(wire(&k), group) {
                                     Ok(()) => true,
                                     Err(error) => {
-                                        let events: Vec<_> = remote.interface.events.iter().filter(|member| member.groups.contains(group) && receiver.events.contains(&member.id)).map(|member| member.id).collect();
-                                        state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"stage":"request_field_initial","error":subscription_admission_reason(&error)}));
-                                        state.network_subscription_status(&api(&k), &events, subscription_admission_state(&error), Some(&added));
-                                        receiver.retry_initial_at.insert(*group, tokio::time::Instant::now()+std::time::Duration::from_secs(1));
+                                        let events: Vec<u16> = remote
+                                            .interface
+                                            .events
+                                            .iter()
+                                            .filter(|member| {
+                                                member.groups.contains(&group)
+                                                    && receiver.ledger.events().contains(&member.id)
+                                            })
+                                            .map(|member| member.id)
+                                            .collect();
+                                        let raw_added: BTreeSet<u64> =
+                                            added.iter().map(|h| h.raw()).collect();
+                                        state.record_failure(
+                                            "subscription_failures",
+                                            serde_json::json!({
+                                                "service": api(&k),
+                                                "group": group,
+                                                "stage": "request_field_initial",
+                                                "error": subscription_admission_reason(&error),
+                                            }),
+                                        );
+                                        state.network_subscription_status(
+                                            &api(&k),
+                                            &events,
+                                            subscription_admission_state(&error),
+                                            Some(&raw_added),
+                                        );
                                         false
                                     }
                                 }
                             });
-                    if retry {
-                        receiver.retry_initial_at.insert(
-                            *group,
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                    receiver.ledger.commit_dynamic_group_initial_request(
+                        now_mono,
+                        group,
+                        field_consumers,
+                        added,
+                        retry,
+                        requested,
+                    );
+                    if let Some(d) = driver.as_deref() {
+                        let mut attempt_actions = Vec::new();
+                        receiver.ledger.sync_group_attempt(
+                            group,
+                            sd_generation,
+                            d.subscription_attempt_state(wire(&k), group, sd_generation),
+                            &mut attempt_actions,
                         );
+                        receiver.apply_consumer_actions(&k, state.as_ref(), attempt_actions, None);
                     }
-                    if requested {
-                        if !added.is_empty() {
-                            receiver
-                                .initial_consumers
-                                .entry(*group)
-                                .or_default()
-                                .extend(added);
-                        }
-                        receiver.field_subscribers.insert(*group, field_consumers);
-                    }
-                    continue;
                 }
-                receiver.groups.insert(*group);
-                receiver.field_subscribers.insert(*group, field_consumers);
             }
-            receiver.project_consumers(&k, &remote.interface, &subscribers[&k], state, false);
-            receiver.retry_initial_at.retain(|group, _| {
-                receiver.groups.contains(group)
-                    && receiver.missing_initials.values().any(|fields| {
-                        fields.iter().any(|id| {
-                            remote
-                                .interface
-                                .events
-                                .iter()
-                                .any(|member| member.id == *id && member.groups.contains(group))
-                        })
-                    })
-            });
+            receiver.project_consumers(&k, &remote.interface, &subscribers[&k], state);
+            receiver.ledger.prune_initial_retries(&specs);
         }
         if self.publications {
             let provided: BTreeSet<_> = state
@@ -1113,16 +1124,37 @@ impl TransportBridge {
                     major: s.major,
                 })
                 .collect();
-            self.static_initial
-                .retain(|(service, _, subscriber, generation), validity| {
+            self.static_subscriber_ids.retain(|(service, sub), _| {
+                effective
+                    .static_subscriber_generations
+                    .get(service)
+                    .is_some_and(|rows| rows.contains_key(sub))
+            });
+            let mut valid_entries: BTreeMap<(WireService, u64), u64> = BTreeMap::new();
+            for ((service, sub), &sub_id) in &self.static_subscriber_ids {
+                if provided.contains(service)
+                    && let Some(&gen_num) = effective
+                        .static_subscriber_generations
+                        .get(service)
+                        .and_then(|rows| rows.get(sub))
+                {
+                    valid_entries.insert((wire(service), sub_id), gen_num);
+                }
+            }
+            self.static_validities
+                .retain(|(service, _, sub_id, gen_num), validity| {
                     provided.contains(service)
                         && validity.is_valid()
-                        && effective
-                            .static_subscriber_generations
-                            .get(service)
-                            .and_then(|rows| rows.get(subscriber))
-                            == Some(generation)
+                        && valid_entries.get(&(wire(service), *sub_id)) == Some(gen_num)
                 });
+            let valid_origins: BTreeSet<_> = self
+                .static_validities
+                .values()
+                .map(someipx_runtime::PublicationValidity::origin)
+                .collect();
+            self.initial_tracker
+                .retain_static(&valid_entries, &valid_origins);
+
             for key in provided.iter().filter(|k| k.domain == domain.name) {
                 let Some(service) = effective.services.get(key) else {
                     continue;
@@ -1139,6 +1171,7 @@ impl TransportBridge {
                     else {
                         continue;
                     };
+                    let sub_id = self.static_subscriber_id(key, subscriber);
                     let events: Vec<_> = service
                         .events
                         .iter()
@@ -1177,10 +1210,18 @@ impl TransportBridge {
                                 continue;
                             }
                         };
-                        let token = (key.clone(), event, subscriber.clone(), generation);
-                        if self.static_initial.get(&token).is_some_and(|old| {
-                            old.identity() == validity.identity() && old.is_valid()
-                        }) {
+                        let origin = validity.origin();
+                        if !self.initial_tracker.needs_static_initial(
+                            wire(key),
+                            event,
+                            sub_id,
+                            generation,
+                            origin,
+                        ) && self
+                            .static_validities
+                            .get(&(key.clone(), event, sub_id, generation))
+                            .is_some_and(someipx_runtime::PublicationValidity::is_valid)
+                        {
                             continue;
                         }
                         let fixed_session = wire_prefix.is_some();
@@ -1200,7 +1241,15 @@ impl TransportBridge {
                             &validity,
                         ) {
                             Ok(()) => {
-                                self.static_initial.insert(token, validity);
+                                self.initial_tracker.mark_static_initial_sent(
+                                    wire(key),
+                                    event,
+                                    sub_id,
+                                    generation,
+                                    origin,
+                                );
+                                self.static_validities
+                                    .insert((key.clone(), event, sub_id, generation), validity);
                             }
                             Err(error) => {
                                 static STATIC_SEND_RATE: someipx_observability::RateLimiter =
@@ -1228,6 +1277,7 @@ impl TransportBridge {
         }
         self.drain_receivers(routes, state);
     }
+
     fn notify_publication_wakeup(
         &mut self,
         domain: &str,
@@ -1245,6 +1295,7 @@ impl TransportBridge {
             wake.notify_one();
         }
     }
+
     fn drain_publications(
         &mut self,
         domain: &Domain,
@@ -1252,9 +1303,17 @@ impl TransportBridge {
         state: &std::sync::Arc<someipx_runtime::Runtime>,
         driver: Option<&DiscoveryDriver>,
     ) -> bool {
+        // Immediately drop any staged publications whose registration, provider,
+        // or complete local Offer period ended so session/payload budgets return promptly.
+        self.pending_publications
+            .retain(|publication| publication.validity.is_valid());
         if self.pending_publications.is_empty() {
-            let batch = state.take_network_publications(&domain.name, NETWORK_PUBLICATION_BATCH);
-            self.runtime_publications_more = batch.len() == NETWORK_PUBLICATION_BATCH;
+            let (batch, has_more) = state.take_network_publications(
+                &domain.name,
+                NETWORK_PUBLICATION_BATCH,
+                NETWORK_PUBLICATION_BATCH_BYTES,
+            );
+            self.runtime_publications_more = has_more;
             self.pending_publications.extend(batch);
         }
         let mut target_writes = 0usize;
@@ -1275,6 +1334,7 @@ impl TransportBridge {
         }
         has_more
     }
+
     fn dispatch_publication(
         &mut self,
         domain: &Domain,
@@ -1511,6 +1571,7 @@ impl TransportBridge {
         }
         target_count
     }
+
     fn drain_receivers(
         &mut self,
         routes: &BTreeMap<ServiceKey, Route>,
@@ -1525,13 +1586,14 @@ impl TransportBridge {
         let limit = total.min(16);
         let mut failed = Vec::new();
         let mut visited = 0usize;
+        let clock_origin = self.clock_origin;
         for (k, receiver) in self.receivers.iter_mut().skip(start).take(limit) {
-            drain_one_receiver(k, receiver, routes, state, &mut failed);
+            drain_one_receiver(k, receiver, routes, state, clock_origin, &mut failed);
             visited += 1;
         }
         if visited < limit {
             for (k, receiver) in self.receivers.iter_mut().take(limit - visited) {
-                drain_one_receiver(k, receiver, routes, state, &mut failed);
+                drain_one_receiver(k, receiver, routes, state, clock_origin, &mut failed);
             }
         }
         let had_failure = !failed.is_empty();
@@ -1543,7 +1605,7 @@ impl TransportBridge {
             if let Some(receiver) = self.receivers.remove(&k) {
                 state.network_subscription_status(
                     &api(&k),
-                    &receiver.events.into_iter().collect::<Vec<_>>(),
+                    &receiver.ledger.events().iter().copied().collect::<Vec<_>>(),
                     state_value,
                     None,
                 );
@@ -1552,6 +1614,7 @@ impl TransportBridge {
         self.cursor = (start + limit) % total;
         had_failure
     }
+
     fn message(
         service: &ApiService,
         event: u16,
@@ -1577,6 +1640,7 @@ impl TransportBridge {
             payload: payload.into_bytes(),
         }
     }
+
     pub fn event(
         &mut self,
         domain: &Domain,
@@ -1598,9 +1662,20 @@ impl TransportBridge {
                 self.receivers.remove(&service);
                 self.reconnect_after.remove(&service);
             }
+            SdEvent::Unsubscribed {
+                key: remote,
+                group,
+                peer,
+            } => {
+                if self.publications {
+                    self.initial_tracker
+                        .cancel_peer_group(*remote, *group, *peer);
+                }
+            }
             SdEvent::MulticastEndpoint {
                 key: remote,
                 group,
+                generation,
                 endpoint,
             } => {
                 if self.transport != Transport::Udp {
@@ -1610,27 +1685,46 @@ impl TransportBridge {
                 let Some(receiver) = self.receivers.get_mut(&k) else {
                     return;
                 };
-                if current_period(state, &k) != Some(receiver.period) {
+                let demand_periods = state.service_group_demand_periods(&api(&k));
+                let demand_ok = receiver
+                    .ledger
+                    .group_binding(*group)
+                    .is_some_and(|b| demand_periods.get(group) == Some(&b.demand_period));
+                if !receiver.ledger.periods_match(
+                    current_interest_period(state, &k),
+                    current_subscription_period(state, &k),
+                ) || !demand_ok
+                    || !receiver
+                        .ledger
+                        .accepts_multicast_endpoint(*group, *generation)
+                {
                     return;
                 }
                 let Some(endpoint) = endpoint else {
                     if let Some((_, socket)) = receiver.multicast.remove(group) {
                         socket.abandon();
                     }
-                    receiver.failed_multicast.remove(group);
+                    receiver.ledger.clear_multicast_failed(*group);
                     return;
                 };
-                let scoped_endpoint = match someipx_platform::scope_socket_addr(
-                    *endpoint,
-                    &domain.interface,
-                ) {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        receiver.failed_multicast.insert(*group);
-                        state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"endpoint":endpoint,"stage":"multicast_scope","error":format!("{:?}",error.kind())}));
-                        return;
-                    }
-                };
+                let scoped_endpoint =
+                    match someipx_platform::scope_socket_addr(*endpoint, &domain.interface) {
+                        Ok(endpoint) => endpoint,
+                        Err(error) => {
+                            receiver.ledger.mark_multicast_failed(*group);
+                            state.record_failure(
+                                "subscription_failures",
+                                serde_json::json!({
+                                    "service": api(&k),
+                                    "group": group,
+                                    "endpoint": endpoint,
+                                    "stage": "multicast_scope",
+                                    "error": format!("{:?}", error.kind()),
+                                }),
+                            );
+                            return;
+                        }
+                    };
                 let endpoint = &scoped_endpoint;
                 if receiver
                     .multicast
@@ -1662,50 +1756,45 @@ impl TransportBridge {
                         {
                             old.abandon();
                         }
-                        receiver.failed_multicast.remove(group);
+                        receiver.ledger.clear_multicast_failed(*group);
                     }
                     Err(error) => {
-                        receiver.failed_multicast.insert(*group);
-                        state.record_failure("subscription_failures",serde_json::json!({"service":api(&k),"group":group,"peer":receiver.source,"endpoint":endpoint,"stage":"multicast_setup","error":format!("{:?}",error.kind())}));
+                        receiver.ledger.mark_multicast_failed(*group);
+                        state.record_failure(
+                            "subscription_failures",
+                            serde_json::json!({
+                                "service": api(&k),
+                                "group": group,
+                                "peer": receiver.source,
+                                "endpoint": endpoint,
+                                "stage": "multicast_setup",
+                                "error": format!("{:?}", error.kind()),
+                            }),
+                        );
                     }
                 }
             }
             SdEvent::Subscription {
                 key: remote,
                 group,
+                generation,
+                attempt,
                 state: wire_state,
             } => {
                 let k = key(&domain.name, *remote);
                 if let Some(receiver) = self.receivers.get_mut(&k) {
                     let runtime = state.as_ref();
-                    if period_in(runtime, &k) != Some(receiver.period) {
+                    let demand_periods = runtime.service_group_demand_periods(&api(&k));
+                    let demand_ok = receiver
+                        .ledger
+                        .group_binding(*group)
+                        .is_some_and(|b| demand_periods.get(group) == Some(&b.demand_period));
+                    if !receiver.ledger.periods_match(
+                        current_interest_period(runtime, &k),
+                        current_subscription_period(runtime, &k),
+                    ) || !demand_ok
+                    {
                         return;
-                    }
-                    // PRS_SOMEIPSD_00235: failed local multicast setup rejects
-                    // this group, without revoking another confirmed alternative.
-                    let local_failure = *wire_state == WireState::Active
-                        && receiver.failed_multicast.contains(group);
-                    let accepted = *wire_state == WireState::Active && !local_failure;
-                    let state_value = if local_failure {
-                        SubscriptionState::Rejected
-                    } else {
-                        match wire_state {
-                            WireState::Pending => SubscriptionState::PendingAck,
-                            WireState::Active => SubscriptionState::Active,
-                            WireState::Rejected(_) => SubscriptionState::Rejected,
-                            WireState::Expired => SubscriptionState::Expired,
-                            WireState::Recovering => SubscriptionState::Recovering,
-                            WireState::Closed => SubscriptionState::Closed,
-                        }
-                    };
-                    if accepted {
-                        receiver.active.insert(*group);
-                        receiver.initial_consumers.remove(group);
-                    } else {
-                        receiver.active.remove(group);
-                        if let Some((_, socket)) = receiver.multicast.remove(group) {
-                            socket.abandon();
-                        }
                     }
                     let template = effective
                         .services
@@ -1713,72 +1802,20 @@ impl TransportBridge {
                         .map(|s| &s.contract)
                         .or_else(|| effective.remote_services.get(&k).map(|r| &r.contract));
                     if let Some(template) = template {
-                        receiver.retain_current_fields(template);
-                        let events: Vec<_> = template
-                            .events
-                            .iter()
-                            .filter(|e| e.groups.contains(group) && receiver.events.contains(&e.id))
-                            // If another group still delivers an Event, preserve
-                            // its existing state; only this group's lost reachability
-                            // changes on rejection/expiry.
-                            .filter(|e| {
-                                accepted || !e.groups.iter().any(|g| receiver.active.contains(g))
-                            })
-                            .map(|e| e.id)
-                            .collect();
-                        let admitted: BTreeSet<_> = runtime
-                            .subscription_intents_in_shard(runtime.shard_for_domain(&k.domain))
-                            .into_iter()
-                            .filter(|(handle, service, _)| {
-                                *service == api(&k)
-                                    && !receiver.missing_initials.contains_key(handle)
-                                    && !receiver.other_missing.contains(handle)
-                            })
-                            .map(|(handle, _, _)| handle)
-                            .collect();
-                        runtime.network_subscription_status(
-                            &api(&k),
-                            &events,
-                            state_value,
-                            if accepted { Some(&admitted) } else { None },
-                        );
-                        if accepted {
-                            for event in events {
-                                if let Some(sample) = receiver.pending.remove(&event) {
-                                    if receiver.field_events.contains(&event)
-                                        && (!receiver.missing_initials.is_empty()
-                                            || !receiver.other_missing.is_empty())
-                                    {
-                                        receiver.cache_field(
-                                            &k,
-                                            event,
-                                            sample.wire_prefix,
-                                            &sample.payload,
-                                            runtime,
-                                        );
-                                    }
-                                    runtime.deliver_network_notification(
-                                        api(&k),
-                                        event,
-                                        sample.wire_prefix,
-                                        sample.payload,
-                                        sample.recipients.as_ref(),
-                                    );
-                                }
-                            }
-                        } else if local_failure
-                            || matches!(
-                                wire_state,
-                                WireState::Rejected(_)
-                                    | WireState::Expired
-                                    | WireState::Closed
-                                    | WireState::Recovering
-                            )
-                        {
-                            receiver.initial_consumers.remove(group);
-                            for event in events {
-                                receiver.pending.remove(&event);
-                            }
+                        let specs = event_member_specs(template);
+                        let live_consumers: BTreeSet<HandleId> =
+                            service_consumers_map(runtime, &k).keys().copied().collect();
+                        let mut actions = Vec::new();
+                        if receiver.ledger.on_sd_subscription_state(
+                            &specs,
+                            *group,
+                            *generation,
+                            *attempt,
+                            wire_state.clone(),
+                            &live_consumers,
+                            &mut actions,
+                        ) {
+                            receiver.apply_consumer_actions(&k, runtime, actions, None);
                         }
                     }
                 }
@@ -1800,24 +1837,27 @@ impl TransportBridge {
                 let Some(config) = effective.services.get(&k) else {
                     return;
                 };
-                let registration_key = (k.clone(), *registration);
-                let pending = self.pending_initials.remove(&registration_key);
                 if !driver.provider_subscription_active(*registration) {
+                    self.initial_tracker
+                        .cancel_registration(remote, *registration);
                     return;
                 }
                 let retry = matches!(event, SdEvent::InitialValueRetry { .. });
-                if retry && pending.is_none() {
-                    return;
-                }
-                let events: Vec<_> = config
+                let group_events: Vec<u16> = config
                     .events
                     .iter()
-                    .filter(|e| {
-                        e.groups.contains(&group)
-                            && (!retry || pending.as_ref().is_some_and(|ids| ids.contains(&e.id)))
-                    })
+                    .filter(|e| e.groups.contains(&group))
                     .map(|e| e.id)
                     .collect();
+                let events = self.initial_tracker.take_dynamic_plan(
+                    remote,
+                    *registration,
+                    &group_events,
+                    retry,
+                );
+                if events.is_empty() {
+                    return;
+                }
                 let mut failed = BTreeSet::new();
                 // PRS_SOMEIPSD_00120, PRS_SOMEIPSD_00465, PRS_SOMEIPSD_00861:
                 // only configured/registered Field notifiers have initial values.
@@ -1920,8 +1960,10 @@ impl TransportBridge {
                         }
                     }
                 }
-                if !failed.is_empty() {
-                    self.pending_initials.insert(registration_key, failed);
+                if self
+                    .initial_tracker
+                    .record_dynamic_failures(remote, *registration, failed)
+                {
                     driver.retry_initial_value(*registration);
                 }
             }
@@ -1933,6 +1975,7 @@ impl TransportBridge {
 /// Each transport owns a receiver per service so a mixed-transport selection
 /// cannot silently omit events. Provider publications are drained exactly once.
 type Group = (ServiceKey, u16);
+
 #[derive(Clone)]
 struct ReadySubscription {
     endpoints: Vec<OptionValue>,
@@ -1946,35 +1989,77 @@ impl ReadySubscription {
             .all(|association| association.local_addr().is_some())
     }
 }
+
+#[derive(Clone, PartialEq, Eq)]
+struct LiveSubscription {
+    demand_period: EventgroupDemandPeriod,
+    sd_generation: SdSubscriptionGeneration,
+    endpoints: Vec<OptionValue>,
+}
+
 pub struct Bridge {
     ctx: Rc<WorkerContext>,
     wake: Rc<tokio::sync::Notify>,
     lanes: Vec<TransportBridge>,
-    subscriptions: BTreeMap<Group, Vec<OptionValue>>,
+    subscriptions: BTreeMap<Group, LiveSubscription>,
+    /// Bounded pending StopSubscribe obligations when `driver.unsubscribe` fails
+    /// due to transient SD transmit capacity; blocks re-subscribing the group until drained.
+    pending_unsubscribes: BTreeSet<Group>,
     counters: BTreeMap<Group, u8>,
-    interests: Rc<RefCell<BTreeMap<ServiceKey, u64>>>,
+    interests: Rc<RefCell<BTreeMap<ServiceKey, RemoteInterestPeriod>>>,
+    subscription_periods: Rc<RefCell<BTreeMap<ServiceKey, SubscriptionPeriod>>>,
     ready: Rc<RefCell<BTreeMap<Group, ReadySubscription>>>,
 }
+
 impl Bridge {
     pub fn new(ctx: Rc<WorkerContext>) -> Self {
         let wake = Rc::new(tokio::sync::Notify::new());
+        let clock_origin = tokio::time::Instant::now();
         Self {
             wake: wake.clone(),
             subscriptions: BTreeMap::new(),
+            pending_unsubscribes: BTreeSet::new(),
             counters: BTreeMap::new(),
             interests: Rc::new(RefCell::new(BTreeMap::new())),
+            subscription_periods: Rc::new(RefCell::new(BTreeMap::new())),
             ready: Rc::new(RefCell::new(BTreeMap::new())),
             lanes: vec![
-                TransportBridge::new(ctx.clone(), Transport::Udp, true, wake.clone()),
-                TransportBridge::new(ctx.clone(), Transport::Tcp, false, wake.clone()),
-                TransportBridge::new(ctx.clone(), Transport::Tls, false, wake.clone()),
-                TransportBridge::new(ctx.clone(), Transport::Dtls, false, wake.clone()),
+                TransportBridge::new(
+                    ctx.clone(),
+                    Transport::Udp,
+                    true,
+                    wake.clone(),
+                    clock_origin,
+                ),
+                TransportBridge::new(
+                    ctx.clone(),
+                    Transport::Tcp,
+                    false,
+                    wake.clone(),
+                    clock_origin,
+                ),
+                TransportBridge::new(
+                    ctx.clone(),
+                    Transport::Tls,
+                    false,
+                    wake.clone(),
+                    clock_origin,
+                ),
+                TransportBridge::new(
+                    ctx.clone(),
+                    Transport::Dtls,
+                    false,
+                    wake.clone(),
+                    clock_origin,
+                ),
             ],
             ctx,
         }
     }
-    /// Synchronize current consumer-side transport readiness and interest period
-    /// match into [`SdMachine`] before ACK processing (replaces closure validator).
+
+    /// Synchronize current consumer-side transport readiness, interest period,
+    /// service subscription period, and authoritative [`EventgroupDemandPeriod`]
+    /// match into [`SdMachine`] before ACK processing.
     pub fn sync_wanted_readiness(
         &self,
         domain: &str,
@@ -1982,18 +2067,61 @@ impl Bridge {
         machine: &mut SdMachine,
     ) {
         let interests = self.interests.borrow();
+        let sub_periods = self.subscription_periods.borrow();
         let ready = self.ready.borrow();
-        for (service, group) in self.subscriptions.keys() {
+        for ((service, group), live) in &self.subscriptions {
             if service.domain != domain {
                 continue;
             }
-            let is_ready = interests.get(service).copied() == current_period(state, service)
-                && ready
-                    .get(&(service.clone(), *group))
-                    .is_some_and(ReadySubscription::ready);
+            let group_key = (service.clone(), *group);
+            let not_pending_unsub = !self.pending_unsubscribes.contains(&group_key);
+            let interest_ok =
+                interests.get(service).copied() == current_interest_period(state, service);
+            let sub_ok =
+                sub_periods.get(service).copied() == current_subscription_period(state, service);
+            let group_ok =
+                state.eventgroup_demand_period(&api(service), *group) == Some(live.demand_period);
+            let is_ready = not_pending_unsub
+                && interest_ok
+                && sub_ok
+                && group_ok
+                && ready.get(&group_key).is_some_and(ReadySubscription::ready);
             machine.set_wanted_readiness(wire(service), *group, is_ready);
         }
     }
+
+    /// Propagate authoritative `SdMachine` subscription attempt and pre-ACK
+    /// eligibility into every lane's [`ConsumerGroupLedger`], immediately
+    /// dropping any pending payloads admitted by superseded attempts.
+    pub fn sync_subscription_attempts(
+        &mut self,
+        domain: &str,
+        runtime: &someipx_runtime::Runtime,
+        driver: &DiscoveryDriver,
+    ) {
+        for ((service, group), live) in &self.subscriptions {
+            if service.domain != domain {
+                continue;
+            }
+            let attempt_state =
+                driver.subscription_attempt_state(wire(service), *group, live.sd_generation);
+            for lane in &mut self.lanes {
+                if let Some(receiver) = lane.receivers.get_mut(service) {
+                    let mut actions = Vec::new();
+                    receiver.ledger.sync_group_attempt(
+                        *group,
+                        live.sd_generation,
+                        attempt_state,
+                        &mut actions,
+                    );
+                    if !actions.is_empty() {
+                        receiver.apply_consumer_actions(service, runtime, actions, None);
+                    }
+                }
+            }
+        }
+    }
+
     fn ready_subscriptions(
         &self,
         domain: &Domain,
@@ -2024,25 +2152,11 @@ impl Bridge {
             if remote.static_subscription.is_some() {
                 continue;
             }
-            let groups: BTreeSet<_> = remote
-                .interface
-                .events
-                .iter()
-                .filter(|event| events.contains(&event.id))
-                .flat_map(|event| event.groups.iter().copied())
-                .collect();
-            for group in groups {
-                let mut transports = Vec::new();
-                for event in remote
-                    .interface
-                    .events
-                    .iter()
-                    .filter(|event| event.groups.contains(&group))
-                {
-                    if !transports.contains(&event.transport) {
-                        transports.push(event.transport.clone());
-                    }
-                }
+            let specs = event_member_specs(&remote.interface);
+            let group_transports = selected_groups_and_transports(&specs, &events);
+            for (group, proto_transports) in group_transports {
+                let transports: Vec<Transport> =
+                    proto_transports.into_iter().map(config_transport).collect();
                 let mut plan = ReadySubscription {
                     endpoints: Vec::new(),
                     associations: Vec::new(),
@@ -2085,14 +2199,16 @@ impl Bridge {
         }
         plans
     }
+
     pub async fn notified(&self) {
         self.wake.notified().await;
     }
+
     fn project_other_initial_failures(
         &mut self,
         selected: usize,
-    ) -> BTreeMap<ServiceKey, BTreeSet<u64>> {
-        let blocked: BTreeMap<ServiceKey, BTreeSet<u64>> = self
+    ) -> BTreeMap<ServiceKey, BTreeSet<HandleId>> {
+        let blocked: BTreeMap<ServiceKey, BTreeSet<HandleId>> = self
             .lanes
             .iter()
             .enumerate()
@@ -2100,7 +2216,8 @@ impl Bridge {
             .flat_map(|(_, lane)| {
                 lane.receivers.iter().flat_map(|(key, receiver)| {
                     receiver
-                        .missing_initials
+                        .ledger
+                        .missing_initials()
                         .keys()
                         .map(move |handle| (key.clone(), *handle))
                 })
@@ -2110,35 +2227,43 @@ impl Bridge {
                 blocked
             });
         for (key, receiver) in &mut self.lanes[selected].receivers {
-            receiver.other_missing = blocked.get(key).cloned().unwrap_or_default();
+            receiver
+                .ledger
+                .set_other_missing(blocked.get(key).cloned().unwrap_or_default());
         }
         blocked
     }
+
     fn restore_shared_initials(&mut self, state: &std::sync::Arc<someipx_runtime::Runtime>) {
-        let mut missing: BTreeMap<(ServiceKey, u64), BTreeSet<u16>> = BTreeMap::new();
+        let mut missing: BTreeMap<(ServiceKey, HandleId), BTreeSet<u16>> = BTreeMap::new();
         for lane in &self.lanes {
             for (key, receiver) in &lane.receivers {
-                for (handle, fields) in &receiver.missing_initials {
+                for (&handle, fields) in receiver.ledger.missing_initials() {
                     missing
-                        .entry((key.clone(), *handle))
+                        .entry((key.clone(), handle))
                         .or_default()
                         .extend(fields);
                 }
             }
         }
         for ((key, handle), fields) in missing {
-            let Some(period) = current_period(state, &key) else {
+            let Some((interest_period, sub_period)) = current_periods(state, &key) else {
                 continue;
             };
             let receivers: Vec<_> = self
                 .lanes
                 .iter()
                 .filter_map(|lane| lane.receivers.get(&key))
-                .filter(|receiver| receiver.period == period)
+                .filter(|receiver| {
+                    receiver
+                        .ledger
+                        .periods_match(Some(interest_period), Some(sub_period))
+                })
                 .collect();
             if receivers.iter().any(|receiver| {
                 receiver
-                    .initial_consumers
+                    .ledger
+                    .initial_consumers()
                     .values()
                     .any(|pending| pending.contains(&handle))
             }) {
@@ -2150,7 +2275,10 @@ impl Bridge {
                     receivers
                         .iter()
                         .find_map(|receiver| {
-                            (receiver.confirmed_events.contains(event))
+                            receiver
+                                .ledger
+                                .confirmed_events()
+                                .contains(event)
                                 .then(|| receiver.known_fields.get(event).cloned())
                                 .flatten()
                         })
@@ -2160,14 +2288,14 @@ impl Bridge {
             let Some(samples) = samples else { continue };
             let events: BTreeSet<_> = receivers
                 .iter()
-                .flat_map(|receiver| receiver.confirmed_events.iter().copied())
+                .flat_map(|receiver| receiver.ledger.confirmed_events().iter().copied())
                 .collect();
             drop(receivers);
             let runtime = state.as_ref();
-            if period_in(runtime, &key) != Some(period) {
+            if current_periods(runtime, &key) != Some((interest_period, sub_period)) {
                 continue;
             }
-            let recipients = BTreeSet::from([handle]);
+            let recipients = BTreeSet::from([handle.raw()]);
             runtime.network_subscription_status(
                 &api(&key),
                 &events.into_iter().collect::<Vec<_>>(),
@@ -2185,19 +2313,14 @@ impl Bridge {
             }
             for lane in &mut self.lanes {
                 if let Some(receiver) = lane.receivers.get_mut(&key) {
-                    receiver.missing_initials.remove(&handle);
-                    receiver.other_missing.remove(&handle);
-                    if receiver.missing_initials.is_empty()
-                        && receiver.other_missing.is_empty()
-                        && receiver.static_endpoint.is_none()
-                    {
-                        receiver.known_fields.clear();
-                        receiver.uncached_fields.clear();
-                    }
+                    let mut actions = Vec::new();
+                    receiver.ledger.mark_consumer_restored(handle, &mut actions);
+                    receiver.apply_consumer_actions(&key, runtime, actions, None);
                 }
             }
         }
     }
+
     pub fn drain_publications(
         &mut self,
         domain: &Domain,
@@ -2210,6 +2333,7 @@ impl Bridge {
             .filter(|lane| lane.publications)
             .any(|lane| lane.drain_publications(domain, effective, state, driver))
     }
+
     /// Fast data-plane notification receive pass. Returns `true` if a receiver
     /// failed or is still establishing/subscribing and therefore needs a full reconcile.
     pub fn drain_receivers(
@@ -2224,10 +2348,12 @@ impl Bridge {
                 needs_reconcile = true;
             }
             for receiver in lane.receivers.values() {
-                if receiver.active.is_empty() || receiver.groups.len() != receiver.active.len() {
+                if receiver.ledger.active_groups().is_empty()
+                    || receiver.ledger.groups().len() != receiver.ledger.active_groups().len()
+                {
                     needs_reconcile = true;
                 }
-                if !receiver.missing_initials.is_empty() {
+                if !receiver.ledger.missing_initials().is_empty() {
                     has_missing_initials = true;
                 }
             }
@@ -2244,6 +2370,7 @@ impl Bridge {
         }
         needs_reconcile
     }
+
     pub fn reconcile(
         &mut self,
         domain: &Domain,
@@ -2252,7 +2379,24 @@ impl Bridge {
         state: &std::sync::Arc<someipx_runtime::Runtime>,
         mut driver: Option<&mut DiscoveryDriver>,
     ) {
-        let interests: BTreeMap<_, _> = state
+        // First retry any previously deferred StopSubscribe obligations.
+        if !self.pending_unsubscribes.is_empty() {
+            let pending: Vec<Group> = self.pending_unsubscribes.iter().cloned().collect();
+            for group_key in pending {
+                let (ref service, group) = group_key;
+                if let Some(driver) = driver.as_deref_mut() {
+                    if driver.unsubscribe(wire(service), group).is_ok() {
+                        self.pending_unsubscribes.remove(&group_key);
+                        self.subscriptions.remove(&group_key);
+                    }
+                } else {
+                    self.pending_unsubscribes.remove(&group_key);
+                    self.subscriptions.remove(&group_key);
+                }
+            }
+        }
+
+        let interests: BTreeMap<ServiceKey, RemoteInterestPeriod> = state
             .used_services_in_shard(state.shard_for_domain(&domain.name))
             .into_iter()
             .filter(|(service, _)| service.domain == domain.name)
@@ -2266,20 +2410,43 @@ impl Bridge {
                             major: service.major,
                         },
                     ),
-                    period,
+                    RemoteInterestPeriod(period),
                 )
             })
             .collect();
-        let retired: Vec<_> = self
+        let mut sub_periods: BTreeMap<ServiceKey, SubscriptionPeriod> = BTreeMap::new();
+        for service in interests.keys() {
+            if let Some(period) = current_subscription_period(state, service) {
+                sub_periods.insert(service.clone(), period);
+            }
+        }
+
+        // Retire any service whose remote interest period OR continuous subscription
+        // period changed or ended (e.g. last unsubscribe + immediate resubscribe while
+        // Use stayed alive).
+        let mut retired: BTreeSet<ServiceKey> = self
             .interests
             .borrow()
             .iter()
             .filter(|(service, period)| interests.get(*service) != Some(*period))
             .map(|(service, _)| service.clone())
             .collect();
+        retired.extend(
+            self.subscription_periods
+                .borrow()
+                .iter()
+                .filter(|(service, period)| sub_periods.get(*service) != Some(*period))
+                .map(|(service, _)| service.clone()),
+        );
+
         for service in retired {
             for lane in &mut self.lanes {
-                lane.receivers.remove(&service);
+                if let Some(old) = lane.receivers.remove(&service) {
+                    old.udp.abandon();
+                    for (_, socket) in old.multicast.values() {
+                        socket.abandon();
+                    }
+                }
                 lane.reconnect_after.remove(&service);
                 if lane.notification_intents.remove(&service) {
                     crate::outbound::release_notifications(
@@ -2296,29 +2463,40 @@ impl Bridge {
                 .cloned()
                 .collect();
             for (key, group) in groups {
-                if let Some(driver) = driver.as_deref_mut()
-                    && let Err(error) = driver.unsubscribe(wire(&key), group)
-                {
-                    static UNSUB_RATE: someipx_observability::RateLimiter =
-                        someipx_observability::RateLimiter::protocol();
-                    if let Some(suppressed) = UNSUB_RATE.check() {
-                        log::warn!(
-                            target: "network.event",
-                            "event=unsubscribe_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} stage=interest_retired error={error}{}",
-                            key.domain,
-                            key.service_id,
-                            key.instance_id,
-                            key.major,
-                            someipx_observability::Suppressed(suppressed)
-                        );
+                let group_key = (key.clone(), group);
+                if let Some(driver) = driver.as_deref_mut() {
+                    match driver.unsubscribe(wire(&key), group) {
+                        Ok(()) => {
+                            self.subscriptions.remove(&group_key);
+                            self.pending_unsubscribes.remove(&group_key);
+                        }
+                        Err(error) => {
+                            self.pending_unsubscribes.insert(group_key.clone());
+                            static UNSUB_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = UNSUB_RATE.check() {
+                                log::warn!(
+                                    target: "network.event",
+                                    "event=unsubscribe_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} eg=0x{group:04x} stage=interest_retired error={error}{}",
+                                    key.domain,
+                                    key.service_id,
+                                    key.instance_id,
+                                    key.major,
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
+                        }
                     }
+                } else {
+                    self.subscriptions.remove(&group_key);
                 }
-                self.subscriptions.remove(&(key.clone(), group));
-                self.ready.borrow_mut().remove(&(key, group));
+                self.ready.borrow_mut().remove(&group_key);
             }
             state.connections().forget_multicast(&api(&service));
         }
         *self.interests.borrow_mut() = interests;
+        *self.subscription_periods.borrow_mut() = sub_periods;
+
         if let Some(driver) = driver.as_deref_mut() {
             let bindings = effective
                 .services
@@ -2340,6 +2518,7 @@ impl Bridge {
                 });
             driver.configure_static_subscribers(bindings);
         }
+
         // One owner waits for every configured transport in a selected group.
         // In particular, a plain UDP endpoint cannot trigger Subscribe while
         // the same group's TLS/DTLS association is still handshaking.
@@ -2347,20 +2526,27 @@ impl Bridge {
         let changed: Vec<_> = self
             .subscriptions
             .iter()
-            .filter(|(group, endpoints)| {
-                ready
-                    .get(*group)
-                    .is_none_or(|plan| &plan.endpoints != *endpoints)
+            .filter(|(group_key, live)| {
+                let demand_changed = state
+                    .eventgroup_demand_period(&api(&group_key.0), group_key.1)
+                    != Some(live.demand_period);
+                demand_changed
+                    || ready
+                        .get(*group_key)
+                        .is_none_or(|plan| plan.endpoints != live.endpoints)
             })
             .map(|(group, _)| group.clone())
             .collect();
         for (service, group) in changed {
+            let group_key = (service.clone(), group);
             if let Some(driver) = driver.as_deref_mut() {
                 match driver.unsubscribe(wire(&service), group) {
                     Ok(()) => {
-                        self.subscriptions.remove(&(service, group));
+                        self.subscriptions.remove(&group_key);
+                        self.pending_unsubscribes.remove(&group_key);
                     }
                     Err(error) => {
+                        self.pending_unsubscribes.insert(group_key);
                         static UNSUB_CHG_RATE: someipx_observability::RateLimiter =
                             someipx_observability::RateLimiter::protocol();
                         if let Some(suppressed) = UNSUB_CHG_RATE.check() {
@@ -2377,18 +2563,31 @@ impl Bridge {
                     }
                 }
             } else {
-                self.subscriptions.remove(&(service, group));
+                self.subscriptions.remove(&group_key);
             }
         }
         *self.ready.borrow_mut() = ready;
         if let Some(driver) = driver.as_deref_mut() {
             for ((service, group), plan) in self.ready.borrow().iter() {
-                if self.subscriptions.contains_key(&(service.clone(), *group))
+                let group_key = (service.clone(), *group);
+                // Never attempt a replacement Subscribe while a StopSubscribe
+                // is either still unqueued (`pending_unsubscribes`) OR queued
+                // awaiting actual wire transmission (`is_unsubscribing`).
+                if self.pending_unsubscribes.contains(&group_key)
+                    || driver.is_unsubscribing(wire(service), *group)
+                {
+                    continue;
+                }
+                if self.subscriptions.contains_key(&group_key)
                     && driver.has_subscription(wire(service), *group)
                 {
                     continue;
                 }
-                let counter = self.counters.entry((service.clone(), *group)).or_insert(0);
+                let Some(demand_period) = state.eventgroup_demand_period(&api(service), *group)
+                else {
+                    continue;
+                };
+                let counter = self.counters.entry(group_key.clone()).or_insert(0);
                 let remote = &routes[service];
                 match driver.subscribe(
                     wire(service),
@@ -2398,9 +2597,15 @@ impl Bridge {
                     plan.endpoints.clone(),
                     plan.multicast,
                 ) {
-                    Ok(()) => {
-                        self.subscriptions
-                            .insert((service.clone(), *group), plan.endpoints.clone());
+                    Ok(sd_generation) => {
+                        self.subscriptions.insert(
+                            group_key,
+                            LiveSubscription {
+                                demand_period,
+                                sd_generation,
+                                endpoints: plan.endpoints.clone(),
+                            },
+                        );
                         *counter = (*counter + 1) & 15;
                     }
                     Err(error) => {
@@ -2431,7 +2636,27 @@ impl Bridge {
             }
             self.sync_wanted_readiness(&domain.name, state, driver.machine_mut());
         }
-        let active = self.subscriptions.keys().cloned().collect();
+        let active: BTreeMap<
+            Group,
+            (
+                EventgroupDemandPeriod,
+                SdSubscriptionGeneration,
+                Option<SdSubscriptionAttemptState>,
+            ),
+        > = self
+            .subscriptions
+            .iter()
+            .filter(|(g, _)| !self.pending_unsubscribes.contains(*g))
+            .map(|(g, live)| {
+                let attempt_state = driver.as_deref().and_then(|d| {
+                    d.subscription_attempt_state(wire(&g.0), g.1, live.sd_generation)
+                });
+                (
+                    g.clone(),
+                    (live.demand_period, live.sd_generation, attempt_state),
+                )
+            })
+            .collect();
         let mut subscriptions = SubscriptionPass {
             active: &active,
             initial_requests: BTreeMap::new(),
@@ -2457,6 +2682,7 @@ impl Bridge {
             self.wake.notify_one();
         }
     }
+
     pub fn event(
         &mut self,
         domain: &Domain,
@@ -2469,21 +2695,33 @@ impl Bridge {
         if let SdEvent::Subscription {
             key: remote,
             group,
+            generation,
             state: WireState::Rejected(cause),
+            ..
         } = event
         {
             let service = key(&domain.name, *remote);
             let runtime = state.as_ref();
-            if let Some(period) = period_in(runtime, &service)
+            if let Some((interest_period, sub_period)) = current_periods(runtime, &service)
                 && self.lanes.iter().any(|lane| {
-                    lane.receivers
-                        .get(&service)
-                        .is_some_and(|r| r.period == period)
+                    lane.receivers.get(&service).is_some_and(|r| {
+                        r.ledger
+                            .periods_match(Some(interest_period), Some(sub_period))
+                            && r.ledger
+                                .group_binding(*group)
+                                .is_some_and(|b| b.sd_generation == *generation)
+                    })
                 })
             {
-                runtime.record_failure("subscription_failures", serde_json::json!({
-                    "service":api(&service),"group":group,"stage":"sd_ack","reason":format!("{cause:?}")
-                }));
+                runtime.record_failure(
+                    "subscription_failures",
+                    serde_json::json!({
+                        "service": api(&service),
+                        "group": group,
+                        "stage": "sd_ack",
+                        "reason": format!("{cause:?}")
+                    }),
+                );
             }
         }
         for index in 0..self.lanes.len() {

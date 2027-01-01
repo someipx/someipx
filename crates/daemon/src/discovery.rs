@@ -7,7 +7,11 @@ use someipx_runtime::limits::*;
 use someipx_wire::protocol::ip_protocol;
 use someipx_wire::sd::option_type;
 
-use someipx_protocol::id::{ProviderTransport, ServiceKey as WireService};
+use someipx_protocol::id::{LocalOfferPeriod, ProviderTransport, ServiceKey as WireService};
+use someipx_protocol::offer::{
+    DesiredNetworkOffer, NetworkMulticastSpec, NetworkOfferAction, NetworkOfferSpec,
+    NetworkOfferTimingSpec, NetworkOfferTracker,
+};
 use someipx_protocol::sd::{
     DecodedSdMessage, FindTiming, OfferConfig, OfferRequirements, OfferTiming, OfferedGroupSpec,
     RemoteLoss, SdEvent, SdMachine, SdStatus, SubscriptionRejection, SubscriptionState,
@@ -261,13 +265,16 @@ fn sync_domain_policy(
 
 fn sync_gateway_readiness(
     domain: &Domain,
-    offered: &BTreeMap<ServiceKey, OfferedInstance>,
+    offered: &NetworkOfferTracker,
     ctx: &crate::context::WorkerContext,
     machine: &mut SdMachine,
 ) {
     let ready = offered
-        .keys()
-        .map(|k| (wire(k), ctx.gateway().udp_ready(&api(k))))
+        .offered_keys()
+        .map(|wk| {
+            let k = key(&domain.name, *wk);
+            (*wk, ctx.gateway().udp_ready(&api(&k)))
+        })
         .collect();
     machine.sync_service_udp_ready(ready);
     machine.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
@@ -275,13 +282,16 @@ fn sync_gateway_readiness(
 
 fn sync_driver_gateway_readiness(
     domain: &Domain,
-    offered: &BTreeMap<ServiceKey, OfferedInstance>,
+    offered: &NetworkOfferTracker,
     ctx: &crate::context::WorkerContext,
     driver: &mut DiscoveryDriver,
 ) {
     let ready = offered
-        .keys()
-        .map(|k| (wire(k), ctx.gateway().udp_ready(&api(k))))
+        .offered_keys()
+        .map(|wk| {
+            let k = key(&domain.name, *wk);
+            (*wk, ctx.gateway().udp_ready(&api(&k)))
+        })
         .collect();
     driver.sync_service_udp_ready(ready);
     driver.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
@@ -289,7 +299,7 @@ fn sync_driver_gateway_readiness(
 
 struct DaemonSync<'a> {
     domain: &'a Domain,
-    offered: &'a BTreeMap<ServiceKey, OfferedInstance>,
+    offered: &'a NetworkOfferTracker,
     ctx: &'a crate::context::WorkerContext,
     runtime: &'a Arc<someipx_runtime::Runtime>,
     bridge: &'a crate::event_bridge::Bridge,
@@ -316,152 +326,223 @@ impl DriverSync for DaemonSync<'_> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct OfferedInstance {
-    incarnation: u64,
-    config: someipx_config::EffectiveProvidedService,
+fn network_offer_spec(service: &someipx_config::EffectiveProvidedService) -> NetworkOfferSpec {
+    let event_transports = service
+        .events
+        .iter()
+        .map(|event| {
+            let transport = match event.transport {
+                someipx_config::Transport::Udp => ProviderTransport::Udp,
+                someipx_config::Transport::Tcp => ProviderTransport::Tcp,
+                someipx_config::Transport::Tls => ProviderTransport::Tls,
+                someipx_config::Transport::Dtls => ProviderTransport::Dtls,
+            };
+            (
+                event.id,
+                (transport, event.groups.iter().copied().collect()),
+            )
+        })
+        .collect();
+    let field_notifiers = service.fields.iter().filter_map(|f| f.notifier).collect();
+    let multicast_groups = service
+        .multicast_groups
+        .iter()
+        .map(|m| NetworkMulticastSpec {
+            group: m.group,
+            endpoint: m.endpoint,
+            threshold: m.threshold as usize,
+        })
+        .collect();
+    let policy = &service.offer_timing;
+    NetworkOfferSpec {
+        minor: service.minor,
+        ttl_seconds: service.ttl_seconds,
+        udp_port: service.udp_port,
+        tcp_port: service.tcp_port,
+        groups: service.groups.iter().flatten().copied().collect(),
+        event_transports,
+        field_notifiers,
+        multicast_groups,
+        offer_timing: NetworkOfferTimingSpec {
+            initial_delay_min_ms: policy.initial_delay_min_ms,
+            initial_delay_max_ms: policy.initial_delay_max_ms,
+            repetition_base_ms: policy.repetition_base_ms,
+            repetitions: u32::from(policy.repetitions),
+            cyclic_offer_ms: policy.cyclic_offer_ms,
+            request_response_min_ms: policy.request_response_min_ms,
+            request_response_max_ms: policy.request_response_max_ms,
+        },
+    }
 }
+
+/// Thin execution adapter for [`NetworkOfferTracker`].
+///
+/// Protocol eligibility, local incarnation changes, relevant spec changes, and
+/// withdraw-before-reoffer ordering are decided solely by `offer_tracker`; this
+/// function executes `DiscoveryDriver::withdraw`/`provide` and commits outcomes.
 fn reconcile_offers(
     domain: &Domain,
-    desired: &BTreeMap<ServiceKey, OfferedInstance>,
-    offered: &mut BTreeMap<ServiceKey, OfferedInstance>,
+    domain_available: bool,
+    desired_configs: &BTreeMap<
+        ServiceKey,
+        (
+            LocalOfferPeriod,
+            someipx_config::EffectiveProvidedService,
+            bool,
+        ),
+    >,
+    offer_tracker: &mut NetworkOfferTracker,
     driver: &mut DiscoveryDriver,
-    udp_ready: impl Fn(&ServiceKey) -> bool,
 ) {
-    let ready = |key: &ServiceKey, instance: &OfferedInstance| {
-        !instance
-            .config
-            .events
-            .iter()
-            .any(|event| event.transport == someipx_config::Transport::Udp)
-            || udp_ready(key)
-    };
-    // A final snapshot can contain the same key after a complete stop/start.
-    // Compare the local providing incarnation and effective definition, not
-    // just set membership; an unrelated configuration revision changes none.
-    let changed: Vec<_> = offered
+    let desired: BTreeMap<WireService, DesiredNetworkOffer> = desired_configs
         .iter()
-        .filter(|(key, instance)| desired.get(*key) != Some(instance) || !ready(key, instance))
-        .map(|(key, _)| key.clone())
+        .map(|(k, (local_offer_period, config, udp_ready))| {
+            (
+                wire(k),
+                DesiredNetworkOffer {
+                    local_offer_period: *local_offer_period,
+                    spec: network_offer_spec(config),
+                    udp_ready: *udp_ready,
+                },
+            )
+        })
         .collect();
-    for key in changed {
-        match driver.withdraw(wire(&key)) {
-            Ok(()) => {
-                log::info!(
-                    target: "network.sd",
-                    "event=offer_withdrawn domain={} svc=0x{:04x} inst=0x{:04x} major={}",
-                    domain.name,
-                    key.service_id,
-                    key.instance_id,
-                    key.major
-                );
-                offered.remove(&key);
-            }
-            Err(error) => {
-                static WITHDRAW_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = WITHDRAW_RATE.check() {
-                    log::warn!(
-                        target: "network.sd",
-                        "event=offer_withdraw_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
-                        domain.name,
-                        key.service_id,
-                        key.instance_id,
-                        key.major,
-                        someipx_observability::Suppressed(suppressed)
-                    );
+    let actions = offer_tracker.plan(domain_available, &desired);
+    for action in actions {
+        match action {
+            NetworkOfferAction::Withdraw(wk) => {
+                let k = key(&domain.name, wk);
+                match driver.withdraw(wk) {
+                    Ok(()) => {
+                        log::info!(
+                            target: "network.sd",
+                            "event=offer_withdrawn domain={} svc=0x{:04x} inst=0x{:04x} major={}",
+                            domain.name,
+                            k.service_id,
+                            k.instance_id,
+                            k.major
+                        );
+                        offer_tracker.commit_withdraw_accepted(wk);
+                    }
+                    Err(error) => {
+                        static WITHDRAW_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = WITHDRAW_RATE.check() {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=offer_withdraw_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
+                                domain.name,
+                                k.service_id,
+                                k.instance_id,
+                                k.major,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
+                    }
                 }
             }
-        }
-    }
-    for (key, instance) in desired {
-        if offered.contains_key(key) || !ready(key, instance) {
-            continue;
-        }
-        let service = &instance.config;
-        let mut endpoints = Vec::new();
-        if let Some(port) = service.udp_port {
-            endpoints.push(OptionValue::ip(domain.address, port, false, false));
-        }
-        if let Some(port) = service.tcp_port {
-            endpoints.push(OptionValue::ip(domain.address, port, true, false));
-        }
-        if endpoints.is_empty() {
-            continue;
-        }
-        let policy = &service.offer_timing;
-        let initial_ms = match someipx_transport::discovery::random_delay(
-            policy.initial_delay_min_ms,
-            policy.initial_delay_max_ms,
-        ) {
-            Ok(delay) => delay,
-            Err(error) => {
-                static INIT_DELAY_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = INIT_DELAY_RATE.check() {
-                    log::warn!(
-                        target: "network.sd",
-                        "event=initial_delay_unavailable domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
-                        domain.name,
-                        key.service_id,
-                        key.instance_id,
-                        key.major,
-                        someipx_observability::Suppressed(suppressed)
-                    );
+            NetworkOfferAction::Offer {
+                key: wk,
+                local_offer_period,
+            } => {
+                // If an earlier Withdraw in this pass failed, the old slot stays
+                // active and blocks starting a replacement until withdrawal succeeds.
+                if offer_tracker.is_offered(&wk) {
+                    continue;
                 }
-                continue;
-            }
-        };
-        let timing = OfferTiming {
-            initial_ms,
-            repetition_base_ms: policy.repetition_base_ms,
-            repetitions: policy.repetitions,
-            cyclic_ms: policy.cyclic_offer_ms,
-        };
-        // While an earlier Stop is queued or failed, provide refuses reuse of
-        // its slot. The new Initial Wait begins only after actual Stop delivery.
-        driver.set_offered_group_specs(wire(key), offered_group_specs_for_service(service));
-        driver.set_service_udp_ready(wire(key), udp_ready(key));
-        match driver.provide(
-            wire(key),
-            service.minor,
-            service.ttl_seconds,
-            endpoints,
-            service.groups.clone().unwrap_or_default(),
-            OfferConfig {
-                schedule: timing,
-                response_min_ms: policy.request_response_min_ms,
-                response_max_ms: policy.request_response_max_ms,
-            },
-        ) {
-            Ok(()) => {
-                log::info!(
-                    target: "network.sd",
-                    "event=offer_started domain={} svc=0x{:04x} inst=0x{:04x} major={} minor={} ttl={} incarnation={} cyclic_ms={}",
-                    domain.name,
-                    key.service_id,
-                    key.instance_id,
-                    key.major,
+                let k = key(&domain.name, wk);
+                let Some((_, service, udp_ready)) = desired_configs.get(&k) else {
+                    continue;
+                };
+                let mut endpoints = Vec::new();
+                if let Some(port) = service.udp_port {
+                    endpoints.push(OptionValue::ip(domain.address, port, false, false));
+                }
+                if let Some(port) = service.tcp_port {
+                    endpoints.push(OptionValue::ip(domain.address, port, true, false));
+                }
+                if endpoints.is_empty() {
+                    continue;
+                }
+                let policy = &service.offer_timing;
+                let initial_ms = match someipx_transport::discovery::random_delay(
+                    policy.initial_delay_min_ms,
+                    policy.initial_delay_max_ms,
+                ) {
+                    Ok(delay) => delay,
+                    Err(error) => {
+                        static INIT_DELAY_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = INIT_DELAY_RATE.check() {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=initial_delay_unavailable domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
+                                domain.name,
+                                k.service_id,
+                                k.instance_id,
+                                k.major,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
+                        continue;
+                    }
+                };
+                let timing = OfferTiming {
+                    initial_ms,
+                    repetition_base_ms: policy.repetition_base_ms,
+                    repetitions: policy.repetitions,
+                    cyclic_ms: policy.cyclic_offer_ms,
+                };
+                // While an earlier Stop is queued or failed, provide refuses reuse of
+                // its slot. The new Initial Wait begins only after actual Stop delivery.
+                driver.set_offered_group_specs(wk, offered_group_specs_for_service(service));
+                driver.set_service_udp_ready(wk, *udp_ready);
+                match driver.provide(
+                    wk,
                     service.minor,
                     service.ttl_seconds,
-                    instance.incarnation,
-                    policy.cyclic_offer_ms
-                );
-                offered.insert(key.clone(), instance.clone());
-            }
-            Err(error) => {
-                static PROVIDE_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = PROVIDE_RATE.check() {
-                    log::warn!(
-                        target: "network.sd",
-                        "event=offer_start_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
-                        domain.name,
-                        key.service_id,
-                        key.instance_id,
-                        key.major,
-                        someipx_observability::Suppressed(suppressed)
-                    );
+                    endpoints,
+                    service.groups.clone().unwrap_or_default(),
+                    OfferConfig {
+                        schedule: timing,
+                        response_min_ms: policy.request_response_min_ms,
+                        response_max_ms: policy.request_response_max_ms,
+                    },
+                ) {
+                    Ok(()) => {
+                        log::info!(
+                            target: "network.sd",
+                            "event=offer_started domain={} svc=0x{:04x} inst=0x{:04x} major={} minor={} ttl={} incarnation={} cyclic_ms={}",
+                            domain.name,
+                            k.service_id,
+                            k.instance_id,
+                            k.major,
+                            service.minor,
+                            service.ttl_seconds,
+                            local_offer_period.raw(),
+                            policy.cyclic_offer_ms
+                        );
+                        offer_tracker.commit_offer_accepted(
+                            wk,
+                            local_offer_period,
+                            desired[&wk].spec.clone(),
+                        );
+                    }
+                    Err(error) => {
+                        static PROVIDE_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = PROVIDE_RATE.check() {
+                            log::warn!(
+                                target: "network.sd",
+                                "event=offer_start_failed domain={} svc=0x{:04x} inst=0x{:04x} major={} error={error}{}",
+                                domain.name,
+                                k.service_id,
+                                k.instance_id,
+                                k.major,
+                                someipx_observability::Suppressed(suppressed)
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -771,7 +852,7 @@ async fn run(
         sd.subscription.retry_delay_ms,
         sd.subscription.retry_max
     );
-    let mut offered: BTreeMap<ServiceKey, OfferedInstance> = BTreeMap::new();
+    let mut offered = NetworkOfferTracker::new();
     let mut queries = BTreeSet::new();
     let mut known_minor = BTreeMap::new();
     // Identities only; endpoints and lifetime always come from the bounded SD engine.
@@ -896,20 +977,22 @@ async fn run(
                         major: service.major,
                     };
                     let config = effective.services.get(&key)?.clone();
-                    Some((
-                        key,
-                        OfferedInstance {
-                            incarnation,
-                            config,
-                        },
-                    ))
+                    let udp_ready = ctx.gateway().udp_ready(&api(&key));
+                    Some((key, (LocalOfferPeriod(incarnation), config, udp_ready)))
                 })
                 .collect();
-            reconcile_offers(&domain, &desired, &mut offered, &mut driver, |key| {
-                ctx.gateway().udp_ready(&api(key))
-            });
+            let domain_available =
+                !runtime.is_domain_paused(&domain.name) && ctx.host().online(&domain);
+            reconcile_offers(
+                &domain,
+                domain_available,
+                &desired,
+                &mut offered,
+                &mut driver,
+            );
             // Only acknowledge groups whose transport and Field initial capabilities exist.
-            for k in offered.keys() {
+            for wk in offered.offered_keys().copied().collect::<Vec<_>>() {
+                let k = &key(&domain.name, wk);
                 if let Some(service) = effective.services.get(k) {
                     let groups = service
                         .groups
@@ -1271,6 +1354,7 @@ async fn run(
                         key: remote,
                         group,
                         state,
+                        ..
                     } => {
                         let state_str = match state {
                             SubscriptionState::Pending => "pending",
@@ -1328,6 +1412,7 @@ async fn run(
                         key: remote,
                         group,
                         endpoint,
+                        ..
                     } => match endpoint {
                         Some(ep) => log::info!(
                             target: "network.sd",
@@ -1349,6 +1434,7 @@ async fn run(
                     SdEvent::PeerRestarted(_) | SdEvent::InitialValueRetry { .. } => {}
                 }
             }
+            bridge.sync_subscription_attempts(&domain.name, &runtime, &driver);
             sd_diagnostics.update(driver.status(), pending_discovery.len());
             reconcile_due = false;
             let idle_step = if desired.len() == offered.len() && pending_discovery.is_empty() {
@@ -1383,6 +1469,7 @@ async fn run(
                 }
             }
             _ = bridge.notified() => {
+                bridge.sync_subscription_attempts(&domain.name, &runtime, &driver);
                 if bridge.drain_receivers(&cached_routes, &runtime) {
                     reconcile_due = true;
                 }
@@ -1400,8 +1487,8 @@ async fn run(
             .discovered(api(&k), minor, false)
             .expect("removing discovery metadata cannot exhaust capacity");
     }
-    for (k, _) in offered {
-        let _ = driver.withdraw(wire(&k));
+    for wk in offered.offered_keys().copied().collect::<Vec<_>>() {
+        let _ = driver.withdraw(wk);
     }
     for k in discovered {
         routes.borrow_mut().remove(&k);

@@ -343,7 +343,7 @@ fn four_shards_concurrent_rr_and_events_scale_with_shard_encoded_handles() {
     assert_eq!(final_snap["pending_calls"], 0);
     for s in 0..4 {
         let shard = runtime.test_shard(s);
-        assert!(shard.resources.is_empty());
+        assert!(shard.registry.registrations().is_empty());
         assert!(shard.calls.is_empty());
     }
 }
@@ -520,7 +520,13 @@ fn multi_domain_app_concurrent_call_cancel_and_disconnect_uphold_single_outcome_
             }
         }
         assert!(
-            multi_caller.0.admission.lock().in_flight_ops.is_empty(),
+            multi_caller
+                .0
+                .admission
+                .lock()
+                .in_flight_ops_iter()
+                .next()
+                .is_none(),
             "all in-flight call entries must be cleared after disconnect"
         );
 
@@ -532,15 +538,16 @@ fn multi_domain_app_concurrent_call_cancel_and_disconnect_uphold_single_outcome_
         for s in 0..4 {
             let shard = runtime.test_shard(s);
             assert!(
-                shard.resources.is_empty(),
+                shard.registry.registrations().is_empty(),
                 "leaked resources on shard {s} in round {round}"
             );
             assert!(
                 shard.calls.is_empty(),
                 "leaked calls on shard {s} in round {round}"
             );
-            assert!(
-                shard.direct.grants.is_empty(),
+            assert_eq!(
+                shard.direct.grant_count(),
+                0,
                 "leaked direct grants on shard {s} in round {round}"
             );
         }
@@ -675,7 +682,7 @@ fn concurrent_set_authorizer_revokes_inflight_unlocked_direct_attachment_without
     }
     let snap = runtime.snapshot();
     assert_eq!(snap["direct"]["active_grants"], 0);
-    assert!(runtime.test_shard(2).direct.grants.is_empty());
+    assert_eq!(runtime.test_shard(2).direct.grant_count(), 0);
 
     runtime.disconnect(&caller);
     runtime.disconnect(&provider);
@@ -767,7 +774,11 @@ fn concurrent_pause_and_resume_on_one_shard_never_disturb_or_wake_other_shards()
         test_threads.push(std::thread::spawn(move || {
             b.wait();
             for _ in 0..50 {
-                let (changed, _sd_watch) = r.pause_domain_and_watch_sd(&dom0);
+                let (changed, _sd_watch) = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(r.pause_domain_and_watch_sd(dom0.clone()))
+                    .unwrap();
                 assert!(changed);
                 assert!(r.is_domain_paused(&dom0));
                 let (resumed, plans) = r.resume_domain(&dom0);
@@ -950,28 +961,50 @@ fn concurrent_snapshots_during_four_shard_churn_remain_consistent_without_deadlo
 #[test]
 fn sharded_quota_exact_fallback_and_publication_queue_domain_flood_isolation() {
     // Part A: ShardedQuota falls back to exact `needed` bytes when < QUOTA_CHUNK_BYTES remains globally.
-    let quota = crate::global::ShardedQuota::new(200 * 1024, QUOTA_CHUNK_BYTES);
+    let quota = crate::global::ShardedQuota::new(
+        someipx_observability::resource::ResourceKind::DaemonCentralizedCalls,
+        200 * 1024,
+        QUOTA_CHUNK_BYTES,
+    );
     let mut lease0 = crate::global::QuotaLease::default();
     let mut lease1 = crate::global::QuotaLease::default();
     let mut lease2 = crate::global::QuotaLease::default();
     let mut lease3 = crate::global::QuotaLease::default();
 
     // Shards 0, 1, 2 each lease one 64 KiB chunk (192 KiB total leased, leaving 8 KiB < 64 KiB chunk!).
-    assert!(lease0.try_acquire(&quota, 1024));
-    assert!(lease1.try_acquire(&quota, 1024));
-    assert!(lease2.try_acquire(&quota, 1024));
+    assert!(
+        lease0
+            .try_acquire(&quota, 1024, format_args!("test"))
+            .is_ok()
+    );
+    assert!(
+        lease1
+            .try_acquire(&quota, 1024, format_args!("test"))
+            .is_ok()
+    );
+    assert!(
+        lease2
+            .try_acquire(&quota, 1024, format_args!("test"))
+            .is_ok()
+    );
     assert_eq!(quota.leased(), 3 * QUOTA_CHUNK_BYTES); // 192 KiB leased, 8 KiB remaining
 
     // Shard 3 needs 6 KiB (< 8 KiB remaining, < 64 KiB chunk) — must succeed via exact `needed` fallback!
     assert!(
-        lease3.try_acquire(&quota, 6 * 1024),
+        lease3
+            .try_acquire(&quota, 6 * 1024, format_args!("test"))
+            .is_ok(),
         "near-ceiling request within remaining global quota must not false-OOM"
     );
     assert_eq!(lease3.reserved(), 6 * 1024);
     assert_eq!(quota.leased(), 198 * 1024);
 
     // Requesting 3 KiB more on Shard 3 exceeds the remaining 2 KiB and must accurately fail.
-    assert!(!lease3.try_acquire(&quota, 3 * 1024));
+    assert!(
+        lease3
+            .try_acquire(&quota, 3 * 1024, format_args!("test"))
+            .is_err()
+    );
 
     lease0.release(&quota, 1024);
     lease1.release(&quota, 1024);
@@ -982,58 +1015,8 @@ fn sharded_quota_exact_fallback_and_publication_queue_domain_flood_isolation() {
     // Part B: Two domains sharing a single shard (`W = 1`) — flooding Domain A cannot starve Domain B
     // AND `Event::Gap` is delivered strictly to Domain A's overflowing publisher, never to Domain B!
     let runtime = Runtime::new(123);
-    let key_a = svc("dom_a", 0x9001);
-    let key_b = svc("dom_b", 0x9002);
-
-    let (atx, arx) = channel(4096);
-    let pub_a = runtime.attach("pub-a".into(), atx).unwrap();
-    let Reply::Handle { handle: ev_a } = cmd_ok(
-        &runtime,
-        &pub_a,
-        &arx,
-        1,
-        Command::RegisterEvent {
-            service: key_a.clone(),
-            event: 0x8001,
-        },
-    ) else {
-        panic!("ev_a");
-    };
-    let _ = cmd_ok(
-        &runtime,
-        &pub_a,
-        &arx,
-        2,
-        Command::Provide {
-            service: key_a.clone(),
-        },
-    );
-
-    let (btx, brx) = channel(512);
-    let pub_b = runtime.attach("pub-b".into(), btx).unwrap();
-    let Reply::Handle { handle: ev_b } = cmd_ok(
-        &runtime,
-        &pub_b,
-        &brx,
-        1,
-        Command::RegisterEvent {
-            service: key_b.clone(),
-            event: 0x8001,
-        },
-    ) else {
-        panic!("ev_b");
-    };
-    let _ = cmd_ok(
-        &runtime,
-        &pub_b,
-        &brx,
-        2,
-        Command::Provide {
-            service: key_b.clone(),
-        },
-    );
-    while arx.try_recv().is_ok() {}
-    while brx.try_recv().is_ok() {}
+    let (pub_a, arx, ev_a) = publisher(&runtime, "dom_a", 0x9001);
+    let (pub_b, brx, ev_b) = publisher(&runtime, "dom_b", 0x9002);
 
     // Domain A floods 2,500 network publications without draining.
     for i in 0..2500u64 {
@@ -1075,15 +1058,848 @@ fn sharded_quota_exact_fallback_and_publication_queue_domain_flood_isolation() {
         );
     }
 
-    let taken_b = runtime.take_network_publications("dom_b", usize::MAX);
+    let (taken_b, more_b) = runtime.take_network_publications("dom_b", usize::MAX, usize::MAX);
+    assert!(!more_b);
     assert_eq!(
         taken_b.len(),
         100,
         "sibling domain B must retain guaranteed queue headroom despite domain A flood"
     );
-    let taken_a = runtime.take_network_publications("dom_a", usize::MAX);
+    let (taken_a, more_a) = runtime.take_network_publications("dom_a", usize::MAX, usize::MAX);
+    assert!(!more_a);
     assert_eq!(taken_a.len(), 2048);
 
     runtime.disconnect(&pub_a);
     runtime.disconnect(&pub_b);
+}
+
+#[test]
+fn sharded_quota_exact_borrow_800b_512b_boundary_and_over_release_protection() {
+    use crate::global::{QuotaLease, SessionQuota, ShardedQuota};
+    use someipx_wire::ByteBudget;
+
+    // Exact Codex boundary test: limit = 800 B, chunk = 512 B.
+    let quota = ShardedQuota::new(
+        someipx_observability::resource::ResourceKind::DaemonCentralizedCalls,
+        800,
+        512,
+    );
+    let mut shard1 = QuotaLease::default();
+    let mut shard2 = QuotaLease::default();
+
+    // Shard 1 acquires 400 B -> borrows full 512 B chunk; global remaining = 288 B.
+    assert!(
+        shard1
+            .try_acquire(&quota, 400, format_args!("test"))
+            .is_ok()
+    );
+    assert_eq!(shard1.used(), 400);
+    assert_eq!(shard1.reserved(), 512);
+    assert_eq!(quota.leased(), 512);
+
+    // Shard 2 acquires 256 B -> global remaining (288 B) < chunk (512 B) -> exact borrow 256 B.
+    assert!(
+        shard2
+            .try_acquire(&quota, 256, format_args!("test"))
+            .is_ok()
+    );
+    assert_eq!(shard2.used(), 256);
+    assert_eq!(shard2.reserved(), 256);
+    assert_eq!(quota.leased(), 768);
+
+    // Shard 2 requests 33 B (> 32 B remaining) -> must fail without mutating state.
+    assert!(
+        shard2
+            .try_acquire(&quota, 33, format_args!("test"))
+            .is_err()
+    );
+    assert_eq!(shard2.used(), 256);
+    assert_eq!(shard2.reserved(), 256);
+    assert_eq!(quota.leased(), 768);
+
+    // Shard 2 requests 32 B (== 32 B remaining) -> must succeed via exact borrow.
+    assert!(shard2.try_acquire(&quota, 32, format_args!("test")).is_ok());
+    assert_eq!(shard2.used(), 288);
+    assert_eq!(shard2.reserved(), 288);
+    assert_eq!(quota.leased(), 800);
+
+    // Illegal over-release on Shard 1 (401 > 400) must be rejected and preserve active usage.
+    assert_eq!(shard1.try_release(&quota, 401), Err((400, 401)));
+    assert_eq!(shard1.used(), 400);
+    assert_eq!(shard1.reserved(), 512);
+    assert_eq!(quota.leased(), 800);
+
+    // Arithmetic overflow on try_acquire fails cleanly without mutating state.
+    assert!(
+        shard1
+            .try_acquire(&quota, usize::MAX, format_args!("test"))
+            .is_err()
+    );
+    assert_eq!(shard1.used(), 400);
+    assert_eq!(quota.leased(), 800);
+
+    // Release all active objects -> exact return to 0 across both shards and global pool.
+    assert_eq!(shard1.try_release(&quota, 400), Ok(()));
+    assert_eq!(shard1.used(), 0);
+    assert_eq!(shard1.reserved(), 0);
+    assert_eq!(quota.leased(), 288);
+
+    assert_eq!(shard2.try_release(&quota, 256), Ok(()));
+    assert_eq!(shard2.used(), 32);
+    assert_eq!(shard2.reserved(), 288);
+    assert_eq!(shard2.try_release(&quota, 32), Ok(()));
+    assert_eq!(shard2.used(), 0);
+    assert_eq!(shard2.reserved(), 0);
+    assert_eq!(quota.leased(), 0);
+
+    // SessionQuota atomic underflow protection & linear permit concurrency check.
+    let sq = Arc::new(SessionQuota::new(ByteBudget::new(4096), 4));
+    assert_eq!(sq.pending_calls_used(), 0);
+    assert_eq!(sq.try_release_pending_call_for_test(), Err(()));
+    assert_eq!(sq.pending_calls_used(), 0);
+
+    let p1 = sq.try_acquire_pending_call().unwrap();
+    let p2 = sq.try_acquire_pending_call().unwrap();
+    assert_eq!(sq.pending_calls_used(), 2);
+    drop(p1);
+    assert_eq!(sq.pending_calls_used(), 1);
+    drop(p2);
+    assert_eq!(sq.pending_calls_used(), 0);
+    assert_eq!(sq.try_release_pending_call_for_test(), Err(()));
+    assert_eq!(sq.pending_calls_used(), 0);
+
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let sq = Arc::clone(&sq);
+            let max_seen = Arc::clone(&max_seen);
+            scope.spawn(move || {
+                for _ in 0..500 {
+                    if let Ok(permit) = sq.try_acquire_pending_call() {
+                        let used = sq.pending_calls_used();
+                        max_seen.fetch_max(used, Ordering::Relaxed);
+                        assert!(used <= 4);
+                        std::thread::yield_now();
+                        drop(permit);
+                    }
+                }
+            });
+        }
+    });
+    assert!(max_seen.load(Ordering::Relaxed) <= 4);
+    assert_eq!(sq.pending_calls_used(), 0);
+}
+
+#[test]
+fn stage6a_runtime_mixed_workload_two_shards_background_and_recovery() {
+    let domains = distinct_shard_domains(2);
+    let dom0 = domains[0].clone();
+    let dom1 = domains[1].clone();
+    assert_eq!(someipx_config::domain_worker(&dom0, 2), 0);
+    assert_eq!(someipx_config::domain_worker(&dom1, 2), 1);
+
+    // Independently derive full in-flight weight `W` for a 500 B centralized request
+    // on `dom0` from a 5-byte local application name ("app-a" / "app-c" / "app-d").
+    let meta_w = std::mem::size_of::<someipx_protocol::call::CentralizedCallRecord>()
+        + std::mem::size_of::<PendingCallResources>()
+        + 128
+        + 2 * dom0.len()
+        + "app-a".len();
+    let w = meta_w + 500;
+    assert!(w >= 512, "W ({w}) must be >= chunk (512)");
+    assert!(
+        meta_w > 100,
+        "zero-payload metadata weight must exceed 100 B"
+    );
+
+    let field_bg = 1_000 + 128; // 1,128 B
+    let pub_bg = 600usize;
+    let runtime = Runtime::with_config(
+        61,
+        RuntimeConfig {
+            worker_count: 2,
+            quota_chunk_bytes: 512,
+            max_session_memory_bytes: field_bg + w + 100,
+            max_session_pending_calls: 2,
+            calls_quota_bytes: pub_bg + 2 * w + 100,
+            ..RuntimeConfig::default()
+        },
+    );
+
+    let key0 = svc(&dom0, 0x5100);
+    let key1 = svc(&dom1, 0x5200);
+
+    // Provider P0 on shard 0 handles method 1.
+    let (p0tx, p0rx) = channel(64);
+    let prov0 = runtime.attach("prov0".into(), p0tx).unwrap();
+    let _ = cmd_ok(
+        &runtime,
+        &prov0,
+        &p0rx,
+        1,
+        Command::RegisterMethod {
+            service: key0.clone(),
+            method: 1,
+        },
+    );
+    let _ = cmd_ok(
+        &runtime,
+        &prov0,
+        &p0rx,
+        2,
+        Command::Provide {
+            service: key0.clone(),
+        },
+    );
+
+    // Background 1: Session A holds real Field F1 (1,000 B + 128 B = 1,128 B) on shard 0.
+    let (atx, arx) = channel(64);
+    let app_a = runtime.attach("app-a".into(), atx).unwrap();
+    let Reply::Handle { handle: field_h } = cmd_ok(
+        &runtime,
+        &app_a,
+        &arx,
+        1,
+        Command::RegisterField {
+            service: svc(&dom0, 0x5101),
+            field: 1,
+            getter: Some(2),
+            setter: None,
+            notifier: None,
+            initial: Some(vec![0xaa; 1_000].into()),
+            initial_wire_prefix: None,
+        },
+    ) else {
+        panic!("expected field handle");
+    };
+    assert_eq!(app_a.0.session_quota.memory_used(), field_bg);
+    assert_eq!(app_a.0.session_quota.pending_calls_used(), 0);
+
+    // Background 2: Session B publishes real 600 B event P1 queued on shard 1.
+    let (btx, brx) = channel(64);
+    let app_b = runtime.attach("app-b".into(), btx).unwrap();
+    let Reply::Handle { handle: ev_h } = cmd_ok(
+        &runtime,
+        &app_b,
+        &brx,
+        1,
+        Command::RegisterEvent {
+            service: key1.clone(),
+            event: 0x8001,
+        },
+    ) else {
+        panic!("expected event handle");
+    };
+    let _ = cmd_ok(
+        &runtime,
+        &app_b,
+        &brx,
+        2,
+        Command::Provide {
+            service: key1.clone(),
+        },
+    );
+    let _ = cmd_ok(
+        &runtime,
+        &app_b,
+        &brx,
+        3,
+        Command::Publish {
+            handle: ev_h,
+            payload: vec![0xbb; pub_bg].into(),
+            wire_prefix: None,
+        },
+    );
+    {
+        let s0 = runtime.test_shard(0);
+        let s1 = runtime.test_shard(1);
+        assert_eq!(s0.calls_lease.used(), 0);
+        assert_eq!(s0.calls_lease.reserved(), 0);
+        assert_eq!(s1.calls_lease.used(), pub_bg);
+        assert_eq!(s1.calls_lease.reserved(), pub_bg);
+        assert_eq!(runtime.global.calls_quota.leased(), pub_bg);
+    }
+
+    // Sibling callers C and D (same 5-byte name length -> identical weight W on dom0).
+    let (ctx, crx) = channel(64);
+    let app_c = runtime.attach("app-c".into(), ctx).unwrap();
+    let (dtx, drx) = channel(64);
+    let app_d = runtime.attach("app-d".into(), dtx).unwrap();
+    while p0rx.try_recv().is_ok() {}
+    while arx.try_recv().is_ok() {}
+    while crx.try_recv().is_ok() {}
+    while drx.try_recv().is_ok() {}
+
+    // Step 1: A sends RR1 (500 B, weight W) on shard 0 -> admitted.
+    send_cmd(
+        &runtime,
+        &app_a,
+        10,
+        Command::Call {
+            service: key0.clone(),
+            method: 1,
+            payload: vec![1u8; 500].into(),
+            timeout_ms: 5_000,
+            fire_and_forget: false,
+            wire_prefix: None,
+        },
+    );
+    let rr1_token = match p0rx.recv().unwrap() {
+        ServerMessage::Event(Event::Invocation { token, .. }) => token,
+        other => panic!("expected Invocation for RR1, got {other:?}"),
+    };
+    assert_eq!(app_a.0.session_quota.pending_calls_used(), 1);
+    assert_eq!(app_a.0.session_quota.memory_used(), field_bg + w);
+    assert_eq!(runtime.inspect().retained_field_bytes_total, field_bg);
+    {
+        let s0 = runtime.test_shard(0);
+        assert_eq!(s0.calls.len(), 1);
+        assert_eq!(s0.call_resources.len(), 1);
+        assert_eq!(s0.calls_lease.used(), w);
+        assert_eq!(s0.calls_lease.reserved(), w);
+        assert_eq!(runtime.global.calls_quota.leased(), pub_bg + w);
+    }
+
+    // Step 2: While RR1 is in-flight, A submits RR2 (weight meta_w > 100 and < session limit).
+    // Session call slot is acquired (1 -> 2), session memory fails, call slot rolls back to 1.
+    send_cmd(
+        &runtime,
+        &app_a,
+        11,
+        Command::Call {
+            service: key0.clone(),
+            method: 1,
+            payload: Payload::new(),
+            timeout_ms: 5_000,
+            fire_and_forget: false,
+            wire_prefix: None,
+        },
+    );
+    let rr2_err = match arx.recv().unwrap() {
+        ServerMessage::Result { id: 11, result } => result.unwrap_err(),
+        other => panic!("expected RR2 rejection, got {other:?}"),
+    };
+    assert_eq!(rr2_err.code, ErrorCode::ResourceExhausted);
+    assert_eq!(rr2_err.resource_cause, Some(ResourceCause::BytesExhausted));
+    assert_eq!(app_a.0.session_quota.pending_calls_used(), 1);
+    assert_eq!(app_a.0.session_quota.memory_used(), field_bg + w);
+    assert_eq!(runtime.test_shard(0).calls_lease.used(), w);
+    assert_eq!(runtime.global.calls_quota.leased(), pub_bg + w);
+    assert!(p0rx.try_recv().is_err());
+
+    // Step 3: Keeping RR1 in-flight, same-shard sibling C sends RR3 (500 B, weight W) -> admitted.
+    // Global remaining becomes exactly 100 B.
+    send_cmd(
+        &runtime,
+        &app_c,
+        20,
+        Command::Call {
+            service: key0.clone(),
+            method: 1,
+            payload: vec![3u8; 500].into(),
+            timeout_ms: 5_000,
+            fire_and_forget: false,
+            wire_prefix: None,
+        },
+    );
+    let _rr3_token = match p0rx.recv().unwrap() {
+        ServerMessage::Event(Event::Invocation { token, .. }) => token,
+        other => panic!("expected Invocation for RR3, got {other:?}"),
+    };
+    assert_eq!(app_c.0.session_quota.pending_calls_used(), 1);
+    assert_eq!(app_c.0.session_quota.memory_used(), w);
+    {
+        let s0 = runtime.test_shard(0);
+        assert_eq!(s0.calls.len(), 2);
+        assert_eq!(s0.call_resources.len(), 2);
+        assert_eq!(s0.calls_lease.used(), 2 * w);
+        assert_eq!(s0.calls_lease.reserved(), 2 * w);
+        assert_eq!(runtime.global.calls_quota.leased(), pub_bg + 2 * w);
+    }
+
+    // Step 4: Independent caller D (full session headroom) hits global calls_quota -> both session
+    // layers (pending_calls AND session_memory) roll back to 0.
+    send_cmd(
+        &runtime,
+        &app_d,
+        30,
+        Command::Call {
+            service: key0.clone(),
+            method: 1,
+            payload: Payload::new(),
+            timeout_ms: 5_000,
+            fire_and_forget: false,
+            wire_prefix: None,
+        },
+    );
+    let rr4_err = match drx.recv().unwrap() {
+        ServerMessage::Result { id: 30, result } => result.unwrap_err(),
+        other => panic!("expected RR4 global rejection, got {other:?}"),
+    };
+    assert_eq!(rr4_err.code, ErrorCode::ResourceExhausted);
+    assert_eq!(rr4_err.resource_cause, Some(ResourceCause::BytesExhausted));
+    assert_eq!(app_d.0.session_quota.pending_calls_used(), 0);
+    assert_eq!(app_d.0.session_quota.memory_used(), 0);
+    assert_eq!(runtime.test_shard(0).calls_lease.used(), 2 * w);
+    assert_eq!(runtime.global.calls_quota.leased(), pub_bg + 2 * w);
+
+    // Step 5: Provider replies to RR1. Quota releases immediately upon call removal WITHOUT waiting
+    // for caller A to consume the result from `arx`!
+    send_cmd(
+        &runtime,
+        &prov0,
+        100,
+        Command::Reply {
+            confirm: true,
+            sdk_failure: None,
+            timing: None,
+            token: rr1_token,
+            message_type: message_type::RESPONSE,
+            return_code: return_code::OK,
+            payload: vec![9u8; 64].into(),
+            wire_prefix: None,
+        },
+    );
+    assert_eq!(app_a.0.session_quota.pending_calls_used(), 0);
+    assert_eq!(app_a.0.session_quota.memory_used(), field_bg);
+    {
+        let s0 = runtime.test_shard(0);
+        assert_eq!(s0.calls_lease.used(), w);
+        // Chunk return rule: slack = 2W - W = W; if slack >= 2*512 returns slack - 512, else keeps 2W.
+        let expected_reserved = if w >= 1024 { w + 512 } else { 2 * w };
+        assert_eq!(s0.calls_lease.reserved(), expected_reserved);
+        assert_eq!(
+            runtime.global.calls_quota.leased(),
+            pub_bg + expected_reserved
+        );
+    }
+    // Now consume RR1's result from `arx` (proving it was sitting unread while quota was already freed).
+    assert!(matches!(
+        arx.recv().unwrap(),
+        ServerMessage::Result { id: 10, result: Ok(Reply::Response { payload, .. }) } if payload.len() == 64
+    ));
+
+    // Consume provider's confirm ack for Reply 100 before Step 7.
+    assert!(matches!(
+        p0rx.recv().unwrap(),
+        ServerMessage::Result {
+            id: 100,
+            result: Ok(Reply::Accepted)
+        }
+    ));
+
+    // Step 6: Cancel RR3 (plus duplicate cancel) -> shard 0 used drops to 0 and returns FULL lease.
+    let _ = cmd_ok(
+        &runtime,
+        &app_c,
+        &crx,
+        21,
+        Command::Cancel {
+            operation: 20,
+            deadline_elapsed: false,
+        },
+    );
+    let _ = cmd_ok(
+        &runtime,
+        &app_c,
+        &crx,
+        22,
+        Command::Cancel {
+            operation: 20,
+            deadline_elapsed: false,
+        },
+    );
+    assert_eq!(app_c.0.session_quota.pending_calls_used(), 0);
+    assert_eq!(app_c.0.session_quota.memory_used(), 0);
+    {
+        let s0 = runtime.test_shard(0);
+        assert_eq!(s0.calls.len(), 0);
+        assert_eq!(s0.call_resources.len(), 0);
+        assert_eq!(s0.calls_lease.used(), 0);
+        assert_eq!(s0.calls_lease.reserved(), 0);
+        assert_eq!(runtime.global.calls_quota.leased(), pub_bg);
+        assert_eq!(app_a.0.session_quota.memory_used(), field_bg);
+    }
+
+    // Step 7: With background F1 and P1 STILL alive, A retries RR5 (500 B) and succeeds.
+    send_cmd(
+        &runtime,
+        &app_a,
+        12,
+        Command::Call {
+            service: key0.clone(),
+            method: 1,
+            payload: vec![5u8; 500].into(),
+            timeout_ms: 5_000,
+            fire_and_forget: false,
+            wire_prefix: None,
+        },
+    );
+    let rr5_token = match p0rx.recv().unwrap() {
+        ServerMessage::Event(Event::Invocation { token, .. }) => token,
+        other => panic!("expected Invocation for RR5, got {other:?}"),
+    };
+    send_cmd(
+        &runtime,
+        &prov0,
+        101,
+        Command::Reply {
+            confirm: false,
+            sdk_failure: None,
+            timing: None,
+            token: rr5_token,
+            message_type: message_type::RESPONSE,
+            return_code: return_code::OK,
+            payload: Payload::new(),
+            wire_prefix: None,
+        },
+    );
+    assert!(matches!(
+        arx.recv().unwrap(),
+        ServerMessage::Result {
+            id: 12,
+            result: Ok(Reply::Response { .. })
+        }
+    ));
+    assert_eq!(app_a.0.session_quota.memory_used(), field_bg);
+    assert_eq!(runtime.global.calls_quota.leased(), pub_bg);
+
+    // Step 8: Unload background F1 and P1 and disconnect all -> every pool returns strictly to 0.
+    let _ = cmd_ok(
+        &runtime,
+        &app_a,
+        &arx,
+        13,
+        Command::Release { handle: field_h },
+    );
+    assert_eq!(app_a.0.session_quota.memory_used(), 0);
+    let (taken_p1, more_p1) = runtime.take_network_publications(&dom1, 16, usize::MAX);
+    assert!(!more_p1);
+    assert_eq!(taken_p1.len(), 1);
+    drop(taken_p1);
+    assert_eq!(runtime.global.calls_quota.leased(), 0);
+    assert_eq!(runtime.test_shard(1).calls_lease.used(), 0);
+    assert_eq!(runtime.test_shard(1).calls_lease.reserved(), 0);
+
+    for sess in [&app_a, &app_b, &app_c, &app_d, &prov0] {
+        runtime.disconnect(sess);
+    }
+    assert_eq!(runtime.global.registry_quota.leased(), 0);
+    assert_eq!(runtime.global.calls_quota.leased(), 0);
+    for s in 0..2 {
+        let shard = runtime.test_shard(s);
+        assert_eq!(shard.registry_lease.used(), 0);
+        assert_eq!(shard.registry_lease.reserved(), 0);
+        assert_eq!(shard.calls_lease.used(), 0);
+        assert_eq!(shard.calls_lease.reserved(), 0);
+    }
+}
+
+fn publisher(runtime: &Runtime, domain: &str, id: u16) -> (SessionHandle, SyncReceiver, u64) {
+    let (tx, rx) = channel(4096);
+    let app = runtime.attach(domain.to_owned(), tx).unwrap();
+    let service = svc(domain, id);
+    let Reply::Handle { handle } = cmd_ok(
+        runtime,
+        &app,
+        &rx,
+        1,
+        Command::RegisterEvent {
+            service: service.clone(),
+            event: 0x8001,
+        },
+    ) else {
+        panic!("event handle expected")
+    };
+    cmd_ok(runtime, &app, &rx, 2, Command::Provide { service });
+    while rx.try_recv().is_ok() {}
+    (app, rx, handle)
+}
+
+fn publish_bytes(runtime: &Runtime, app: &SessionHandle, id: u64, handle: u64, len: usize) {
+    send_cmd(
+        runtime,
+        app,
+        id,
+        Command::Publish {
+            handle,
+            payload: Payload::from(vec![1; len]),
+            wire_prefix: None,
+        },
+    );
+}
+
+fn gaps(rx: &SyncReceiver) -> u64 {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|msg| match msg {
+            ServerMessage::Event(Event::Gap { dropped }) => dropped,
+            ServerMessage::Result {
+                result: Err(err), ..
+            } => panic!("{err:?}"),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn publication_protected_share_reclaims_only_borrowed_work() {
+    const M: usize = 1024 * 1024;
+    for late in [false, true] {
+        for (a_len, b_len, reclaim) in [
+            (6 * M - 1, 2 * M, false),
+            (6 * M, 2 * M, false),
+            (6 * M + 1, 2 * M, true),
+            (7 * M, M + 1, true),
+            (8 * M, 64, true),
+        ] {
+            let r = Runtime::new(123);
+            let (a, arx, ea) = publisher(&r, "a", 0x9001);
+            let other = (!late).then(|| publisher(&r, "b", 0x9002));
+            publish_bytes(&r, &a, 3, ea, a_len);
+            assert_eq!(r.test_sole_shard().network_publications.bytes, a_len);
+            assert_eq!(a.0.session_quota.memory_used(), a_len);
+            let (b, brx, eb) = other.unwrap_or_else(|| publisher(&r, "b", 0x9002));
+            publish_bytes(&r, &b, 3, eb, b_len);
+            assert_eq!(gaps(&arx), u64::from(reclaim));
+            assert_eq!(gaps(&brx), 0);
+            let kept = if reclaim { 0 } else { a_len };
+            assert_eq!(r.test_sole_shard().network_publications.bytes, kept + b_len);
+            assert_eq!(a.0.session_quota.memory_used(), kept);
+            let (batch, more) = r.take_network_publications("b", 1, 63);
+            assert!(!more);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].payload.len(), b_len);
+            assert_eq!(b.0.session_quota.memory_used(), b_len);
+            drop(batch);
+            assert_eq!(b.0.session_quota.memory_used(), 0);
+            let (batch, more) = r.take_network_publications("a", 1, 1);
+            assert!(!more);
+            assert_eq!(batch.len(), usize::from(!reclaim));
+            assert_eq!(r.global.calls_quota.leased(), 0);
+            drop(batch);
+            assert_eq!(a.0.session_quota.memory_used(), 0);
+        }
+    }
+}
+
+#[test]
+fn publication_weight_and_invalidation_preserve_outstanding_batch() {
+    let r = Runtime::new(123);
+    let (a, rx, ea) = publisher(&r, "a", 0x9001);
+    for (i, len) in [0, 1, 63, 64, 65].into_iter().enumerate() {
+        publish_bytes(&r, &a, 3 + i as u64, ea, len);
+    }
+    assert_eq!(gaps(&rx), 0);
+    assert_eq!(r.test_sole_shard().network_publications.bytes, 321);
+    assert_eq!(a.0.session_quota.memory_used(), 321);
+    let (batch, more) = r.take_network_publications("a", 10, 127);
+    assert!(more);
+    assert_eq!(batch.len(), 1);
+    assert!(batch[0].payload.is_empty());
+    assert!(batch[0].validity.is_valid());
+    assert_eq!(
+        r.test_sole_shard().network_publications.domains["a"].bytes,
+        257
+    );
+    r.disconnect(&a);
+    assert!(!batch[0].validity.is_valid());
+    assert_eq!(r.test_sole_shard().network_publications.bytes, 0);
+    assert_eq!(r.global.calls_quota.leased(), 0);
+    assert_eq!(a.0.session_quota.memory_used(), 64);
+    drop(batch);
+    assert_eq!(a.0.session_quota.memory_used(), 0);
+}
+
+#[test]
+fn publication_global_rejection_recovers_on_drain_without_rr() {
+    let r = Runtime::with_config(
+        123,
+        crate::global::RuntimeConfig {
+            calls_quota_bytes: 65536,
+            max_session_memory_bytes: 65536,
+            ..Default::default()
+        },
+    );
+    let (a, _arx, ea) = publisher(&r, "a", 0x9001);
+    let (b, brx, eb) = publisher(&r, "b", 0x9002);
+    publish_bytes(&r, &a, 3, ea, 65536);
+    publish_bytes(&r, &b, 3, eb, 500);
+    let pool = &r.global.calls_quota;
+    assert!(pool.rejections.has_active());
+    assert_eq!(b.0.session_quota.memory_used(), 0);
+    assert!(r.take_network_publications("b", 1, 500).0.is_empty());
+    drop(r.take_network_publications("a", 1, 65536));
+    assert_eq!(pool.leased(), 0);
+    assert!(!pool.rejections.has_active());
+    publish_bytes(&r, &b, 4, eb, 500);
+    let (batch, more) = r.take_network_publications("b", 1, 500);
+    assert!(!more);
+    assert_eq!(batch.len(), 1);
+    assert!(
+        matches!(brx.try_recv().unwrap(),ServerMessage::Result{id:3,result:Err(e)} if e.code==ErrorCode::ResourceExhausted)
+    );
+    assert!(matches!(
+        brx.try_recv().unwrap(),
+        ServerMessage::Result {
+            id: 4,
+            result: Ok(Reply::Accepted)
+        }
+    ));
+    drop(batch);
+    assert_eq!(pool.leased(), 0);
+    assert!(!pool.rejections.has_active());
+}
+
+#[test]
+fn publication_reclaim_coalesces_gaps_and_preserves_fifo() {
+    const M: usize = 1024 * 1024;
+    let r = Runtime::new(123);
+    let (a, arx, ea) = publisher(&r, "a", 0x9001);
+    publish_bytes(&r, &a, 3, ea, 2 * M);
+    publish_bytes(&r, &a, 4, ea, 4 * M);
+    for i in 0..130 {
+        publish_bytes(&r, &a, 5 + i, ea, 1);
+    }
+    assert_eq!(gaps(&arx), 0);
+    let (b, brx, eb) = publisher(&r, "b", 0x9002);
+    publish_bytes(&r, &b, 3, eb, 2 * M);
+    // A single reclaim must not fill a previously empty 128-slot event lane.
+    let dropped: Vec<_> = std::iter::from_fn(|| arx.try_recv().ok())
+        .filter_map(|msg| match msg {
+            ServerMessage::Event(Event::Gap { dropped }) => Some(dropped),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dropped, vec![130]);
+    assert_eq!(gaps(&brx), 0);
+    assert_eq!(a.0.session_quota.memory_used(), 6 * M);
+    assert_eq!(r.test_sole_shard().network_publications.bytes, 8 * M);
+    let (batch, more) = r.take_network_publications("a", 2, 8 * M);
+    assert!(!more);
+    assert_eq!(
+        batch.iter().map(|p| p.payload.len()).collect::<Vec<_>>(),
+        [2 * M, 4 * M]
+    );
+    drop(batch);
+    assert_eq!(a.0.session_quota.memory_used(), 0);
+    assert_eq!(r.take_network_publications("b", 1, 2 * M).0.len(), 1);
+    assert_eq!(b.0.session_quota.memory_used(), 0);
+    assert_eq!(r.global.calls_quota.leased(), 0);
+}
+
+#[test]
+fn full_owner_queue_preserves_close_ack_and_rejects_stale_work() {
+    use std::task::{Context, Waker};
+    for fail_owner in [false, true] {
+        let r = Arc::new(Runtime::with_shards(7, 2));
+        let domains = distinct_shard_domains(2);
+        let (tx, rx) = channel(16);
+        let session = r.attach("owner-client".into(), tx).unwrap();
+        for (index, domain) in domains.iter().enumerate() {
+            cmd_ok(
+                &r,
+                &session,
+                &rx,
+                1 + index as u64,
+                Command::RegisterMethod {
+                    service: svc(domain, 0x4311),
+                    method: 1,
+                },
+            );
+        }
+        let (tx, other) = channel(16);
+        let sibling = r.attach("sibling".into(), tx).unwrap();
+        cmd_ok(
+            &r,
+            &sibling,
+            &other,
+            1,
+            Command::RegisterMethod {
+                service: svc(&domains[1], 0x4312),
+                method: 1,
+            },
+        );
+        let (ready, started) = std::sync::mpsc::channel();
+        let (release, go) = std::sync::mpsc::channel();
+        let rt = r.clone();
+        let worker = std::thread::spawn(move || {
+            let mut driver = rt.bind_shard(1);
+            ready.send(()).unwrap();
+            go.recv().unwrap();
+            if !fail_owner {
+                let reactor = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                // Exactly one close, plus one full data queue, in either order.
+                for _ in 0..=WORKER_INBOX_ITEMS {
+                    reactor.block_on(driver.step());
+                }
+            }
+        });
+        started.recv().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let weight = someipx_ipc::IPC_QUEUE_BYTES / WORKER_INBOX_ITEMS;
+        let mut submitted = Vec::new();
+        for n in 0..=WORKER_INBOX_ITEMS {
+            let req = Request {
+                id: 3 + n as u64,
+                session: Some(*session),
+                command: Command::RegisterMethod {
+                    service: svc(&domains[1], 0x4311),
+                    method: 2 + n as u16,
+                },
+            };
+            let mut future = Box::pin(r.dispatch_ipc(&session, req, None, weight));
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            submitted.push(future);
+        }
+        let metrics = || r.runtime_lock_metrics()["shards"][1]["execution"].clone();
+        assert_eq!(metrics()["queued"], WORKER_INBOX_ITEMS);
+        assert_eq!(metrics()["bytes"], someipx_ipc::IPC_QUEUE_BYTES);
+        drop(submitted.pop()); // cancelled while waiting for byte capacity
+        r.disconnect(&session);
+        r.disconnect(&session);
+        assert_eq!(session.0.cleaning.load(Ordering::Acquire), 2);
+        assert_eq!(metrics()["closing"], 1);
+        assert_eq!(
+            r.attach("owner-client".into(), channel(4).0)
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        let mut done = Box::pin(session.disconnected());
+        assert!(done.as_mut().poll(&mut cx).is_pending());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(done.as_mut().poll(&mut cx).is_ready());
+        assert!(
+            Box::pin(r.worker_failure())
+                .as_mut()
+                .poll(&mut cx)
+                .is_ready()
+        );
+        for mut future in submitted {
+            let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) else {
+                panic!("stranded sender")
+            };
+            if fail_owner {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Disconnected)
+            } else {
+                result.unwrap();
+            }
+        }
+        assert_eq!(metrics()["queued"], 0);
+        assert_eq!(metrics()["bytes"], 0);
+        assert_eq!(metrics()["closing"], 0);
+        assert_eq!(metrics()["cleanups"], 1);
+        assert_eq!(r.inspect().shards[1].resource_count, 1);
+        let fresh = r.attach("owner-client".into(), channel(4).0).unwrap();
+        assert_ne!(session.id, fresh.id);
+        r.disconnect(&fresh);
+        r.shutdown();
+        let view = r.inspect();
+        assert_eq!(view.active_sessions, 0);
+        assert_eq!(view.registry_quota.total_shard_used_bytes, 0);
+        assert_eq!(view.calls_quota.total_shard_used_bytes, 0);
+    }
 }

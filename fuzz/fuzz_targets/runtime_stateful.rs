@@ -388,7 +388,10 @@ fn drain_and_check_invariants(
                 ServerMessage::Result { id, result } => {
                     if submitted_calls.contains_key(&(sid, id)) {
                         let dup = completed_calls.insert((sid, id), result);
-                        assert!(dup.is_none(), "double completion for proxy call ({sid}, {id})");
+                        assert!(
+                            dup.is_none(),
+                            "double completion for proxy call ({sid}, {id})"
+                        );
                     }
                 }
                 ServerMessage::Event(Event::Invocation {
@@ -411,7 +414,10 @@ fn drain_and_check_invariants(
                 && submitted_calls.contains_key(&(sid, id))
             {
                 let dup = completed_calls.insert((sid, id), result);
-                assert!(dup.is_none(), "double completion for inbound call ({sid}, {id})");
+                assert!(
+                    dup.is_none(),
+                    "double completion for inbound call ({sid}, {id})"
+                );
             }
         }
     }
@@ -440,7 +446,10 @@ fn drain_and_check_invariants(
     assert!(snap.calls_quota.global_leased_bytes <= snap.calls_quota.limit_bytes);
 
     for shard in &snap.shards {
-        assert_eq!(shard.registry_used_bytes, shard.exact_resource_charged_bytes);
+        assert_eq!(
+            shard.registry_used_bytes,
+            shard.exact_resource_charged_bytes
+        );
         assert!(shard.registry_used_bytes <= shard.registry_reserved_bytes);
         if shard.registry_used_bytes == 0 {
             assert_eq!(shard.registry_reserved_bytes, 0);
@@ -464,8 +473,7 @@ fuzz_target!(|data: &[u8]| {
     let c = contracts();
     let worker_count = 1 + usize::from(data[0] % 4);
     let quota_chunk_bytes = 512 * (1 + usize::from(data[1] % 4));
-    let registry_quota_bytes =
-        1536 + usize::from(u16::from_le_bytes([data[2], data[3]]) % 12_288);
+    let registry_quota_bytes = 1536 + usize::from(u16::from_le_bytes([data[2], data[3]]) % 12_288);
     let calls_quota_bytes = 1536 + usize::from(u16::from_le_bytes([data[4], data[5]]) % 12_288);
 
     let base = Instant::now();
@@ -473,7 +481,7 @@ fuzz_target!(|data: &[u8]| {
     let clock_reader = Arc::clone(&clock_ms);
     let allow_direct = Arc::new(AtomicBool::new(true));
 
-    let runtime = Runtime::with_config(
+    let runtime = Arc::new(Runtime::with_config(
         42,
         RuntimeConfig {
             worker_count,
@@ -488,7 +496,7 @@ fuzz_target!(|data: &[u8]| {
                 base + Duration::from_millis(clock_reader.load(Ordering::Acquire))
             })),
         },
-    );
+    ));
     runtime.set_authorizer(Box::new(FuzzAuthorizer {
         allow_direct: Arc::clone(&allow_direct),
     }));
@@ -523,7 +531,9 @@ fuzz_target!(|data: &[u8]| {
                     next_seq += 1;
                     let name = format!("fapp-{seq}");
                     let res = match role {
-                        AppRoleKind::Sole(d) => runtime.attach_configured(name, tx, &c.sole_docs[d]),
+                        AppRoleKind::Sole(d) => {
+                            runtime.attach_configured(name, tx, &c.sole_docs[d])
+                        }
                         AppRoleKind::CollabA(d) => {
                             runtime.attach_configured(name, tx, &c.collab_a_docs[d])
                         }
@@ -649,8 +659,11 @@ fuzz_target!(|data: &[u8]| {
                                 },
                             );
                             let id4 = apps[idx].alloc_op();
-                            Command::Provide { service: svc }
-                                .pipe_with(&runtime, &apps[idx].handle, id4);
+                            Command::Provide { service: svc }.pipe_with(
+                                &runtime,
+                                &apps[idx].handle,
+                                id4,
+                            );
                             drain_and_check_invariants(
                                 &runtime,
                                 &mut apps,
@@ -815,7 +828,7 @@ fuzz_target!(|data: &[u8]| {
                         dispatch_cmd(&runtime, &apps[idx].handle, id, cmd);
                     }
                     let dom = &c.domains[cursor.choose(c.domains.len())];
-                    let _ = runtime.take_network_publications(dom, 4);
+                    let _ = runtime.take_network_publications(dom, 4, usize::MAX);
                 }
             }
             6 | 7 => {
@@ -825,8 +838,13 @@ fuzz_target!(|data: &[u8]| {
                     let timeout_ms = 10 + u64::from(cursor.next_u8()) * 2;
                     let cmd = if !apps[idx].tokens.is_empty() && cursor.next_u8() & 1 == 0 {
                         let tok = apps[idx].tokens[cursor.choose(apps[idx].tokens.len())];
-                        let method = [METHOD_RR_1, METHOD_FF_2, METHOD_RR_3, FIELD_GETTER, FIELD_SETTER]
-                            [cursor.choose(5)];
+                        let method = [
+                            METHOD_RR_1,
+                            METHOD_FF_2,
+                            METHOD_RR_3,
+                            FIELD_GETTER,
+                            FIELD_SETTER,
+                        ][cursor.choose(5)];
                         let payload = if method == FIELD_GETTER {
                             Payload::new()
                         } else {
@@ -938,8 +956,8 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             10 => {
-                // Direct grant ack / detach / policy toggle.
-                match cursor.choose(3) {
+                // Direct grant ack / detach / soft-drain / policy toggle / simulated socketpair fail.
+                match cursor.choose(5) {
                     0 => {
                         for app in &mut apps {
                             if let Some((&key, grant)) = app.grants.iter().next() {
@@ -964,6 +982,25 @@ fuzz_target!(|data: &[u8]| {
                         let next = !allow_direct.load(Ordering::Acquire);
                         allow_direct.store(next, Ordering::Release);
                         runtime.revalidate_direct_grants("fuzz toggle");
+                    }
+                    2 => {
+                        let dom_idx = cursor.choose(c.domains.len());
+                        let svc = &c.sole_services[dom_idx];
+                        if let Ok(win) =
+                            runtime.start_request_trace(svc.service_id, METHOD_RR_1, 1, true)
+                        {
+                            let _ = win.finish();
+                        }
+                    }
+                    3 => {
+                        let dom = &c.domains[cursor.choose(c.domains.len())];
+                        let (_, plans) = runtime.resume_domain(dom);
+                        for plan in plans {
+                            runtime.finish_direct_attachment(
+                                plan,
+                                Err(std::io::Error::other("fuzz socketpair failure")),
+                            );
+                        }
                     }
                     _ => {
                         runtime.revoke_all_direct_grants("fuzz revoke all");
@@ -1218,7 +1255,7 @@ fuzz_target!(|data: &[u8]| {
         runtime.disconnect(&nh);
     }
     for dom in &c.domains {
-        let _ = runtime.take_network_publications(dom, usize::MAX);
+        let _ = runtime.take_network_publications(dom, usize::MAX, usize::MAX);
     }
     clock_ms.fetch_add(10_000, Ordering::AcqRel);
     runtime.expire();

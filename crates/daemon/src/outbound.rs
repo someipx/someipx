@@ -3,6 +3,13 @@
 use crate::context::WorkerContext;
 use crate::stream_send::RcTcpWrite;
 use someipx_config::{ClientIdPrefix, SecurityProfile, ServiceContract, Transport};
+use someipx_protocol::call::TerminalKind;
+use someipx_protocol::outbound::{
+    OrdinaryE2eStreamKey, OutboundAssociationCore, OutboundFfSentDecision,
+    OutboundIncomingDecision, OutboundPendingKey, OutboundRejectedDecision,
+    OutboundResponseDecision, OutboundSubmitError, OutboundWireHeader,
+};
+use someipx_protocol::time::{FineMonoTime, MonoTime};
 use someipx_runtime::limits::*;
 use someipx_wire::protocol::{HEADER_BYTES, message_type, return_code};
 use someipx_wire::{
@@ -52,7 +59,11 @@ struct Reservation {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.used.set(self.used.get().saturating_sub(self.bytes));
+        let cur = self.used.get();
+        debug_assert!(cur >= self.bytes, "outbound byte reservation underflow");
+        if let Some(next) = cur.checked_sub(self.bytes) {
+            self.used.set(next);
+        }
     }
 }
 type Permit = Rc<Reservation>;
@@ -816,20 +827,50 @@ impl Definition {
                 .is_none_or(crate::endpoint_pool::SecurityContexts::current)
     }
 }
-struct PendingRequest {
+#[inline]
+fn fine_from_instant(origin: Instant, at: Instant) -> FineMonoTime {
+    FineMonoTime::from_nanos(at.saturating_duration_since(origin).as_nanos())
+}
+
+#[inline]
+fn mono_from_instant(origin: Instant, at: Instant) -> MonoTime {
+    MonoTime::from_micros(
+        at.saturating_duration_since(origin)
+            .as_micros()
+            .min(u64::MAX as u128) as u64,
+    )
+}
+
+#[inline]
+fn wire_header(message: &Message) -> OutboundWireHeader {
+    OutboundWireHeader {
+        service_id: message.service_id,
+        method_id: message.method_id,
+        client_id: message.client_id,
+        session_id: message.session_id,
+        interface_version: message.interface_version,
+        message_type: message.message_type,
+        return_code: message.return_code,
+    }
+}
+
+/// Execution-layer resources for one pending outbound request, indexed by the
+/// exact [`OutboundPendingKey`] owned by [`OutboundAssociationCore`].
+struct PendingResources {
+    job_id: u64,
     result: oneshot::Sender<io::Result<Option<Message>>>,
-    header: Message,
-    deadline: Instant,
-    ff: bool,
-    sent: Rc<Cell<Option<Instant>>>,
+    sent: Rc<Cell<Option<FineMonoTime>>>,
     _permit: Permit,
 }
+
 struct SendJob {
+    job_id: u64,
+    origin: Instant,
     runtime_call: Option<(std::sync::Arc<someipx_runtime::Runtime>, u64)>,
     binding: Rc<Definition>,
     _permit: Permit,
     cancelled: Rc<Cell<bool>>,
-    sent: Rc<Cell<Option<Instant>>>,
+    sent: Rc<Cell<Option<FineMonoTime>>>,
     message: Message,
     ff: bool,
     /// Bytes of the 16-byte stream header + payload already written directly.
@@ -843,33 +884,28 @@ impl SendJob {
         self.mark_written_at(Instant::now());
     }
     fn mark_written_at(&self, at: Instant) {
-        self.sent.set(Some(at));
+        self.sent.set(Some(fine_from_instant(self.origin, at)));
         if let Some((runtime, token)) = &self.runtime_call {
             runtime.outbound_written(*token);
         }
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct PendingKey {
-    service_id: u16,
-    method_id: u16,
-    client_id: u16,
-    session_id: u16,
-}
-impl PendingKey {
-    fn from_message(message: &Message) -> Self {
-        Self {
-            service_id: message.service_id,
-            method_id: message.method_id,
-            client_id: message.client_id,
-            session_id: message.session_id,
-        }
+
+type PendingKey = OutboundPendingKey;
+
+fn pending_key_of(message: &Message) -> PendingKey {
+    OutboundPendingKey {
+        service_id: message.service_id,
+        method_id: message.method_id,
+        client_id: message.client_id,
+        session_id: message.session_id,
     }
 }
+
 enum Event {
     Message(Message, Instant),
     Rejected(Message, io::Error, Instant),
-    Sent(PendingKey),
+    Sent(PendingKey, u64),
     Failed(io::Error),
 }
 struct Connection {
@@ -1125,7 +1161,7 @@ async fn plain_tcp(
                     job.mark_written();
                     if job.ff
                         && tx
-                            .send(Event::Sent(PendingKey::from_message(&job.message)))
+                            .send(Event::Sent(pending_key_of(&job.message), job.job_id))
                             .await
                             .is_err()
                     {
@@ -1267,7 +1303,7 @@ async fn stream_halves<R: AsyncRead + Unpin + 'static, W: AsyncWrite + Unpin + '
                     job.mark_written();
                     if job.ff
                         && tx
-                            .send(Event::Sent(PendingKey::from_message(&job.message)))
+                            .send(Event::Sent(pending_key_of(&job.message), job.job_id))
                             .await
                             .is_err()
                     {
@@ -2121,7 +2157,10 @@ async fn datagram(
                                 job.mark_written_at(sent_at);
                                 if job.ff
                                     && tx
-                                        .send(Event::Sent(PendingKey::from_message(&job.message)))
+                                        .send(Event::Sent(
+                                            pending_key_of(&job.message),
+                                            job.job_id,
+                                        ))
                                         .await
                                         .is_err()
                                 {
@@ -2262,9 +2301,10 @@ async fn datagram(
                                     finished.job.mark_written_at(sent_at);
                                     if finished.job.ff
                                         && tx
-                                            .send(Event::Sent(PendingKey::from_message(
-                                                &finished.job.message,
-                                            )))
+                                            .send(Event::Sent(
+                                                pending_key_of(&finished.job.message),
+                                                finished.job.job_id,
+                                            ))
                                             .await
                                             .is_err()
                                     {
@@ -2415,7 +2455,10 @@ async fn dtls(
                                 job.mark_written();
                                 if job.ff
                                     && tx
-                                        .send(Event::Sent(PendingKey::from_message(&job.message)))
+                                        .send(Event::Sent(
+                                            pending_key_of(&job.message),
+                                            job.job_id,
+                                        ))
                                         .await
                                         .is_err()
                                 {
@@ -2559,9 +2602,10 @@ async fn dtls(
                                     finished.job.mark_written();
                                     if finished.job.ff
                                         && tx
-                                            .send(Event::Sent(PendingKey::from_message(
-                                                &finished.job.message,
-                                            )))
+                                            .send(Event::Sent(
+                                                pending_key_of(&finished.job.message),
+                                                finished.job.job_id,
+                                            ))
                                             .await
                                             .is_err()
                                     {
@@ -2859,25 +2903,6 @@ async fn connect_work(
         }
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct OrdinaryE2eStreamKey {
-    service_id: u16,
-    method_id: u16,
-    client_id: u16,
-}
-
-const ORDINARY_E2E_MAX_STREAMS: usize = 4096;
-
-struct RequestIds {
-    next: u32,
-    ordinary_e2e_highest: HashMap<OrdinaryE2eStreamKey, u16>,
-    retired: VecDeque<(
-        Instant,
-        UdpSocketHandle,
-        someipx_runtime::connections::Connection,
-    )>,
-}
-
 fn ordinary_e2e_key(call: &Call) -> io::Result<Option<(OrdinaryE2eStreamKey, u16)>> {
     match (call.ordinary_e2e, call.wire_prefix) {
         (true, Some(prefix)) => {
@@ -2911,44 +2936,52 @@ fn ordinary_e2e_key(call: &Call) -> io::Result<Option<(OrdinaryE2eStreamKey, u16
     }
 }
 
-fn ordinary_needs_rotation(ids: &RequestIds, key: OrdinaryE2eStreamKey, session_id: u16) -> bool {
-    ids.ordinary_e2e_highest
-        .get(&key)
-        .is_some_and(|&last| session_id <= last)
-        || (ids.ordinary_e2e_highest.len() >= ORDINARY_E2E_MAX_STREAMS
-            && !ids.ordinary_e2e_highest.contains_key(&key))
+struct RetiredSocket {
+    epoch_id: u64,
+    _udp: UdpSocketHandle,
+    _diagnostic: someipx_runtime::connections::Connection,
 }
 
-// PRS_SOMEIP_00521: Before reusing a Session ID (either daemon-allocated `*next > 65535`
+// PRS_SOMEIP_00521: Before reusing a Session ID (either daemon-allocated `next > 65535`
 // or SDK-allocated Ordinary Profile E2E wrapping `65535 -> 1`), rotate the transport
 // epoch (new ephemeral UDP source port or new TCP/TLS/DTLS connection) and quarantine the
 // retired UDP socket so late responses cannot alias the wrapped request.
 fn rotate_transport_epoch(
     definition: &Definition,
+    origin: Instant,
     connection: &mut Option<Connection>,
-    ids: &mut RequestIds,
+    core: &mut OutboundAssociationCore,
+    retired: &mut VecDeque<RetiredSocket>,
 ) -> io::Result<()> {
-    if ids.retired.len() >= UDP_RETIRED_SOCKETS {
-        return Err(failure(
-            io::ErrorKind::WouldBlock,
-            "retired transport quota",
-        ));
-    }
+    let track_retired_udp = connection
+        .as_ref()
+        .is_some_and(|c| c.udp.is_some() && definition.local.port() == 0);
+    let retire_until = mono_from_instant(origin, Instant::now() + UDP_RETIRED_LIFETIME);
+    let retired_epoch_id = core
+        .rotate_epoch(track_retired_udp, retire_until)
+        .map_err(|err| match err {
+            OutboundSubmitError::RetiredTransportQuota => {
+                failure(io::ErrorKind::WouldBlock, "retired transport quota")
+            }
+            OutboundSubmitError::AlreadyPending => failure(
+                io::ErrorKind::WouldBlock,
+                "request (service_id, method_id, client_id, session_id) already pending",
+            ),
+            OutboundSubmitError::PendingCapacityFull => {
+                failure(io::ErrorKind::WouldBlock, "outbound pending limit")
+            }
+        })?;
     if let Some(mut old) = connection.take() {
-        if let Some(udp) = old.udp.take()
-            && definition.local.port() == 0
-        {
+        if let (Some(epoch_id), Some(udp)) = (retired_epoch_id, old.udp.take()) {
             old.diagnostic.retired();
-            ids.retired.push_back((
-                Instant::now() + UDP_RETIRED_LIFETIME,
-                udp,
-                old.diagnostic.clone(),
-            ));
+            retired.push_back(RetiredSocket {
+                epoch_id,
+                _udp: udp,
+                _diagnostic: old.diagnostic.clone(),
+            });
         }
         drop(old);
     }
-    ids.next = 1;
-    ids.ordinary_e2e_highest.clear();
     Ok(())
 }
 
@@ -2958,18 +2991,16 @@ async fn actor_at(
     next: u32,
     shared: Rc<Shared>,
 ) {
+    let origin = Instant::now();
     let definition = Rc::new(definition);
-    let mut pending: HashMap<PendingKey, PendingRequest> = HashMap::new();
+    let mut core = OutboundAssociationCore::new(next, OUTBOUND_PENDING_CALLS, UDP_RETIRED_SOCKETS);
+    let mut pending_res: HashMap<PendingKey, PendingResources> = HashMap::new();
+    let mut retired_sockets: VecDeque<RetiredSocket> = VecDeque::new();
     let mut connection: Option<Connection> = None;
     let mut notifications: VecDeque<(mpsc::Sender<Message>, Rc<tokio::sync::Notify>, Message)> =
         VecDeque::new();
     let mut deferred_call: Option<Call> = None;
 
-    let mut ids = RequestIds {
-        next,
-        ordinary_e2e_highest: HashMap::new(),
-        retired: VecDeque::new(),
-    };
     let binding_invalidated = definition
         .ctx
         .endpoints()
@@ -3010,55 +3041,52 @@ async fn actor_at(
             had_connection = false;
         }
         let mut now: Option<Instant> = None;
-        if !ids.retired.is_empty() {
+        if core.retired_count() > 0 {
             let current = *now.get_or_insert_with(Instant::now);
-            while ids
-                .retired
-                .front()
-                .is_some_and(|(until, _, _)| *until <= current)
-            {
-                ids.retired.pop_front();
+            let reclaimed = core.reclaim_retired(mono_from_instant(origin, current));
+            if !reclaimed.is_empty() {
+                retired_sockets.retain(|r| !reclaimed.contains(&r.epoch_id));
             }
         }
-        if !pending.is_empty()
-            && (pending.len() >= OUTBOUND_PENDING_CALLS
+        if !core.is_pending_empty()
+            && (core.pending_len() >= OUTBOUND_PENDING_CALLS
                 || earliest_deadline.is_none_or(|d| d <= *now.get_or_insert_with(Instant::now)))
         {
             let current = *now.get_or_insert_with(Instant::now);
-            let mut next_earliest: Option<Instant> = None;
-            let mut expired = Vec::new();
-            for (&id, p) in &pending {
-                if p.result.is_closed() || p.deadline <= current {
-                    expired.push(id);
-                } else {
-                    next_earliest = Some(next_earliest.map_or(p.deadline, |d| d.min(p.deadline)));
-                }
-            }
-            for id in expired {
-                if let Some(p) = pending.remove(&id) {
-                    let _ = p
+            let abandoned: Vec<PendingKey> = pending_res
+                .iter()
+                .filter_map(|(&k, res)| res.result.is_closed().then_some(k))
+                .collect();
+            let expired = core.expire_pending(fine_from_instant(origin, current), &abandoned);
+            for (key, _) in expired {
+                if let Some(res) = pending_res.remove(&key) {
+                    let _ = res
                         .result
                         .send(Err(failure(io::ErrorKind::TimedOut, "request deadline")));
                 }
             }
-            earliest_deadline = next_earliest;
-        } else if pending.is_empty() {
+            earliest_deadline = core
+                .earliest_pending_deadline()
+                .map(|d| origin + Duration::from_nanos(d.as_nanos().min(u64::MAX as u128) as u64));
+        } else if core.is_pending_empty() {
             earliest_deadline = None;
         }
-        if pending.is_empty()
+        if core.is_pending_empty()
             && let Some(call) = deferred_call.take()
         {
             let call_deadline = call.deadline;
             submit(
                 call,
                 &definition,
-                &mut pending,
+                origin,
+                &mut core,
+                &mut pending_res,
+                &mut retired_sockets,
                 &mut connection,
-                &mut ids,
                 &shared,
             )
             .await;
-            if !pending.is_empty() {
+            if !core.is_pending_empty() {
                 earliest_deadline =
                     Some(earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)));
             }
@@ -3078,7 +3106,9 @@ async fn actor_at(
             earliest_deadline =
                 Some(earliest_deadline.map_or(call.deadline, |d| d.min(call.deadline)));
         }
-        let retired_deadline = ids.retired.front().map(|(until, _, _)| *until);
+        let retired_deadline = core
+            .next_retired_expiry()
+            .map(|until| origin + Duration::from_micros(until.as_micros()));
         let timer_deadline = match (earliest_deadline, retired_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
@@ -3165,9 +3195,10 @@ async fn actor_at(
                         handle_event(
                             event,
                             &definition,
-                            &mut pending,
+                            origin,
+                            &mut core,
+                            &mut pending_res,
                             &mut connection,
-                            &mut ids,
                         );
                         if let Some((kind, detail)) = failure_detail {
                             shared.readiness.borrow().fail(kind, &detail);
@@ -3179,36 +3210,58 @@ async fn actor_at(
                     }
                 }
             },
-            call = requests.recv(), if deferred_call.is_none() && (ids.next <= 65535 || pending.is_empty()) && pending.len() < OUTBOUND_PENDING_CALLS => {
+            call = requests.recv(), if deferred_call.is_none() && core.can_accept_more() => {
                 let Some(call) = call else { break; };
                 let call_deadline = call.deadline;
                 match ordinary_e2e_key(&call) {
-                    Ok(Some((stream_key, session_id)))
-                        if pending.contains_key(&PendingKey {
-                            service_id: stream_key.service_id,
-                            method_id: stream_key.method_id,
-                            client_id: stream_key.client_id,
-                            session_id,
-                        }) =>
-                    {
-                        let _ = call.result.send(Err(failure(
-                            io::ErrorKind::WouldBlock,
-                            "request (service_id, method_id, client_id, session_id) already pending",
-                        )));
-                    }
-                    Ok(Some((stream_key, session_id)))
-                        if ordinary_needs_rotation(&ids, stream_key, session_id)
-                            && !pending.is_empty() =>
-                    {
-                        deferred_call = Some(call);
-                        earliest_deadline = Some(
-                            earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)),
-                        );
-                    }
-                    _ => {
-                        submit(call, &definition, &mut pending, &mut connection, &mut ids, &shared).await;
-                        if !pending.is_empty() {
-                            earliest_deadline = Some(earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)));
+                    Ok(ordinary) => match core.classify_incoming(ordinary) {
+                        OutboundIncomingDecision::AlreadyPending => {
+                            let _ = call.result.send(Err(failure(
+                                io::ErrorKind::WouldBlock,
+                                "request (service_id, method_id, client_id, session_id) already pending",
+                            )));
+                        }
+                        OutboundIncomingDecision::DeferForRotation => {
+                            deferred_call = Some(call);
+                            earliest_deadline = Some(
+                                earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)),
+                            );
+                        }
+                        OutboundIncomingDecision::Proceed => {
+                            submit(
+                                call,
+                                &definition,
+                                origin,
+                                &mut core,
+                                &mut pending_res,
+                                &mut retired_sockets,
+                                &mut connection,
+                                &shared,
+                            )
+                            .await;
+                            if !core.is_pending_empty() {
+                                earliest_deadline = Some(
+                                    earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)),
+                                );
+                            }
+                        }
+                    },
+                    Err(_) => {
+                        submit(
+                            call,
+                            &definition,
+                            origin,
+                            &mut core,
+                            &mut pending_res,
+                            &mut retired_sockets,
+                            &mut connection,
+                            &shared,
+                        )
+                        .await;
+                        if !core.is_pending_empty() {
+                            earliest_deadline = Some(
+                                earliest_deadline.map_or(call_deadline, |d| d.min(call_deadline)),
+                            );
                         }
                     }
                 }
@@ -3234,146 +3287,136 @@ async fn actor_at(
         crate::execution::transport(&definition.transport),
         peer,
     );
-    for (_, p) in pending {
-        let _ = p.result.send(Err(failure(
-            io::ErrorKind::ConnectionAborted,
-            "outbound owner closed",
-        )));
+    let drained = core.on_transport_failed(fine_from_instant(origin, Instant::now()));
+    for (key, _) in drained {
+        if let Some(res) = pending_res.remove(&key) {
+            let _ = res.result.send(Err(failure(
+                io::ErrorKind::ConnectionAborted,
+                "outbound owner closed",
+            )));
+        }
     }
 }
 
-fn response_mismatch(
-    message: &Message,
-    received_at: Instant,
-    pending: &PendingRequest,
-) -> Option<&'static str> {
-    let h = &pending.header;
-    if pending.sent.get().is_none_or(|sent| sent > received_at) {
-        Some("before_send_completed")
-    } else if pending.ff {
-        Some("no_response_expected")
-    } else if !matches!(
-        message.message_type & !message_type::TP_FLAG,
-        message_type::RESPONSE | message_type::ERROR
-    ) {
-        Some("message_type")
-    } else if message.service_id != h.service_id {
-        Some("service_id")
-    } else if message.method_id != h.method_id {
-        Some("method_id")
-    } else if message.interface_version != h.interface_version {
-        Some("interface_version")
-    } else if message.client_id != h.client_id {
-        Some("client_id")
-    } else {
-        None
+fn sync_send_completion(
+    core: &mut OutboundAssociationCore,
+    pending_res: &HashMap<PendingKey, PendingResources>,
+    key: PendingKey,
+) {
+    if let Some(res) = pending_res.get(&key)
+        && let Some(written_at) = res.sent.get()
+    {
+        core.mark_send_completed(key, res.job_id, written_at);
     }
 }
+
 fn handle_event(
     event: Option<Event>,
     definition: &Definition,
-    pending: &mut HashMap<PendingKey, PendingRequest>,
+    origin: Instant,
+    core: &mut OutboundAssociationCore,
+    pending_res: &mut HashMap<PendingKey, PendingResources>,
     connection: &mut Option<Connection>,
-    ids: &mut RequestIds,
 ) {
+    let now = fine_from_instant(origin, Instant::now());
     match event {
-        Some(Event::Sent(id)) => {
-            if pending.get(&id).is_some_and(|p| p.ff)
-                && let Some(p) = pending.remove(&id)
+        Some(Event::Sent(id, job_id)) => {
+            sync_send_completion(core, pending_res, id);
+            if let OutboundFfSentDecision::Completed { key, terminal, .. } =
+                core.on_ff_sent(id, job_id, now)
+                && let Some(res) = pending_res.remove(&key)
             {
-                let _ = p.result.send(Ok(None));
+                let outcome = if terminal == TerminalKind::Timeout {
+                    Err(failure(io::ErrorKind::TimedOut, "request deadline"))
+                } else {
+                    Ok(None)
+                };
+                let _ = res.result.send(outcome);
             }
         }
         Some(Event::Message(message, received_at)) => {
             definition
                 .ctx
                 .record_network(&definition.interface.domain, message.payload.len());
-            let id = PendingKey::from_message(&message);
-            let mismatch = match pending.get(&id) {
-                Some(p) => response_mismatch(&message, received_at, p),
-                None if pending.values().any(|p| {
-                    p.header.session_id == message.session_id
-                        && p.header.service_id == message.service_id
-                        && p.header.method_id == message.method_id
-                }) =>
-                {
-                    Some("client_id")
+            let key = pending_key_of(&message);
+            sync_send_completion(core, pending_res, key);
+            let hdr = wire_header(&message);
+            let recv_fine = fine_from_instant(origin, received_at);
+            match core.on_response(&hdr, recv_fine, now) {
+                OutboundResponseDecision::Ignored(reason) => {
+                    let reason_str = reason.as_str();
+                    static RESP_RATE: someipx_observability::KeyedRateLimiter<6> =
+                        someipx_observability::KeyedRateLimiter::data_path();
+                    let slot = match reason_str {
+                        "client_id" => 0,
+                        "session_id" => 1,
+                        "service_id" => 2,
+                        "method_id" => 3,
+                        "interface_version" => 4,
+                        _ => 5,
+                    };
+                    if let Some(suppressed) = RESP_RATE.check(slot) {
+                        log::warn!(
+                            target: "network.response",
+                            "ignored reason={reason_str} domain={} peer={} transport={} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} iface_ver={}{}",
+                            definition.interface.domain,
+                            definition.target,
+                            crate::execution::transport(&definition.transport),
+                            message.service_id,
+                            message.method_id,
+                            message.client_id,
+                            message.session_id,
+                            message.interface_version,
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
                 }
-                None if pending.values().any(|p| {
-                    p.header.client_id == message.client_id
-                        && p.header.session_id == message.session_id
-                        && p.header.method_id == message.method_id
-                }) =>
-                {
-                    Some("service_id")
+                OutboundResponseDecision::Complete { key, terminal, .. } => {
+                    if let Some(res) = pending_res.remove(&key) {
+                        let outcome = if terminal == TerminalKind::Timeout {
+                            Err(failure(io::ErrorKind::TimedOut, "request deadline"))
+                        } else {
+                            Ok(Some(message))
+                        };
+                        let _ = res.result.send(outcome);
+                    }
                 }
-                None if pending.values().any(|p| {
-                    p.header.client_id == message.client_id
-                        && p.header.session_id == message.session_id
-                        && p.header.service_id == message.service_id
-                }) =>
-                {
-                    Some("method_id")
-                }
-                None => Some("no_pending_session"),
-            };
-            if let Some(reason) = mismatch {
-                static RESP_RATE: someipx_observability::KeyedRateLimiter<6> =
-                    someipx_observability::KeyedRateLimiter::data_path();
-                let slot = match reason {
-                    "client_id" => 0,
-                    "session_id" => 1,
-                    "service_id" => 2,
-                    "method_id" => 3,
-                    "interface_version" => 4,
-                    _ => 5,
-                };
-                if let Some(suppressed) = RESP_RATE.check(slot) {
-                    log::warn!(
-                        target: "network.response",
-                        "ignored reason={reason} domain={} peer={} transport={} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} iface_ver={}{}",
-                        definition.interface.domain,
-                        definition.target,
-                        crate::execution::transport(&definition.transport),
-                        message.service_id,
-                        message.method_id,
-                        message.client_id,
-                        message.session_id,
-                        message.interface_version,
-                        someipx_observability::Suppressed(suppressed)
-                    );
-                }
-                return;
             }
-            let p = pending.remove(&id).unwrap();
-            let result = Ok(Some(message));
-            let _ = p.result.send(result);
         }
         Some(Event::Rejected(message, error, received_at)) => {
-            let id = PendingKey::from_message(&message);
-            if pending
-                .get(&id)
-                .is_some_and(|p| response_mismatch(&message, received_at, p).is_none())
-            {
-                let p = pending.remove(&id).unwrap();
-                let _ = p.result.send(Err(error));
-            } else {
-                static ORPHAN_REJ_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::data_path();
-                if let Some(suppressed) = ORPHAN_REJ_RATE.check() {
-                    log::warn!(
-                        target: "network.response",
-                        "event=inbound_message_rejected domain={} peer={} transport={} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} kind={:?} error={error}{}",
-                        definition.interface.domain,
-                        definition.target,
-                        crate::execution::transport(&definition.transport),
-                        message.service_id,
-                        message.method_id,
-                        message.client_id,
-                        message.session_id,
-                        error.kind(),
-                        someipx_observability::Suppressed(suppressed)
-                    );
+            let key = pending_key_of(&message);
+            sync_send_completion(core, pending_res, key);
+            let hdr = wire_header(&message);
+            let recv_fine = fine_from_instant(origin, received_at);
+            match core.on_rejected(&hdr, recv_fine, now) {
+                OutboundRejectedDecision::FailMatched { key, timed_out, .. } => {
+                    if let Some(res) = pending_res.remove(&key) {
+                        let err = if timed_out {
+                            failure(io::ErrorKind::TimedOut, "request deadline")
+                        } else {
+                            error
+                        };
+                        let _ = res.result.send(Err(err));
+                    }
+                }
+                OutboundRejectedDecision::Orphan => {
+                    static ORPHAN_REJ_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::data_path();
+                    if let Some(suppressed) = ORPHAN_REJ_RATE.check() {
+                        log::warn!(
+                            target: "network.response",
+                            "event=inbound_message_rejected domain={} peer={} transport={} svc=0x{:04x} method=0x{:04x} cli=0x{:04x} ses=0x{:04x} kind={:?} error={error}{}",
+                            definition.interface.domain,
+                            definition.target,
+                            crate::execution::transport(&definition.transport),
+                            message.service_id,
+                            message.method_id,
+                            message.client_id,
+                            message.session_id,
+                            error.kind(),
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
                 }
             }
         }
@@ -3382,23 +3425,31 @@ fn handle_event(
                 Some(Event::Failed(e)) => e,
                 _ => failure(io::ErrorKind::ConnectionAborted, "transport actor ended"),
             };
-            for (_, p) in pending.drain() {
-                let _ = p.result.send(Err(failure(error.kind(), error.to_string())));
+            let drained = core.on_transport_failed(now);
+            for (key, _) in drained {
+                if let Some(res) = pending_res.remove(&key) {
+                    let _ = res
+                        .result
+                        .send(Err(failure(error.kind(), error.to_string())));
+                }
             }
             if let Some(c) = connection.as_ref() {
                 c.diagnostic.failed(error.kind());
             }
             *connection = None;
-            ids.ordinary_e2e_highest.clear();
         }
     }
 }
+
+#[allow(clippy::too_many_arguments)]
 async fn submit(
     mut call: Call,
     definition: &Rc<Definition>,
-    pending: &mut HashMap<PendingKey, PendingRequest>,
+    origin: Instant,
+    core: &mut OutboundAssociationCore,
+    pending_res: &mut HashMap<PendingKey, PendingResources>,
+    retired_sockets: &mut VecDeque<RetiredSocket>,
     connection: &mut Option<Connection>,
-    ids: &mut RequestIds,
     shared: &Shared,
 ) {
     if !definition.binding_current() {
@@ -3427,11 +3478,11 @@ async fn submit(
             return;
         }
     };
-    let need_rotate = ids.next > 65535
-        || ordinary_key.is_some_and(|(sk, sid)| ordinary_needs_rotation(ids, sk, sid));
-    if need_rotate {
+    if core.needs_epoch_rotation(ordinary_key) {
         // PRS_SOMEIP_00521: Session ID wrapped; change transport epoch before reuse.
-        if let Err(e) = rotate_transport_epoch(definition, connection, ids) {
+        if let Err(e) =
+            rotate_transport_epoch(definition, origin, connection, core, retired_sockets)
+        {
             let _ = call.result.send(Err(e));
             return;
         }
@@ -3464,32 +3515,40 @@ async fn submit(
     if let Some(lease) = &c.client {
         lease.observe_deadline(call.deadline.into_std());
     }
-    // Ordinary Profile E2E requests carry their SDK-chosen (client_id, session_id) verbatim
-    // so the wire header matches the bytes covered by the SDK's E2E CRC. Use the calling
-    // service's own contract (not `definition.interface`, which belongs to whichever service
-    // opened the shared Association first) and never fall back to daemon-allocated IDs.
-    let (client_id, session_id, advance_next) = match ordinary_key {
-        Some((sk, sid)) => (sk.client_id, sid, false),
-        None => (shared.client_id.get(), ids.next as u16, true),
+    let (id, job_id) = match core.allocate_request_ids(
+        call.service_id,
+        call.method,
+        shared.client_id.get(),
+        ordinary_key,
+    ) {
+        Ok(allocated) => allocated,
+        Err(OutboundSubmitError::AlreadyPending) => {
+            let _ = call.result.send(Err(failure(
+                io::ErrorKind::WouldBlock,
+                "request (service_id, method_id, client_id, session_id) already pending",
+            )));
+            return;
+        }
+        Err(OutboundSubmitError::PendingCapacityFull) => {
+            let _ = call.result.send(Err(failure(
+                io::ErrorKind::WouldBlock,
+                "outbound pending limit",
+            )));
+            return;
+        }
+        Err(OutboundSubmitError::RetiredTransportQuota) => {
+            let _ = call.result.send(Err(failure(
+                io::ErrorKind::WouldBlock,
+                "retired transport quota",
+            )));
+            return;
+        }
     };
-    let id = PendingKey {
-        service_id: call.service_id,
-        method_id: call.method,
-        client_id,
-        session_id,
-    };
-    if pending.contains_key(&id) {
-        let _ = call.result.send(Err(failure(
-            io::ErrorKind::WouldBlock,
-            "request (service_id, method_id, client_id, session_id) already pending",
-        )));
-        return;
-    }
     let message = Message {
         service_id: call.service_id,
         method_id: call.method,
-        client_id,
-        session_id,
+        client_id: id.client_id,
+        session_id: id.session_id,
         interface_version: call.major,
         message_type: if call.ff {
             message_type::REQUEST_NO_RETURN
@@ -3513,19 +3572,11 @@ async fn submit(
             session_id: message.session_id,
         }
     });
-    if advance_next {
-        ids.next += 1;
-    } else if let Some((sk, sid)) = ordinary_key {
-        ids.ordinary_e2e_highest.insert(sk, sid);
-    }
-    let header = Message {
-        payload: Default::default(),
-        ..message
-    };
     let cfg = TpConfig {
         datagram_budget: c.budget,
     };
     let sent = Rc::new(Cell::new(None));
+    let deadline_fine = fine_from_instant(origin, call.deadline);
     let writer_idle = !c.writer_busy.get() && c.writer.capacity() == c.writer.max_capacity();
     // Idle plain-UDP direct write: bypass the writer channel/task for single-datagram requests.
     if writer_idle
@@ -3540,7 +3591,7 @@ async fn submit(
         packet[16..total].copy_from_slice(&message.payload);
         // Capture the send timestamp immediately before the non-blocking transmit
         // syscall so an offloaded receiver on another CPU core cannot observe the
-        // peer's reply with a monotonic timestamp earlier than `pending.sent`.
+        // peer's reply with a monotonic timestamp earlier than `written_at`.
         let before_send = Instant::now();
         if before_send >= call.deadline {
             let _ = call
@@ -3552,7 +3603,8 @@ async fn submit(
             Ok(n) if n == total => {
                 #[cfg(test)]
                 udp.stats.direct_sends.set(udp.stats.direct_sends.get() + 1);
-                sent.set(Some(before_send));
+                let sent_fine = fine_from_instant(origin, before_send);
+                sent.set(Some(sent_fine));
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
@@ -3561,13 +3613,19 @@ async fn submit(
                 if call.ff {
                     let _ = call.result.send(Ok(None));
                 } else {
-                    pending.insert(
+                    core.insert_pending(
                         id,
-                        PendingRequest {
+                        job_id,
+                        call.major,
+                        false,
+                        deadline_fine,
+                        Some(sent_fine),
+                    );
+                    pending_res.insert(
+                        id,
+                        PendingResources {
+                            job_id,
                             result: call.result,
-                            header,
-                            deadline: call.deadline,
-                            ff: false,
                             sent,
                             _permit: call.permit,
                         },
@@ -3590,12 +3648,14 @@ async fn submit(
                 let err = failure(io::ErrorKind::WriteZero, "partial UDP datagram");
                 c.readiness.fail(err.kind(), &err.to_string());
                 c.diagnostic.failed(err.kind());
-                for (_, p) in pending.drain() {
-                    let _ = p.result.send(Err(failure(err.kind(), err.to_string())));
+                let drained = core.on_transport_failed(fine_from_instant(origin, Instant::now()));
+                for (k, _) in drained {
+                    if let Some(res) = pending_res.remove(&k) {
+                        let _ = res.result.send(Err(failure(err.kind(), err.to_string())));
+                    }
                 }
                 let _ = call.result.send(Err(err));
                 *connection = None;
-                ids.ordinary_e2e_highest.clear();
                 shared.wake_consumers();
                 if !shared.notifications.borrow().is_empty() {
                     shared.wake.notify_one();
@@ -3610,12 +3670,14 @@ async fn submit(
                 }
                 c.readiness.fail(e.kind(), &e.to_string());
                 c.diagnostic.failed(e.kind());
-                for (_, p) in pending.drain() {
-                    let _ = p.result.send(Err(failure(e.kind(), e.to_string())));
+                let drained = core.on_transport_failed(fine_from_instant(origin, Instant::now()));
+                for (k, _) in drained {
+                    if let Some(res) = pending_res.remove(&k) {
+                        let _ = res.result.send(Err(failure(e.kind(), e.to_string())));
+                    }
                 }
                 let _ = call.result.send(Err(e));
                 *connection = None;
-                ids.ordinary_e2e_highest.clear();
                 shared.wake_consumers();
                 if !shared.notifications.borrow().is_empty() {
                     shared.wake.notify_one();
@@ -3642,7 +3704,8 @@ async fn submit(
         };
         match tcp.try_write_vectored(active) {
             Ok(n) if n == total => {
-                sent.set(Some(Instant::now()));
+                let sent_fine = fine_from_instant(origin, Instant::now());
+                sent.set(Some(sent_fine));
                 if let (Some((runtime, token)), Some(origin)) =
                     (&call.runtime_call, outbound_origin)
                 {
@@ -3651,13 +3714,19 @@ async fn submit(
                 if call.ff {
                     let _ = call.result.send(Ok(None));
                 } else {
-                    pending.insert(
+                    core.insert_pending(
                         id,
-                        PendingRequest {
+                        job_id,
+                        call.major,
+                        false,
+                        deadline_fine,
+                        Some(sent_fine),
+                    );
+                    pending_res.insert(
+                        id,
+                        PendingResources {
+                            job_id,
                             result: call.result,
-                            header,
-                            deadline: call.deadline,
-                            ff: false,
                             sent,
                             _permit: call.permit,
                         },
@@ -3674,12 +3743,14 @@ async fn submit(
                 let err = failure(io::ErrorKind::WriteZero, "partial stream write");
                 c.readiness.fail(err.kind(), &err.to_string());
                 c.diagnostic.failed(err.kind());
-                for (_, p) in pending.drain() {
-                    let _ = p.result.send(Err(failure(err.kind(), err.to_string())));
+                let drained = core.on_transport_failed(fine_from_instant(origin, Instant::now()));
+                for (k, _) in drained {
+                    if let Some(res) = pending_res.remove(&k) {
+                        let _ = res.result.send(Err(failure(err.kind(), err.to_string())));
+                    }
                 }
                 let _ = call.result.send(Err(err));
                 *connection = None;
-                ids.ordinary_e2e_highest.clear();
                 return;
             }
             Ok(n) => {
@@ -3694,12 +3765,14 @@ async fn submit(
                 }
                 c.readiness.fail(e.kind(), &e.to_string());
                 c.diagnostic.failed(e.kind());
-                for (_, p) in pending.drain() {
-                    let _ = p.result.send(Err(failure(e.kind(), e.to_string())));
+                let drained = core.on_transport_failed(fine_from_instant(origin, Instant::now()));
+                for (k, _) in drained {
+                    if let Some(res) = pending_res.remove(&k) {
+                        let _ = res.result.send(Err(failure(e.kind(), e.to_string())));
+                    }
                 }
                 let _ = call.result.send(Err(e));
                 *connection = None;
-                ids.ordinary_e2e_highest.clear();
                 return;
             }
         }
@@ -3708,6 +3781,8 @@ async fn submit(
         runtime.outbound_dispatched(*token, origin, false);
     }
     match c.writer.try_send(SendJob {
+        job_id,
+        origin,
         runtime_call: call.runtime_call,
         binding: definition.clone(),
         _permit: call.permit.clone(),
@@ -3725,13 +3800,12 @@ async fn submit(
             if let Some(udp) = &c.udp {
                 udp.stats.queued_jobs.set(udp.stats.queued_jobs.get() + 1);
             }
-            pending.insert(
+            core.insert_pending(id, job_id, call.major, call.ff, deadline_fine, None);
+            pending_res.insert(
                 id,
-                PendingRequest {
+                PendingResources {
+                    job_id,
                     result: call.result,
-                    header,
-                    deadline: call.deadline,
-                    ff: call.ff,
                     sent,
                     _permit: call.permit,
                 },

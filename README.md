@@ -6,7 +6,7 @@ someipx is a high-performance automotive Ethernet SOME/IP communication protocol
 
 Applications connect to the daemon over lightweight local IPC. The daemon centrally manages host network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on application logic rather than raw socket handling or wire encoding.
 
-The current release is `v0.3.0`. Core functionality, interoperability, TC8 conformance, and dual-host physical Ethernet tests have been validated on Linux (`x86_64` / `aarch64`) and macOS. Windows daemon local IPC, QNX, and target automotive ECU qualification are out of scope for this release.
+The current release is `v0.4.0`. This release separates the OS-independent protocol state machines into `someipx-protocol`, pins each domain shard to its own reactor thread, and enforces end-to-end resource budgets. Earlier Linux physical dual-host, vSomeIP interoperability, and TC8 Server results were measured on prior releases and have not yet been re-run on `v0.4.0`. Windows daemon local IPC, QNX, hardware HSMs, and target automotive ECU qualification remain outside the verified release scope.
 
 ---
 
@@ -105,20 +105,20 @@ The following maintainer and validation documents are maintained in the source r
 ```
 crates/
   wire/           OS-independent SOME/IP & SOME/IP-SD wire codec, primitive codecs, and TP reassembly
-  protocol/       OS-independent deterministic protocol core (monotonic time, identities, SOME/IP-SD state machine)
-  sim/            Test/fuzz-only deterministic simulation primitives (virtual clock, seed replay, event scheduler)
+  protocol/       OS-independent protocol core (monotonic time, identities, SD, services, subscriptions, Fields, calls, and direct-grant state machines)
+  sim/            Test/fuzz-only deterministic simulation harness (virtual clock, multi-node world, and bounded concurrency models)
   codegen/        .sidl schema & profiles.toml parser and Rust/C99/C++17 serializer code generator (someipx-gen)
   ipc/            High-performance binary IPC between the daemon and local applications
   config/         Strict TOML configuration parser, multi-file merger, and integrity validator
   platform/       OS abstraction layer, domain-bound sockets, and async TLS/DTLS backend
   transport/      Real-socket SOME/IP-SD driver (DiscoveryDriver), destination-aware UDP sockets, and batch UDP I/O
-  runtime/        Domain-sharded protocol-core state machine (sessions, routing, subscriptions, direct grants)
+  runtime/        Domain-sharded runtime core (sessions, shard-owned execution, routing, quotas, and diagnostics)
   daemon/         Daemon process, domain-pinned reactor workers, and network/IPC I/O (produces someipxd and someipxctl)
   sdk-rs/         Rust SDK crate for applications
   sdk-c/          C99 header, header-only C++17 RAII wrapper (someipx.hpp), and library bindings
   observability/  Async rotating file logging and runtime metrics
 examples/         C/C++ validation examples, reference TOML configs, and sample .sidl schemas
-fuzz/             Coverage-guided cargo-fuzz targets for wire, SD, TP, E2E, IPC, config, and stateful runtime/SD simulations
+fuzz/             Coverage-guided cargo-fuzz targets for wire, SD, TP, E2E, IPC, config, and stateful protocol/runtime simulations
 tests/            End-to-end integration, interoperability, packaging, and TC8 conformance tests
 scripts/          Build, packaging, lint, and regression scripts
 doc/              Bilingual user manual, architecture & standards docs, diagrams, and validation reports

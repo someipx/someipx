@@ -83,7 +83,8 @@ fn publication_fixture(
         &mut replies,
     );
     let publication = runtime
-        .take_network_publications(&service.domain, usize::MAX)
+        .take_network_publications(&service.domain, usize::MAX, usize::MAX)
+        .0
         .pop()
         .unwrap();
     (runtime, session, publisher, offer, publication.validity)
@@ -1150,7 +1151,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
     enqueue_publication(
         &writer,
         runtime
-            .take_network_publications("writer", usize::MAX)
+            .take_network_publications("writer", usize::MAX, usize::MAX)
+            .0
             .pop()
             .unwrap(),
     );
@@ -1176,7 +1178,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
     enqueue_publication(
         &writer,
         runtime
-            .take_network_publications("writer", usize::MAX)
+            .take_network_publications("writer", usize::MAX, usize::MAX)
+            .0
             .pop()
             .unwrap(),
     );
@@ -1194,7 +1197,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
     enqueue_publication(
         &writer,
         runtime
-            .take_network_publications("writer", usize::MAX)
+            .take_network_publications("writer", usize::MAX, usize::MAX)
+            .0
             .pop()
             .unwrap(),
     );
@@ -1235,7 +1239,8 @@ async fn writer_retires_queued_event_and_field_periods_but_keeps_cooperative_and
         enqueue_publication(
             &writer,
             runtime
-                .take_network_publications("writer", usize::MAX)
+                .take_network_publications("writer", usize::MAX, usize::MAX)
+                .0
                 .pop()
                 .unwrap(),
         );
@@ -3384,4 +3389,40 @@ async fn pending_datagram_write_multi_participant_survival_and_tp_dtls_semantics
             assert_eq!(writer.queued_bytes_for_test(), 0);
         })
         .await;
+}
+
+#[tokio::test]
+async fn writer_history_domain_byte_limit_wakes_retiring_connection() {
+    let (writer, _rx) = Writer::channel_for_test();
+    let key = (
+        ServiceKey {
+            domain: "x".repeat(MAX_SUPERSEDED_DOMAIN_BYTES),
+            service_id: 1,
+            instance_id: 1,
+            major: 1,
+        },
+        "127.0.0.1:30501".parse().unwrap(),
+        Transport::Tcp,
+    );
+    let signal = writer.active.notifier();
+    let retired = signal.notified();
+    writer.superseded.borrow_mut().mark_superseded(&key);
+    writer.superseded.borrow_mut().mark_superseded(&key);
+    assert!(writer.ready());
+    assert_eq!(writer.superseded_len_for_test(), 1);
+    let mut next = key;
+    next.0.domain = "a".to_owned();
+    writer.superseded.borrow_mut().mark_superseded(&next);
+    assert!(!writer.ready());
+    tokio::time::timeout(std::time::Duration::from_secs(1), retired)
+        .await
+        .unwrap();
+    assert_eq!(
+        writer.superseded_storage_for_test().1,
+        MAX_SUPERSEDED_DOMAIN_BYTES
+    );
+    eprintln!(
+        "superseded key size={}",
+        std::mem::size_of::<SupersededKey>()
+    );
 }

@@ -386,7 +386,9 @@ max_session_memory_bytes = 8388608     # 单本地会话集中路径最大占用
 max_session_pending_calls = 4096       # 单本地会话集中路径最大并发未完成调用数（1..=65536，默认 4096）
 ```
 
-当同一网络域（同一执行分片）内的单个应用触及 `max_session_memory_bytes` 或 `max_session_pending_calls` 时，仅该应用的新集中调用或事件发布返回 `ResourceExhausted`，同分片的其他正常应用不受影响；该应用释放资源或断开连接后，其配额精确归零。通过 `someipxctl config check` 可离线检查合并后的 `[runtime]` 生效值。
+当单个会话的在途调用数达到 `max_session_pending_calls` 时，新的集中调用会返回 `ResourceExhausted`；`max_session_memory_bytes` 由该会话的在途集中调用、排队发布和保留的 Field 值共用。其他应用保持各自独立的会话额度，同时共同受全局 `centralized_memory_bytes` 约束。通过 `someipxctl config check` 可离线查看合并后的 `[runtime]` 生效值。应用断开后，若仍有未释放的发布批次或共享 Field 切片引用，对应额度会在最后一个引用释放时归还。
+
+在多网络域共享同一分片时，若某一域的大消息借用了队列空闲空间，而另一域随后在保护额度内需要空间，系统会从借用域队尾回收条目并向受影响的发布端发送丢弃通知（`Event::Gap`）。此外，若日志中出现 `writer_history_exhausted`，说明旧长连接记录的服务接管历史达到上限并正在主动退出，重连后可核对连接就绪与订阅状态。
 
 ### 6. SDK 轻量线程档位：`[sdk]`
 

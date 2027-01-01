@@ -570,7 +570,8 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
         let (reservation, initial_capacity) = if start == 0
             && more
             && hint > data_len
-            && let Ok(reservation) = budget.try_reserve(hint + ASSEMBLY_OVERHEAD)
+            && let Some(hint_charge) = hint.checked_add(ASSEMBLY_OVERHEAD)
+            && let Ok(reservation) = budget.try_reserve(hint_charge)
         {
             (reservation, hint)
         } else {
@@ -805,7 +806,11 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                 a.reservation.shrink_to(a.in_order_buf.capacity());
                 a.message.payload = a.reservation.attach_vec(a.in_order_buf);
             } else {
-                let mut payload = vec![0; a.end];
+                let mut payload = Vec::new();
+                if payload.try_reserve_exact(a.end).is_err() {
+                    return Err(Error::ResourceExhausted);
+                }
+                payload.resize(a.end, 0);
                 for (start, bytes) in a.data {
                     payload[start..start + bytes.len()].copy_from_slice(&bytes);
                 }

@@ -13,7 +13,7 @@ use someipx_observability as app_log;
 use someipx_observability::resource::ResourceKind;
 pub use someipx_wire::e2e::{E2eStatus, ProfileCheckStatus, SmState};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -142,11 +142,11 @@ pub use handlers::{ApplicationRequest, HandlerResult, ResponseSender, Setter};
 
 /// Default local management deadline; does not extend a remote business deadline.
 const WAIT: Duration = Duration::from_secs(5);
-const CALLBACK_SLOTS: usize = 128;
+pub(super) const CALLBACK_SLOTS: usize = 128;
 const CALLBACK_INCOMING_BYTES: usize = 32 * 1024 * 1024;
-const CALLBACK_RESULT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const CALLBACK_RESULT_BYTES: usize = 64 * 1024 * 1024;
 /// Conservative scheduling/accounting overhead per retained callback payload.
-const CALLBACK_PAYLOAD_OVERHEAD: usize = 512;
+pub(super) const CALLBACK_PAYLOAD_OVERHEAD: usize = 512;
 /// Tombstones bound duplicate unsubscribe handling; they do not retain payloads.
 const RETIRED_SUBSCRIPTIONS: usize = 1024;
 const RECONNECT_BACKOFF: [Duration; 5] = [
@@ -170,6 +170,33 @@ struct ControlTransition {
     // A reconnect loop is running. Only one may run at a time.
     reconnecting: bool,
 }
+/// Active daemon Offer handle bound to its monotonic control-session binding
+/// and offer period so queued Event/Field publications can never cross a
+/// StopOffer/Offer cycle OR a daemon restart reusing identical numeric handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OfferBinding {
+    handle: u64,
+    session_binding: someipx_protocol::id::SessionBindingId,
+    offer_period: u64,
+}
+
+/// Active daemon Field handle bound to its local registration incarnation and
+/// monotonic control-session binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FieldBinding {
+    reg_id: someipx_protocol::field::FieldRegistrationId,
+    binding_id: someipx_protocol::id::SessionBindingId,
+    handle: u64,
+}
+
+type FieldSetterEntry = (
+    FieldAccessors,
+    someipx_protocol::field::FieldRegistrationId,
+    someipx_protocol::id::SessionBindingId,
+    u64,
+    Option<u16>,
+);
+
 #[derive(Default)]
 struct Book {
     active_callbacks: HashMap<u64, handlers::ActiveCallback>,
@@ -181,7 +208,7 @@ struct Book {
     request_handlers: HashMap<(ServiceId, Method), RequestHandler>,
     results: HashMap<(u64, u16), ResultHandler>,
     events: HashMap<(u64, u16), EventHandler>,
-    offers: HashMap<ServiceId, u64>,
+    offers: HashMap<ServiceId, OfferBinding>,
     // Local provider state survives daemon control disconnects so offline
     // stop_offer_service / unregister_field work without relying on daemon handles.
     // The value is the local offer generation: a request admitted under one offer
@@ -192,11 +219,14 @@ struct Book {
     // unconfirmed offer to reconnect reconciliation.
     pending_offers: HashMap<ServiceId, u64>,
     next_offer_generation: u64,
+    next_session_binding: u64,
+    session_binding: u64,
     publications: HashMap<(ServiceId, u16), u64>,
-    fields: HashMap<(ServiceId, FieldAccessors), u64>,
+    fields: HashMap<(ServiceId, FieldAccessors), FieldBinding>,
     field_getters: HashMap<(ServiceId, u16), FieldAccessors>,
-    field_setters: HashMap<(ServiceId, u16), (FieldAccessors, u64, Option<u16>)>,
-    local_fields: HashSet<(ServiceId, FieldAccessors)>,
+    field_setters: HashMap<(ServiceId, u16), FieldSetterEntry>,
+    local_fields:
+        HashMap<(ServiceId, FieldAccessors), someipx_protocol::field::FieldRegistrationId>,
     tokens: HashMap<u64, ServiceToken>,
     subscriptions: HashMap<u64, (u64, SubscriptionState)>,
     event_subscriptions: HashMap<(u64, u16), u64>,
@@ -205,8 +235,20 @@ struct Book {
     retired_subscriptions: std::collections::VecDeque<u64>,
 }
 impl Book {
+    fn current_session_binding(&mut self) -> someipx_protocol::id::SessionBindingId {
+        if self.session_binding == 0 {
+            self.advance_session_binding()
+        } else {
+            someipx_protocol::id::SessionBindingId(self.session_binding)
+        }
+    }
+    fn advance_session_binding(&mut self) -> someipx_protocol::id::SessionBindingId {
+        self.next_session_binding = self.next_session_binding.wrapping_add(1).max(1);
+        self.session_binding = self.next_session_binding;
+        someipx_protocol::id::SessionBindingId(self.session_binding)
+    }
     fn allocate_offer_generation(&mut self) -> u64 {
-        self.next_offer_generation = self.next_offer_generation.wrapping_add(1);
+        self.next_offer_generation = self.next_offer_generation.wrapping_add(1).max(1);
         self.next_offer_generation
     }
     /// Open local admission for `service`. Repeating an Offer that is still open
@@ -685,10 +727,13 @@ impl Application {
             .execute(command, self.inner.control_timeout)
     }
     fn handle(&self, command: Command) -> Result<u64, Error> {
+        let client = self.inner.client();
+        self.handle_on(&client, command)
+    }
+    fn handle_on(&self, client: &Arc<Client>, command: Command) -> Result<u64, Error> {
         let deadline = Instant::now()
             .checked_add(self.inner.control_timeout)
             .ok_or_else(|| err(ErrorCode::InvalidMessage, "management deadline too large"))?;
-        let client = self.inner.client();
         let operation = client.submit(command)?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         // The task, rather than the blocking caller, owns an accepted creation.
@@ -709,9 +754,15 @@ impl Application {
             .recv()
             .map_err(|_| err(ErrorCode::Disconnected, "management task stopped"))??
         {
-            Reply::Handle { handle } if self.is_connected() => Ok(handle),
+            Reply::Handle { handle }
+                if self.is_connected()
+                    && !client.is_closed()
+                    && Arc::ptr_eq(&self.inner.client(), client) =>
+            {
+                Ok(handle)
+            }
             Reply::Handle { handle } => {
-                cleanup_handle(&client, handle);
+                cleanup_handle(client, handle);
                 Err(err(ErrorCode::Disconnected, "application connection ended"))
             }
             _ => Err(err(ErrorCode::InvalidMessage, "expected resource handle")),
@@ -745,6 +796,15 @@ impl Application {
     /// Control-operation deadline shared with language bindings.
     pub fn control_timeout(&self) -> Duration {
         self.inner.control_timeout
+    }
+    #[cfg(test)]
+    pub(super) fn results_semaphores_for_test(
+        &self,
+    ) -> (&Arc<tokio::sync::Semaphore>, &Arc<tokio::sync::Semaphore>) {
+        (
+            &self.inner.pools.results.slots,
+            &self.inner.pools.results.bytes,
+        )
     }
     pub fn control_state(&self) -> ControlState {
         if self.inner.closed.load(Ordering::Acquire) || self.inner.client().is_closed() {
@@ -1298,8 +1358,16 @@ impl Application {
             }
         };
         let mut book = self.inner.book.lock();
-        book.offers.insert(service, handle);
-        book.open_local_offer(service);
+        let session_binding = book.current_session_binding();
+        let offer_period = book.open_local_offer(service);
+        book.offers.insert(
+            service,
+            OfferBinding {
+                handle,
+                session_binding,
+                offer_period,
+            },
+        );
         drop(book);
         self.inner.client().inner.info(
             "sdk.service",
@@ -1322,7 +1390,7 @@ impl Application {
             }
             // Stop local admission immediately before notifying peers or daemon.
             book.local_offers.remove(&service);
-            let offer = book.offers.get(&service).copied();
+            let offer = book.offers.get(&service).map(|b| b.handle);
             let handles: Vec<_> = book
                 .publications
                 .iter()
@@ -1789,8 +1857,9 @@ impl Application {
                     return_code,
                     payload,
                     wire_prefix,
-                }) => match message_type {
-                    message_type::RESPONSE | message_type::ERROR => {
+                }) => match someipx_protocol::call::validate_reply_header(message_type, return_code)
+                {
+                    Ok(reply_kind) => {
                         let payload = if let Some(check) = &reply_check {
                             let (body, status) = e2e::verify_reply(
                                 &verify_inner.e2e,
@@ -1807,16 +1876,17 @@ impl Application {
                             payload
                         };
                         RequestOutcome::Response(MethodResponse {
-                            kind: if message_type == message_type::RESPONSE {
-                                ResponseKind::Response
-                            } else {
-                                ResponseKind::Error
+                            kind: match reply_kind {
+                                someipx_protocol::call::ReplyKind::Response => {
+                                    ResponseKind::Response
+                                }
+                                someipx_protocol::call::ReplyKind::Error => ResponseKind::Error,
                             },
                             return_code: ReturnCode::from(return_code),
                             payload,
                         })
                     }
-                    _ => {
+                    Err(_) => {
                         RequestOutcome::Failed(err(ErrorCode::InvalidMessage, "invalid reply type"))
                     }
                 },
@@ -2146,13 +2216,20 @@ impl Application {
     }
     fn publish_in_generation(
         &self,
+        client: Arc<Client>,
         service: ServiceId,
         event: u16,
         payload: Payload,
-        expected: u64,
+        expected: OfferBinding,
         pre_protected: Option<(Option<[u8; 8]>, Payload)>,
     ) -> Result<(), Error> {
         let _administration = self.inner.administration.lock();
+        if client.is_closed() || !Arc::ptr_eq(&self.inner.client(), &client) {
+            return Err(err(
+                ErrorCode::StaleHandle,
+                "publication session disconnected",
+            ));
+        }
         let (service, interface) = self.interface(service)?;
         let book = self.inner.book.lock();
         if book.offers.get(&service) != Some(&expected) {
@@ -2166,15 +2243,26 @@ impl Application {
         let handle = if let Some(handle) = existing {
             handle
         } else {
-            let handle = self.handle(Command::RegisterEvent {
-                service: key(service, interface),
-                event,
-            })?;
-            self.inner
-                .book
-                .lock()
-                .publications
-                .insert((service, event), handle);
+            let handle = self.handle_on(
+                &client,
+                Command::RegisterEvent {
+                    service: key(service, interface),
+                    event,
+                },
+            )?;
+            let mut book = self.inner.book.lock();
+            if client.is_closed()
+                || !Arc::ptr_eq(&self.inner.client(), &client)
+                || book.offers.get(&service) != Some(&expected)
+            {
+                drop(book);
+                cleanup_handle(&client, handle);
+                return Err(err(
+                    ErrorCode::StaleHandle,
+                    "publication incarnation changed",
+                ));
+            }
+            book.publications.insert((service, event), handle);
             handle
         };
         let (wire_prefix, protected_payload) = match pre_protected {
@@ -2186,12 +2274,20 @@ impl Application {
                 None => (None, payload),
             },
         };
+        if client.is_closed() || !Arc::ptr_eq(&self.inner.client(), &client) {
+            return Err(err(
+                ErrorCode::StaleHandle,
+                "publication session disconnected",
+            ));
+        }
         if !self.publish_direct(service, event, wire_prefix, &protected_payload, handle)? {
-            self.execute(Command::Publish {
-                handle,
-                payload: protected_payload,
-                wire_prefix,
-            })?;
+            client
+                .submit(Command::Publish {
+                    handle,
+                    payload: protected_payload,
+                    wire_prefix,
+                })?
+                .wait(self.inner.control_timeout)?;
         }
         Ok(())
     }
@@ -2266,22 +2362,30 @@ impl Application {
             initial: initial_for_daemon,
             initial_wire_prefix,
         })?;
-        if let Some(business) = initial {
-            self.inner
-                .e2e
-                .lock()
-                .cache_field_value(service, accessors, business);
-        }
+        let (reg_id, binding_id) = self
+            .inner
+            .e2e
+            .lock()
+            .register_field(service, accessors, handle, initial);
         let mut book = self.inner.book.lock();
-        book.fields.insert((service, accessors), handle);
-        book.local_fields.insert((service, accessors));
+        book.fields.insert(
+            (service, accessors),
+            FieldBinding {
+                reg_id,
+                binding_id,
+                handle,
+            },
+        );
+        book.local_fields.insert((service, accessors), reg_id);
         if let Some(getter) = accessors.getter {
             book.field_getters.insert((service, getter), accessors);
         }
         if let (Some(method), Some(setter)) = (accessors.setter, setter) {
             book.requests.insert((service, method), (handle, setter));
-            book.field_setters
-                .insert((service, method), (accessors, handle, accessors.notifier));
+            book.field_setters.insert(
+                (service, method),
+                (accessors, reg_id, binding_id, handle, accessors.notifier),
+            );
         }
         Ok(())
     }
@@ -2295,8 +2399,8 @@ impl Application {
         let (service, _) = self.interface(service)?;
         let (handle, has_local) = {
             let book = self.inner.book.lock();
-            let handle = book.fields.get(&(service, accessors)).copied();
-            let has_local = book.local_fields.contains(&(service, accessors));
+            let handle = book.fields.get(&(service, accessors)).map(|b| b.handle);
+            let has_local = book.local_fields.contains_key(&(service, accessors));
             if handle.is_none() && !has_local {
                 return Err(err(ErrorCode::StaleHandle, "field is not registered"));
             }
@@ -2337,7 +2441,7 @@ impl Application {
             book.field_setters.remove(&(service, method));
         }
         drop(book);
-        self.inner.e2e.lock().remove_field_value(service, accessors);
+        self.inner.e2e.lock().unregister_field(service, accessors);
         Ok(())
     }
 }
@@ -2595,21 +2699,38 @@ impl Inner {
         for (service, serial) in watchers {
             self.fail_watch(service, serial, error.clone());
         }
-        // Clear daemon-boot-specific control handles (retain local registrations).
-        {
+        // Clear daemon-boot-specific control handles (retain local registrations)
+        // and advance session binding so queued pre-disconnect operations can never
+        // match a replacement daemon session even if numeric handles repeat.
+        let detached_fields: Vec<(
+            ServiceId,
+            FieldAccessors,
+            someipx_protocol::field::FieldRegistrationId,
+        )> = {
             let mut book = self.book.lock();
+            book.advance_session_binding();
             book.offers.clear();
             book.publications.clear();
             book.fields.clear();
             book.retired_subscriptions.clear();
             book.early_notifications.clear();
-            for (_, handle, _) in book.field_setters.values_mut() {
+            for (_, _, _, handle, _) in book.field_setters.values_mut() {
                 *handle = 0;
             }
+            book.local_fields
+                .iter()
+                .map(|(&(svc, acc), &reg_id)| (svc, acc, reg_id))
+                .collect()
+        };
+        // Previous daemon local session IDs and daemon field handles are invalid
+        // after disconnect and may be reused after daemon restart.
+        {
+            let mut e2e = self.e2e.lock();
+            e2e.release_local_server_rx();
+            for (svc, acc, reg_id) in detached_fields {
+                let _ = e2e.detach_field_handle(svc, acc, reg_id);
+            }
         }
-        // Previous daemon local session IDs are invalid after disconnect and may
-        // be reused by new local callers after daemon restart.
-        self.e2e.lock().release_local_server_rx();
         failed_client.inner.fail();
         for (handler, work) in subscriptions {
             self.deliver_subscription(handler, SubscriptionStatus::Failed(error.clone()), work);
@@ -2779,7 +2900,7 @@ impl Inner {
                     handles.push(((service, method), handle));
                 }
                 let mut field_handles = Vec::with_capacity(fields.len());
-                for &(service, accessors) in &fields {
+                for (&(service, accessors), &reg_id) in &fields {
                     let field_id = inner.field_index(service, accessors)?;
                     let cached = inner.e2e.lock().get_field_value(service, accessors);
                     let (initial, initial_wire_prefix) =
@@ -2796,18 +2917,33 @@ impl Inner {
                     let Reply::Handle { handle } = new_client.submit(cmd)?.await? else {
                         return Err(err(ErrorCode::InvalidMessage, "expected field handle"));
                     };
-                    field_handles.push(((service, accessors), handle));
+                    field_handles.push(((service, accessors), reg_id, handle));
                 }
-                // Refresh setter handles before Provide so an immediate incoming
-                // setter invocation on the new session cannot capture a stale handle.
+                // Refresh setter handles and rebind tracker daemon handles under a
+                // fresh `SessionBindingId` before Provide so an immediate incoming
+                // setter invocation on the new session gets the new binding while
+                // any pre-disconnect token remains permanently invalidated.
+                let mut rebound_fields = Vec::with_capacity(field_handles.len());
                 {
                     let mut book = inner.book.lock();
-                    for &((service, accessors), handle) in &field_handles {
+                    let mut e2e = inner.e2e.lock();
+                    for &((service, accessors), reg_id, handle) in &field_handles {
+                        let Some(binding_id) =
+                            e2e.rebind_field_handle(service, accessors, reg_id, handle)
+                        else {
+                            return Err(err(
+                                ErrorCode::StaleHandle,
+                                "field unregistered during reconnect",
+                            ));
+                        };
+                        rebound_fields.push(((service, accessors), reg_id, binding_id, handle));
                         if let Some(method) = accessors.setter
                             && let Some(entry) = book.field_setters.get_mut(&(service, method))
                             && entry.0 == accessors
+                            && entry.1 == reg_id
                         {
-                            entry.1 = handle;
+                            entry.2 = binding_id;
+                            entry.3 = handle;
                         }
                     }
                 }
@@ -2821,7 +2957,7 @@ impl Inner {
                     };
                     offered.insert(service, handle);
                 }
-                Ok((handles, field_handles, offered))
+                Ok((handles, rebound_fields, offered))
             };
             let (handles, field_handles, offered) =
                 match tokio::time::timeout(inner.control_timeout, restore).await {
@@ -2852,7 +2988,7 @@ impl Inner {
                 let mut book = inner.book.lock();
                 let field_setter_count = field_handles
                     .iter()
-                    .filter(|((_, accessors), _)| accessors.setter.is_some())
+                    .filter(|((_, accessors), _, _, _)| accessors.setter.is_some())
                     .count();
                 let current = current
                     && book.local_offers == offers
@@ -2861,28 +2997,50 @@ impl Inner {
                     && handles.iter().all(|(k, _)| {
                         book.requests.contains_key(k) && !book.field_setters.contains_key(k)
                     })
-                    && field_handles.iter().all(|((service, accessors), _)| {
-                        accessors.setter.is_none_or(|method| {
-                            book.requests.contains_key(&(*service, method))
-                                && book
-                                    .field_setters
-                                    .get(&(*service, method))
-                                    .is_some_and(|(a, _, _)| a == accessors)
-                        })
-                    });
+                    && field_handles
+                        .iter()
+                        .all(|((service, accessors), reg_id, _, _)| {
+                            accessors.setter.is_none_or(|method| {
+                                book.requests.contains_key(&(*service, method))
+                                    && book.field_setters.get(&(*service, method)).is_some_and(
+                                        |(a, r, _, _, _)| a == accessors && r == reg_id,
+                                    )
+                            })
+                        });
                 if current {
+                    let session_binding = book.advance_session_binding();
                     for (k, h) in handles {
                         book.requests.get_mut(&k).unwrap().0 = h;
                     }
                     book.fields.clear();
-                    for ((service, accessors), h) in field_handles {
-                        book.fields.insert((service, accessors), h);
+                    for ((service, accessors), reg_id, binding_id, h) in field_handles {
+                        book.fields.insert(
+                            (service, accessors),
+                            FieldBinding {
+                                reg_id,
+                                binding_id,
+                                handle: h,
+                            },
+                        );
                         if let Some(method) = accessors.setter {
                             book.requests.get_mut(&(service, method)).unwrap().0 = h;
-                            book.field_setters.get_mut(&(service, method)).unwrap().1 = h;
+                            let entry = book.field_setters.get_mut(&(service, method)).unwrap();
+                            entry.2 = binding_id;
+                            entry.3 = h;
                         }
                     }
-                    book.offers = offered;
+                    book.offers.clear();
+                    for (service, handle) in offered {
+                        let offer_period = book.allocate_offer_generation();
+                        book.offers.insert(
+                            service,
+                            OfferBinding {
+                                handle,
+                                session_binding,
+                                offer_period,
+                            },
+                        );
+                    }
                     drop(book);
                     *inner.last_session.lock() = new_session;
                     inner.set_control(&transition, ControlState::Online);
@@ -2926,8 +3084,19 @@ impl Inner {
                 self.direct
                     .on_control_disconnect(&err(ErrorCode::Disconnected, reason));
                 let mut book = self.book.lock();
-                for (_, handle, _) in book.field_setters.values_mut() {
+                book.advance_session_binding();
+                for (_, _, _, handle, _) in book.field_setters.values_mut() {
                     *handle = 0;
+                }
+                let detached: Vec<_> = book
+                    .local_fields
+                    .iter()
+                    .map(|(&(svc, acc), &reg_id)| (svc, acc, reg_id))
+                    .collect();
+                drop(book);
+                let mut e2e = self.e2e.lock();
+                for (svc, acc, reg_id) in detached {
+                    let _ = e2e.detach_field_handle(svc, acc, reg_id);
                 }
             }
         }
@@ -3522,21 +3691,25 @@ impl Inner {
                     }
                     return;
                 }
-                let field_commit = setter_info.map(|(accessors, field_handle, notifier)| {
-                    let is_e2e_field = [accessors.getter, accessors.setter, accessors.notifier]
-                        .into_iter()
-                        .flatten()
-                        .any(|id| self.e2e_configs.contains_key(&(service_id, id)));
-                    Box::new(e2e::FieldReplyInfo {
-                        service: service_id,
-                        accessors,
-                        handle: field_handle,
-                        notifier,
-                        notifier_e2e: notifier
-                            .and_then(|n| self.e2e_configs.get(&(service_id, n)).cloned()),
-                        is_e2e_field,
-                    })
-                });
+                let field_commit = setter_info.map(
+                    |(accessors, registration_id, binding_id, field_handle, notifier)| {
+                        let is_e2e_field = [accessors.getter, accessors.setter, accessors.notifier]
+                            .into_iter()
+                            .flatten()
+                            .any(|id| self.e2e_configs.contains_key(&(service_id, id)));
+                        Box::new(e2e::FieldReplyInfo {
+                            service: service_id,
+                            accessors,
+                            registration_id,
+                            binding_id,
+                            handle: field_handle,
+                            notifier,
+                            notifier_e2e: notifier
+                                .and_then(|n| self.e2e_configs.get(&(service_id, n)).cloned()),
+                            is_e2e_field,
+                        })
+                    },
+                );
                 if let (Some(rp), Some(info)) = (&mut reply_protection, &field_commit) {
                     rp.field = Some((**info).clone());
                 }

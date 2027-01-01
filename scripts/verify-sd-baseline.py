@@ -530,13 +530,13 @@ fn format_event(ev: &SdEvent) -> Value {
             "kind": "PeerRestarted",
             "peer": peer.to_string(),
         }),
-        SdEvent::MulticastEndpoint { key, group, endpoint } => json!({
+        SdEvent::MulticastEndpoint { key, group, endpoint, .. } => json!({
             "kind": "MulticastEndpoint",
             "svc": format!("{:04x}:{:04x}:{}", key.service, key.instance, key.major),
             "group": group,
             "endpoint": endpoint.map(|e| e.to_string()),
         }),
-        SdEvent::Subscription { key, group, state } => json!({
+        SdEvent::Subscription { key, group, state, .. } => json!({
             "kind": "Subscription",
             "svc": format!("{:04x}:{:04x}:{}", key.service, key.instance, key.major),
             "group": group,

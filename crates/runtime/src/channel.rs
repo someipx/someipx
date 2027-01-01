@@ -34,18 +34,23 @@ pub struct RuntimeLaneReceiver {
 }
 pub(super) fn message_weight(message: &ServerMessage) -> usize {
     fn key(s: &ServiceKey) -> usize {
-        128 + s.domain.capacity()
+        128usize.saturating_add(s.domain.capacity())
     }
     fn json(v: &serde_json::Value) -> usize {
-        64 + match v {
+        64usize.saturating_add(match v {
             serde_json::Value::String(s) => s.capacity(),
-            serde_json::Value::Array(a) => a.iter().map(json).sum::<usize>(),
-            serde_json::Value::Object(m) => m
+            serde_json::Value::Array(a) => a
                 .iter()
-                .map(|(k, v)| 128 + k.capacity() + json(v))
-                .sum::<usize>(),
+                .fold(0usize, |acc, item| acc.saturating_add(json(item))),
+            serde_json::Value::Object(m) => m.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(
+                    128usize
+                        .saturating_add(k.capacity())
+                        .saturating_add(json(v)),
+                )
+            }),
             _ => 0,
-        }
+        })
     }
     fn origin(context: &RequestContext) -> usize {
         match &context.origin {
@@ -53,11 +58,11 @@ pub(super) fn message_weight(message: &ServerMessage) -> usize {
             RequestOrigin::Network { .. } | RequestOrigin::Unknown => 0,
         }
     }
-    256 + match message {
+    256usize.saturating_add(match message {
         ServerMessage::Result {
             result: Ok(Reply::Response { payload, .. }),
             ..
-        } => payload.len() + 256,
+        } => payload.len().saturating_add(256),
         ServerMessage::Result {
             result: Ok(Reply::Snapshot { value }),
             ..
@@ -67,19 +72,24 @@ pub(super) fn message_weight(message: &ServerMessage) -> usize {
         } => error.message.capacity(),
         ServerMessage::Event(Event::Notification {
             service, payload, ..
-        }) => key(service) + payload.len() + 256,
+        }) => key(service)
+            .saturating_add(payload.len())
+            .saturating_add(256),
         ServerMessage::Event(Event::Invocation {
             service,
             payload,
             context,
             ..
-        }) => key(service) + payload.len() + 256 + origin(context),
+        }) => key(service)
+            .saturating_add(payload.len())
+            .saturating_add(256)
+            .saturating_add(origin(context)),
         ServerMessage::Event(
             Event::Service { service, .. } | Event::Discovered { service, .. },
         ) => key(service),
         ServerMessage::Event(Event::Closed { reason }) => reason.message.capacity(),
         _ => 0,
-    }
+    })
 }
 pub(super) enum QueueReject {
     Items {
@@ -107,6 +117,16 @@ impl LaneSender {
             return Err((QueueReject::Closed, Box::new(message)));
         }
         let weight = message_weight(&message);
+        let Ok(weight_u32) = u32::try_from(weight) else {
+            self.rejected.fetch_or(QUEUE_REJECT_OVERSIZE, Release);
+            return Err((
+                QueueReject::SingleItemTooLarge {
+                    limit: SESSION_QUEUE_BYTES,
+                    requested: weight,
+                },
+                Box::new(message),
+            ));
+        };
         if weight > SESSION_QUEUE_BYTES {
             self.rejected.fetch_or(QUEUE_REJECT_OVERSIZE, Release);
             return Err((
@@ -117,7 +137,7 @@ impl LaneSender {
                 Box::new(message),
             ));
         }
-        let permit = match self.budget.clone().try_acquire_many_owned(weight as u32) {
+        let permit = match self.budget.clone().try_acquire_many_owned(weight_u32) {
             Ok(p) => p,
             Err(_) => {
                 self.rejected.fetch_or(QUEUE_REJECT_BYTES, Release);
@@ -176,11 +196,17 @@ impl LaneSender {
     }
 }
 impl RuntimeLaneReceiver {
+    /// Receive the next message and release its channel byte permit on dequeue.
+    /// Used by non-writer consumers (such as the remote proxy worker, which
+    /// bounds concurrency via `REMOTE_CONCURRENT_CALLS` and transfers payload
+    /// ownership into the outbound transport queue).
     pub async fn recv(&mut self) -> Option<ServerMessage> {
         self.rx.recv().await.map(|q| q.message)
     }
     /// Receive the queued message together with its attached resource permits so
-    /// callers can hold them until the socket write completes.
+    /// socket writers hold the lane byte budget (and any snapshot permit) until
+    /// the write completes, fails, or the task is cancelled. The `mpsc` item
+    /// slot is released upon dequeue, so item occupancy is at most `capacity + 1`.
     pub async fn recv_queued(&mut self) -> Option<QueuedMessage> {
         self.rx.recv().await
     }
@@ -188,8 +214,11 @@ impl RuntimeLaneReceiver {
         self.rx.try_recv().map(|q| q.message)
     }
 }
-/// Both item count and a conservative payload/metadata heap weight are bounded.
-/// One message already dequeued by the socket writer is outside this queue budget.
+/// Each lane bounds queued items by its `mpsc` capacity and bounds queued plus
+/// actively-writing byte weight by `SESSION_QUEUE_BYTES` when the socket writer
+/// consumes via [`RuntimeLaneReceiver::recv_queued`]. Consumers using
+/// [`RuntimeLaneReceiver::recv`] release the lane byte permit upon dequeue and
+/// enforce their own downstream concurrency/byte bounds.
 impl RuntimeSender {
     /// Returns cleared rejection bits that are no longer active on either lane.
     pub(super) fn try_send_detailed(

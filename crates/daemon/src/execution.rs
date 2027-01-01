@@ -129,19 +129,15 @@ fn worker_reactor() -> std::io::Result<tokio::runtime::Runtime> {
 #[cfg(unix)]
 impl WorkerPool {
     pub fn start(
-        count: usize,
         daemon: Arc<DaemonContext>,
         configuration: crate::Configuration,
         admin_policy: crate::ipc_session::AdminPolicy,
         allow_unconfigured: bool,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> std::io::Result<Self> {
-        if !(1..=MAX_REACTORS).contains(&count) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid reactor count",
-            ));
-        }
+        // Each reactor owns exactly one domain shard. Runtime construction
+        // already validates the count; never configure the two independently.
+        let count = daemon.runtime().shard_count();
         let boot = {
             let runtime = daemon.runtime();
             let boot = runtime.boot();
@@ -171,6 +167,7 @@ impl WorkerPool {
             let reactor = worker_reactor()?;
             let thread_name = format!("someipx-io-{index}");
             let name_for_hook = thread_name.clone();
+            let (bound, ready) = std::sync::mpsc::sync_channel(1);
             let join = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn(move || {
@@ -186,17 +183,30 @@ impl WorkerPool {
                         owner,
                         future: async move {
                             let local = tokio::task::LocalSet::new();
+                            let mut driver = daemon.runtime().bind_shard(index);
+                            if bound.send(()).is_err() {
+                                return;
+                            }
+                            let worker = run_worker(
+                                index,
+                                count,
+                                daemon,
+                                configuration,
+                                admin_policy,
+                                allow_unconfigured,
+                                stop,
+                                inbox,
+                            );
                             local
-                                .run_until(run_worker(
-                                    index,
-                                    count,
-                                    daemon,
-                                    configuration,
-                                    admin_policy,
-                                    allow_unconfigured,
-                                    stop,
-                                    inbox,
-                                ))
+                                .run_until(async move {
+                                    tokio::pin!(worker);
+                                    loop {
+                                        tokio::select! {
+                                            _ = &mut worker => break,
+                                            _ = driver.step() => {}
+                                        }
+                                    }
+                                })
                                 .await;
                         },
                     });
@@ -206,6 +216,9 @@ impl WorkerPool {
                         std::panic::resume_unwind(err.into_panic());
                     }
                 })?;
+            ready
+                .recv()
+                .map_err(|_| std::io::Error::other("reactor failed before binding"))?;
             senders.push(sender);
             joins.push(join);
         }
@@ -289,6 +302,14 @@ impl WorkerPool {
 #[cfg(unix)]
 pub(crate) fn publish_config_diagnostics(runtime: &Runtime, store: &someipx_config::ConfigStore) {
     let effective = store.effective();
+    if let Err(error) = runtime.sync_effective_event_groups(effective) {
+        log::warn!(
+            target: "runtime.config",
+            "event=effective_event_groups_budget_rejected revision={} error={}",
+            effective.revision,
+            error.message
+        );
+    }
     let value = serde_json::json!({
         "configuration_revision": effective.revision,
         "domains": effective.domains.values().collect::<Vec<_>>(),
@@ -487,8 +508,8 @@ async fn run_worker(
                     let runtime = ctx.runtime();
                     runtime.task_state(index, "reactor", TaskState::Running);
                     runtime.expire_shard(index);
+                    runtime.observe_scheduler_lag(tokio::time::Instant::now().saturating_duration_since(scheduled));
                     if index == 0 {
-                        runtime.observe_scheduler_lag(tokio::time::Instant::now().saturating_duration_since(scheduled));
                         runtime.drain_failed_sessions();
                     }
                 }

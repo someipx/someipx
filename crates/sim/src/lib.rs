@@ -15,6 +15,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub mod model;
+pub mod oracle;
+pub mod scenario;
+pub mod shrink;
+pub mod world;
+
 /// Deterministic SplitMix64 PRNG for reproducible simulations.
 #[derive(Clone, Debug)]
 pub struct Prng {
@@ -143,6 +149,8 @@ pub fn parse_seed(raw: &str) -> Result<u64, String> {
 /// - `SOMEIPX_SIM_STEPS`: number of steps per seed
 /// - `SOMEIPX_SIM_REPLAY_SEED`: replay one exact failing seed (`0x...` or decimal)
 /// - `SOMEIPX_SIM_TIE_ORDER`: `fifo` (default), `lifo`, or `seeded:<seed>`
+/// - `SOMEIPX_SIM_REPLAY_FILE`: optional path to a concrete serialized scenario file
+/// - `SOMEIPX_SIM_DUMP_TRACE`: set to `1`/`true` to emit full structured trace lines
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimConfig {
     pub seed_count: usize,
@@ -152,6 +160,22 @@ pub struct SimConfig {
 }
 
 impl SimConfig {
+    pub fn replay_file_from_env() -> Option<String> {
+        match std::env::var("SOMEIPX_SIM_REPLAY_FILE") {
+            Ok(val) if !val.trim().is_empty() => Some(val),
+            _ => None,
+        }
+    }
+
+    pub fn dump_trace_from_env() -> bool {
+        matches!(
+            std::env::var("SOMEIPX_SIM_DUMP_TRACE")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "YES")
+        )
+    }
     pub fn from_env(default_seeds: usize, default_steps: usize) -> Self {
         let seed_count = match std::env::var("SOMEIPX_SIM_SEEDS") {
             Ok(val) => val
@@ -331,13 +355,37 @@ pub struct EventId(pub u64);
 pub struct ScheduledEvent<E> {
     pub id: EventId,
     pub at: MonoTime,
+    /// Chosen tie-order key used to break ties among events scheduled at `at`.
+    pub tie_key: u64,
     pub payload: E,
+}
+
+/// Stateless 64-bit SplitMix64 mixing function for order-independent tie hashing
+/// and deterministic payload fingerprints.
+#[inline]
+pub const fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministic FNV-1a 64-bit digest of arbitrary wire/application payload bytes
+/// for payload-sensitive simulation trace comparison.
+#[inline]
+pub fn payload_digest(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Deterministic priority queue for virtual-time events with explicit tie-breaking,
 /// cancellation, and simultaneous-event permutation support.
 pub struct EventQueue<E> {
     tie_order: TieOrder,
+    tie_seed: u64,
     tie_rng: Prng,
     next_id: u64,
     next_seq: u64,
@@ -353,6 +401,7 @@ impl<E> EventQueue<E> {
         };
         Self {
             tie_order,
+            tie_seed: rng_seed,
             tie_rng: Prng::new(rng_seed),
             next_id: 1,
             next_seq: 0,
@@ -391,7 +440,52 @@ impl<E> EventQueue<E> {
             TieOrder::Seeded(_) => self.tie_rng.next_u64(),
         };
         let key = (at, tie, id.0);
-        self.entries.insert(key, ScheduledEvent { id, at, payload });
+        self.entries.insert(
+            key,
+            ScheduledEvent {
+                id,
+                at,
+                tie_key: tie,
+                payload,
+            },
+        );
+        self.index.insert(id, key);
+        id
+    }
+
+    /// Schedule an event with a caller-supplied stable event identity key.
+    ///
+    /// Under [`TieOrder::Seeded`], tie-breaking hashes `(seed, at, stable_key)`
+    /// statelessly rather than drawing from a mutable PRNG counter, so deleting
+    /// unrelated earlier steps during failure shrinking does not reshuffle
+    /// simultaneous-event ordering of later steps.
+    pub fn schedule_with_key(&mut self, at: MonoTime, stable_key: u64, payload: E) -> EventId {
+        let id = EventId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).expect("EventId overflow");
+        let seq = self.next_seq;
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .expect("EventQueue seq overflow");
+        let tie = match self.tie_order {
+            TieOrder::Fifo => seq,
+            TieOrder::Lifo => u64::MAX - seq,
+            TieOrder::Seeded(_) => mix64(
+                self.tie_seed
+                    ^ at.as_micros().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ stable_key.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+            ),
+        };
+        let key = (at, tie, id.0);
+        self.entries.insert(
+            key,
+            ScheduledEvent {
+                id,
+                at,
+                tie_key: tie,
+                payload,
+            },
+        );
         self.index.insert(id, key);
         id
     }
@@ -454,7 +548,8 @@ impl<E> EventQueue<E> {
             }
         }
         rng.shuffle(&mut events);
-        for (slot, ev) in events.into_iter().enumerate() {
+        for (slot, mut ev) in events.into_iter().enumerate() {
+            ev.tie_key = slot as u64;
             let new_key = (at, slot as u64, ev.id.0);
             self.index.insert(ev.id, new_key);
             self.entries.insert(new_key, ev);

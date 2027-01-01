@@ -12,7 +12,7 @@ import tarfile
 from urllib.parse import urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-SHIPPED_CRATES = {'config', 'ipc', 'wire', 'observability', 'sdk-rs', 'codegen'}
+SHIPPED_CRATES = {'config', 'ipc', 'wire', 'protocol', 'sim', 'observability', 'sdk-rs', 'codegen'}
 REQUIRED_FILES = [
     'README.md',
     'README.zh-CN.md',

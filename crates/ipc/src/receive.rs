@@ -172,4 +172,131 @@ mod tests {
         }
         out
     }
+
+    #[tokio::test]
+    async fn spare_pool_bounds_1kib_to_1mib_8_buffers_2mib_cancel_and_post_close_slice() {
+        // Lower boundary: 1023 B stays off the spare pool; 1024 B (1 KiB) reuses exact size.
+        let pool = ReceiveBuffers::new(8 * 1024 * 1024);
+        let below = pool
+            .read(&mut &[1u8; 1023][..], 1023)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(below);
+        assert!(pool.spare.lock().unwrap().buffers.is_empty());
+        assert_eq!(pool.used(), 0);
+
+        let at_min = pool
+            .read(&mut &[2u8; 1024][..], 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let min_ptr = at_min.as_ptr();
+        drop(at_min);
+        assert_eq!(pool.spare.lock().unwrap().buffers.len(), 1);
+        assert_eq!(pool.spare.lock().unwrap().bytes, 1024);
+        let reused_min = pool
+            .read(&mut &[3u8; 1024][..], 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused_min.as_ptr(), min_ptr);
+        assert_eq!(reused_min.as_ref(), &[3u8; 1024]);
+        drop(reused_min);
+        pool.spare.lock().unwrap().buffers.clear();
+        pool.spare.lock().unwrap().bytes = 0;
+
+        // Upper boundary: 1 MiB reuses; 1 MiB + 1 bypasses the spare pool.
+        let one_mib = 1024 * 1024;
+        let at_max = pool
+            .read(&mut vec![4u8; one_mib].as_slice(), one_mib)
+            .await
+            .unwrap()
+            .unwrap();
+        let max_ptr = at_max.as_ptr();
+        drop(at_max);
+        assert_eq!(pool.spare.lock().unwrap().buffers.len(), 1);
+        assert_eq!(pool.spare.lock().unwrap().bytes, one_mib);
+        let reused_max = pool
+            .read(&mut vec![5u8; one_mib].as_slice(), one_mib)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused_max.as_ptr(), max_ptr);
+        drop(reused_max);
+
+        let above_max = pool
+            .read(&mut vec![6u8; one_mib + 1].as_slice(), one_mib + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(above_max);
+        assert_eq!(pool.spare.lock().unwrap().buffers.len(), 1);
+        assert_eq!(pool.spare.lock().unwrap().bytes, one_mib);
+
+        // 2 MiB total spare byte cap: 3 concurrent 1 MiB buffers drop -> only 2 retained (2 MiB).
+        pool.spare.lock().unwrap().buffers.clear();
+        pool.spare.lock().unwrap().bytes = 0;
+        let mut big = Vec::new();
+        for i in 0..3u8 {
+            big.push(
+                pool.read(&mut vec![i; one_mib].as_slice(), one_mib)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(pool.used(), 3 * one_mib);
+        drop(big);
+        assert_eq!(pool.used(), 0);
+        assert_eq!(pool.spare.lock().unwrap().buffers.len(), 2);
+        assert_eq!(pool.spare.lock().unwrap().bytes, MAX_SPARE_BYTES);
+
+        // 8-buffer count cap: 10 concurrent 4 KiB buffers drop -> only 8 retained.
+        pool.spare.lock().unwrap().buffers.clear();
+        pool.spare.lock().unwrap().bytes = 0;
+        let mut ten = Vec::new();
+        for i in 0..10u8 {
+            ten.push(pool.read(&mut &[i; 4096][..], 4096).await.unwrap().unwrap());
+        }
+        assert_eq!(pool.used(), 10 * 4096);
+        drop(ten);
+        assert_eq!(pool.used(), 0);
+        assert_eq!(pool.spare.lock().unwrap().buffers.len(), MAX_SPARE_BUFFERS);
+        assert_eq!(pool.spare.lock().unwrap().bytes, MAX_SPARE_BUFFERS * 4096);
+
+        // Mid-read cancellation releases reservation immediately without entering spare pool.
+        pool.spare.lock().unwrap().buffers.clear();
+        pool.spare.lock().unwrap().bytes = 0;
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        use tokio::io::AsyncWriteExt;
+        tx.write_all(&[9u8; 16]).await.unwrap();
+        {
+            let mut fut = std::pin::pin!(pool.read(&mut rx, 4096));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(pool.used(), 4096);
+        }
+        assert_eq!(pool.used(), 0);
+        assert!(pool.spare.lock().unwrap().buffers.is_empty());
+
+        // Connection closed while a slice is retained: budget stays charged until final slice drops,
+        // and the buffer is not pushed back into the dropped connection's spare pool.
+        let budget = pool.budget.clone();
+        let spare_weak = Arc::downgrade(&pool.spare);
+        let body = pool
+            .read(&mut &[7u8; 4096][..], 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        let slice = body.slice(10..20);
+        drop(body);
+        drop(pool);
+        assert!(spare_weak.upgrade().is_none());
+        assert_eq!(budget.used(), 4096);
+        assert_eq!(slice.as_ref(), &[7u8; 10]);
+        drop(slice);
+        assert_eq!(budget.used(), 0);
+    }
 }

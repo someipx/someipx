@@ -500,22 +500,10 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
     second.udp_port = Some(30301);
     let second_key = second.key();
     let mut desired = BTreeMap::from([
-        (
-            first.clone(),
-            OfferedInstance {
-                incarnation: 11,
-                config: service.clone(),
-            },
-        ),
-        (
-            second_key.clone(),
-            OfferedInstance {
-                incarnation: 12,
-                config: second,
-            },
-        ),
+        (first.clone(), (LocalOfferPeriod(11), service.clone(), true)),
+        (second_key.clone(), (LocalOfferPeriod(12), second, true)),
     ]);
-    let mut offered = BTreeMap::new();
+    let mut offered = NetworkOfferTracker::new();
     let packets = |peer: &UdpSocket| {
         let mut result = Vec::new();
         let mut bytes = [0; 2048];
@@ -531,7 +519,7 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
         }
         result
     };
-    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |_| true);
+    reconcile_offers(&domain, true, &desired, &mut offered, &mut driver);
     driver.poll(Duration::from_millis(1)).unwrap();
     packets(&multicast);
     let subscribe = |driver: &mut DiscoveryDriver, key: &ServiceKey, sequence| {
@@ -572,15 +560,14 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
     // The worker sees only the final nonempty snapshot, not an intermediate
     // withdraw. An incarnation change still retires the old registration.
     let replacement = desired.get_mut(&first).unwrap();
-    replacement.incarnation = 22;
-    replacement.config.udp_port = Some(30302);
-    replacement.config.ttl_seconds = 7;
-    replacement.config.offer_timing.cyclic_offer_ms = 200;
-    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |key| {
-        key != &first
-    });
+    replacement.0 = LocalOfferPeriod(22);
+    replacement.1.udp_port = Some(30302);
+    replacement.1.ttl_seconds = 7;
+    replacement.1.offer_timing.cyclic_offer_ms = 200;
+    replacement.2 = false;
+    reconcile_offers(&domain, true, &desired, &mut offered, &mut driver);
     assert!(
-        !offered.contains_key(&first),
+        !offered.is_offered(&wire(&first)),
         "do not announce a replacement before its UDP sender is ready"
     );
     assert!(driver.subscribers(wire(&first), 1).is_empty());
@@ -598,7 +585,8 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
             .iter()
             .any(|entry| entry.service == second_key.service_id)
     }));
-    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |_| true);
+    desired.get_mut(&first).unwrap().2 = true;
+    reconcile_offers(&domain, true, &desired, &mut offered, &mut driver);
     driver.poll(Duration::from_millis(1)).unwrap();
     let announcements = packets(&multicast);
     let announced = announcements
@@ -618,17 +606,20 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
             .1,
         30302
     );
-    assert_eq!(offered[&first].incarnation, 22);
+    assert_eq!(
+        offered.offered_period(&wire(&first)),
+        Some(LocalOfferPeriod(22))
+    );
     // A definition change also matters when the local incarnation remains.
     subscribe(&mut driver, &first, 3);
-    desired.get_mut(&first).unwrap().config.udp_port = Some(30303);
+    desired.get_mut(&first).unwrap().1.udp_port = Some(30303);
     desired
         .get_mut(&first)
         .unwrap()
-        .config
+        .1
         .offer_timing
         .cyclic_offer_ms = 300;
-    reconcile_offers(&domain, &desired, &mut offered, &mut driver, |_| true);
+    reconcile_offers(&domain, true, &desired, &mut offered, &mut driver);
     assert!(driver.subscribers(wire(&first), 1).is_empty());
     assert_eq!(driver.subscribers(wire(&second_key), 1).len(), 1);
     driver.poll(Duration::from_millis(1)).unwrap();
@@ -645,7 +636,14 @@ fn final_provider_snapshot_replaces_incarnation_and_definition_without_disturbin
             .iter()
             .any(|entry| entry.service == second_key.service_id)
     }));
-    assert_eq!(offered[&first].config.offer_timing.cyclic_offer_ms, 300);
+    assert_eq!(
+        offered
+            .offered_spec(&wire(&first))
+            .unwrap()
+            .offer_timing
+            .cyclic_offer_ms,
+        300
+    );
 }
 #[test]
 fn live_offer_replaces_static_delivery_instead_of_retaining_bypass() {
@@ -951,4 +949,60 @@ groups=[1]
                 .unwrap();
         })
         .await;
+}
+
+#[test]
+fn network_offer_tracker_reconciles_endpoint_drop_and_domain_pause_without_changing_local_period() {
+    let multicast = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    multicast.set_nonblocking(true).unwrap();
+    let mport = multicast.local_addr().unwrap().port();
+    let mut driver = DiscoveryDriver::bind(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        std::net::SocketAddr::from(([239, 255, 43, 99], mport)),
+        16,
+    )
+    .unwrap();
+    let domain: Domain = serde_json::from_value(serde_json::json!({
+        "name": "test",
+        "interface": if cfg!(target_os = "macos") { "lo0" } else { "lo" },
+        "address": "127.0.0.1"
+    }))
+    .unwrap();
+    let mut svc = someipx_config::EffectiveProvidedService::from(template(true, false));
+    svc.udp_port = Some(30350);
+    svc.groups = Some(vec![1]);
+    svc.events = vec![someipx_config::Event {
+        e2e: None,
+        id: 32769,
+        transport: someipx_config::Transport::Udp,
+        groups: vec![1],
+        tp_separation_time_us: None,
+    }];
+    svc.offer_timing = someipx_config::OfferTiming {
+        initial_delay_min_ms: 0,
+        initial_delay_max_ms: 0,
+        repetitions: 0,
+        cyclic_offer_ms: 100,
+        ..Default::default()
+    };
+    let k = svc.key();
+    let mut desired = BTreeMap::from([(k.clone(), (LocalOfferPeriod(7), svc, false))]);
+    let mut tracker = NetworkOfferTracker::new();
+
+    // Local capability complete (LocalOfferPeriod(7)), UDP endpoint not ready yet -> no network offer.
+    reconcile_offers(&domain, true, &desired, &mut tracker, &mut driver);
+    assert!(!tracker.is_offered(&wire(&k)));
+
+    // Endpoint becomes ready -> Offer starts with LocalOfferPeriod(7).
+    desired.get_mut(&k).unwrap().2 = true;
+    reconcile_offers(&domain, true, &desired, &mut tracker, &mut driver);
+    assert_eq!(tracker.offered_period(&wire(&k)), Some(LocalOfferPeriod(7)));
+
+    // Domain paused -> withdraws network offer cleanly while desired still keeps LocalOfferPeriod(7).
+    reconcile_offers(&domain, false, &desired, &mut tracker, &mut driver);
+    assert!(!tracker.is_offered(&wire(&k)));
+
+    // Domain resumes -> re-offers with same LocalOfferPeriod(7).
+    reconcile_offers(&domain, true, &desired, &mut tracker, &mut driver);
+    assert_eq!(tracker.offered_period(&wire(&k)), Some(LocalOfferPeriod(7)));
 }

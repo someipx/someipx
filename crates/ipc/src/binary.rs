@@ -1587,6 +1587,8 @@ pub async fn read_message_async<T: BinaryMessage>(
 /// A drained data frame may be rejected without losing framing or dispatching an
 /// empty replacement payload. Callers must inspect `rejected` before dispatch.
 pub struct BudgetedFrame<T> {
+    /// Decoded frame storage charged to a cross-worker handoff (drained bytes excluded).
+    pub retained_bytes: usize,
     pub frame: Frame<T>,
     pub rejected: bool,
 }
@@ -1611,6 +1613,7 @@ pub async fn read_message_budgeted<T: BinaryMessage>(
                 let frame = decode_frame(h, body, usize::MAX)?;
                 return Ok(BudgetedFrame {
                     frame,
+                    retained_bytes: n,
                     rejected: false,
                 });
             }
@@ -1632,6 +1635,7 @@ pub async fn read_message_budgeted<T: BinaryMessage>(
             drain_discard(reader, remaining).await?;
             Ok(BudgetedFrame {
                 frame: Frame { lane, value },
+                retained_bytes: metadata_len,
                 rejected: true,
             })
         },

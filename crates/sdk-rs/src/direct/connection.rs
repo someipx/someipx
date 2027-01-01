@@ -61,149 +61,212 @@ impl DirectQueued {
     }
 }
 
-pub(super) struct CallerSlot {
-    pub(super) key: GrantKey,
-    pub(super) token_handle: u64,
-    pub(super) methods: HashSet<u16>,
-    pub(super) active: bool,
-    pub(super) draining: bool,
-}
-
-pub(super) const DETACHED_GRANTS_CAPACITY: usize = 4096;
-
-/// Connection-local bounded set of detached or rejected grant generations.
-/// Unlike `SeenWindow`, a global `grant_id` jump from other connections cannot
-/// evict entries recorded on this socketpair.
-#[derive(Default)]
-pub(super) struct DetachedGrants {
-    order: std::collections::VecDeque<u64>,
-    set: HashSet<u64>,
-    evicted_max: Option<u64>,
-}
-
-impl DetachedGrants {
-    pub(super) fn record(&mut self, generation: u64) {
-        if !self.set.insert(generation) {
-            return;
-        }
-        if self.order.len() >= DETACHED_GRANTS_CAPACITY
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.set.remove(&oldest);
-            self.evicted_max = Some(self.evicted_max.map_or(oldest, |m| m.max(oldest)));
-        }
-        self.order.push_back(generation);
-    }
-
-    pub(super) fn contains(&self, generation: u64) -> bool {
-        self.set.contains(&generation)
-    }
-
-    pub(super) fn maybe_evicted(&self, generation: u64) -> bool {
-        self.evicted_max.is_some_and(|max| generation <= max)
-    }
-}
-
+/// Execution-layer container around [`DirectSubmitCore`] holding only
+/// non-protocol objects (IPC grant metadata, delivery closures, ACK condvars,
+/// and weak control-session handle).
 pub(super) struct DirectSubmit {
+    origin: Instant,
+    pub(super) core: DirectSubmitCore,
     pub(super) grants: HashMap<u64, Arc<DirectGrant>>,
-    pub(super) detached: DetachedGrants,
-    pub(super) closed: bool,
-    pub(super) slots: HashMap<u64, CallerSlot>,
-    pub(super) soft_draining: HashMap<u64, Error>,
-    pub(super) in_flight_replies: HashMap<u64, usize>,
-    pub(super) pending: HashMap<u64, PendingDirectCall>,
-    pub(super) pending_acks: HashMap<u64, PendingDirectAck>,
+    pub(super) soft_draining_reasons: HashMap<u64, (GrantKey, Error)>,
+    pub(super) pending_deliveries: HashMap<u64, PendingDirectCall>,
+    pub(super) pending_acks: HashMap<u64, Arc<AckCompletion>>,
+    /// Grant generations whose caller-side data frames have finished writing
+    /// and that still owe an in-band FIFO `DirectMessage::GrantDrained` frame
+    /// to the peer. Drained by the writer task without competing for data
+    /// `send_budget` or `send_queue`. Each item is `(generation, written)`.
+    pub(super) pending_grant_drains: VecDeque<(u64, usize)>,
+    /// Generations detached while queued frames of that generation were still
+    /// in `send_queue`; promoted to `pending_grant_drains` once their final
+    /// queued write completes (`outstanding_write_count == 0`).
+    pub(super) deferred_grant_drains: HashSet<u64>,
+    /// True iff the head frame in `send_queue` was partially written by a
+    /// direct `try_write_vectored`, so the writer task must finish that frame
+    /// before emitting any `pending_grant_drains` control frame.
+    pub(super) partial_frame_in_queue: bool,
+    /// True while the writer task has popped one entry from
+    /// `pending_grant_drains` and is actively writing that `GrantDrained` frame.
+    pub(super) in_flight_grant_drain: bool,
+    /// Caller generations that suffered hard authority revocation while still
+    /// having queued frames in `send_queue`; `written == 0` one-way frames for
+    /// these generations fail with the revocation error instead of being sent.
+    pub(super) hard_revoked_writes: HashMap<u64, Error>,
+    /// Deferred socket teardown for a sole-grant normal `local_detach` while
+    /// already-accepted one-way frames are still flushing from `send_queue`.
+    pub(super) deferred_local_close: Option<Error>,
     pub(super) client: Weak<Client>,
-    pub(super) pending_bytes: usize,
+}
+
+pub(super) struct DetachedGrantOutcome {
+    pub(super) is_empty: bool,
+    pub(super) defer_close: bool,
+    pub(super) drain_transport_err: Option<Error>,
+    pub(super) calls: Vec<(u64, PendingDirectCall)>,
+    pub(super) acks: Vec<Arc<AckCompletion>>,
+    pub(super) retained_ff: Option<RetainedFfHandle>,
+}
+
+pub(super) struct DrainedDirectSubmit {
+    pub(super) keys: Vec<(u64, GrantKey)>,
+    pub(super) calls: Vec<(u64, PendingDirectCall)>,
+    pub(super) acks: Vec<Arc<AckCompletion>>,
 }
 
 impl DirectSubmit {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(origin: Instant) -> Self {
         Self {
+            origin,
+            core: DirectSubmitCore::new(
+                DIRECT_PENDING_BYTES,
+                DIRECT_PENDING_REQUEST_WEIGHT,
+                DIRECT_PENDING_ACK_WEIGHT,
+            ),
             grants: HashMap::new(),
-            detached: DetachedGrants::default(),
-            closed: false,
-            slots: HashMap::new(),
-            soft_draining: HashMap::new(),
-            in_flight_replies: HashMap::new(),
-            pending: HashMap::new(),
+            soft_draining_reasons: HashMap::new(),
+            pending_deliveries: HashMap::new(),
             pending_acks: HashMap::new(),
+            pending_grant_drains: VecDeque::new(),
+            deferred_grant_drains: HashSet::new(),
+            partial_frame_in_queue: false,
+            in_flight_grant_drain: false,
+            hard_revoked_writes: HashMap::new(),
+            deferred_local_close: None,
             client: Weak::new(),
-            pending_bytes: 0,
         }
+    }
+
+    /// Total caller-side drain obligations currently reserved on this
+    /// connection: installed caller grants + deferred + queued + in-flight
+    /// `GrantDrained` frames. Bounded at `DIRECT_MAX_PENDING_GRANT_DRAINS`.
+    #[inline]
+    pub(super) fn grant_drain_obligations(&self) -> usize {
+        self.grants.len()
+            + self.deferred_grant_drains.len()
+            + self.pending_grant_drains.len()
+            + usize::from(self.in_flight_grant_drain)
+    }
+
+    #[inline]
+    pub(super) fn mono_from_instant(&self, at: Instant) -> MonoTime {
+        MonoTime::from_micros(
+            at.saturating_duration_since(self.origin)
+                .as_micros()
+                .min(u64::MAX as u128) as u64,
+        )
+    }
+
+    #[inline]
+    pub(super) fn mono_now(&self) -> MonoTime {
+        self.mono_from_instant(Instant::now())
     }
 
     pub(super) fn can_admit(&self, weight: usize) -> Result<(), (usize, usize, usize)> {
-        if self
-            .pending_bytes
-            .checked_add(weight)
-            .is_some_and(|total| total <= DIRECT_PENDING_BYTES)
-        {
-            Ok(())
-        } else {
-            Err((self.pending_bytes, DIRECT_PENDING_BYTES, weight))
-        }
+        self.core.can_admit_weight(weight)
     }
 
-    pub(super) fn insert_call(&mut self, op_id: u64, call: PendingDirectCall) {
-        if self.pending.insert(op_id, call).is_none() {
-            self.pending_bytes = self
-                .pending_bytes
-                .saturating_add(DIRECT_PENDING_REQUEST_WEIGHT);
-        }
+    pub(super) fn insert_call(
+        &mut self,
+        op_id: u64,
+        call: PendingDirectCall,
+    ) -> Result<(), (usize, usize, usize)> {
+        let dl = self.mono_from_instant(call.deadline);
+        self.core.admit_call(
+            op_id,
+            to_proto_grant_key(call.key),
+            call.generation,
+            dl,
+            call.e2e_check.is_some(),
+        )?;
+        self.pending_deliveries.insert(op_id, call);
+        Ok(())
     }
 
     pub(super) fn remove_call(&mut self, op_id: u64) -> Option<PendingDirectCall> {
-        let call = self.pending.remove(&op_id)?;
+        let _ = self.core.remove_call(op_id)?;
+        let call = self.pending_deliveries.remove(&op_id)?;
         if let Some(client) = self.client.upgrade() {
             client.remove_direct_deadline(call.deadline, op_id)
         }
-        self.pending_bytes = self
-            .pending_bytes
-            .saturating_sub(DIRECT_PENDING_REQUEST_WEIGHT);
         Some(call)
     }
 
-    pub(super) fn insert_ack(&mut self, op_id: u64, ack: PendingDirectAck) {
-        if self.pending_acks.insert(op_id, ack).is_none() {
-            self.pending_bytes = self.pending_bytes.saturating_add(DIRECT_PENDING_ACK_WEIGHT);
-        }
+    pub(super) fn insert_ack(
+        &mut self,
+        op_id: u64,
+        generation: u64,
+        completion: Arc<AckCompletion>,
+    ) -> Result<(), (usize, usize, usize)> {
+        self.core.admit_ack(op_id, generation)?;
+        self.pending_acks.insert(op_id, completion);
+        Ok(())
     }
 
-    pub(super) fn remove_ack(&mut self, op_id: u64) -> Option<PendingDirectAck> {
-        let ack = self.pending_acks.remove(&op_id)?;
-        self.pending_bytes = self.pending_bytes.saturating_sub(DIRECT_PENDING_ACK_WEIGHT);
-        Some(ack)
+    pub(super) fn remove_ack(&mut self, op_id: u64) -> Option<Arc<AckCompletion>> {
+        let _ = self.core.remove_ack(op_id)?;
+        self.pending_acks.remove(&op_id)
     }
 
-    pub(super) fn drain_all(&mut self) -> (Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
+    pub(super) fn drain_all(&mut self) -> DrainedDirectSubmit {
         if let Some(client) = self.client.upgrade() {
-            for (&id, call) in &self.pending {
+            for (&id, call) in &self.pending_deliveries {
                 client.remove_direct_deadline(call.deadline, id)
             }
         }
-        self.pending_bytes = 0;
-        self.slots.clear();
-        self.soft_draining.clear();
+        let (keys, call_ids, ack_ids) = self.core.fail_all();
+        self.soft_draining_reasons.clear();
         self.grants.clear();
-        let calls = self.pending.drain().collect();
-        let acks = self.pending_acks.drain().map(|(_, ack)| ack).collect();
-        (calls, acks)
+        self.pending_grant_drains.clear();
+        self.deferred_grant_drains.clear();
+        self.partial_frame_in_queue = false;
+        self.in_flight_grant_drain = false;
+        self.hard_revoked_writes.clear();
+        self.deferred_local_close = None;
+        let keys = keys
+            .into_iter()
+            .map(|(g, k)| (g, from_proto_grant_key(k)))
+            .collect();
+        let mut calls = Vec::with_capacity(call_ids.len());
+        for id in call_ids {
+            if let Some(call) = self.pending_deliveries.remove(&id) {
+                calls.push((id, call));
+            }
+        }
+        let mut acks = Vec::with_capacity(ack_ids.len());
+        for id in ack_ids {
+            if let Some(ack) = self.pending_acks.remove(&id) {
+                acks.push(ack);
+            }
+        }
+        DrainedDirectSubmit { keys, calls, acks }
     }
 }
 
 impl DirectConnection {
     pub(in crate::engine) fn expire_call(self: &Arc<Self>, op_id: u64) {
-        let call = self.submit.lock().remove_call(op_id);
-        if let Some(call) = call {
-            let generation = call.generation;
+        let expired = {
+            let mut submit = self.submit.lock();
+            let now = submit.mono_now();
+            submit
+                .core
+                .expire_call(op_id, now)
+                .and_then(|(generation, e2e)| {
+                    let call = submit.pending_deliveries.remove(&op_id)?;
+                    if let Some(client) = submit.client.upgrade() {
+                        client.remove_direct_deadline(call.deadline, op_id);
+                    }
+                    Some((generation, e2e, call))
+                })
+        };
+        if let Some((generation, e2e_effect, call)) = expired {
             let _ = self.send_control(&DirectMessage::Cancel {
                 generation,
                 operation_id: op_id,
                 deadline_elapsed: true,
             });
-            let timeout = call
-                .timeout_error("application request deadline elapsed; execution may have occurred");
+            let timeout = call.timeout_error_with_effect(
+                "application request deadline elapsed; execution may have occurred",
+                e2e_effect,
+            );
             call.deliver.commit_error(op_id, timeout);
             self.try_complete_soft_drain(generation);
         }
@@ -212,118 +275,221 @@ impl DirectConnection {
     /// Enter soft-drain for a caller grant (`trace --include-direct`): stop
     /// accepting new method submissions while letting already-submitted RR/FF
     /// calls finish cleanly on the existing `socketpair`.
-    pub(super) fn begin_caller_soft_drain(self: &Arc<Self>, generation: u64, reason: Error) {
+    pub(super) fn begin_caller_soft_drain(
+        self: &Arc<Self>,
+        key: GrantKey,
+        generation: u64,
+        reason: Error,
+    ) {
         {
             let mut submit = self.submit.lock();
-            if submit.closed || self.closed.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) || !submit.core.begin_soft_drain(generation) {
                 return;
             }
-            if let Some(slot) = submit.slots.get_mut(&generation) {
-                slot.draining = true;
-            }
-            submit.soft_draining.insert(generation, reason);
+            submit
+                .soft_draining_reasons
+                .insert(generation, (key, reason));
         }
         self.try_complete_soft_drain(generation);
     }
 
-    pub(super) fn finish_claimed_reply(self: &Arc<Self>, generation: u64) {
-        {
+    pub(super) fn finish_queued_write(self: &Arc<Self>, generation: u64) {
+        let (should_check, transport_err, deferred_close) = {
             let mut submit = self.submit.lock();
-            if let Some(count) = submit.in_flight_replies.get_mut(&generation) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    submit.in_flight_replies.remove(&generation);
+            submit.core.record_write_finished(generation);
+            let mut transport_err = None;
+            let mut deferred_close = None;
+            if submit.core.outstanding_write_count(generation) == 0 {
+                submit.hard_revoked_writes.remove(&generation);
+                if submit.deferred_grant_drains.remove(&generation)
+                    && let Err(e) = self.enqueue_grant_drained_locked(&mut submit, generation)
+                {
+                    transport_err = Some(e);
+                }
+                if submit.core.is_empty() && !submit.core.has_any_outstanding_writes() {
+                    deferred_close = submit.deferred_local_close.take();
                 }
             }
+            (
+                submit.core.has_soft_draining(),
+                transport_err,
+                deferred_close,
+            )
+        };
+        if let Some(err) = transport_err {
+            self.fail_all("control_write_error", err);
+            return;
+        }
+        if let Some(reason) = deferred_close {
+            self.fail_all("local_detach", reason);
+            return;
+        }
+        if should_check {
+            self.try_complete_soft_drain(generation);
+        }
+    }
+
+    fn enqueue_grant_drained_locked(
+        &self,
+        submit: &mut DirectSubmit,
+        generation: u64,
+    ) -> Result<(), Error> {
+        if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if submit
+            .pending_grant_drains
+            .iter()
+            .any(|(g, _)| *g == generation)
+        {
+            return Ok(());
+        }
+        let (head, _) =
+            encode_direct_frame(&DirectMessage::GrantDrained { generation }, IPC_QUEUE_BYTES)
+                .map_err(io_error)?;
+        let mut written = 0usize;
+        if self.outstanding.load(Ordering::Acquire) == 0 {
+            let bytes = head.as_slice();
+            match self.output.try_write_vectored(&[io::IoSlice::new(bytes)]) {
+                Ok(0) => {
+                    return Err(err(
+                        ErrorCode::Transport,
+                        "direct socket write returned zero",
+                    ));
+                }
+                Ok(n) if n == bytes.len() => {
+                    self.maybe_recover_flag(
+                        REJ_GRANT_DRAINS,
+                        ResourceKind::DirectSendQueue,
+                        ResourceCause::ItemsExhausted,
+                    );
+                    return Ok(());
+                }
+                Ok(n) => written = n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(Error::new(ErrorCode::Transport, e.to_string())),
+            }
+        }
+        self.outstanding.fetch_add(1, Ordering::Release);
+        submit.pending_grant_drains.push_back((generation, written));
+        self.control_drain_notify.notify_one();
+        Ok(())
+    }
+
+    fn pop_pending_grant_drain(&self) -> Option<(u64, usize)> {
+        let mut submit = self.submit.lock();
+        if submit.partial_frame_in_queue {
+            return None;
+        }
+        let item = submit.pending_grant_drains.pop_front()?;
+        submit.in_flight_grant_drain = true;
+        Some(item)
+    }
+
+    fn finish_grant_drain_write(&self) {
+        self.submit.lock().in_flight_grant_drain = false;
+        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        self.maybe_recover_flag(
+            REJ_GRANT_DRAINS,
+            ResourceKind::DirectSendQueue,
+            ResourceCause::ItemsExhausted,
+        );
+    }
+
+    fn has_ready_grant_drain(&self) -> bool {
+        let submit = self.submit.lock();
+        !submit.partial_frame_in_queue && !submit.pending_grant_drains.is_empty()
+    }
+
+    pub(super) fn abort_claimed_reply(self: &Arc<Self>, generation: u64, op_id: u64) {
+        let terminal = {
+            let mut submit = self.submit.lock();
+            let now = submit.mono_now();
+            submit
+                .core
+                .abort_claimed_reply(generation, op_id, now)
+                .and_then(|(term, e2e_effect)| {
+                    let call = submit.pending_deliveries.remove(&op_id)?;
+                    if let Some(client) = submit.client.upgrade() {
+                        client.remove_direct_deadline(call.deadline, op_id);
+                    }
+                    Some((term, e2e_effect, call))
+                })
+        };
+        if let Some((term, e2e_effect, call)) = terminal {
+            let error = match term {
+                TerminalKind::Timeout => call.timeout_error_with_effect(
+                    "application request deadline elapsed; execution may have occurred",
+                    e2e_effect,
+                ),
+                _ => Self::disconnected_err(),
+            };
+            call.deliver.commit_error(op_id, error);
         }
         self.try_complete_soft_drain(generation);
     }
 
     pub(super) fn try_complete_soft_drain(self: &Arc<Self>, generation: u64) {
-        let close_reason = {
+        let completed = {
             let mut submit = self.submit.lock();
-            if submit.closed
-                || self.closed.load(Ordering::Acquire)
-                || !submit.soft_draining.contains_key(&generation)
-            {
+            if self.closed.load(Ordering::Acquire) {
                 return;
             }
-            if self.outstanding.load(Ordering::Acquire) > 0
-                || submit
-                    .in_flight_replies
-                    .get(&generation)
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-                || submit.pending.values().any(|c| c.generation == generation)
-                || submit
-                    .pending_acks
-                    .values()
-                    .any(|a| a.generation == generation)
-            {
-                return;
-            }
-            let Some(reason) = submit.soft_draining.remove(&generation) else {
+            let Some((submit_empty, _still_draining)) =
+                submit.core.try_complete_soft_drain(generation)
+            else {
                 return;
             };
-            submit.detached.record(generation);
-            submit.slots.remove(&generation);
-            submit.grants.remove(&generation);
-            let still_draining = !submit.soft_draining.is_empty();
-            let submit_empty = submit.grants.is_empty() && submit.slots.is_empty();
-            (submit_empty, still_draining, reason)
-        };
-        let (submit_empty, still_draining, reason) = close_reason;
-        if submit_empty {
-            let provider_empty = self.provider.lock().slots.is_empty();
-            if provider_empty {
-                self.fail_all("soft_drain_complete", reason);
+            let Some((key, reason)) = submit.soft_draining_reasons.remove(&generation) else {
                 return;
-            }
+            };
+            let had_grant = submit.grants.remove(&generation).is_some();
+            // Schedule reliable in-band FIFO `GrantDrained` atomically under
+            // the same `submit` lock so `grant_drain_obligations()` never dips
+            // between removing `submit.grants` and queuing the drain frame.
+            let drain_err = if !submit_empty && self.role == DirectRole::Caller && had_grant {
+                self.enqueue_grant_drained_locked(&mut submit, generation)
+                    .err()
+            } else {
+                None
+            };
+            (key, submit_empty, reason, drain_err)
+        };
+        let (key, submit_empty, reason, drain_err) = completed;
+        if let Some(manager) = self.manager.upgrade() {
+            manager.on_grant_drain_completed(key, generation);
         }
-        if !still_draining && let Some(manager) = self.manager.upgrade() {
-            manager.release_soft_draining(self);
+        if let Some(e) = drain_err {
+            self.fail_all("control_write_error", e);
+            return;
+        }
+        let close_socket = submit_empty && self.provider.lock().core.is_empty();
+        if close_socket {
+            self.fail_all("soft_drain_complete", reason);
         }
     }
 
-    pub(super) fn try_complete_all_soft_drains(self: &Arc<Self>) {
-        let gens: Vec<u64> = {
-            let submit = self.submit.lock();
-            if submit.soft_draining.is_empty() {
-                return;
+    fn handle_peer_grant_drained(self: &Arc<Self>, generation: u64) {
+        let out = self.detach_grant_preserving_ff(generation);
+        if let Some(manager) = self.manager.upgrade() {
+            if let Some((key, gen_id, active_ff)) = out.retained_ff {
+                manager.register_ff_draining(key, gen_id, Arc::downgrade(self), active_ff);
             }
-            submit.soft_draining.keys().copied().collect()
-        };
-        for generation in gens {
-            self.try_complete_soft_drain(generation);
+            manager.remove_grant_by_generation(self, generation);
         }
-    }
-
-    pub(super) fn revoke_draining_caller_token(
-        self: &Arc<Self>,
-        token_handle: u64,
-        reason: &Error,
-    ) {
-        let gens: Vec<u64> = {
-            let submit = self.submit.lock();
-            submit
-                .slots
-                .iter()
-                .filter(|(_, s)| s.token_handle == token_handle)
-                .map(|(&generation, _)| generation)
-                .collect()
-        };
-        for generation in gens {
-            let (is_empty, calls, acks) = self.detach_grant(generation);
-            if is_empty {
-                self.fail_all("local_detach", reason.clone());
-            }
-            for (id, call) in calls {
-                call.deliver.commit_error(id, reason.clone());
-            }
-            for ack in acks {
-                ack.completion.finish(Err(reason.clone()));
-            }
+        let reason = Self::disconnected_err();
+        if out.is_empty {
+            self.fail_all("caller_detach_drain", reason.clone());
+        }
+        for (id, call) in out.calls {
+            call.deliver.commit_error(id, reason.clone());
+        }
+        for ack in out.acks {
+            ack.finish(Err(reason.clone()));
         }
     }
 }
@@ -333,6 +499,7 @@ pub(in crate::engine) struct DirectConnection {
     pub(super) manager: Weak<DirectManager>,
     pub(super) channel: Option<u64>,
     pub(super) attached: tokio::sync::Notify,
+    pub(super) control_drain_notify: tokio::sync::Notify,
     pub(super) owner_app: String,
     pub(super) owner_boot: u64,
     pub(super) owner_session: u64,
@@ -347,6 +514,7 @@ pub(in crate::engine) struct DirectConnection {
     pub(super) provider: Mutex<ProviderState>,
     pub(super) stop: tokio::sync::watch::Sender<bool>,
     pub(super) closed: AtomicBool,
+    pub(super) session_authority_gate: Arc<AtomicBool>,
     // Track per-connection rejections so a healthy peer never clears another
     // peer's rate-limited active incident on the shared RejectionTracker.
     pub(super) rejected_flags: AtomicU8,
@@ -367,15 +535,18 @@ impl DirectConnection {
         role: DirectRole,
         output: Arc<local_transport::Output>,
         rejections: Arc<RejectionTracker>,
+        session_authority_gate: Arc<AtomicBool>,
         channel: Option<u64>,
     ) -> (Arc<Self>, tokio::sync::mpsc::Receiver<DirectQueued>) {
         let (send_queue, rx) = tokio::sync::mpsc::channel(DIRECT_SEND_QUEUE_ITEMS);
         let (stop, _) = tokio::sync::watch::channel(false);
+        let origin = Instant::now();
         (
             Arc::new(Self {
                 manager,
                 channel,
                 attached: tokio::sync::Notify::new(),
+                control_drain_notify: tokio::sync::Notify::new(),
                 owner_app,
                 owner_boot,
                 owner_session,
@@ -386,10 +557,11 @@ impl DirectConnection {
                 send_queue,
                 outstanding: AtomicUsize::new(0),
                 send_budget: Arc::new(tokio::sync::Semaphore::new(DIRECT_LANE_BYTES)),
-                submit: Mutex::new(DirectSubmit::new()),
+                submit: Mutex::new(DirectSubmit::new(origin)),
                 provider: Mutex::new(ProviderState::new()),
                 stop,
                 closed: AtomicBool::new(false),
+                session_authority_gate,
                 rejected_flags: AtomicU8::new(0),
                 rejections,
                 #[cfg(test)]
@@ -445,10 +617,26 @@ impl DirectConnection {
         check_expired: bool,
         stage: &'static str,
     ) -> Result<SendDisposition, Error> {
-        if submit.closed || self.closed.load(Ordering::Acquire) {
+        if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
             return Err(Self::disconnected_err());
         }
-        let weight = head.as_slice().len().saturating_add(payload.len());
+        let weight = head
+            .as_slice()
+            .len()
+            .checked_add(payload.len())
+            .ok_or_else(|| {
+                let used =
+                    DIRECT_LANE_BYTES.saturating_sub(self.send_budget.available_permits()) as u64;
+                self.record_rejection(
+                    ResourceKind::DirectLaneBytes,
+                    ResourceCause::SingleItemTooLarge,
+                    stage,
+                    used,
+                    DIRECT_LANE_BYTES as u64,
+                    u64::MAX,
+                );
+                resource_error(ResourceCause::SingleItemTooLarge, "direct lane byte budget")
+            })?;
         let permit = self
             .send_budget
             .clone()
@@ -561,6 +749,10 @@ impl DirectConnection {
             Some(c) => QueuedOp::OneWay(Box::new(PendingOneWaySend::new(c))),
             None => op,
         };
+        submit.core.record_write_queued(generation);
+        if written > 0 {
+            submit.partial_frame_in_queue = true;
+        }
         self.outstanding.fetch_add(1, Ordering::Release);
         tx_slot.send(DirectQueued {
             op: queued_op,
@@ -623,6 +815,7 @@ impl DirectConnection {
         let generation = match msg {
             DirectMessage::Cancel { generation, .. }
             | DirectMessage::ReplyAck { generation, .. }
+            | DirectMessage::GrantDrained { generation }
             | DirectMessage::Request { generation, .. }
             | DirectMessage::Reply { generation, .. } => *generation,
         };
@@ -650,81 +843,115 @@ impl DirectConnection {
 }
 
 impl DirectConnection {
-    pub(super) fn detach_grant(
-        &self,
-        generation: u64,
-    ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
-        self.detach_grant_inner(generation, true)
+    pub(super) fn detach_grant_preserving_ff(&self, generation: u64) -> DetachedGrantOutcome {
+        self.detach_grant_inner(generation, false, false, None, None)
     }
 
-    pub(super) fn detach_grant_preserving_ff(
+    pub(super) fn detach_grant_with_policy(
         &self,
         generation: u64,
-    ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
-        self.detach_grant_inner(generation, false)
+        enqueue_drain_if_shared: bool,
+        hard_revoke_reason: Option<Error>,
+        defer_local_close_reason: Option<Error>,
+    ) -> DetachedGrantOutcome {
+        self.detach_grant_inner(
+            generation,
+            true,
+            enqueue_drain_if_shared,
+            hard_revoke_reason,
+            defer_local_close_reason,
+        )
     }
 
     fn detach_grant_inner(
         &self,
         generation: u64,
         revoke_authority: bool,
-    ) -> (bool, Vec<(u64, PendingDirectCall)>, Vec<PendingDirectAck>) {
-        let (submit_empty, calls, acks) = {
+        enqueue_drain_if_shared: bool,
+        hard_revoke_reason: Option<Error>,
+        defer_local_close_reason: Option<Error>,
+    ) -> DetachedGrantOutcome {
+        let (submit_empty, defer_close, drain_transport_err, calls, acks) = {
             let mut submit = self.submit.lock();
-            submit.soft_draining.remove(&generation);
-            submit.grants.remove(&generation);
-            submit.slots.remove(&generation);
-            submit.detached.record(generation);
-            let call_ids: Vec<u64> = submit
-                .pending
-                .iter()
-                .filter_map(|(&id, c)| (c.generation == generation).then_some(id))
-                .collect();
+            submit.soft_draining_reasons.remove(&generation);
+            let had_grant = submit.grants.remove(&generation).is_some();
+            let (submit_empty, call_ids, ack_ids) = submit.core.detach_grant(generation);
+            let client = submit.client.upgrade();
             let mut calls = Vec::with_capacity(call_ids.len());
             for id in call_ids {
-                if let Some(call) = submit.remove_call(id) {
+                if let Some(call) = submit.pending_deliveries.remove(&id) {
+                    if let Some(ref c) = client {
+                        c.remove_direct_deadline(call.deadline, id);
+                    }
                     calls.push((id, call));
                 }
             }
-            let ack_ids: Vec<u64> = submit
-                .pending_acks
-                .iter()
-                .filter_map(|(&id, a)| (a.generation == generation).then_some(id))
-                .collect();
             let mut acks = Vec::with_capacity(ack_ids.len());
             for id in ack_ids {
-                if let Some(ack) = submit.remove_ack(id) {
+                if let Some(ack) = submit.pending_acks.remove(&id) {
                     acks.push(ack);
                 }
             }
-            (
-                submit.grants.is_empty() && submit.slots.is_empty(),
-                calls,
-                acks,
-            )
-        };
-        let provider_empty = {
-            let mut provider = self.provider.lock();
-            if let Some(mut s) = provider.slots.remove(&generation) {
-                if revoke_authority {
-                    s.close_all();
-                } else {
-                    s.close_peer_detached();
+            let gen_has_writes = submit.core.outstanding_write_count(generation) > 0;
+            if let Some(revoke_err) = hard_revoke_reason
+                && gen_has_writes
+            {
+                submit.hard_revoked_writes.insert(generation, revoke_err);
+            }
+            let mut defer_close = false;
+            let mut drain_transport_err = None;
+            if self.role == DirectRole::Caller {
+                if !submit_empty {
+                    // On a shared live socketpair, normal caller detach
+                    // (`local_detach` or daemon-relayed normal close) schedules
+                    // an in-band FIFO `GrantDrained` frame strictly after all
+                    // queued write jobs of `generation` finish. Hard authority
+                    // revocations are delivered to both peers by the daemon and
+                    // do not emit a redundant `GrantDrained`.
+                    if enqueue_drain_if_shared
+                        && had_grant
+                        && !submit.core.is_closed()
+                        && !self.closed.load(Ordering::Acquire)
+                    {
+                        if gen_has_writes {
+                            submit.deferred_grant_drains.insert(generation);
+                        } else if let Err(e) =
+                            self.enqueue_grant_drained_locked(&mut submit, generation)
+                        {
+                            drain_transport_err = Some(e);
+                        }
+                    }
+                } else if let Some(close_reason) = defer_local_close_reason
+                    && submit.core.has_any_outstanding_writes()
+                {
+                    submit.deferred_local_close = Some(close_reason);
+                    defer_close = true;
                 }
             }
-            provider.slots.is_empty()
+            (submit_empty, defer_close, drain_transport_err, calls, acks)
         };
+        let (provider_empty, retained_ff) = self
+            .provider
+            .lock()
+            .detach_slot(generation, revoke_authority);
         self.attached.notify_waiters();
-        (submit_empty && provider_empty, calls, acks)
+        DetachedGrantOutcome {
+            is_empty: submit_empty && provider_empty,
+            defer_close,
+            drain_transport_err,
+            calls,
+            acks,
+            retained_ff,
+        }
     }
 
     pub(super) fn begin_caller_detach_drain(
         &self,
         generation: u64,
-    ) -> Option<Vec<PendingDirectAck>> {
+    ) -> Option<Vec<Arc<AckCompletion>>> {
         let acks = {
             let mut submit = self.submit.lock();
-            if submit.closed
+            if submit.core.is_closed()
                 || self.closed.load(Ordering::Acquire)
                 || !submit
                     .grants
@@ -733,99 +960,38 @@ impl DirectConnection {
             {
                 return None;
             }
-            let ack_ids: Vec<u64> = submit
-                .pending_acks
-                .iter()
-                .filter_map(|(&id, a)| (a.generation == generation).then_some(id))
-                .collect();
+            let ack_ids = submit.core.drain_acks_for_generation(generation);
             let mut acks = Vec::with_capacity(ack_ids.len());
             for id in ack_ids {
-                if let Some(ack) = submit.remove_ack(id) {
+                if let Some(ack) = submit.pending_acks.remove(&id) {
                     acks.push(ack);
                 }
             }
             acks
         };
         let mut provider = self.provider.lock();
-        let slot = provider.slots.get_mut(&generation)?;
-        slot.close_peer_detached();
-        Some(acks)
-    }
-
-    pub(super) fn revoke_draining_provider(
-        self: &Arc<Self>,
-        service: ServiceId,
-        methods: Option<&[u16]>,
-        reason: &Error,
-    ) {
-        let gens: Vec<u64> = {
-            let provider = self.provider.lock();
-            provider
-                .slots
-                .iter()
-                .filter(|(_, s)| {
-                    s.service == service
-                        && methods.is_none_or(|ms| ms.iter().any(|m| s.methods.contains_key(m)))
-                })
-                .map(|(&generation, _)| generation)
-                .collect()
-        };
-        for generation in gens {
-            let (is_empty, calls, acks) = self.detach_grant(generation);
-            if is_empty {
-                self.fail_all("local_detach", reason.clone());
-            }
-            for (id, call) in calls {
-                call.deliver.commit_error(id, reason.clone());
-            }
-            for ack in acks {
-                ack.completion.finish(Err(reason.clone()));
-            }
+        if !provider.close_peer_detached(generation) {
+            return None;
         }
+        Some(acks)
     }
 
     pub(super) fn fail_all(self: &Arc<Self>, stage: &str, reason: Error) {
         let peer_closed = stage == "read_error" || stage == "caller_detach_drain";
         if self.closed.swap(true, Ordering::AcqRel) {
             if !peer_closed {
-                let mut provider = self.provider.lock();
-                for s in provider.slots.values_mut() {
-                    s.close_all();
-                }
+                self.provider.lock().close_all_gates();
             }
             return;
         }
         self.stop.send_replace(true);
         self.output.shutdown_both();
-        let (calls, acks, caller_keys) = {
-            let mut submit = self.submit.lock();
-            submit.closed = true;
-            let keys: Vec<(u64, GrantKey)> = submit
-                .slots
-                .iter()
-                .map(|(&generation, s)| (generation, s.key))
-                .collect();
-            let (calls, acks) = submit.drain_all();
-            (calls, acks, keys)
-        };
-        let provider_keys: Vec<(u64, GrantKey)> = {
-            let mut provider = self.provider.lock();
-            provider.closed = true;
-            let keys: Vec<(u64, GrantKey)> = provider
-                .slots
-                .iter_mut()
-                .map(|(&generation, s)| {
-                    if peer_closed {
-                        s.close_peer_detached();
-                    } else {
-                        s.close_all();
-                    }
-                    (generation, s.key)
-                })
-                .collect();
-            provider.slots.clear();
-            keys
-        };
+        let DrainedDirectSubmit {
+            keys: caller_keys,
+            calls,
+            acks,
+        } = self.submit.lock().drain_all();
+        let (provider_keys, retained_ff) = self.provider.lock().fail_all(peer_closed);
 
         let expected_teardown = matches!(
             stage,
@@ -874,6 +1040,7 @@ impl DirectConnection {
                 self,
                 caller_keys,
                 provider_keys,
+                retained_ff,
                 (stage != "daemon_detach" && stage != "soft_drain_complete")
                     .then_some(reason.clone()),
             );
@@ -882,7 +1049,7 @@ impl DirectConnection {
             call.deliver.commit_error(id, reason.clone());
         }
         for ack in acks {
-            ack.completion.finish(Err(reason.clone()));
+            ack.finish(Err(reason.clone()));
         }
     }
 
@@ -900,14 +1067,47 @@ impl DirectConnection {
                 if *stop.borrow() {
                     break;
                 }
-                let frame = tokio::select! {
-                    biased;
-                    _ = stop.changed() => break,
-                    job = queue.recv() => match job { Some(job) => job, None => break },
-                };
                 let Some(conn) = weak_conn.upgrade() else {
                     break;
                 };
+                // Drain ready in-band `GrantDrained` frames whenever the wire
+                // is at a clean frame boundary (not mid-partial-write).
+                if let Some((generation, written)) = conn.pop_pending_grant_drain() {
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = stop.changed() => break,
+                        res = drain_grant_drained(&writer_output, generation, written) => res,
+                    };
+                    if let Err(e) = write_res {
+                        conn.fail_all(
+                            "writer_error",
+                            Error::new(ErrorCode::Transport, e.to_string()),
+                        );
+                        break;
+                    }
+                    conn.finish_grant_drain_write();
+                    continue;
+                }
+                let notified = conn.control_drain_notify.notified();
+                if conn.has_ready_grant_drain() {
+                    continue;
+                }
+                enum WriterWork {
+                    ControlDrain,
+                    Frame(DirectQueued),
+                }
+                let work = tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = notified => WriterWork::ControlDrain,
+                    job = queue.recv() => match job { Some(job) => WriterWork::Frame(job), None => break },
+                };
+                let WriterWork::Frame(frame) = work else {
+                    continue;
+                };
+                if frame.written > 0 {
+                    conn.submit.lock().partial_frame_in_queue = false;
+                }
                 let write_res = tokio::select! {
                     biased;
                     _ = stop.changed() => break,
@@ -915,7 +1115,10 @@ impl DirectConnection {
                         if frame.one_way() && !queue.is_empty() {
                             drain_backlog(&conn, &writer_output, frame, &mut queue).await
                         } else {
-                            drain_direct_frame(&conn, &writer_output, frame).await
+                            let generation = frame.generation;
+                            drain_direct_frame(&conn, &writer_output, frame).await?;
+                            conn.finish_queued_write(generation);
+                            Ok(())
                         }
                     } => res,
                 };
@@ -926,9 +1129,7 @@ impl DirectConnection {
                     );
                     break;
                 }
-                if conn.outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    conn.try_complete_all_soft_drains();
-                }
+                conn.outstanding.fetch_sub(1, Ordering::AcqRel);
             }
         });
 
@@ -1029,13 +1230,15 @@ impl DirectConnection {
                             }
                             let lookup = || {
                                 let submit = conn.submit.lock();
-                                if let Some(grant) = submit.grants.get(&generation) {
-                                    Lookup::Grant(grant.clone())
-                                } else if submit.detached.contains(generation) {
-                                    Lookup::Detached
-                                } else {
-                                    Lookup::Missing {
-                                        evicted: submit.detached.maybe_evicted(generation),
+                                match submit.core.lookup_incoming(generation) {
+                                    DirectIncomingLookup::Active => submit
+                                        .grants
+                                        .get(&generation)
+                                        .cloned()
+                                        .map_or(Lookup::Detached, Lookup::Grant),
+                                    DirectIncomingLookup::Detached => Lookup::Detached,
+                                    DirectIncomingLookup::Missing { evicted } => {
+                                        Lookup::Missing { evicted }
                                     }
                                 }
                             };
@@ -1184,12 +1387,64 @@ impl DirectConnection {
                         operation_id,
                         ..
                     } => conn.handle_cancel(generation, operation_id),
+                    DirectMessage::GrantDrained { generation } => {
+                        conn.handle_peer_grant_drained(generation)
+                    }
                 }
             }
         };
         io.spawn(receive);
         Ok(())
     }
+}
+
+/// Write one fixed-size in-band `DirectMessage::GrantDrained` control frame
+/// completely to `output`, retrying on `WouldBlock` and partial writes.
+async fn drain_grant_drained(
+    output: &local_transport::Output,
+    generation: u64,
+    mut written: usize,
+) -> io::Result<()> {
+    let (head, _) =
+        encode_direct_frame(&DirectMessage::GrantDrained { generation }, IPC_QUEUE_BYTES)?;
+    let bytes = head.as_slice();
+    let mut write_deadline: Option<tokio::time::Instant> = None;
+    while written < bytes.len() {
+        match output.try_write_vectored(&[io::IoSlice::new(&bytes[written..])]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let until = *write_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
+                tokio::time::timeout_at(until, output.writable())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "direct control write deadline")
+                    })??;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Unified final send-eligibility check for a queued one-way (FF/Event) frame
+/// whose first byte has not yet left the process (`written == 0`). Must run
+/// under `conn.submit.lock()` atomically with the non-blocking write attempt so
+/// hard revocation and deadline expiry share one serialization point with
+/// first-byte transmission.
+fn check_one_way_send_eligible(submit: &DirectSubmit, job: &DirectQueued) -> Result<(), Error> {
+    if let Some(revoke_err) = submit.hard_revoked_writes.get(&job.generation) {
+        return Err(revoke_err.clone());
+    }
+    if job.deadline.is_some_and(|d| d.is_expired() != Some(false)) {
+        return Err(err(
+            ErrorCode::Timeout,
+            "application request deadline elapsed before send",
+        ));
+    }
+    Ok(())
 }
 
 // Never wait to fill a batch. Stop at the first RR/control frame so its
@@ -1206,41 +1461,103 @@ async fn drain_backlog(
         let Ok(next) = queue.try_recv() else { break };
         jobs.push(next);
     }
-    let mut written = 0;
-    {
-        let mut parts = Vec::with_capacity(16);
-        for job in jobs.iter().take_while(|j| j.one_way()) {
-            let head = job.head.as_slice();
-            if job.written < head.len() {
-                parts.push(io::IoSlice::new(&head[job.written..]));
-            }
-            let body = &job.payload.as_slice()[job.written.saturating_sub(head.len())..];
-            if !body.is_empty() {
-                parts.push(io::IoSlice::new(body));
-            }
-        }
-        match output.try_write_vectored(&parts) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => written = n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
-            Err(e) => return Err(e),
-        }
-    }
     let extra = jobs.len() - 1;
-    for mut job in jobs {
-        let n = written.min(job.total_len() - job.written);
-        written -= n;
-        job.written += n;
-        if job.written < job.total_len() {
-            drain_direct_frame(conn, output, job).await?
-        } else if let QueuedOp::OneWay(committer) = &mut job.op {
-            committer.commit_sent();
+    let one_way_prefix = jobs.iter().take_while(|j| j.one_way()).count();
+
+    enum BatchEntry {
+        Skipped { job: DirectQueued, error: Error },
+        Eligible(DirectQueued),
+        Trailing(DirectQueued),
+    }
+
+    let mut entries = Vec::with_capacity(jobs.len());
+    let mut written = 0usize;
+    let mut write_err: Option<io::Error> = None;
+    {
+        // Hold `conn.submit` across the per-job final eligibility check and
+        // the single non-blocking `try_write_vectored`, matching
+        // `drain_direct_frame`. Never hold the lock across `.await`,
+        // `writable()`, or callback delivery.
+        let submit = conn.submit.lock();
+        let mut parts = Vec::with_capacity(one_way_prefix * 2);
+        for (idx, job) in jobs.into_iter().enumerate() {
+            if idx >= one_way_prefix {
+                entries.push(BatchEntry::Trailing(job));
+                continue;
+            }
+            if job.written == 0
+                && let Err(reject_err) = check_one_way_send_eligible(&submit, &job)
+            {
+                entries.push(BatchEntry::Skipped {
+                    job,
+                    error: reject_err,
+                });
+                continue;
+            }
+            entries.push(BatchEntry::Eligible(job));
+        }
+        for entry in &entries {
+            if let BatchEntry::Eligible(job) = entry {
+                let head = job.head.as_slice();
+                if job.written < head.len() {
+                    parts.push(io::IoSlice::new(&head[job.written..]));
+                }
+                let body = &job.payload.as_slice()[job.written.saturating_sub(head.len())..];
+                if !body.is_empty() {
+                    parts.push(io::IoSlice::new(body));
+                }
+            }
+        }
+        if !parts.is_empty() {
+            match output.try_write_vectored(&parts) {
+                Ok(0) => write_err = Some(io::ErrorKind::WriteZero.into()),
+                Ok(n) => written = n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => write_err = Some(e),
+            }
         }
     }
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+
+    for entry in entries {
+        match entry {
+            BatchEntry::Skipped { mut job, error } => {
+                let generation = job.generation;
+                if let QueuedOp::OneWay(committer) = &mut job.op {
+                    committer.commit_error(error);
+                }
+                drop(job);
+                conn.finish_queued_write(generation);
+            }
+            BatchEntry::Eligible(mut job) => {
+                let generation = job.generation;
+                let n = written.min(job.total_len() - job.written);
+                written -= n;
+                job.written += n;
+                if job.written < job.total_len() {
+                    drain_direct_frame(conn, output, job).await?;
+                } else {
+                    if let QueuedOp::OneWay(committer) = &mut job.op {
+                        committer.commit_sent();
+                    }
+                    drop(job);
+                }
+                conn.finish_queued_write(generation);
+            }
+            BatchEntry::Trailing(job) => {
+                let generation = job.generation;
+                drain_direct_frame(conn, output, job).await?;
+                conn.finish_queued_write(generation);
+            }
+        }
+    }
+    debug_assert_eq!(written, 0);
     conn.outstanding.fetch_sub(extra, Ordering::Release);
     Ok(())
 }
@@ -1276,51 +1593,57 @@ pub(super) async fn drain_direct_frame(
                 match &mut job.op {
                     QueuedOp::Request(op_id) => {
                         let op_id = *op_id;
-                        let valid = submit
-                            .pending
-                            .get(&op_id)
-                            .is_some_and(|call| call.generation == job.generation);
-                        if !valid {
-                            return Ok(());
-                        }
-                        let expired = submit.pending.get(&op_id).is_some_and(|call| {
-                            Instant::now() >= call.deadline
-                                || job.deadline.is_some_and(|d| d.is_expired() != Some(false))
-                        });
-                        if expired {
-                            if let Some(call) = submit.remove_call(op_id) {
-                                let generation = call.generation;
-                                drop(submit);
-                                let timeout = call.timeout_error(
-                                    "application request deadline elapsed before send",
-                                );
-                                call.deliver.commit_error(op_id, timeout);
-                                conn.try_complete_soft_drain(generation);
+                        let now = submit.mono_now();
+                        let local_expired =
+                            job.deadline.is_some_and(|d| d.is_expired() != Some(false));
+                        match submit.core.check_queued_request_before_write(
+                            op_id,
+                            job.generation,
+                            now,
+                            local_expired,
+                        ) {
+                            DirectQueuedWriteCheck::DropNotPending => return Ok(()),
+                            DirectQueuedWriteCheck::ExpireBeforeWrite {
+                                generation,
+                                e2e_effect,
+                            } => {
+                                if let Some(call) = submit.pending_deliveries.remove(&op_id) {
+                                    if let Some(client) = submit.client.upgrade() {
+                                        client.remove_direct_deadline(call.deadline, op_id);
+                                    }
+                                    drop(submit);
+                                    let timeout = call.timeout_error_with_effect(
+                                        "application request deadline elapsed before send",
+                                        e2e_effect,
+                                    );
+                                    call.deliver.commit_error(op_id, timeout);
+                                    conn.try_complete_soft_drain(generation);
+                                }
+                                return Ok(());
                             }
-                            return Ok(());
+                            DirectQueuedWriteCheck::Proceed => {}
                         }
                     }
-                    QueuedOp::OneWay(committer) => {
-                        if job.deadline.is_some_and(|d| d.is_expired() != Some(false)) {
+                    QueuedOp::OneWay(_) => {
+                        if let Err(reject_err) = check_one_way_send_eligible(&submit, &job) {
                             drop(submit);
-                            committer.commit_error(err(
-                                ErrorCode::Timeout,
-                                "application request deadline elapsed before send",
-                            ));
+                            if let QueuedOp::OneWay(committer) = &mut job.op {
+                                committer.commit_error(reject_err);
+                            }
                             return Ok(());
                         }
                     }
                     QueuedOp::ReplyAck(op_id) => {
                         let op_id = *op_id;
-                        let valid = submit
-                            .pending_acks
-                            .get(&op_id)
-                            .is_some_and(|ack| ack.generation == job.generation);
-                        if !valid {
+                        if !submit.core.is_ack_pending(op_id, job.generation) {
                             return Ok(());
                         }
                     }
-                    QueuedOp::None => {}
+                    QueuedOp::None => {
+                        if job.one_way() && check_one_way_send_eligible(&submit, &job).is_err() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             let mut parts = [
@@ -1340,18 +1663,10 @@ pub(super) async fn drain_direct_frame(
                     if written >= total {
                         match &job.op {
                             QueuedOp::Request(op_id) => {
-                                if let Some(call) = submit.pending.get_mut(op_id)
-                                    && call.generation == job.generation
-                                {
-                                    call.sent = true;
-                                }
+                                submit.core.mark_call_sent(*op_id, job.generation);
                             }
                             QueuedOp::ReplyAck(op_id) => {
-                                if let Some(ack) = submit.pending_acks.get_mut(op_id)
-                                    && ack.generation == job.generation
-                                {
-                                    ack.sent = true;
-                                }
+                                submit.core.mark_ack_sent(*op_id, job.generation);
                             }
                             QueuedOp::OneWay(_) | QueuedOp::None => {}
                         }

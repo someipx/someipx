@@ -1,12 +1,22 @@
 //! Responses, deadline expiry and disconnect compete for the same pending method.
-//! The winner takes it under the submission lock, then delivers outside the lock.
+//! All pending-record byte accounting, shared deadline ordering, single-winner
+//! termination, and E2E timeout-once decisions are owned by
+//! [`someipx_protocol::call::SdkWaitTable`]. The winner takes its delivery handle
+//! under the submission lock, then delivers outside the lock.
+
 use super::application::direct::DirectConnection;
 use super::{Client, Command, Completion, Error, ErrorCode, Reply};
+use someipx_protocol::call::{
+    E2eTimeoutEffect, ReplyKind, SdkCompletionDecision, SdkDeadlinePoll, SdkReplyInput,
+    SdkWaitTable, TerminalKind,
+};
+use someipx_protocol::time::MonoTime;
 use someipx_wire::e2e::E2eStatus;
+use someipx_wire::protocol::message_type;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{Arc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type Deliver = Box<dyn FnOnce(u64, Result<Reply, Error>) + Send>;
@@ -36,148 +46,223 @@ impl Pending {
         }
     }
 
-    pub(super) fn finish(self, id: u64, result: Result<Reply, Error>) {
+    pub(super) fn finish_disconnected(self, id: u64, error: Error) {
         match self {
-            Self::Waiter(c) => c.finish(result),
-            Self::Method(call) => {
-                // A reply arriving at or after the local deadline never turns
-                // an expired call into a successful one. On timeout, feed
-                // NoNewData directly into the SDK's own E2E state machine.
-                let result = if result.is_ok() && Instant::now() >= call.deadline {
-                    let mut error = Error::new(
-                        ErrorCode::Timeout,
-                        "application request deadline elapsed; execution may have occurred",
-                    );
-                    if let Some(on_timeout) = call.on_timeout {
-                        error.e2e = Some(on_timeout());
-                    }
-                    Err(error)
-                } else {
-                    match result {
-                        // A daemon-side Timeout can race ahead of the local deadline timer;
-                        // step the client E2E state machine uniformly on any Timeout error.
-                        Err(mut error) if error.code == ErrorCode::Timeout => {
-                            if error.e2e.is_none()
-                                && let Some(on_timeout) = call.on_timeout
-                            {
-                                error.e2e = Some(on_timeout());
-                            }
-                            Err(error)
-                        }
-                        other => other,
-                    }
-                };
-                (call.deliver)(id, result);
+            Self::Waiter(c) => c.finish(Err(error)),
+            Self::Method(call) => (call.deliver)(id, Err(error)),
+        }
+    }
+}
+
+pub(super) enum ResolvedPending {
+    Waiter(Arc<Completion>, Result<Reply, Error>),
+    Method {
+        deliver: Deliver,
+        result: Result<Reply, Error>,
+        step_e2e: Option<OnTimeout>,
+    },
+}
+
+impl ResolvedPending {
+    pub(super) fn deliver(self, id: u64) {
+        match self {
+            Self::Waiter(c, result) => c.finish(result),
+            Self::Method {
+                deliver,
+                mut result,
+                step_e2e,
+            } => {
+                if let (Err(error), Some(on_timeout)) = (&mut result, step_e2e)
+                    && error.e2e.is_none()
+                {
+                    error.e2e = Some(on_timeout());
+                }
+                deliver(id, result);
             }
         }
     }
 }
 
-impl Method {
-    fn into_timeout(self) -> (Deliver, Error) {
-        let mut error = Error::new(
-            ErrorCode::Timeout,
-            "application request deadline elapsed; execution may have occurred",
-        );
-        if let Some(on_timeout) = self.on_timeout {
-            error.e2e = Some(on_timeout());
+fn classify_reply_input(result: &Result<Reply, Error>) -> SdkReplyInput {
+    match result {
+        Ok(Reply::Response {
+            message_type: mt, ..
+        }) => {
+            if *mt == message_type::ERROR {
+                SdkReplyInput::Success(ReplyKind::Error)
+            } else {
+                SdkReplyInput::Success(ReplyKind::Response)
+            }
         }
-        (self.deliver, error)
+        Ok(Reply::Accepted) => SdkReplyInput::AcceptedSend,
+        Ok(_) => SdkReplyInput::Success(ReplyKind::Response),
+        Err(error) => {
+            let kind = match error.code {
+                ErrorCode::Timeout => TerminalKind::Timeout,
+                ErrorCode::Cancelled => TerminalKind::Cancelled,
+                ErrorCode::Disconnected => TerminalKind::Disconnected,
+                ErrorCode::Unavailable => TerminalKind::Unavailable,
+                ErrorCode::InvalidMessage => TerminalKind::InvalidReply,
+                ErrorCode::ResourceExhausted => TerminalKind::ResourceExhausted,
+                _ => TerminalKind::TransportFailed,
+            };
+            SdkReplyInput::Error(kind)
+        }
     }
 }
 
 pub(super) struct Submission {
     pub(super) next: u64,
+    origin: Instant,
+    table: SdkWaitTable,
     pub(super) pending: HashMap<u64, Pending>,
-    pub(super) pending_bytes: usize,
-    deadlines: BTreeMap<(Instant, u64), Option<Weak<DirectConnection>>>,
-    // An early wake after a completed call is harmless. Keeping the timer
-    // armed avoids waking the I/O thread for each new, later deadline.
-    armed: Option<Instant>,
+    direct_conns: HashMap<u64, Weak<DirectConnection>>,
 }
 
 impl Submission {
     pub(super) fn new() -> Self {
         Self {
             next: 2,
+            origin: Instant::now(),
+            table: SdkWaitTable::new(PENDING_RECORDS_BYTES),
             pending: HashMap::new(),
-            pending_bytes: 0,
-            deadlines: BTreeMap::new(),
-            armed: None,
+            direct_conns: HashMap::new(),
         }
+    }
+
+    #[inline]
+    fn mono_from_instant(&self, at: Instant) -> MonoTime {
+        MonoTime::from_micros(
+            at.saturating_duration_since(self.origin)
+                .as_micros()
+                .min(u64::MAX as u128) as u64,
+        )
+    }
+
+    #[inline]
+    fn instant_from_mono(&self, t: MonoTime) -> Instant {
+        self.origin + Duration::from_micros(t.as_micros())
     }
 
     pub(super) fn can_admit(&self, requested: usize) -> Result<(), (usize, usize, usize)> {
-        if self
-            .pending_bytes
-            .checked_add(requested)
-            .is_some_and(|total| total <= PENDING_RECORDS_BYTES)
-        {
-            Ok(())
-        } else {
-            Err((self.pending_bytes, PENDING_RECORDS_BYTES, requested))
-        }
+        self.table.can_admit(requested)
     }
 
     pub(super) fn insert(&mut self, id: u64, pending: Pending) -> bool {
-        let mut wake = false;
         let weight = pending.weight();
-        if let Pending::Method(call) = &pending {
-            self.deadlines.insert((call.deadline, id), None);
-            wake = self.armed.is_none_or(|armed| call.deadline < armed);
-        }
-        if let Some(previous) = self.pending.insert(id, pending) {
-            self.pending_bytes = self.pending_bytes.saturating_sub(previous.weight());
-            if let Pending::Method(old) = previous {
-                self.deadlines.remove(&(old.deadline, id));
+        let wake = match &pending {
+            Pending::Waiter(_) => self.table.insert_waiter(id, weight),
+            Pending::Method(call) => {
+                let dl = self.mono_from_instant(call.deadline);
+                self.table
+                    .insert_method(id, weight, dl, call.on_timeout.is_some())
             }
-        }
-        self.pending_bytes = self.pending_bytes.saturating_add(weight);
+        };
+        self.pending.insert(id, pending);
         wake
     }
 
     pub(super) fn remove(&mut self, id: u64) -> Option<Pending> {
-        let pending = self.pending.remove(&id)?;
-        self.pending_bytes = self.pending_bytes.saturating_sub(pending.weight());
-        if let Pending::Method(call) = &pending {
-            self.deadlines.remove(&(call.deadline, id));
-        }
-        Some(pending)
+        self.table.remove(id);
+        self.pending.remove(&id)
     }
 
-    pub(super) fn disconnect(&mut self) -> HashMap<u64, Pending> {
-        self.deadlines.clear();
-        self.pending_bytes = 0;
-        std::mem::take(&mut self.pending)
+    /// Resolve a pending centralized operation through [`SdkWaitTable::complete`]
+    /// under the submission lock; caller invokes [`ResolvedPending::deliver`]
+    /// outside the lock.
+    pub(super) fn complete(
+        &mut self,
+        id: u64,
+        result: Result<Reply, Error>,
+        now: Instant,
+    ) -> Option<ResolvedPending> {
+        let input = classify_reply_input(&result);
+        let decision = self
+            .table
+            .complete(id, input, self.mono_from_instant(now))?;
+        let pending = self.pending.remove(&id)?;
+        match (decision, pending) {
+            (SdkCompletionDecision::Waiter, Pending::Waiter(c)) => {
+                Some(ResolvedPending::Waiter(c, result))
+            }
+            (
+                SdkCompletionDecision::Method {
+                    terminal,
+                    e2e_effect,
+                },
+                Pending::Method(call),
+            ) => {
+                let final_result = if terminal == TerminalKind::Timeout && result.is_ok() {
+                    Err(Error::new(
+                        ErrorCode::Timeout,
+                        "application request deadline elapsed; execution may have occurred",
+                    ))
+                } else {
+                    result
+                };
+                let step_e2e = if e2e_effect == E2eTimeoutEffect::StepNoNewDataOnce {
+                    call.on_timeout
+                } else {
+                    None
+                };
+                Some(ResolvedPending::Method {
+                    deliver: call.deliver,
+                    result: final_result,
+                    step_e2e,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn disconnect(&mut self) -> Vec<(u64, Pending)> {
+        let ids = self.table.disconnect();
+        self.direct_conns.clear();
+        let mut drained = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(p) = self.pending.remove(&id) {
+                drained.push((id, p));
+            }
+        }
+        drained
     }
 
     fn next_deadline(&mut self, now: Instant) -> Timer {
-        self.armed = self.deadlines.keys().next().map(|entry| entry.0);
-        let Some(&(deadline, id)) = self.deadlines.keys().next() else {
-            return Timer::Wait(None);
-        };
-        if deadline > now {
-            return Timer::Wait(Some(deadline));
+        match self.table.poll_deadline(self.mono_from_instant(now)) {
+            SdkDeadlinePoll::Wait(end) => Timer::Wait(end.map(|t| self.instant_from_mono(t))),
+            SdkDeadlinePoll::DirectExpired { op_id } => {
+                let conn = self.direct_conns.remove(&op_id).unwrap_or_default();
+                Timer::Direct(op_id, conn)
+            }
+            SdkDeadlinePoll::CentralizedExpired { op_id, e2e_effect } => {
+                let Some(Pending::Method(call)) = self.pending.remove(&op_id) else {
+                    unreachable!("only pending methods have centralized deadlines")
+                };
+                let step_e2e = if e2e_effect == E2eTimeoutEffect::StepNoNewDataOnce {
+                    call.on_timeout
+                } else {
+                    None
+                };
+                Timer::Expired {
+                    id: op_id,
+                    resolved: ResolvedPending::Method {
+                        deliver: call.deliver,
+                        result: Err(Error::new(
+                            ErrorCode::Timeout,
+                            "application request deadline elapsed; execution may have occurred",
+                        )),
+                        step_e2e,
+                    },
+                }
+            }
         }
-        if id & DIRECT_OP_BIT != 0 {
-            let conn = self
-                .deadlines
-                .remove(&(deadline, id))
-                .flatten()
-                .expect("direct deadline has connection");
-            return Timer::Direct(id, conn);
-        }
-        let Some(Pending::Method(call)) = self.remove(id) else {
-            unreachable!("only pending methods have deadlines")
-        };
-        Timer::Expired { id, finish: call }
     }
 }
 
 enum Timer {
     Direct(u64, Weak<DirectConnection>),
     Wait(Option<Instant>),
-    Expired { id: u64, finish: Method },
+    Expired { id: u64, resolved: ResolvedPending },
 }
 
 impl Client {
@@ -199,10 +284,7 @@ impl Client {
     }
 
     pub(super) fn method_pending(&self, id: u64) -> bool {
-        matches!(
-            self.inner.submit.lock().pending.get(&id),
-            Some(Pending::Method(_))
-        )
+        self.inner.submit.lock().table.is_method_pending(id)
     }
 
     // Direct submit may enter the session timer lock. The timer must drop
@@ -215,15 +297,21 @@ impl Client {
         conn: Weak<DirectConnection>,
     ) {
         let mut state = self.inner.submit.lock();
-        state.deadlines.insert((deadline, id), Some(conn));
-        if state.armed.is_none_or(|end| deadline < end) {
+        let dl = state.mono_from_instant(deadline);
+        state.direct_conns.insert(id, conn);
+        if state.table.add_direct_deadline(dl, id) {
             self.inner.earlier_deadline.notify_one();
         }
     }
+
     #[cfg(unix)]
     pub(super) fn remove_direct_deadline(&self, deadline: Instant, id: u64) {
-        self.inner.submit.lock().deadlines.remove(&(deadline, id));
+        let mut state = self.inner.submit.lock();
+        let dl = state.mono_from_instant(deadline);
+        state.table.remove_direct_deadline(dl, id);
+        state.direct_conns.remove(&id);
     }
+
     pub(super) async fn run_deadlines(self: Arc<Self>) {
         let mut stop = self.inner.stop.subscribe();
         while !*stop.borrow() {
@@ -234,7 +322,7 @@ impl Client {
                         conn.expire_call(id)
                     }
                 }
-                Timer::Expired { id, finish } => {
+                Timer::Expired { id, resolved } => {
                     if let Err(e) = self.submit(Command::Cancel {
                         operation: id,
                         deadline_elapsed: true,
@@ -252,8 +340,7 @@ impl Client {
                             );
                         }
                     }
-                    let (deliver, error) = finish.into_timeout();
-                    deliver(id, Err(error));
+                    resolved.deliver(id);
                 }
                 Timer::Wait(end) => {
                     let wait = async move {
@@ -278,24 +365,30 @@ mod tests {
     use super::*;
     use someipx_wire::e2e::{ProfileCheckStatus, SmState};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn direct_deadlines_share_the_session_timer_and_do_not_hold_connections() {
         let mut state = Submission::new();
         let now = Instant::now();
         let id = DIRECT_OP_BIT | 1;
-        state.deadlines.insert((now, id), Some(Weak::new()));
+        let dl = state.mono_from_instant(now);
+        state.direct_conns.insert(id, Weak::new());
+        state.table.add_direct_deadline(dl, id);
         assert!(
             matches!(state.next_deadline(now), Timer::Direct(n, conn) if n == id && conn.upgrade().is_none())
         );
-        assert!(state.deadlines.is_empty());
+        assert_eq!(
+            state.table.poll_deadline(MonoTime::ZERO),
+            SdkDeadlinePoll::Wait(None)
+        );
+        assert!(state.direct_conns.is_empty());
     }
+
     #[test]
     fn protected_expiry_synchronously_reports_no_new_data_without_second_wait() {
+        let mut state = Submission::new();
         let now = Instant::now();
         let (send, results) = mpsc::channel();
-        let mut state = Submission::new();
         for id in 1..=2u64 {
             let send = send.clone();
             state.insert(
@@ -312,14 +405,19 @@ mod tests {
                 }),
             );
         }
-        let Timer::Expired { id: 1, finish } = state.next_deadline(now) else {
+        let Timer::Expired { id: 1, resolved } = state.next_deadline(now) else {
             panic!()
         };
-        let (deliver, error) = finish.into_timeout();
-        deliver(1, Err(error));
+        resolved.deliver(1);
         // A late reply arriving at/after deadline never turns into Ok.
-        state.remove(2).unwrap().finish(2, Ok(Reply::Accepted));
-        assert!(state.deadlines.is_empty());
+        state
+            .complete(2, Ok(Reply::Accepted), now)
+            .unwrap()
+            .deliver(2);
+        assert_eq!(
+            state.table.poll_deadline(MonoTime::ZERO),
+            SdkDeadlinePoll::Wait(None)
+        );
         assert!(state.pending.is_empty());
         for id in 1..=2 {
             let (actual, error) = results.try_recv().unwrap();
@@ -339,11 +437,12 @@ mod tests {
     #[test]
     fn daemon_timeout_before_local_deadline_steps_sm_once_and_cancel_does_not() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut state = Submission::new();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(60);
         let timeout_steps = Arc::new(AtomicUsize::new(0));
         let cancel_steps = Arc::new(AtomicUsize::new(0));
         let (send, results) = mpsc::channel();
-        let mut state = Submission::new();
         {
             let steps = timeout_steps.clone();
             let send = send.clone();
@@ -386,17 +485,24 @@ mod tests {
         }
         // Daemon returns Timeout strictly before local deadline fires.
         state
-            .remove(1)
+            .complete(
+                1,
+                Err(Error::new(ErrorCode::Timeout, "daemon timeout")),
+                now,
+            )
             .unwrap()
-            .finish(1, Err(Error::new(ErrorCode::Timeout, "daemon timeout")));
+            .deliver(1);
         // Cancel must never step the E2E state machine.
         state
-            .remove(2)
+            .complete(2, Err(Error::new(ErrorCode::Cancelled, "cancelled")), now)
             .unwrap()
-            .finish(2, Err(Error::new(ErrorCode::Cancelled, "cancelled")));
+            .deliver(2);
         // Advancing past deadline must not trigger a second timeout step.
         assert!(matches!(state.next_deadline(deadline), Timer::Wait(None)));
-        assert!(state.deadlines.is_empty());
+        assert_eq!(
+            state.table.poll_deadline(MonoTime::ZERO),
+            SdkDeadlinePoll::Wait(None)
+        );
         assert!(state.pending.is_empty());
         let (id1, err1) = results.try_recv().unwrap();
         assert_eq!(id1, 1);
@@ -434,7 +540,7 @@ mod tests {
             );
         }
         assert_eq!(state.pending.len(), 2048);
-        assert_eq!(state.pending_bytes, 2048 * METHOD_RECORD_BYTES);
+        assert_eq!(state.table.pending_bytes(), 2048 * METHOD_RECORD_BYTES);
         for id in 2049..=(max_methods as u64) {
             assert!(state.can_admit(METHOD_RECORD_BYTES).is_ok());
             state.insert(
@@ -456,12 +562,18 @@ mod tests {
         );
         // Removing one method releases exact bytes and admits a replacement.
         assert!(state.remove(1).is_some());
-        assert_eq!(state.pending_bytes, (max_methods - 1) * METHOD_RECORD_BYTES);
+        assert_eq!(
+            state.table.pending_bytes(),
+            (max_methods - 1) * METHOD_RECORD_BYTES
+        );
         assert!(state.can_admit(METHOD_RECORD_BYTES).is_ok());
         // Disconnect clears all entries and returns byte usage to zero.
         let drained = state.disconnect();
         assert_eq!(drained.len(), max_methods - 1);
-        assert_eq!(state.pending_bytes, 0);
-        assert!(state.deadlines.is_empty());
+        assert_eq!(state.table.pending_bytes(), 0);
+        assert_eq!(
+            state.table.poll_deadline(MonoTime::ZERO),
+            SdkDeadlinePoll::Wait(None)
+        );
     }
 }

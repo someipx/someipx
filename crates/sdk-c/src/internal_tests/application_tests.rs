@@ -474,3 +474,98 @@ fn response_value_accepts_nonzero_response_codes_and_rejects_internal_codes() {
         SX_INVALID_ARGUMENT
     );
 }
+
+#[test]
+fn c_staging_sync_deferred_and_error_paths_isolate_and_reclaim_per_app_budget() {
+    let app_a = Arc::new(InputStaging::new());
+    let app_b = Arc::new(InputStaging::new());
+    let chunk = vec![0x42u8; 3 * 1024 * 1024];
+
+    // 1. Staged payload slices retain per-app budget until the final slice drops,
+    //    while app_b remains completely isolated at 0.
+    let staged_a = unsafe { app_a.payload(chunk.as_ptr(), chunk.len()) }.unwrap();
+    assert_eq!(app_a.budget.used(), 3 * 1024 * 1024);
+    assert_eq!(app_b.budget.used(), 0);
+    let slice_a = staged_a.slice(0..16);
+    drop(staged_a);
+    assert_eq!(app_a.budget.used(), 3 * 1024 * 1024);
+    drop(slice_a);
+    assert_eq!(app_a.budget.used(), 0);
+
+    // 2. Sync response_value ok / explicit error / invalid return code paths reclaim staged bytes on error.
+    let ok_val = response_value(
+        0,
+        0,
+        unsafe { app_a.payload(chunk.as_ptr(), chunk.len()) }.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app_a.budget.used(), 3 * 1024 * 1024);
+    // Invalid internal return code (5 = NOT_REACHABLE) drops its staged payload without leaking.
+    assert_eq!(
+        response_value(
+            0,
+            5,
+            unsafe { app_a.payload(chunk.as_ptr(), chunk.len()) }.unwrap()
+        )
+        .unwrap_err(),
+        SX_INVALID_ARGUMENT
+    );
+    assert_eq!(app_a.budget.used(), 3 * 1024 * 1024);
+    let err_val = response_value(
+        1,
+        u32::from(return_code::NOT_READY),
+        unsafe { app_a.payload(chunk.as_ptr(), chunk.len()) }.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app_a.budget.used(), 6 * 1024 * 1024);
+    // Next 3 MiB exceeds app_a's 8 MiB budget -> ResourceExhausted, while app_b admits freely.
+    assert_eq!(
+        unsafe { app_a.payload(chunk.as_ptr(), chunk.len()) }.unwrap_err(),
+        SX_RESOURCE_EXHAUSTED
+    );
+    let held_b = unsafe { app_b.payload(chunk.as_ptr(), chunk.len()) }.unwrap();
+    assert_eq!(app_b.budget.used(), 3 * 1024 * 1024);
+    drop(ok_val);
+    drop(err_val);
+    assert_eq!(app_a.budget.used(), 0);
+
+    // 3. Deferred response completion failure paths (stale sender, invalid code, oversize, callback forbidden)
+    //    never leak app_a staging bytes and never disturb app_b.
+    let mut deferred = SxDeferredResponse {
+        sender: None,
+        staging: Arc::clone(&app_a),
+    };
+    assert_eq!(
+        unsafe { sx_deferred_response_complete(&mut deferred, 0, 0, chunk.as_ptr(), chunk.len()) },
+        SX_STALE_HANDLE
+    );
+    assert_eq!(app_a.budget.used(), 0);
+    assert_eq!(
+        unsafe { sx_deferred_response_complete(&mut deferred, 0, 5, chunk.as_ptr(), chunk.len()) },
+        SX_INVALID_ARGUMENT
+    );
+    assert_eq!(app_a.budget.used(), 0);
+    assert_eq!(
+        unsafe {
+            sx_deferred_response_complete(
+                &mut deferred,
+                0,
+                0,
+                chunk.as_ptr(),
+                someipx_ipc::IPC_QUEUE_BYTES + 1,
+            )
+        },
+        SX_RESOURCE_EXHAUSTED
+    );
+    assert_eq!(app_a.budget.used(), 0);
+    IN_CALLBACK.set(true);
+    assert_eq!(
+        unsafe { sx_deferred_response_complete(&mut deferred, 0, 0, chunk.as_ptr(), chunk.len()) },
+        SX_CALLBACK_FORBIDDEN
+    );
+    IN_CALLBACK.set(false);
+    assert_eq!(app_a.budget.used(), 0);
+    assert_eq!(app_b.budget.used(), 3 * 1024 * 1024);
+    drop(held_b);
+    assert_eq!(app_b.budget.used(), 0);
+}

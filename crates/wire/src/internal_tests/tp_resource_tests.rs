@@ -442,3 +442,103 @@ fn contiguous_growth_uses_exact_remaining_budget_if_doubling_would_fail() {
     drop(complete);
     assert_eq!(r.usage(), (0, 0));
 }
+
+#[test]
+fn b2_tp_128kib_budget_sample_70224_mixed_large_incomplete_small_and_huge_offset() {
+    // 1) Independent check of the documented 128 KiB sample:
+    //    65,536 + 3 * 1,392 + 4 * 128 = 70,224 bytes across 4 concurrent peers
+    //    when peer 1's prior 64 KiB completion sets last_in_order_len = 65,536.
+    let budget = ByteBudget::new(128 * 1024);
+    let mut r = Reassembler::with_budget(budget.clone(), 8, 100);
+    let large = Message {
+        payload: vec![0x42; 65_536].into(),
+        ..message()
+    };
+    let parts = fragments(
+        &large,
+        &TpConfig {
+            datagram_budget: 1416,
+        },
+    )
+    .unwrap();
+    let mut large_done = None;
+    for part in &parts {
+        if let Some(done) = r.push(1, part.clone(), 0).unwrap() {
+            large_done = Some(done);
+        }
+    }
+    drop(large_done);
+    assert_eq!(budget.used(), 0);
+
+    for peer in 2..=5 {
+        assert_eq!(r.push(peer, parts[0].clone(), 1), Ok(None));
+    }
+    assert_eq!(r.usage(), (4, 70_224));
+    r.expire(101);
+    assert_eq!(r.usage(), (0, 0));
+
+    // 2) Mixed concurrent workload on the same 128 KiB (131,072 B) budget:
+    //    - Retained 1-byte slice of completed 65,536 B large message -> 65,536 B
+    //    - Out-of-order incomplete TP assembly (2 fragments of 1,392 B):
+    //      2 * (1,392 + 128) = 3,040 B -> cumulative 68,576 B
+    //    - Small non-TP message consuming exact remaining 62,496 B -> 131,072 B
+    //    - +1 B small message rejected, huge offset rejected without offset allocation
+    let mut large_done = None;
+    for part in &parts {
+        if let Some(done) = r.push(10, part.clone(), 200).unwrap() {
+            large_done = Some(done);
+        }
+    }
+    let retained_slice = large_done.unwrap().payload.slice(0..1);
+    assert_eq!(budget.used(), 65_536);
+
+    assert_eq!(r.push(11, parts[2].clone(), 201), Ok(None));
+    assert_eq!(r.push(11, parts[1].clone(), 201), Ok(None));
+    assert_eq!(r.usage(), (1, 68_576));
+
+    // Huge offset (0x7FFF_FFF0) exceeds budget capacity and must reject immediately
+    // without allocating proportional to offset or disturbing active peer 11.
+    let huge_offset = Message {
+        message_type: message_type::TP_FLAG,
+        payload: [&0x7FFF_FFF0u32.to_be_bytes()[..], &[0xee]].concat().into(),
+        ..message()
+    };
+    assert_eq!(r.push(12, huge_offset, 202), Err(Error::ResourceExhausted));
+    assert_eq!(r.usage(), (1, 68_576));
+
+    // Small non-TP message fitting exact remaining 62,496 B succeeds; +1 B fails.
+    let exact_small = Message {
+        payload: vec![0x77; 62_496].into(),
+        ..message()
+    };
+    let held_small = r.push(13, exact_small, 202).unwrap().unwrap();
+    assert_eq!(budget.used(), 131_072);
+
+    let one_byte_over = Message {
+        payload: vec![0x88; 1].into(),
+        ..message()
+    };
+    assert_eq!(
+        r.push(14, one_byte_over, 202),
+        Err(Error::ResourceExhausted)
+    );
+    assert_eq!(budget.used(), 131_072);
+
+    // Unload in reverse order: small message -> OOO expiry -> last 1-byte slice.
+    drop(held_small);
+    assert_eq!(budget.used(), 68_576);
+    r.expire(301);
+    assert_eq!(r.usage(), (0, 65_536));
+    drop(retained_slice);
+    assert_eq!(budget.used(), 0);
+
+    // Recovery: re-admit full 65,536 B TP message cleanly after unload.
+    let mut recovered = None;
+    for part in &parts {
+        if let Some(done) = r.push(15, part.clone(), 400).unwrap() {
+            recovered = Some(done);
+        }
+    }
+    assert_eq!(recovered.unwrap().payload.len(), 65_536);
+    assert_eq!(budget.used(), 0);
+}

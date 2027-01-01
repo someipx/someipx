@@ -330,40 +330,30 @@ pub struct ResponseSender {
 }
 /// Enqueue a Field update strictly non-blockingly under `field_serial` and
 /// update the local pure-business cache only once `UpdateField` is acknowledged.
-/// When `setter_seq` is provided, skip emitting a stale `UpdateField` if a newer
-/// `publish_field` or setter has already been submitted for the same field.
+/// Bound strictly to the captured `FieldCommitToken` (registration incarnation,
+/// daemon handle, and monotonic submission sequence): never rebinds an old
+/// completion to a newer registration or daemon handle, and skips stale updates
+/// superseded by a newer `publish_field` or setter submission.
 fn commit_field_update(
     inner: &Arc<super::Inner>,
     info: &super::e2e::FieldReplyInfo,
-    setter_seq: Option<u64>,
+    token: someipx_protocol::field::FieldCommitToken,
     business_value: Payload,
     client: &Arc<Client>,
     control_timeout: Duration,
-) {
+) -> bool {
     let Some(deadline) = Instant::now().checked_add(control_timeout) else {
-        return;
+        return false;
     };
     let weak = Arc::downgrade(inner);
     let service = info.service;
-    let accessors = info.accessors;
-    let handle = inner
-        .book
-        .lock()
-        .fields
-        .get(&(service, accessors))
-        .copied()
-        .unwrap_or(info.handle);
+    let handle = token.daemon_handle.raw();
     let cached_value = business_value.clone();
     let _serial = inner.field_serial.lock();
-    if let Some(seq) = setter_seq
-        && inner
-            .e2e
-            .lock()
-            .field_submission_superseded(service, accessors, seq)
-    {
-        return;
+    if !inner.e2e.lock().should_emit_setter_update(token) {
+        return false;
     }
-    let (seq, notif_prefix, notif_payload, notify) = if let Some(notifier) = info.notifier {
+    let (notif_prefix, notif_payload, notify) = if let Some(notifier) = info.notifier {
         if let Some(cfg) = info.notifier_e2e.as_ref() {
             match super::e2e::prepare_notification(
                 &inner.e2e,
@@ -372,10 +362,7 @@ fn commit_field_update(
                 notifier,
                 business_value.clone(),
             ) {
-                Ok((prefix, protected)) => {
-                    let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
-                    (seq, prefix, protected, true)
-                }
+                Ok((prefix, protected)) => (prefix, protected, true),
                 Err(err) => {
                     static FIELD_E2E_RATE: someipx_observability::RateLimiter =
                         someipx_observability::RateLimiter::protocol();
@@ -393,16 +380,14 @@ fn commit_field_update(
                             ),
                         );
                     }
-                    return;
+                    return false;
                 }
             }
         } else {
-            let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
-            (seq, None, business_value, true)
+            (None, business_value, true)
         }
     } else {
-        let seq = setter_seq.unwrap_or_else(|| inner.e2e.lock().next_field_seq());
-        (seq, None, business_value, false)
+        (None, business_value, false)
     };
     match client.submit_method(
         Command::UpdateField {
@@ -416,12 +401,7 @@ fn commit_field_update(
         Box::new(move |_id, res| match res {
             Ok(_) => {
                 if let Some(inner) = weak.upgrade() {
-                    inner.e2e.lock().cache_field_value_if_newer(
-                        service,
-                        accessors,
-                        seq,
-                        cached_value,
-                    );
+                    inner.e2e.lock().confirm_field_value(token, cached_value);
                 }
             }
             Err(error) => {
@@ -444,10 +424,8 @@ fn commit_field_update(
         }),
     ) {
         Ok(_) => {
-            inner
-                .e2e
-                .lock()
-                .record_field_submission(service, accessors, seq);
+            inner.e2e.lock().record_field_submitted(token);
+            true
         }
         Err(error) => {
             static FIELD_ENQ_RATE: someipx_observability::RateLimiter =
@@ -465,6 +443,7 @@ fn commit_field_update(
                     ),
                 );
             }
+            false
         }
     }
 }
@@ -562,15 +541,21 @@ impl ResponseSender {
                 } else {
                     None
                 };
-                // Allocate a monotonic field sequence under `field_serial`
+                // Allocate a registration-bound `FieldCommitToken` under `field_serial`
                 // alongside FIFO reply enqueue for both plain and E2E field
-                // setters so a subsequent `publish_field` cannot be regressed by
-                // an older setter confirmation callback.
-                let (field_seq, operation) = if let Some(((info, _), weak)) = &field_commit
+                // setters so a subsequent `publish_field` or re-registration cannot
+                // be regressed or polluted by an older setter confirmation callback.
+                let (field_token, operation) = if let Some(((info, _), weak)) = &field_commit
                     && let Some(inner) = weak.upgrade()
                 {
                     let _serial = inner.field_serial.lock();
-                    let seq = inner.e2e.lock().next_field_seq();
+                    let commit_token = inner.e2e.lock().begin_field_commit(
+                        info.service,
+                        info.accessors,
+                        info.registration_id,
+                        info.binding_id,
+                        info.handle,
+                    );
                     let op = client.submit(Command::Reply {
                         confirm: true,
                         sdk_failure: None,
@@ -581,13 +566,12 @@ impl ResponseSender {
                         payload,
                         wire_prefix,
                     })?;
-                    if !info.is_e2e_field {
-                        inner
-                            .e2e
-                            .lock()
-                            .record_field_submission(info.service, info.accessors, seq);
+                    if !info.is_e2e_field
+                        && let Some(ct) = commit_token
+                    {
+                        inner.e2e.lock().record_field_submitted(ct);
                     }
-                    (Some(seq), op)
+                    (commit_token, op)
                 } else {
                     (
                         None,
@@ -620,23 +604,19 @@ impl ResponseSender {
                     if result.is_ok()
                         && let Some(((info, business), weak)) = field_commit
                         && let Some(inner) = weak.upgrade()
+                        && let Some(ct) = field_token
                     {
                         if info.is_e2e_field {
                             commit_field_update(
                                 &inner,
                                 &info,
-                                field_seq,
+                                ct,
                                 business,
                                 &reply_client,
                                 control_timeout,
                             );
-                        } else if let Some(seq) = field_seq {
-                            inner.e2e.lock().cache_field_value_if_newer(
-                                info.service,
-                                info.accessors,
-                                seq,
-                                business,
-                            );
+                        } else {
+                            inner.e2e.lock().confirm_field_value(ct, business);
                         }
                     }
                     drop((target, budget, handler));
@@ -679,12 +659,18 @@ impl ResponseSender {
             .ok_or_else(|| err(ErrorCode::StaleHandle, "response already accepted"))?;
         let (result, taken_target) = match target {
             ReplyTarget::Centralized { client, token } => {
-                let (field_seq, operation) = if commit
+                let (field_token, operation) = if commit
                     && let Some(info) = &self.field_commit
                     && let Some(inner) = self.e2e_owner.as_ref().and_then(|w| w.upgrade())
                 {
                     let _serial = inner.field_serial.lock();
-                    let seq = inner.e2e.lock().next_field_seq();
+                    let commit_token = inner.e2e.lock().begin_field_commit(
+                        info.service,
+                        info.accessors,
+                        info.registration_id,
+                        info.binding_id,
+                        info.handle,
+                    );
                     let op = client.submit(Command::Reply {
                         confirm: true,
                         sdk_failure: None,
@@ -695,13 +681,12 @@ impl ResponseSender {
                         payload,
                         wire_prefix,
                     })?;
-                    if !info.is_e2e_field {
-                        inner
-                            .e2e
-                            .lock()
-                            .record_field_submission(info.service, info.accessors, seq);
+                    if !info.is_e2e_field
+                        && let Some(ct) = commit_token
+                    {
+                        inner.e2e.lock().record_field_submitted(ct);
                     }
-                    (Some(seq), op)
+                    (commit_token, op)
                 } else {
                     (
                         None,
@@ -726,23 +711,19 @@ impl ResponseSender {
                     && let Some(business) = business_value
                     && let Some(info) = &self.field_commit
                     && let Some(inner) = self.e2e_owner.as_ref().and_then(|w| w.upgrade())
+                    && let Some(ct) = field_token
                 {
                     if info.is_e2e_field {
                         commit_field_update(
                             &inner,
                             info,
-                            field_seq,
+                            ct,
                             business,
                             &reply_client,
                             self.control_timeout,
                         );
-                    } else if let Some(seq) = field_seq {
-                        inner.e2e.lock().cache_field_value_if_newer(
-                            info.service,
-                            info.accessors,
-                            seq,
-                            business,
-                        );
+                    } else {
+                        inner.e2e.lock().confirm_field_value(ct, business);
                     }
                 }
                 (result, taken)
@@ -789,13 +770,17 @@ impl ResponseSender {
                     let reply_client = client.clone();
                     let control_timeout = self.control_timeout;
                     let is_e2e_field = info.is_e2e_field;
-                    let field_service = info.service;
-                    let field_accessors = info.accessors;
                     let field_owner = weak.upgrade();
                     let _serial = field_owner.as_ref().map(|inner| inner.field_serial.lock());
-                    let field_seq = field_owner
-                        .as_ref()
-                        .map(|inner| inner.e2e.lock().next_field_seq());
+                    let field_token = field_owner.as_ref().and_then(|inner| {
+                        inner.e2e.lock().begin_field_commit(
+                            info.service,
+                            info.accessors,
+                            info.registration_id,
+                            info.binding_id,
+                            info.handle,
+                        )
+                    });
                     let submitted = client.submit_method(
                         Command::Reply {
                             confirm: true,
@@ -811,23 +796,20 @@ impl ResponseSender {
                         None,
                         Box::new(move |_id, result| match result {
                             Ok(_) => {
-                                if let Some(inner) = weak.upgrade() {
+                                if let Some(inner) = weak.upgrade()
+                                    && let Some(ct) = field_token
+                                {
                                     if info.is_e2e_field {
                                         commit_field_update(
                                             &inner,
                                             &info,
-                                            field_seq,
+                                            ct,
                                             business,
                                             &reply_client,
                                             control_timeout,
                                         );
-                                    } else if let Some(seq) = field_seq {
-                                        inner.e2e.lock().cache_field_value_if_newer(
-                                            info.service,
-                                            info.accessors,
-                                            seq,
-                                            business,
-                                        );
+                                    } else {
+                                        inner.e2e.lock().confirm_field_value(ct, business);
                                     }
                                 }
                             }
@@ -853,13 +835,9 @@ impl ResponseSender {
                     );
                     if submitted.is_ok()
                         && !is_e2e_field
-                        && let (Some(inner), Some(seq)) = (field_owner.as_ref(), field_seq)
+                        && let (Some(inner), Some(ct)) = (field_owner.as_ref(), field_token)
                     {
-                        inner.e2e.lock().record_field_submission(
-                            field_service,
-                            field_accessors,
-                            seq,
-                        );
+                        inner.e2e.lock().record_field_submitted(ct);
                     }
                     submitted.map(|_| ())
                 } else {
@@ -1789,6 +1767,8 @@ mod tests {
                     setter: Some(4),
                     notifier: Some(0x8001),
                 },
+                registration_id: someipx_protocol::field::FieldRegistrationId(1),
+                binding_id: someipx_protocol::id::SessionBindingId(1),
                 handle: 1,
                 notifier: Some(0x8001),
                 notifier_e2e: doc.services[0]
@@ -1841,45 +1821,93 @@ mod tests {
             notifier: Some(0x8001),
         };
         let iface = doc.services[0].contract.clone();
-        let (client, rx, server) = peer_commands(true, 100);
+        static NEXT_RACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_RACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("sx-field-race-{}-{id}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut stream = crate::engine::test_support::Peer::accept(
+                &listener,
+                Session {
+                    boot: 1,
+                    id: 2,
+                    generation: 3,
+                },
+            );
+            while let Ok(request) = stream.read() {
+                if matches!(request.command, Command::Close) {
+                    stream.write(&ServerMessage::Result {
+                        id: request.id,
+                        result: Ok(Reply::Accepted),
+                    });
+                    break;
+                }
+                tx.send(request.command).unwrap();
+                stream.write(&ServerMessage::Result {
+                    id: request.id,
+                    result: Ok(Reply::Accepted),
+                });
+            }
+        });
+        let client = Arc::new(Client::connect(&path, "field-race", "").unwrap());
+        std::fs::remove_file(path).unwrap();
         let inner = super::super::Inner::for_test(
             client.clone(),
             std::collections::HashMap::from([(svc, iface.clone())]),
             Duration::from_secs(2),
         );
+        let (reg_id, bind_id) = inner.e2e.lock().register_field(svc, accessors, 7, None);
         let info = super::super::e2e::FieldReplyInfo {
             service: svc,
             accessors,
+            registration_id: reg_id,
+            binding_id: bind_id,
             handle: 7,
             notifier: Some(0x8001),
             notifier_e2e: iface.member_e2e(0x8001).map(|c| Arc::new(c.clone())),
             is_e2e_field: true,
         };
         // Drive the real `commit_field_update` helper concurrently across 4 threads.
+        let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut threads = Vec::new();
         for t in 0u8..4 {
             let inner = inner.clone();
             let info = info.clone();
             let client = client.clone();
+            let emitted = emitted.clone();
             threads.push(std::thread::spawn(move || {
                 for i in 0u8..25 {
-                    commit_field_update(
+                    let ct = inner
+                        .e2e
+                        .lock()
+                        .begin_field_commit(svc, accessors, reg_id, bind_id, 7)
+                        .unwrap();
+                    if commit_field_update(
                         &inner,
                         &info,
-                        None,
+                        ct,
                         Payload::from([t * 25 + i].as_slice()),
                         &client,
                         Duration::from_secs(2),
-                    );
+                    ) {
+                        emitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }));
         }
         for th in threads {
             th.join().unwrap();
         }
-        // Every UpdateField arrived on IPC in strictly monotonic session_id order.
+        let emitted_count = emitted.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            emitted_count >= 25,
+            "expected >=25 emitted updates, got {emitted_count}"
+        );
+        // Every non-superseded UpdateField arrived on IPC in strictly monotonic session_id order.
         let mut last_ses = 0u16;
-        for _ in 0..100 {
+        for _ in 0..emitted_count {
             let Command::UpdateField { wire_prefix, .. } =
                 rx.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
@@ -1892,13 +1920,23 @@ mod tests {
         // Out-of-order cache updates never regress the cached value.
         {
             let mut e2e = inner.e2e.lock();
-            e2e.cache_field_value_if_newer(svc, accessors, 200, Payload::from([20u8].as_slice()));
-            e2e.cache_field_value_if_newer(svc, accessors, 199, Payload::from([19u8].as_slice()));
+            let older = e2e
+                .begin_field_commit(svc, accessors, reg_id, bind_id, 7)
+                .unwrap();
+            let newer = e2e
+                .begin_field_commit(svc, accessors, reg_id, bind_id, 7)
+                .unwrap();
+            assert!(e2e.confirm_field_value(newer, Payload::from([20u8].as_slice())));
+            assert!(!e2e.confirm_field_value(older, Payload::from([19u8].as_slice())));
             assert_eq!(
                 e2e.get_field_value(svc, accessors).unwrap().as_slice(),
                 &[20]
             );
         }
+        let _ = client
+            .submit(Command::Close)
+            .unwrap()
+            .wait(Duration::from_secs(2));
         server.join().unwrap();
     }
 
@@ -1977,16 +2015,20 @@ mod tests {
             std::collections::HashMap::from([(svc, iface.clone())]),
             Duration::from_secs(2),
         );
-        inner
-            .e2e
-            .lock()
-            .cache_field_value(svc, accessors, Payload::from([19u8].as_slice()));
+        let (reg_id, bind_id) = inner.e2e.lock().register_field(
+            svc,
+            accessors,
+            9,
+            Some(Payload::from([19u8].as_slice())),
+        );
 
         let make_sender = |token: u64| ResponseSender {
             reply_protection: None,
             field_commit: Some(Box::new(super::super::e2e::FieldReplyInfo {
                 service: svc,
                 accessors,
+                registration_id: reg_id,
+                binding_id: bind_id,
                 handle: 9,
                 notifier: Some(0x8001),
                 notifier_e2e: iface.member_e2e(0x8001).map(|c| Arc::new(c.clone())),
@@ -2131,26 +2173,39 @@ mod tests {
             std::collections::HashMap::from([(svc, iface.clone())]),
             Duration::from_secs(2),
         );
+        let (reg_id, bind_id) = inner.e2e.lock().register_field(svc, accessors, 11, None);
         let info = super::super::e2e::FieldReplyInfo {
             service: svc,
             accessors,
+            registration_id: reg_id,
+            binding_id: bind_id,
             handle: 11,
             notifier: Some(0x8001),
             notifier_e2e: iface.member_e2e(0x8001).map(|c| Arc::new(c.clone())),
             is_e2e_field: true,
         };
-        let older_setter_seq = inner.e2e.lock().next_field_seq();
+        let older_setter_token = inner
+            .e2e
+            .lock()
+            .begin_field_commit(svc, accessors, reg_id, bind_id, 11)
+            .unwrap();
         // A subsequent publish_field commits a newer value before the setter ack runs.
+        let newer_token = inner
+            .e2e
+            .lock()
+            .begin_field_commit(svc, accessors, reg_id, bind_id, 11)
+            .unwrap();
+        inner.e2e.lock().record_field_submitted(newer_token);
         inner
             .e2e
             .lock()
-            .cache_field_value(svc, accessors, Payload::from([99u8].as_slice()));
+            .confirm_field_value(newer_token, Payload::from([99u8].as_slice()));
 
         // The delayed setter commit must skip UpdateField and leave the newer cache intact.
         commit_field_update(
             &inner,
             &info,
-            Some(older_setter_seq),
+            older_setter_token,
             Payload::from([11u8].as_slice()),
             &client,
             Duration::from_secs(2),
@@ -2165,18 +2220,80 @@ mod tests {
                 .as_slice(),
             &[99]
         );
-        // Send one fresh non-superseded update to let `peer_commands` finish cleanly.
+        // Unregistering and re-registering the Field with a new daemon handle (initial: None)
+        // must prevent an old completion from rebinding to the new handle or polluting its cache!
+        inner.e2e.lock().unregister_field(svc, accessors);
+        let (reg_id_2, bind_id_2) = inner.e2e.lock().register_field(svc, accessors, 22, None);
+        assert_ne!(reg_id_2, reg_id);
+        let stale_from_reg1 = someipx_protocol::field::FieldCommitToken {
+            key: older_setter_token.key,
+            registration_id: reg_id,
+            binding_id: bind_id,
+            daemon_handle: someipx_protocol::id::HandleId(11),
+            seq: someipx_protocol::field::FieldSeq(999),
+        };
         commit_field_update(
             &inner,
             &info,
-            None,
+            stale_from_reg1,
+            Payload::from([55u8].as_slice()),
+            &client,
+            Duration::from_secs(2),
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(inner.e2e.lock().get_field_value(svc, accessors).is_none());
+
+        // Reconnect handle rebinding keeps reg_id_2 and advances binding_id even if
+        // the restarted daemon reuses the EXACT SAME numeric handle 22!
+        let pre_reconnect = inner
+            .e2e
+            .lock()
+            .begin_field_commit(svc, accessors, reg_id_2, bind_id_2, 22)
+            .unwrap();
+        let _detached = inner
+            .e2e
+            .lock()
+            .detach_field_handle(svc, accessors, reg_id_2)
+            .unwrap();
+        let bind_id_same_handle = inner
+            .e2e
+            .lock()
+            .rebind_field_handle(svc, accessors, reg_id_2, 22)
+            .unwrap();
+        assert_ne!(bind_id_same_handle, bind_id_2);
+        commit_field_update(
+            &inner,
+            &info,
+            pre_reconnect,
+            Payload::from([66u8].as_slice()),
+            &client,
+            Duration::from_secs(2),
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(inner.e2e.lock().get_field_value(svc, accessors).is_none());
+
+        // Reconnect with a different numeric handle 33 also advances binding_id and accepts fresh token.
+        let bind_id_3 = inner
+            .e2e
+            .lock()
+            .rebind_field_handle(svc, accessors, reg_id_2, 33)
+            .unwrap();
+        let fresh_token = inner
+            .e2e
+            .lock()
+            .begin_field_commit(svc, accessors, reg_id_2, bind_id_3, 33)
+            .unwrap();
+        commit_field_update(
+            &inner,
+            &info,
+            fresh_token,
             Payload::from([77u8].as_slice()),
             &client,
             Duration::from_secs(2),
         );
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Command::UpdateField { handle: 11, .. }
+            Command::UpdateField { handle: 33, .. }
         ));
         server.join().unwrap();
     }

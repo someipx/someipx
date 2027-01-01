@@ -2,19 +2,17 @@
 
 use super::*;
 
+pub(super) type RetainedFfHandle = (GrantKey, u64, Arc<AtomicUsize>);
+
 pub(super) struct ProviderMethodEntry {
     pub(super) generation: u64,
     pub(super) gate: Arc<AtomicBool>,
 }
 
-pub(super) struct ProviderSlot {
+pub(super) struct ProviderSlotResources {
     pub(super) key: GrantKey,
     pub(super) service: ServiceId,
     pub(super) methods: HashMap<u16, ProviderMethodEntry>,
-    pub(super) open: bool,
-    pub(super) caller_detached: bool,
-    pub(super) cancelled: SeenWindow,
-    pub(super) seen_requests: SeenWindow,
     // Grant-wide RR gate flipped false on any slot close (including peer EOF or
     // caller detach) so queued RR work does not run after its caller is gone.
     pub(super) gate: Arc<AtomicBool>,
@@ -23,15 +21,43 @@ pub(super) struct ProviderSlot {
     // `DirectDetach`), allowing already-transmitted Fire-and-Forget requests to
     // complete when the caller closes its token/socket immediately after send.
     pub(super) authority_gate: Arc<AtomicBool>,
+    // Number of admitted FF tasks currently queued or executing for this grant
+    // generation. A peer-detached slot retains its authority gate only while
+    // `active_ff > 0` and reaps it immediately when the last task finishes.
+    pub(super) active_ff: Arc<AtomicUsize>,
 }
 
-impl ProviderSlot {
-    pub(super) fn new(
-        key: GrantKey,
-        service: ServiceId,
-        method_ids: &HashSet<u16>,
-        open: bool,
-    ) -> Self {
+pub(super) struct RetainedAuthorityGate {
+    key: GrantKey,
+    service: ServiceId,
+    methods: HashSet<u16>,
+    gate: Arc<AtomicBool>,
+    active_ff: Arc<AtomicUsize>,
+}
+
+struct FfWorkGuard {
+    conn: Weak<DirectConnection>,
+    generation: u64,
+    active_ff: Arc<AtomicUsize>,
+}
+
+impl Drop for FfWorkGuard {
+    fn drop(&mut self) {
+        if self.active_ff.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(conn) = self.conn.upgrade()
+        {
+            let reaped_key = conn.provider.lock().reap_finished_ff_gate(self.generation);
+            if let Some(key) = reaped_key
+                && let Some(manager) = conn.manager.upgrade()
+            {
+                manager.unregister_ff_draining(key, self.generation);
+            }
+        }
+    }
+}
+
+impl ProviderSlotResources {
+    pub(super) fn new(key: GrantKey, service: ServiceId, method_ids: &HashSet<u16>) -> Self {
         let mut methods = HashMap::with_capacity(method_ids.len());
         for &m in method_ids {
             methods.insert(
@@ -46,24 +72,17 @@ impl ProviderSlot {
             key,
             service,
             methods,
-            open,
-            caller_detached: false,
-            cancelled: SeenWindow::default(),
-            seen_requests: SeenWindow::default(),
             gate: Arc::new(AtomicBool::new(true)),
             authority_gate: Arc::new(AtomicBool::new(true)),
+            active_ff: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    pub(super) fn close_peer_detached(&mut self) {
-        self.open = false;
-        self.caller_detached = true;
+    pub(super) fn close_peer_detached(&self) {
         self.gate.store(false, Ordering::Release);
     }
 
-    pub(super) fn close_all(&mut self) {
-        self.open = false;
-        self.caller_detached = false;
+    pub(super) fn close_all(&self) {
         self.gate.store(false, Ordering::Release);
         self.authority_gate.store(false, Ordering::Release);
         for entry in self.methods.values() {
@@ -73,25 +92,190 @@ impl ProviderSlot {
 }
 
 pub(super) struct ProviderState {
-    pub(super) closed: bool,
-    pub(super) slots: HashMap<u64, ProviderSlot>,
+    pub(super) core: DirectProviderCore,
+    pub(super) slot_resources: HashMap<u64, ProviderSlotResources>,
+    // Retain authority gates of peer-detached slots ONLY while admitted FF
+    // work for that generation is still queued or running (`active_ff > 0`),
+    // so hard authority revocation overrides in-flight FF work without leaking
+    // entries when idle or after work completes.
+    pub(super) retained_authority_gates: HashMap<u64, RetainedAuthorityGate>,
 }
 
 impl ProviderState {
     pub(super) fn new() -> Self {
         Self {
-            closed: false,
-            slots: HashMap::new(),
+            core: DirectProviderCore::new(),
+            slot_resources: HashMap::new(),
+            retained_authority_gates: HashMap::new(),
         }
+    }
+
+    pub(super) fn install_slot(
+        &mut self,
+        generation: u64,
+        key: GrantKey,
+        service: ServiceId,
+        method_ids: &HashSet<u16>,
+    ) {
+        self.core.install_slot(
+            generation,
+            to_proto_grant_key(key),
+            method_ids.iter().copied().collect(),
+        );
+        self.slot_resources.insert(
+            generation,
+            ProviderSlotResources::new(key, service, method_ids),
+        );
+    }
+
+    pub(super) fn close_peer_detached(&mut self, generation: u64) -> bool {
+        if !self.core.close_peer_detached(generation) {
+            return false;
+        }
+        if let Some(res) = self.slot_resources.get(&generation) {
+            res.close_peer_detached();
+        }
+        true
+    }
+
+    fn retain_if_ff_active(
+        &mut self,
+        generation: u64,
+        res: ProviderSlotResources,
+    ) -> Option<RetainedFfHandle> {
+        res.close_peer_detached();
+        if res.active_ff.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let key = res.key;
+        let methods: HashSet<u16> = res.methods.keys().copied().collect();
+        let active_ff = Arc::clone(&res.active_ff);
+        self.retained_authority_gates.insert(
+            generation,
+            RetainedAuthorityGate {
+                key,
+                service: res.service,
+                methods,
+                gate: res.authority_gate,
+                active_ff: res.active_ff,
+            },
+        );
+        // Re-check after insert to close any concurrent race with `FfWorkGuard::drop`.
+        if active_ff.load(Ordering::Acquire) == 0 {
+            self.retained_authority_gates.remove(&generation);
+            None
+        } else {
+            Some((key, generation, active_ff))
+        }
+    }
+
+    pub(super) fn reap_finished_ff_gate(&mut self, generation: u64) -> Option<GrantKey> {
+        if self
+            .retained_authority_gates
+            .get(&generation)
+            .is_some_and(|entry| entry.active_ff.load(Ordering::Acquire) == 0)
+        {
+            self.retained_authority_gates
+                .remove(&generation)
+                .map(|entry| entry.key)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn revoke_retained_generation(&mut self, generation: u64) -> Option<GrantKey> {
+        self.retained_authority_gates
+            .remove(&generation)
+            .map(|entry| {
+                entry.gate.store(false, Ordering::Release);
+                entry.key
+            })
+    }
+
+    pub(super) fn revoke_retained_provider(
+        &mut self,
+        service: ServiceId,
+        methods: Option<&[u16]>,
+    ) -> Vec<(GrantKey, u64)> {
+        let mut revoked = Vec::new();
+        self.retained_authority_gates.retain(|&generation, entry| {
+            let matches = entry.service == service
+                && methods.is_none_or(|ms| ms.iter().any(|m| entry.methods.contains(m)));
+            if matches {
+                entry.gate.store(false, Ordering::Release);
+                revoked.push((entry.key, generation));
+            }
+            !matches
+        });
+        revoked
+    }
+
+    pub(super) fn detach_slot(
+        &mut self,
+        generation: u64,
+        revoke_authority: bool,
+    ) -> (bool, Option<RetainedFfHandle>) {
+        if revoke_authority {
+            let _ = self.revoke_retained_generation(generation);
+        }
+        let retained = if let Some(res) = self.slot_resources.remove(&generation) {
+            if revoke_authority {
+                res.close_all();
+                None
+            } else {
+                self.retain_if_ff_active(generation, res)
+            }
+        } else {
+            None
+        };
+        (
+            self.core.detach_slot(generation, revoke_authority),
+            retained,
+        )
+    }
+
+    pub(super) fn close_all_gates(&mut self) {
+        for res in self.slot_resources.values() {
+            res.close_all();
+        }
+        for (_, entry) in self.retained_authority_gates.drain() {
+            entry.gate.store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn fail_all(
+        &mut self,
+        peer_closed: bool,
+    ) -> (Vec<(u64, GrantKey)>, Vec<RetainedFfHandle>) {
+        let keys = self
+            .core
+            .fail_all(peer_closed)
+            .into_iter()
+            .map(|(g, k)| (g, from_proto_grant_key(k)))
+            .collect();
+        let mut retained = Vec::new();
+        let drained: Vec<(u64, ProviderSlotResources)> = self.slot_resources.drain().collect();
+        for (generation, res) in drained {
+            if peer_closed {
+                if let Some(entry) = self.retain_if_ff_active(generation, res) {
+                    retained.push(entry);
+                }
+            } else {
+                res.close_all();
+            }
+        }
+        if !peer_closed {
+            for (_, entry) in self.retained_authority_gates.drain() {
+                entry.gate.store(false, Ordering::Release);
+            }
+        }
+        (keys, retained)
     }
 }
 
 impl DirectConnection {
     pub(super) fn handle_cancel(&self, generation: u64, op_id: u64) {
-        let mut provider = self.provider.lock();
-        if let Some(entry) = provider.slots.get_mut(&generation) {
-            entry.cancelled.record(op_id);
-        }
+        self.provider.lock().core.record_cancel(generation, op_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -116,9 +300,18 @@ impl DirectConnection {
         };
 
         // Lock order: provider -> book (never reverse!).
-        let (grant_key, service, gate, authority_gate, method_entry, handler_opt, reject_code) = {
+        let (
+            grant_key,
+            service,
+            gate,
+            authority_gate,
+            ff_guard,
+            method_entry,
+            handler_opt,
+            reject_code,
+        ) = {
             let mut provider = self.provider.lock();
-            let Some(entry) = provider.slots.get_mut(&generation) else {
+            let Some(res) = provider.slot_resources.get(&generation) else {
                 drop(provider);
                 static PROV_SLOT_RATE: someipx_observability::RateLimiter =
                     someipx_observability::RateLimiter::data_path();
@@ -144,96 +337,94 @@ impl DirectConnection {
                 );
                 return;
             };
-            let grant_key = entry.key;
-            let service = entry.service;
-            let gate = entry.gate.clone();
-            let authority_gate = entry.authority_gate.clone();
-            let method_entry = entry
+            let service = res.service;
+            let gate = res.gate.clone();
+            let authority_gate = res.authority_gate.clone();
+            let active_ff = res.active_ff.clone();
+            let method_entry = res
                 .methods
                 .get(&method)
                 .map(|m| (m.generation, m.gate.clone()));
-            let slot_admitted = entry.open
-                || (ff && entry.caller_detached && authority_gate.load(Ordering::Acquire));
-            if !slot_admitted || method_entry.is_none() {
-                let code = if !slot_admitted {
-                    return_code::NOT_READY
+            let (handler_opt, handler_available) =
+                if rejection.is_none() && expired_check == Some(false) && method_entry.is_some() {
+                    let book = app.book.lock();
+                    if let Some(offer_generation) = book.admitted_offer_generation(service) {
+                        let h = book
+                            .requests
+                            .get(&(service, method))
+                            .map(|(_, h)| (h.clone(), offer_generation));
+                        let ok = h.is_some();
+                        (h, ok)
+                    } else {
+                        (None, false)
+                    }
                 } else {
-                    return_code::UNKNOWN_METHOD
+                    (None, false)
                 };
-                (
-                    grant_key,
-                    service,
-                    gate,
-                    authority_gate,
-                    None,
-                    None,
-                    Some(code),
-                )
-            } else if !entry.seen_requests.record(op_id) || entry.cancelled.contains(op_id) {
-                return;
-            } else if expired_check == Some(true) {
-                // Deadline already elapsed by the time the full request arrived.
-                return;
-            } else if expired_check.is_none() {
-                static CLOCK_ERR_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = CLOCK_ERR_RATE.check() {
-                    someipx_observability::warn(
-                        "sdk.direct",
-                        format_args!(
-                            "boot={} session={} app={} peer={} generation={generation} operation={op_id} method=0x{method:04x} stage=provider_reject reason=clock_domain_mismatch{}",
-                            self.owner_boot,
-                            self.owner_session,
-                            self.owner_app,
-                            self.peer_app,
-                            someipx_observability::Suppressed(suppressed)
-                        ),
-                    );
-                }
-                (
-                    grant_key,
-                    service,
-                    gate,
-                    authority_gate,
-                    None,
-                    None,
-                    Some(return_code::MALFORMED_MESSAGE),
-                )
-            } else if rejection.is_some() {
-                (
-                    grant_key,
-                    service,
-                    gate,
-                    authority_gate,
-                    None,
-                    None,
-                    Some(return_code::NOT_READY),
-                )
-            } else {
-                let book = app.book.lock();
-                if let Some(offer_generation) = book.admitted_offer_generation(service) {
-                    let handler = book
-                        .requests
-                        .get(&(service, method))
-                        .map(|(_, h)| (h.clone(), offer_generation));
+            match provider.core.admit_request(
+                generation,
+                op_id,
+                method,
+                ff,
+                expired_check,
+                rejection.is_some(),
+                handler_available,
+            ) {
+                DirectProviderAdmit::Admit { key } => {
+                    // Increment `active_ff` while still holding `provider.lock()`
+                    // so a concurrent `detach_slot` cannot observe `active_ff == 0`.
+                    let ff_guard = if ff {
+                        active_ff.fetch_add(1, Ordering::AcqRel);
+                        Some(FfWorkGuard {
+                            conn: Arc::downgrade(self),
+                            generation,
+                            active_ff,
+                        })
+                    } else {
+                        None
+                    };
                     (
-                        grant_key,
+                        from_proto_grant_key(key),
                         service,
                         gate,
                         authority_gate,
+                        ff_guard,
                         method_entry,
-                        handler,
+                        handler_opt,
                         None,
                     )
-                } else {
+                }
+                DirectProviderAdmit::DropSilent => return,
+                DirectProviderAdmit::Reject { return_code: code } => {
+                    if expired_check.is_none() {
+                        static CLOCK_ERR_RATE: someipx_observability::RateLimiter =
+                            someipx_observability::RateLimiter::protocol();
+                        if let Some(suppressed) = CLOCK_ERR_RATE.check() {
+                            someipx_observability::warn(
+                                "sdk.direct",
+                                format_args!(
+                                    "boot={} session={} app={} peer={} generation={generation} operation={op_id} method=0x{method:04x} stage=provider_reject reason=clock_domain_mismatch{}",
+                                    self.owner_boot,
+                                    self.owner_session,
+                                    self.owner_app,
+                                    self.peer_app,
+                                    someipx_observability::Suppressed(suppressed)
+                                ),
+                            );
+                        }
+                    }
                     (
-                        grant_key,
+                        GrantKey {
+                            issuer_boot: 0,
+                            grant_id: 0,
+                        },
                         service,
                         gate,
                         authority_gate,
                         None,
                         None,
-                        Some(return_code::NOT_READY),
+                        None,
+                        Some(code),
                     )
                 }
             }
@@ -415,9 +606,16 @@ impl DirectConnection {
             Arc::as_ptr(&handler) as *const () as usize,
             reservation,
             move || {
+                let _ff_guard = ff_guard;
                 // Fast check before taking locks for final admission.
-                let active_gate = if ff { &authority_gate } else { &gate };
-                if !active_gate.load(Ordering::Acquire) {
+                let authority_ok = authority_gate.load(Ordering::Acquire)
+                    && conn.session_authority_gate.load(Ordering::Acquire);
+                let active_ok = if ff {
+                    authority_ok
+                } else {
+                    gate.load(Ordering::Acquire) && authority_ok
+                };
+                if !active_ok {
                     conn.send_provider_error(
                         ff,
                         generation,
@@ -442,79 +640,55 @@ impl DirectConnection {
                 };
                 // Final admission under the shared provider -> book guard right
                 // before invoking user code, then release internal locks first.
-                let final_check = if ff {
+                let final_decision = {
                     let provider = conn.provider.lock();
-                    if !authority_gate.load(Ordering::Acquire)
-                        || !method_gate.load(Ordering::Acquire)
-                        || deadline.is_expired() != Some(false)
-                    {
-                        Err(None)
-                    } else if let Some(entry) = provider.slots.get(&generation) {
-                        let method_ok = entry.methods.get(&method).is_some_and(|m| {
-                            m.generation == method_gen
-                                && Arc::ptr_eq(&m.gate, &method_gate)
-                                && m.gate.load(Ordering::Acquire)
-                        });
-                        if entry.key != grant_key || !method_ok || entry.cancelled.contains(op_id) {
-                            Err(None)
-                        } else if app.book.lock().request_still_admitted(
+                    let expired = deadline.is_expired() != Some(false);
+                    let method_gate_ok = provider
+                        .slot_resources
+                        .get(&generation)
+                        .map(|res| {
+                            res.methods.get(&method).is_some_and(|m| {
+                                m.generation == method_gen
+                                    && Arc::ptr_eq(&m.gate, &method_gate)
+                                    && m.gate.load(Ordering::Acquire)
+                            })
+                        })
+                        .unwrap_or(ff && method_gate.load(Ordering::Acquire));
+                    if !ff && conn.closed.load(Ordering::Acquire) {
+                        DirectProviderFinalAdmit::Reject {
+                            return_code: return_code::NOT_READY,
+                        }
+                    } else if !method_gate_ok {
+                        if ff {
+                            DirectProviderFinalAdmit::DropSilent
+                        } else {
+                            DirectProviderFinalAdmit::Reject {
+                                return_code: return_code::UNKNOWN_METHOD,
+                            }
+                        }
+                    } else {
+                        let handler_still_admitted = app.book.lock().request_still_admitted(
                             service,
                             method,
                             offer_generation,
                             &handler,
-                        ) {
-                            Ok(())
-                        } else {
-                            Err(None)
-                        }
-                    } else if app.book.lock().request_still_admitted(
-                        service,
-                        method,
-                        offer_generation,
-                        &handler,
-                    ) {
-                        Ok(())
-                    } else {
-                        Err(None)
-                    }
-                } else {
-                    let provider = conn.provider.lock();
-                    if conn.closed.load(Ordering::Acquire) || provider.closed {
-                        Err(Some(return_code::NOT_READY))
-                    } else if let Some(entry) = provider.slots.get(&generation) {
-                        let method_ok = entry.methods.get(&method).is_some_and(|m| {
-                            m.generation == method_gen
-                                && Arc::ptr_eq(&m.gate, &method_gate)
-                                && m.gate.load(Ordering::Acquire)
-                        });
-                        if entry.key != grant_key || !entry.open {
-                            Err(Some(return_code::NOT_READY))
-                        } else if !method_ok {
-                            Err(Some(return_code::UNKNOWN_METHOD))
-                        } else if entry.cancelled.contains(op_id)
-                            || deadline.is_expired() != Some(false)
-                        {
-                            Err(None)
-                        } else {
-                            let book = app.book.lock();
-                            if book.request_still_admitted(
-                                service,
-                                method,
-                                offer_generation,
-                                &handler,
-                            ) {
-                                Ok(())
-                            } else {
-                                Err(Some(return_code::NOT_READY))
-                            }
-                        }
-                    } else {
-                        Err(Some(return_code::NOT_READY))
+                        );
+                        provider.core.final_admit(
+                            generation,
+                            to_proto_grant_key(grant_key),
+                            op_id,
+                            method,
+                            ff,
+                            expired,
+                            authority_gate.load(Ordering::Acquire)
+                                && conn.session_authority_gate.load(Ordering::Acquire),
+                            handler_still_admitted,
+                        )
                     }
                 };
-                match final_check {
-                    Ok(()) => {}
-                    Err(Some(code)) => {
+                match final_decision {
+                    DirectProviderFinalAdmit::Execute => {}
+                    DirectProviderFinalAdmit::Reject { return_code: code } => {
                         conn.send_provider_error(
                             ff,
                             generation,
@@ -524,7 +698,7 @@ impl DirectConnection {
                         );
                         return;
                     }
-                    Err(None) => return,
+                    DirectProviderFinalAdmit::DropSilent => return,
                 }
                 let response = ResponseSender {
                     reply_protection,

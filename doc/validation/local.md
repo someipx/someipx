@@ -74,24 +74,29 @@ RUSTFLAGS="-D warnings" cargo zigbuild --locked --target aarch64-unknown-linux-g
 
 整轮守护进程 CPU 时间中位数由 0.601 s（44.4%）降至 0.598 s（44.1%），并发事件场景的 P99.9 由 247.0 µs 降至 205.0 µs。Linux 系统调用次数及 16 路订阅并发时的有线 RR 延迟见[物理节点 UDP 对比](performance.md#udp-send-mixed)。
 
-离线解码器与 12 种 E2E Profile 变异测试（默认各 8,192 轮，可通过环境变量加压）、虚拟单调时钟有状态协议仿真（支持 `SOMEIPX_SIM_SEEDS` / `SOMEIPX_SIM_STEPS` 扩展规模），以及基于 `cargo-fuzz`（libFuzzer）的 8 个覆盖率引导模糊测试目标（位于独立 `fuzz/` 工程，不污染根工作区 `Cargo.lock`）：
+离线解码器与 12 种 E2E Profile 变异测试（默认各 8,192 轮，可通过环境变量加压）、虚拟单调时钟有状态协议仿真与有界并发模型（支持 `SOMEIPX_SIM_REPLAY_SEED` 单种子重放、`SOMEIPX_SIM_TIE_ORDER=fifo|lifo|seeded:<seed>` 并发交错顺序及 `SOMEIPX_SIM_SEEDS` / `SOMEIPX_SIM_STEPS` 扩展规模），以及基于 `cargo-fuzz`（libFuzzer）的 10 个覆盖率引导模糊测试目标（位于独立 `fuzz/` 工程，不污染根工作区 `Cargo.lock`）：
 
 ```sh
+cargo tree --locked -p someipx-protocol -e normal
+cargo tree --locked -p someipx-sim -e normal
 cargo test --offline --locked -p someipx-runtime --test decoder_properties
 SOMEIPX_DECODER_EXTRA_ROUNDS=65536 cargo test --offline --locked -p someipx-runtime --test decoder_properties
-cargo test --locked -p someipx-runtime --test stateful_simulation -p someipx-protocol --test sd_stateful_simulation
-SOMEIPX_SIM_SEEDS=300 SOMEIPX_SIM_STEPS=500 cargo test --release --locked -p someipx-runtime --test stateful_simulation -p someipx-protocol --test sd_stateful_simulation
+cargo test --locked -p someipx-protocol --test sd_stateful_simulation --test service_subscription_field_simulation --test method_direct_simulation
+cargo test --locked -p someipx-runtime --test stateful_simulation
+cargo test --locked -p someipx-sim --test integrated_simulation --test bounded_model
+SOMEIPX_SIM_SEEDS=300 SOMEIPX_SIM_STEPS=500 cargo test --release --locked -p someipx-sim --test integrated_simulation
 cargo test --offline --locked -p someipx-wire foundation_examples_and_corruption
 cargo test --offline --locked -p someipx-wire deterministic_mutation_fuzz_all_12_e2e_profiles_never_panics
 
 # 覆盖率引导模糊测试（需安装 nightly 工具链与 cargo-fuzz，从仓库根目录运行）
-# 可选目标：wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml | runtime_stateful | sd_stateful
+# 可选目标：wire_message | wire_sd | wire_tp | wire_e2e | ipc_frame | config_toml
+#           runtime_stateful | sd_stateful | method_direct_stateful | integrated_stateful
 cargo +nightly fuzz run wire_message -- -max_total_time=60
 cargo +nightly fuzz run runtime_stateful -- -max_len=256 -runs=12000
 cargo +nightly fuzz run sd_stateful -- -max_len=256 -runs=25000
+cargo +nightly fuzz run method_direct_stateful -- -max_len=256 -runs=20000
+cargo +nightly fuzz run integrated_stateful -- -max_len=512 -runs=20000
 ```
-
-ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 Offer。本机直连事件测试等待两条订阅均进入 `Active` 后再核对首次发布，避免把订阅建立期间的报文当成已生效后的通知。
 
 ### 2.2 本地端到端与故障注入（`tests/integration/`）
 <a id="22-本地端到端与故障注入testsintegration"></a>
@@ -100,7 +105,7 @@ ETS Session ID 回绕自测在接收端清空旧组播报文后才发送初始 O
 - **服务发现与订阅**（`discovery_minor.py`、`sd_subscription.py`、`static_events.py`）：版本筛选、TTL 转换、丢 ACK 重试与迟到恢复、共享事件组退订与容量隔离。
 - **TP 重组超时**（`tp_timeout.py`）：验证不同超时配置（80 / 800 / 2400 ms）下的回收与正常重组。
 - **并发与容量边界**（`application_races.py`、`multi_domain_concurrency.py`、`full_sessions.py`、`loopback_business.py`）：多网络域并发集中 RR/事件与单应用跨双域取消/断开及单域暂停隔离、128 在途上限、128 满会话下诊断 CLI 仍可用、多应用并发交错与退出资源归零。异常输入并发见[性能与混合负载验证](performance.md#网络异常输入与正常业务并发)。
-- **生命周期、直连混合扇出与恢复闭环**（`lifecycle_health.py`、`lifecycle_closure.py`）：守护进程被强制终止（`SIGKILL`）并重启后多提供端并发抢占同一 Method 的唯一获胜仲裁与重启前延迟回复隔离；单提供端同时向本机 `socketpair` 直连、本机集中与远端 SOME/IP-SD UDP/TCP 订阅者发布 E2E `P04` 与多段 UDP TP 事件及跨进程并发撤权；重启后收紧 `Authorizer` / `authorize_direct` 的失败关闭对账、双端不同顺序恢复、单线程回调池阻塞期间域暂停/恢复交错及退出后 `someipxctl status` 资源归零。
+- **生命周期、直连混合扇出与重启恢复**（`lifecycle_health.py`、`lifecycle_closure.py`）：守护进程被强制终止（`SIGKILL`）并重启后多提供端并发抢占同一 Method 的唯一获胜仲裁与重启前延迟回复隔离；单提供端同时向本机 `socketpair` 直连、本机集中与远端 SOME/IP-SD UDP/TCP 订阅者发布 E2E `P04` 与多段 UDP TP 事件及跨进程并发撤权；重启后收紧 `Authorizer` / `authorize_direct` 时的拒绝处理与状态同步、双端不同顺序恢复、单线程回调池阻塞期间域暂停/恢复交错及退出后 `someipxctl status` 资源归零。
 - **安全、对抗洪泛与独立对端 IPv6+TLS/DTLS+E2E 互通**（`certificate_matrix.py`、`slow_handshake.py`、`sd_secure_conditions.py`、`security_production.py`、`pkcs11_security.py`、`input_defense.py`、`adversarial_flood.py`、`ipv6_secure_e2e_interop.py`、`log_storage_failure.py`）：TLS/DTLS 证书校验（过期、吊销、非信任 CA、主体不符）、无状态 DTLS Cookie 交换与慢握手取消、在线证书重载、PKCS#11 配置校验（在已安装 SoftHSMv2 与 OpenSSL 3 `pkcs11` Provider 的主机上自动执行实时 TLS/DTLS 双向握手与重载，加 `--require-softhsm` 强制要求实跑）、高密度乱序/重叠/超大偏移 UDP TP 分片洪泛 + 无 Cookie/伪造 Cookie DTLS 与慢握手风暴 + 畸形 SD/SOME/IP 报文同正常 UDP/TCP/TLS/DTLS 四模式流量并发（`adversarial_flood.py`）、零 `someipx` 代码依赖的独立 Python + OpenSSL 对端在 IPv6 `[::1]` TLS/DTLS 上结合 E2E `P04`（含 8 字节 SOME/IP 报文头前缀保护）及 `P04m`/`P07m` 与 Rust/C99 应用双向互通和篡改恢复（`ipv6_secure_e2e_interop.py`），以及日志存储满隔离。
 
 #### 业务套接字缓冲区
@@ -232,101 +237,25 @@ cargo test --locked -p someipx-daemon --lib interface_down_up_interleaved_with_s
 - 开发机已完成 Linux ARM64（IPC、Rust SDK 和 C SDK）交叉编译检查与 Windows GNU x86_64 C SDK DLL 交叉链接；Windows 目标机尚未实际运行。
 
 ## 3. 适用范围与已知限制
-- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。已在 Linux ARM64（4 核 Cortex-A72，内核 6.18.60）与 Linux x86_64（内核 7.2）通过 `someipx-platform` 原生单元测试（含 IPv4/IPv6 DSCP、Linux `SO_PRIORITY`、`IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`、`TCP_USER_TIMEOUT` 内核回读与无状态 DTLS Cookie 洪泛单测）、Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` 单测、`someipxd` 接收套接字 `ss -tio` 保活计时核验、SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` 实时 TLS/DTLS 双向握手与在线证书重载（`tests/integration/pkcs11_security.py --require-softhsm`）、`g++ 14` C++17 (`-fno-exceptions`) 与 C99 UBSAN 检查，以及双网络命名空间 802.1Q VLAN `tests/integration/multicast_isolation.py`。注：受测嵌入式 ARM64 内核配置为 39 位用户虚拟地址空间（`CONFIG_ARM64_VA_BITS_39`），`gcc 14` ASAN 默认 48 位映射无法启动，完整 C99/C++17 ASAN+UBSAN 已在 macOS ARM64 通过。
+- 完整本机回归使用回环或 Linux 虚拟网络命名空间；双机交付包测试覆盖 IPv4 局域网，尚未覆盖车载多物理网卡切换或车规 ECU 部署。`v0.4.0` 已在 macOS ARM64 完成完整回归、离线仿真、10 个 `cargo-fuzz` 目标、C/C++ ASAN+UBSAN 与交付包自测，且通过本机 `ipc-reference` 配对性能检查；上述 Linux 物理双机、vSomeIP 3.8.0 与外部 TC8 §5.1.5 Server 实测来自早期版本，尚待在 `v0.4.0` 上重新验证（含在目标 Linux 节点复查多域集中 RR 性能）。
+- Linux 上除回环接口 `lo` 外的域套接字与组播套接字已在绑定前设置 `SO_BINDTODEVICE`（旧内核遇 `EPERM` 时退回常规绑定）并禁用 `IP_MULTICAST_ALL` / `IPV6_MULTICAST_ALL`。此前已在 Linux ARM64（4 核 Cortex-A72，内核 6.18.60）与 Linux x86_64（内核 7.2）通过 `someipx-platform` 原生单元测试（含 IPv4/IPv6 DSCP、Linux `SO_PRIORITY`、`IP_MULTICAST_TTL`/`IPV6_MULTICAST_HOPS`、`TCP_USER_TIMEOUT` 内核回读与无状态 DTLS Cookie 洪泛单测）、Linux `@abstract` `NOTIFY_SOCKET` `sd_notify` 单测、`someipxd` 接收套接字 `ss -tio` 保活计时核验、SoftHSMv2 2.6.1 + OpenSSL 3.5 `pkcs11-provider 1.0` 实时 TLS/DTLS 双向握手与在线证书重载（`tests/integration/pkcs11_security.py --require-softhsm`）、`g++ 14` C++17 (`-fno-exceptions`) 与 C99 UBSAN 检查，以及双网络命名空间 802.1Q VLAN `tests/integration/multicast_isolation.py`。注：受测嵌入式 ARM64 内核配置为 39 位用户虚拟地址空间（`CONFIG_ARM64_VA_BITS_39`），`gcc 14` ASAN 默认 48 位映射无法启动，完整 C99/C++17 ASAN+UBSAN 已在 macOS ARM64 通过。
 - SD 单播 Session ID 回绕验证见 [TC8 测试](tc8.md#22-单独复测-sd-session-id-回绕)。
-- `fuzz/` 下全部 8 个 `cargo-fuzz` 目标（`wire_message`、`wire_sd`、`wire_tp`、`wire_e2e`、`ipc_frame`、`config_toml` 及虚拟时钟有状态目标 `runtime_stateful`、`sd_stateful`）均已在 Apple Silicon macOS（nightly `cargo-fuzz` + LLVM ASAN）完成覆盖率引导搜索（零崩溃/零恐慌/零内存错误，有状态目标每步与排空后均校验分片配额与协议不变量）；持续多小时语料积累与 CI 定时运行仍待接入。
+- `fuzz/` 下全部 10 个 `cargo-fuzz` 目标均已在 Apple Silicon macOS（nightly `cargo-fuzz` + LLVM ASAN）完成覆盖率引导搜索（零崩溃、零内存错误，有状态目标每步与排空后均校验分片配额与协议不变量）；持续多小时语料积累与 CI 定时运行仍待接入。
 
-<a id="core-checks"></a>
-## 4. 协议内核重构验证
+## 4. 部署资源预算参考
 
-按[实施交接](../progress.md#core-migration)选择本轮范围，对照[设计边界](../design.md#protocol-core)。以下是验收方法。每次修改后只报告实际执行的检查，新增或迁移测试时同步更新命令和路径。
+下表按同时存活的实例数量列出守护进程、IPC、网络与 SDK 的内存与队列上限，便于在目标 ECU 上估算内存开销（`S` 为本地及代理会话数，`W` 为分片/工作线程数，`B` 为启用发布的传输桥数量，`R` 为服务与传输接收器数量；部分逻辑配额之间存在重叠）。
 
-### 4.1 首轮基线与重放
+| 作用域 | 上限与归属说明 |
+| --- | --- |
+| 守护进程 | 注册池 32 MiB；集中调用与排队发布默认共用 64 MiB（按 64 KiB 分块借还，接近上限时按实际缺口借用）。连接记录 8 MiB、诊断状态 512 KiB、内存事件记录器 1,024 条（每条详情上限 160 B）、追踪记录 4,096 条、服务发现 4,096 项；保留诊断名额 2 个，应用快照名额 16 个。 |
+| 会话 | `S` 默认上限 128 个；每本地应用 4,096 个在途调用槽，调用、发布与保留 Field 值共用 8 MiB（Field 替换期间新旧值均计载荷长度加 128 B）。入站网络适配器独享 512 个会话名额。 |
+| IPC（每条连接两端分别计算） | Control 与 Data 各有 8 MiB 发送预算；守护进程每通道排队 128 条（加最多 1 条正在写出的消息）。每个读通道独享 8 MiB 活跃正文和最多 8 块共 2 MiB 空闲复用缓冲（两条读通道合计每端 16 MiB 活跃 + 4 MiB 空闲），底层缓冲随最后一个切片引用释放。 |
+| 网络发布 | 排队上限 `W × 8 MiB`、每分片 4,096 条（计入集中池）；多域共享分片时每域常规上限 2,048 条和 6 MiB，借用的空闲空间可被同分片其他域回收。出队后每个启用发布的传输桥暂存 32 条和 1 MiB（单条超大消息上限 8 MiB）。 |
+| SD 与订阅接收器 | 每域服务发现 1,024 项，独立回复池 8,190 项 / 556,920 B。每个接收器（按 `R` 计）跨组共用 32 条待确认样本，以及 2 MiB 静态缓存（每项含 128 B 开销）或 8 MiB 动态 Field 恢复缓存。 |
+| 网络传输 | 每 UDP 或出站 TP 接收器 4 MiB / 128 份重组，每事件 TP 接收器 2 MiB / 32 份重组（乱序合包时另需输出缓冲）。每 TCP/TLS 流 16 KiB 暂存；每网关写入器 128 槽 / 8 MiB，接管历史上限 4,096 个键和 128 KiB 域名。每个退役池最多保留 8 个 UDP 套接字 120 秒。 |
+| Rust 应用 SDK | Control 与 Data 事件队列分别 128 / 256 条（各 8 MiB）；回调队列各 128 槽，输入 32 MiB；共享结果池 128 槽 / 64 MiB（每次调用计 256 B 加响应长度与 512 B）；集中待决表 16 MiB。取走、丢弃结果或回调返回时释放许可，切片缓冲随最后引用释放。 |
+| 本机直连与 C SDK | 每条直连发送 128 条 / 8 MiB，待决表 16 MiB，排空记录 512 项，接收 8 MiB 加 2 MiB 复用缓冲（不占守护进程调用名额）。每个 C `sx_app` 实例另有 8 MiB 输入暂存。 |
+| `DirectDetach` 重试任务 | 每应用单任务处理最多 1,024 项待重试义务（重叠或重连窗口内最多与在途批次并存 2,048 份引用），原因字符串截断至 256 B，空闲空表容量超过 64 时自动收缩。 |
 
-在仓库根目录按 §1 准备环境。以下四组测试在 `0a33f60` 的 macOS ARM64 环境分别通过 5、2、6、1 个用例（迁移前 SD 仿真位于 `someipx-transport`，现已迁入 `someipx-protocol` 并扩展至 7 个用例，支持通过 `SOMEIPX_SIM_REPLAY_SEED` 单种子确定性重放）。对候选实现重新执行，确认筛选器确实选中目标测试。
-
-```sh
-python3 scripts/verify-sd-baseline.py --baseline 0a33f60
-cargo test --locked -p someipx-protocol --test sd_stateful_simulation
-cargo test --locked -p someipx-runtime --test stateful_simulation
-cargo test --locked -p someipx-runtime --lib multi_shard_tests
-cargo test --locked -p someipx-daemon --lib response_requires_completed_send_at_reception_not_event_processing
-```
-
-- **阶段 0。** 通过 [scripts/verify-sd-baseline.py](../../scripts/verify-sd-baseline.py) 在临时目录从基准提交导出旧实现并与当前工作区 `SdMachine` 执行逐字节 SHA-256 轨迹对照（同时记录基准与候选提交、未提交差异、平台、工具链、种子和输入）。沿用两套仿真的独立断言，为每个可观察动作记录节点、单调时间、操作或注册身份、结果和资源变化。对比报文字节、状态与因果顺序，排除指针、线程号等偶然差异。对协议允许的交错验证合法结果集合。发现偏差先核对需求和标准，给修复保留能触发原问题的输入。
-- **阶段 1。** 同一输入在独立进程重放两次，固定同刻事件顺序和随机抽样，逐步核对发包、通知、截止时间及资源变化。变换同刻事件顺序另测合法交错。覆盖截止时间前、相等、之后，微秒间隔、时间溢出、取消后到达和重复完成。失败时输出实际种子与可直接重放的事件序列。两个测试现有的 `SOMEIPX_SIM_SEEDS` 和 `SOMEIPX_SIM_STEPS` 分别控制种子数量和步数，不能代替指定失败种子的重放入口。
-- **阶段 2。** 在协议 crate 独立运行 SD 测试，用 `cargo tree --locked -p someipx-protocol -e normal` 和源代码检查确认[内核边界](../design.md#protocol-core)。检查生产调用链和 `sd_stateful` 均进入同一实现。离线测试不得依赖真实 Socket、睡眠、Tokio 驱动或全局时间。用端点创建计数或测试驱动证明关闭 SD 时没有 SD 绑定，同时静态事件仍能收发。
-
-### 4.2 SD 必测交错
-
-以 [SD 协议一致性与发送测试](../../crates/protocol/src/sd/conformance_tests.rs)、[SD 驱动与套接字测试](../../crates/transport/src/internal_tests/discovery_driver_tests.rs)和[状态仿真](../../crates/protocol/tests/sd_stateful_simulation.rs)覆盖下表必测交错。每次注入后检查状态和外部动作，不能只比较最终稳态。
-
-| 输入及顺序 | 必须观察到的结果 |
-|---|---|
-| 初始等待收到 Find，随后跨越重复阶段和半周期边界 | 核对静默、单播或组播、计时重置及零周期行为 |
-| 同一 Session 序列先暂不可写，再失败，最后成功，重复提交成功通知 | 失败不消耗编号，成功只推进一次。分别覆盖单播、组播及 65535 回绕 |
-| 对端 A 的已接纳回复失败，对端 B 可写 | B 继续发送。A 恢复后回复顺序正确，不能因队列压力漏答 |
-| ACK 受阻，原注册退订或到期，同一线上标识重新订阅，再恢复写入 | 旧 ACK 不得确认新注册或发出旧初值。另测有效续订保留注册并使用当前端点 |
-| 对端重启或安全关联失效，旧事件随后到达 | 旧路由、注册和待交付初值失效。必需关联恢复后再订阅 |
-| 多条目数据报遇回复容量边界，随后恢复 | 校验整份准入、实际 ACK/NACK、Session/Reboot 和额度回收 |
-| 静态目标被同身份动态订阅覆盖后退订 | 旧地址不恢复，无关静态订阅继续工作 |
-
-每个变更集先运行 `sh scripts/test.sh --fast`，再运行受影响 crate 测试。首轮切换后至少覆盖协议、传输、Runtime、daemon 及以下独立对端场景。按 §1 设置 OpenSSL 环境。调试构建成功后再使用集成脚本。
-
-```sh
-cargo test --locked -p someipx-protocol -p someipx-sim -p someipx-transport -p someipx-runtime -p someipx-daemon
-cargo build --workspace --all-targets --locked
-python3 scripts/run-integration.py --parallel \
-  tests/integration/sd_conformance.py tests/integration/sd_subscription.py \
-  tests/integration/sd_ack_resources.py tests/integration/sd_peer_capacity.py \
-  tests/integration/sd_identity.py tests/integration/sd_policy.py \
-  tests/integration/sd_secure_conditions.py tests/integration/discovery_smoke.py \
-  tests/integration/static_events.py tests/integration/discovery_minor.py
-```
-
-单独构建并按本指南的模糊测试方法运行 `sd_stateful`，保留触发失败的最小输入。工作区测试不包含 `fuzz`。对已经迁移的入口搜索全部调用者，包含独立测试、模糊测试和示例。若迁移后某条命令选中零个测试，先修复入口再计入通过范围。
-
-<a id="core-first-results"></a>
-#### 首轮本机验证
-
-在 macOS ARM64 上，与 `0a33f60` 对照的 36 条 SD 记录逐字节一致。§4.2 所列五个 crate 的 411 项测试和 10 个集成脚本全部通过。8 个模糊测试目标均能编译，`sd_stateful` 和 `runtime_stateful` 分别运行 25,000 和 12,000 次，未观察到崩溃。
-
-执行 `cargo test --locked -p someipx-daemon --lib mixed_transport` 可运行[关联交错用例](../../crates/daemon/src/internal_tests/event_bridge_tests.rs)。另行验证时，代次 10 过滤 A、保留 B，代次 11 接管两项服务并退出后，代次 10 才刷新。两个关联均未恢复。SD 回复 TTL 为 0，代次 12 建立后重新订阅，回复 TTL 为 10。UDP 回环收到 32 字节，TCP 测试缓冲区写入 32 字节。测试通过 Writer 控制 TCP 任务顺序，未在物理链路上复现 TCP 重连。
-
-三代连接交错运行 256 轮，交替改变两个旧任务刷新和退出的先后顺序，每轮结束时跟踪的任务数均归零。另一次测量中，保留一个长连接 Writer，同对端、同传输的其他任务依次注册并撤销 256 个不同的服务键。该 Writer 的 `superseded` 集合保留 256 个键，Writer 释放后集合随之释放。测量只统计注册表对象数量，未测 ECU 内存占用。
-
-<a id="core-stage-checks"></a>
-### 4.3 后续阶段的验收条件
-
-阶段 3 先按 §1 完成快速检查，再从仓库根目录执行以下命令。保留阶段 2 的关联交错测试，为迁入协议内核的每项决策补充确定性测试。
-
-```sh
-cargo test --locked -p someipx-protocol -p someipx-runtime -p someipx-daemon
-cargo build --workspace --all-targets --locked
-python3 scripts/run-integration.py --parallel \
-  tests/integration/service_tokens.py tests/integration/mixed_events.py \
-  tests/integration/dynamic_field_capacity.py tests/integration/static_field_capacity.py
-```
-
-| 阶段 | 注入与观测 | 现有测试起点 |
-|---|---|---|
-| 3 | 协作提供者退出、并发抢占、最后退订与新订阅交错、旧 Setter 迟到。核对处理权、StopOffer、引用数、初值次数和失败保留旧值 | `service_tokens.py`、`mixed_events.py`、`dynamic_field_capacity.py`、`static_field_capacity.py` |
-| 4 | 排列早到响应、写完成、超时、取消、撤权和重连。可通知的存活调用者最终只有一个结果，已提交结果不丢失，旧请求不重放。覆盖 FF、RR、E2E 和直连排空 | `application_races.py`、`direct_rr.py --bin-dir target/debug`、`lifecycle_closure.py`、`ipv6_secure_e2e_interop.py` |
-| 5 | 两节点丢 ACK、重启、延迟旧通知，同时注入 TCP 短写和 TP 乱序。逐步对照独立判定，缩减后仍能复现同一失败。枚举小规模调用终止及跨分片关闭，说明模型边界和进展假设 | 两套有状态仿真、`runtime_stateful`、`sd_stateful`、`wire_tp` |
-| 6 | 每类额度测所需值减一、相等、加一。注入预留后失败、切片滞留、扇出和退出。逐步核对存活计费等于实际使用，分片预留之和等于全局租借，排空后回到空闲值 | `runtime_payload_budget_tests`、`application_result_budget_tests`、`full_sessions.py`、`adversarial_flood.py` |
-| 7 | 同线程、跨线程、同分片多域和跨分片多域下让队列饱和，同时断连、切换授权、读快照或退出工作线程。无遗留操作、描述符泄漏、死锁及跨域误撤销 | `multi_shard_tests`、`multi_domain_concurrency.py`、`domain_control.py` |
-| 8 | 按同一配置验证独立对端、真实链路和目标 ECU，记录硬件、持续时间、错误及资源恢复。仿真中的安全关联状态不能覆盖真实握手验证 | [互操作](interop.md)、[TC8](tc8.md)、[性能与持续通信](performance.md) |
-
-阶段 7 先后在同一节点、同一驱动下交替测 `ipc-reference`、`multi-domain-rr`、`multi-domain-events` 和大小消息混合负载。核实实际路径、错误数、P50/P99、吞吐、CPU、RSS、排队与定时延迟。按[性能指南 §5](performance.md)使用适用的配对阈值，其他场景列出原始差值及波动。出现回退先定位并修正，未经实测不宣称加速。
-
-<a id="core-report"></a>
-### 4.4 每轮交付与复核
-
-跨模块收敛时按 §1 执行调试回归，最终提交或合入前在收敛代码上执行一次完整回归。中途失败只补跑失败项、受修改影响的检查和剩余步骤。SDK 依赖变化时同步检查离线包 crate 列表、锁文件、Rust/C/C++ 示例、导出及打包自测。目标板只运行交叉构建产物和测试脚本。
-
-交付时在回复中列出以下信息，并同步中英文进度，避免另建跟踪文档。
-
-1. 基准、候选提交或未提交差异范围，完成阶段、改变的所有者及移除的旧入口。
-2. 从实际输入到状态提交的一条生产调用链和相应仿真入口，关键文件与符号，以及可重放的边界用例。
-3. 实际命令、环境、执行用例数、结果、失败复现方法、未测范围及原因。注明哪些结论来自仿真、真实进程、实网或目标 ECU。
-4. 与目标设计的偏差、资源和性能变化、尚存风险及下一步。存在双实现、无归属状态、漏答、重复完成、额度泄漏或未解释的回退时，保持相应阶段未完成。
+操作系统套接字缓冲区、内存分配器开销、线程栈、TLS/DTLS 上下文与应用自身内存需在目标 ECU 上单独实测。

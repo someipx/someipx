@@ -44,7 +44,11 @@ struct Reservation {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.bytes.set(self.bytes.get().saturating_sub(self.size));
+        let cur = self.bytes.get();
+        debug_assert!(cur >= self.size, "writer byte reservation underflow");
+        if let Some(next) = cur.checked_sub(self.size) {
+            self.bytes.set(next);
+        }
     }
 }
 /// Synchronous liveness flag paired with an async cancellation signal.
@@ -81,10 +85,6 @@ impl LivenessFlag {
 
     pub(crate) fn notifier(&self) -> Rc<tokio::sync::Notify> {
         Rc::clone(&self.notify)
-    }
-
-    fn downgrade_alive(&self) -> std::rc::Weak<Cell<bool>> {
-        Rc::downgrade(&self.alive)
     }
 }
 
@@ -292,26 +292,64 @@ impl Drop for AssociationGuard {
         self.0.revoke();
     }
 }
+// A configuration refresh may omit a service temporarily. Only a takeover
+// prohibits restoration. Never discard individual tombstones while a writer
+// can still register: retire that connection if exact tracking no longer fits.
+pub(crate) const MAX_WRITER_SUPERSEDED_KEYS: usize = 4096;
+pub(crate) const MAX_SUPERSEDED_DOMAIN_BYTES: usize = 128 * 1024;
+type SupersededKey = (ServiceKey, SocketAddr, Transport);
+
+pub(crate) struct SupersessionState {
+    active: LivenessFlag,
+    keys: HashSet<SupersededKey>,
+    domain_bytes: usize,
+}
+
+impl SupersessionState {
+    fn mark_superseded(&mut self, key: &SupersededKey) {
+        if !self.active.is_alive() || self.keys.contains(key) {
+            return;
+        }
+        let bytes = key.0.domain.len();
+        if self.keys.len() >= MAX_WRITER_SUPERSEDED_KEYS
+            || bytes > MAX_SUPERSEDED_DOMAIN_BYTES - self.domain_bytes
+        {
+            self.active.revoke();
+            log::warn!(target: "network.connection",
+                "event=writer_history_exhausted peer={} keys={} domain_bytes={}",
+                key.1, self.keys.len(), self.domain_bytes);
+            return;
+        }
+        self.keys.insert(key.clone());
+        self.domain_bytes += bytes;
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Writer {
     binding: Binding,
     tx: mpsc::Sender<WriteJob>,
     bytes: Rc<Cell<usize>>,
     active: LivenessFlag,
-    superseded: Rc<RefCell<HashSet<(ServiceKey, SocketAddr, Transport)>>>,
+    superseded: Rc<RefCell<SupersessionState>>,
     notification_session: Rc<Cell<u16>>,
     last_error: Rc<Cell<Option<io::ErrorKind>>>,
 }
 impl Writer {
     fn channel(binding: Binding) -> (Self, mpsc::Receiver<WriteJob>) {
         let (tx, rx) = mpsc::channel(NETWORK_WRITER_ITEMS);
+        let active = LivenessFlag::new();
         (
             Self {
                 binding,
                 tx,
                 bytes: Rc::new(Cell::new(0)),
-                active: LivenessFlag::new(),
-                superseded: Rc::new(RefCell::new(HashSet::new())),
+                superseded: Rc::new(RefCell::new(SupersessionState {
+                    active: active.clone(),
+                    keys: HashSet::new(),
+                    domain_bytes: 0,
+                })),
+                active,
                 notification_session: Rc::new(Cell::new(1)),
                 last_error: Rc::new(Cell::new(None)),
             },
@@ -338,25 +376,36 @@ impl Writer {
         self.bytes.get()
     }
 
-    fn mark_superseded(&self, entry_key: &(ServiceKey, SocketAddr, Transport)) {
-        self.superseded.borrow_mut().insert(entry_key.clone());
+    #[cfg(test)]
+    pub(crate) fn superseded_len_for_test(&self) -> usize {
+        self.superseded.borrow().keys.len()
     }
 
-    fn is_superseded(&self, entry_key: &(ServiceKey, SocketAddr, Transport)) -> bool {
-        self.superseded.borrow().contains(entry_key)
+    #[cfg(test)]
+    pub(crate) fn superseded_storage_for_test(&self) -> (usize, usize) {
+        let state = self.superseded.borrow();
+        (state.keys.capacity(), state.domain_bytes)
     }
 
-    fn downgrade_superseded(
-        &self,
-    ) -> std::rc::Weak<RefCell<HashSet<(ServiceKey, SocketAddr, Transport)>>> {
+    #[cfg(test)]
+    pub(crate) fn superseded_weak_for_test(&self) -> std::rc::Weak<RefCell<SupersessionState>> {
         Rc::downgrade(&self.superseded)
     }
 
-    fn ready(&self) -> bool {
+    fn downgrade_superseded(&self) -> std::rc::Weak<RefCell<SupersessionState>> {
+        Rc::downgrade(&self.superseded)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
         self.binding.is_valid() && self.active.is_alive() && !self.tx.is_closed()
     }
     fn send(&self, packets: Vec<Vec<u8>>, target: SocketAddr, scope: WriteScope) -> io::Result<()> {
-        let size = packets.iter().map(Vec::len).sum();
+        let size = packets
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "network writer byte quota")
+            })?;
         self.enqueue(
             size,
             || WriteBody::Packets(packets.into_iter().map(Into::into).collect()),
@@ -377,8 +426,11 @@ impl Writer {
         let header = message
             .encode_header()
             .map_err(|e| invalid(&e.to_string()))?;
+        let size = message.payload.len().checked_add(16).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "network writer byte quota")
+        })?;
         self.enqueue(
-            message.payload.len() + 16,
+            size,
             || WriteBody::Packets(vec![message.payload.clone()]),
             message.message_type == message_type::NOTIFICATION && !fixed_session,
             Some(header),
@@ -1309,13 +1361,14 @@ type TcpAcceptHook = Rc<dyn Fn(&ServiceKey)>;
 
 struct ActiveRegistrationTask {
     generation: u64,
-    active: std::rc::Weak<Cell<bool>>,
-    superseded: std::rc::Weak<RefCell<HashSet<(ServiceKey, SocketAddr, Transport)>>>,
+    superseded: std::rc::Weak<RefCell<SupersessionState>>,
 }
 
 impl ActiveRegistrationTask {
     fn is_live(&self) -> bool {
-        self.active.upgrade().is_some_and(|alive| alive.get()) && self.superseded.strong_count() > 0
+        self.superseded
+            .upgrade()
+            .is_some_and(|s| s.borrow().active.is_alive())
     }
 }
 
@@ -1323,7 +1376,7 @@ impl ActiveRegistrationTask {
 pub(crate) struct GatewayRegistry {
     entries: RefCell<HashMap<(ServiceKey, SocketAddr, Transport), Notification>>,
     /// Live registration tasks per `(peer, transport)` holding only `Weak`
-    /// pointers to each task's liveness and supersession sets. Pruned on
+    /// references to writer history and liveness. Pruned on
     /// `unregister` and `register` so memory stays bounded by active tasks.
     active_tasks: RefCell<HashMap<(SocketAddr, Transport), Vec<ActiveRegistrationTask>>>,
     tcp_acceptors: RefCell<BTreeMap<u64, TcpAcceptHook>>,
@@ -1873,7 +1926,6 @@ impl GatewayRegistry {
         peer_tasks.retain(ActiveRegistrationTask::is_live);
         let current_task = ActiveRegistrationTask {
             generation,
-            active: writer.active.downgrade_alive(),
             superseded: writer.downgrade_superseded(),
         };
         if let Some(existing_task) = peer_tasks
@@ -1884,8 +1936,8 @@ impl GatewayRegistry {
         } else {
             peer_tasks.push(current_task);
         }
-        r.retain(|(k, _, _), v| {
-            let keep = v.generation != generation || table.iter().any(|s| key(s) == *k);
+        r.retain(|k, v| {
+            let keep = v.generation != generation || table.iter().any(|s| key(s) == k.0);
             if !keep {
                 v.registered.revoke();
             }
@@ -1893,12 +1945,15 @@ impl GatewayRegistry {
         });
         for s in table {
             let entry_key = (key(s), peer, t.clone());
-            if writer.is_superseded(&entry_key) {
+            if writer.superseded.borrow().keys.contains(&entry_key) {
                 continue;
             }
             let registered = match r.get(&entry_key) {
                 Some(existing) if existing.generation > generation => {
-                    writer.mark_superseded(&entry_key);
+                    writer.superseded.borrow_mut().mark_superseded(&entry_key);
+                    if !writer.active.is_alive() {
+                        break;
+                    }
                     continue;
                 }
                 Some(existing)
@@ -1910,9 +1965,7 @@ impl GatewayRegistry {
                 }
                 Some(existing) => {
                     existing.registered.revoke();
-                    if existing.generation < generation {
-                        existing.writer.mark_superseded(&entry_key);
-                    }
+                    // The live-task walk below also covers the previous owner.
                     LivenessFlag::new()
                 }
                 None => LivenessFlag::new(),
@@ -1924,7 +1977,7 @@ impl GatewayRegistry {
                 if task.generation < generation
                     && let Some(superseded) = task.superseded.upgrade()
                 {
-                    superseded.borrow_mut().insert(entry_key.clone());
+                    superseded.borrow_mut().mark_superseded(&entry_key);
                 }
             }
             r.insert(
@@ -2547,6 +2600,7 @@ async fn connection_registered(
     };
     let responder = responder_work;
     let binding_invalidated = writer.binding.wait_invalidated();
+    let active_notify = writer.active.notifier();
     tokio::pin!(responder, binding_invalidated);
     let mut last_queue: Option<(usize, usize)> = None;
     loop {
@@ -2579,8 +2633,12 @@ async fn connection_registered(
             );
             registered = Some(services.clone());
         }
+        if !writer.active.is_alive() {
+            break;
+        }
         tokio::select! {
             biased;
+            _ = active_notify.notified() => break,
             _ = &mut binding_invalidated => break,
             _ = stop.changed() => break,
             _ = writer.tx.closed() => {

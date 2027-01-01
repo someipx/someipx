@@ -6,7 +6,7 @@ someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议
 
 应用进程通过轻量级本地 IPC 接入守护进程，由守护进程统一管理本节点的网络套接字、服务发现（SOME/IP-SD）状态机、连接多路复用、TP 传输分片重组与 TLS/DTLS 安全通道。应用层无需关注底层 socket 操作与原始报文编解码，专注于应用功能本身的实现。
 
-当前版本为 `v0.3.0`。本版本已完成 Linux（x86_64/aarch64）与 macOS 的核心功能、互操作、TC8 及物理双机验证；Windows 守护进程本地 IPC、QNX 与目标车规 ECU 验收未纳入本版范围。
+当前版本为 `v0.4.0`。本版本将协议核心状态机独立拆入 `someipx-protocol`，并将各网络域分片的读写归属固定到对应工作线程、补齐全链路资源配额边界。此前的 Linux 物理双机、vSomeIP 互操作及 TC8 Server 实测基于早期版本，尚未在当前版本重新执行；Windows 守护进程本地 IPC、QNX、硬件 HSM 与目标车规 ECU 验收未纳入本版范围。
 
 ---
 
@@ -105,20 +105,20 @@ Linux 和 Windows 主 CI 与 macOS 回归独立运行。手动启动 [Release](.
 ```
 crates/
   wire/           SOME/IP 协议与 SD 报文编解码、基础类型编解码与 TP 分片重组（不依赖操作系统）
-  protocol/       不依赖操作系统的确定性协议内核（单调时间、协议身份与 SOME/IP-SD 状态机）
-  sim/            仅供测试与模糊测试使用的确定性仿真基础组件（虚拟时钟、种子重放与事件调度）
+  protocol/       不依赖操作系统的协议核心状态机（单调时间、身份标识、SD、服务与令牌、订阅、Field、方法调用与直连协调）
+  sim/            仅供测试与模糊测试使用的确定性仿真框架（虚拟时钟、多节点仿真与有界并发模型）
   codegen/        `.sidl` 数据定义与 `profiles.toml` 规则解析、Rust/C99/C++17 序列化代码生成器（someipx-gen）
   ipc/            daemon 与本地应用之间的高性能二进制 IPC
   config/         TOML 配置文件解析、合并与完整性校验
   platform/       操作系统抽象层、网络套接字与 TLS/DTLS 安全后端
   transport/      真实套接字 SOME/IP-SD 驱动（DiscoveryDriver）、带目的地址元信息的 UDP 套接字与批量 UDP 收发辅助
-  runtime/        按网络域分片的纯协议状态机核心库（会话、路由、订阅、调用与直连状态）
+  runtime/        按网络域分片的运行时核心（会话、分片线程调度、路由、配额与诊断）
   daemon/         守护进程、按域绑定的工作线程与网络/IPC I/O 层（生成 someipxd 与 someipxctl）
   sdk-rs/         面向 Rust 开发者的 SDK crate
   sdk-c/          面向 C/C++ 开发者的 C99 头文件、零依赖 C++17 RAII 头文件（someipx.hpp）与库
   observability/  高性能轮转日志与运行时指标采集
 examples/         C/C++ 语言验证示例与参考 TOML 配置文件
-fuzz/             面向 wire、SD、TP、E2E、IPC、配置解析及有状态 Runtime/SD 仿真的覆盖率引导模糊测试目标
+fuzz/             面向 wire、SD、TP、E2E、IPC、配置解析及有状态协议/运行时仿真的覆盖率引导模糊测试目标
 tests/            端到端集成测试、互操作测试与 TC8 一致性测试
 scripts/          构建、打包、代码检查与测试脚本
 doc/              双语用户手册、系统设计、规范遵循与验证文档

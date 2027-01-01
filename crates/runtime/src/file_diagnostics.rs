@@ -80,72 +80,106 @@ fn fmt_opt_u16_hex(f: &mut fmt::Formatter<'_>, name: &str, v: Option<u16>) -> fm
     }
 }
 
-impl Resource {
-    pub(super) fn log_change(&self, boot: u64, app: u64, handle: u64, change: &str) {
-        log::info!(
-            target: "runtime.registration",
-            "boot={boot} app={app} handle={handle} change={change} {self}"
-        );
-    }
-}
-impl Display for Resource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Find(q) => {
+pub(crate) fn log_registration_change(
+    kind: &someipx_protocol::service::RegistrationKind,
+    boot: u64,
+    app: u64,
+    handle: u64,
+    change: &str,
+) {
+    struct FmtReg<'a>(&'a someipx_protocol::service::RegistrationKind);
+    impl Display for FmtReg<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            use someipx_protocol::service::RegistrationKind;
+            let fmt_svc = |f: &mut fmt::Formatter<'_>,
+                           s: &someipx_protocol::id::DomainServiceKey|
+             -> fmt::Result {
                 write!(
                     f,
-                    "kind=find domain={} svc=0x{:04x}",
-                    if q.domain.is_empty() {
+                    "domain={} svc=0x{:04x} inst=0x{:04x} major={}",
+                    if s.domain.is_empty() {
                         "-"
                     } else {
-                        q.domain.as_str()
+                        s.domain.as_str()
                     },
-                    q.service_id
-                )?;
-                if let Some(inst) = q.instance_id {
-                    write!(f, " inst=0x{inst:04x}")?;
-                }
-                if let Some(major) = q.major {
-                    write!(f, " major={major}")?;
-                }
-                if let Some(minor) = q.minor {
-                    write!(f, " minor={minor}")?;
-                }
-                Ok(())
-            }
-            Self::Provide(s) => write!(f, "kind=provide {}", FmtService(s)),
-            Self::Use(s) => write!(f, "kind=use {}", FmtService(s)),
-            Self::Method(s, id) => write!(f, "kind=method method=0x{id:04x} {}", FmtService(s)),
-            Self::Event(s, id) => write!(f, "kind=event event=0x{id:04x} {}", FmtService(s)),
-            Self::Subscribe(s, ids) => {
-                write!(f, "kind=subscription {} events=", FmtService(s))?;
-                for (idx, id) in ids.iter().take(16).enumerate() {
-                    if idx > 0 {
-                        f.write_char(',')?;
+                    s.service.service,
+                    s.service.instance,
+                    s.service.major
+                )
+            };
+            match self.0 {
+                RegistrationKind::Find(q) => {
+                    write!(
+                        f,
+                        "kind=find domain={} svc=0x{:04x}",
+                        if q.domain.is_empty() {
+                            "-"
+                        } else {
+                            q.domain.as_str()
+                        },
+                        q.service_id
+                    )?;
+                    if let Some(inst) = q.instance_id {
+                        write!(f, " inst=0x{inst:04x}")?;
                     }
-                    write!(f, "0x{id:04x}")?;
+                    if let Some(major) = q.major {
+                        write!(f, " major={major}")?;
+                    }
+                    if let Some(minor) = q.minor {
+                        write!(f, " minor={minor}")?;
+                    }
+                    Ok(())
                 }
-                write!(f, " event_count={}", ids.len())
-            }
-            Self::Field {
-                service,
-                field_id,
-                getter,
-                setter,
-                notifier,
-                ..
-            } => {
-                write!(
-                    f,
-                    "kind=field field=0x{field_id:04x} {}",
-                    FmtService(service)
-                )?;
-                fmt_opt_u16_hex(f, "getter", *getter)?;
-                fmt_opt_u16_hex(f, "setter", *setter)?;
-                fmt_opt_u16_hex(f, "notifier", *notifier)
+                RegistrationKind::Provide(s) => {
+                    f.write_str("kind=provide ")?;
+                    fmt_svc(f, s)
+                }
+                RegistrationKind::Use(s) => {
+                    f.write_str("kind=use ")?;
+                    fmt_svc(f, s)
+                }
+                RegistrationKind::Method { service, method } => {
+                    write!(f, "kind=method method=0x{method:04x} ")?;
+                    fmt_svc(f, service)
+                }
+                RegistrationKind::Event { service, event } => {
+                    write!(f, "kind=event event=0x{event:04x} ")?;
+                    fmt_svc(f, service)
+                }
+                RegistrationKind::Subscribe {
+                    service, events, ..
+                } => {
+                    f.write_str("kind=subscription ")?;
+                    fmt_svc(f, service)?;
+                    f.write_str(" events=")?;
+                    for (idx, id) in events.iter().take(16).enumerate() {
+                        if idx > 0 {
+                            f.write_char(',')?;
+                        }
+                        write!(f, "0x{id:04x}")?;
+                    }
+                    write!(f, " event_count={}", events.len())
+                }
+                RegistrationKind::Field {
+                    service,
+                    field_id,
+                    spec,
+                    ..
+                } => {
+                    write!(f, "kind=field field=0x{field_id:04x} ")?;
+                    fmt_svc(f, service)?;
+                    fmt_opt_u16_hex(f, "getter", spec.getter)?;
+                    fmt_opt_u16_hex(f, "setter", spec.setter)?;
+                    fmt_opt_u16_hex(f, "notifier", spec.notifier)
+                }
             }
         }
     }
+    log::info!(
+        target: "runtime.registration",
+        "boot={boot} app={app} handle={handle} change={change} {}",
+        FmtReg(kind)
+    );
 }
 /// Keep only the identities needed if the command fails, never its payload.
 /// Preserve numeric fields even for a rejected oversized domain.

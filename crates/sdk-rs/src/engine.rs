@@ -387,7 +387,7 @@ impl Inner {
         let _ = self.stop.send(true);
         let pending = self.submit.lock().disconnect();
         for (id, c) in pending {
-            c.finish(id, Err(disconnected()));
+            c.finish_disconnected(id, disconnected());
         }
         let _ = self.control_events.try_send(Event::Closed {
             reason: IpcError::new(
@@ -660,18 +660,18 @@ fn start_lane(
                         );
                     }
                     // Waking a Future or delivering a callback must never hold the submission lock.
-                    let completion = inner.submit.lock().remove(id);
                     let result = result.map_err(Error::from);
-                    if let Some(c) = completion {
-                        c.finish(id, result);
-                    } else if let Err(e) = &result
+                    let was_err = result.as_ref().err().map(|e| e.code.clone());
+                    let resolved = inner.submit.lock().complete(id, result, Instant::now());
+                    if let Some(c) = resolved {
+                        c.deliver(id);
+                    } else if let Some(code) = was_err
                         && let Some(suppressed) = IPC_RESULT_RATE.check(1)
                     {
                         inner.warn(
                             "sdk.ipc",
                             format_args!(
-                                "stage=unawaited_result operation={id} lane={physical:?} error={:?}{}",
-                                e.code,
+                                "stage=unawaited_result operation={id} lane={physical:?} error={code:?}{}",
                                 someipx_observability::Suppressed(suppressed)
                             ),
                         );

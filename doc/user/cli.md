@@ -184,6 +184,8 @@ bin/someipxctl events --domain vehicle_ethernet --category sd --limit 50
 | `connections.metrics` | 守护进程生命周期累计的连接与传输统计，重点关注 `tp_timeouts`（重组超时）、`tp_session_superseded`（同客户端同方法被新会话覆盖）、`tp_resource_rejections`（重组容量拒绝）与 `tp_invalid_segments`（非法分片） |
 | `connections.recent_tp_failures` | 最近最多 64 条 TP 重组失败明细（含时间、连接编号、对端地址、服务、方法、Session ID 及失败原因） |
 | `capacity` | 各类队列容量上限与当前用量，用于定位资源耗尽问题 |
+| `capacity.registry_bytes_used` / `capacity.centralized_calls_bytes_used` | 注册已用字节与集中调用、排队发布共用的已用字节。分片还可持有可复用的租借余额。 |
+| `objects.applications[].retained_field_bytes` | 当前 Field 值的字节数，每个值含 128 B 开销，已包含在该应用的 `centralized_memory_bytes` 中。替换后仍有切片引用时，旧值可能继续占用会话额度。 |
 | `diagnostics.domains` | 各网络域的物理网卡、IP 地址、端口及离线状态 |
 | `diagnostics.services` | 本机已提供服务的就绪状态、版本及关联应用 |
 | `diagnostics.remote_services` | 远端服务的发现与路由绑定状态 |

@@ -759,7 +759,6 @@ impl DaemonBuilder {
             .map_err(io::Error::other)?;
         }
         let mut pool = execution::WorkerPool::start(
-            worker_count,
             Arc::clone(&daemon),
             configuration.clone(),
             admin_policy.clone(),
@@ -828,6 +827,7 @@ impl DaemonBuilder {
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
+                    _ = runtime.worker_failure() => return Err(io::Error::other("domain worker exited unexpectedly")),
                     _ = requested.changed() => break,
                     _ = external_stop.changed() => {
                         if *external_stop.borrow() {

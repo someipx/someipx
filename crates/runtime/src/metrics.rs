@@ -2,7 +2,6 @@
 
 use crate::limits::MAX_REACTORS;
 use parking_lot::Mutex;
-use someipx_ipc::ServiceKey;
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,26 +160,6 @@ impl std::hash::BuildHasher for FastBuildHasher {
 }
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-pub(crate) type MemberIndexKey = (u16, u16, u8, u16);
-pub(crate) type ProvideIndexKey = (u64, u16, u16, u8);
-
-pub(crate) fn member_index_key(service: &ServiceKey, member: u16) -> MemberIndexKey {
-    (
-        service.service_id,
-        service.instance_id,
-        service.major,
-        member,
-    )
-}
-
-pub(crate) fn provide_index_key(owner: u64, service: &ServiceKey) -> ProvideIndexKey {
-    (
-        owner,
-        service.service_id,
-        service.instance_id,
-        service.major,
-    )
-}
 
 #[cfg(test)]
 mod tests {

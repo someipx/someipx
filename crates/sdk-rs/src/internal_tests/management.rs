@@ -387,7 +387,7 @@ fn late_old_offer_result_cannot_release_a_new_offer() {
     );
     mock.app.offer_service(service()).unwrap();
     eventually(|| registry.lock().live.len() == 1);
-    let handle = mock.app.inner.book.lock().offers[&service()];
+    let handle = mock.app.inner.book.lock().offers[&service()].handle;
     assert!(registry.lock().live.contains_key(&handle));
     mock.app.stop_offer_service(service()).unwrap();
     assert!(registry.lock().live.is_empty());

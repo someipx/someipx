@@ -387,7 +387,9 @@ max_session_memory_bytes = 8388608     # Per-local-session centralized memory ca
 max_session_pending_calls = 4096       # Per-local-session pending centralized call cap (1..=65536, default 4096)
 ```
 
-When one local application hits `max_session_memory_bytes` or `max_session_pending_calls`, only that application receives `ResourceExhausted` while sibling applications on the same domain shard continue operating normally. Releasing operations or disconnecting returns the session's accounted usage to zero. `someipxctl config check` prints the merged `[runtime]` settings offline.
+When a session hits `max_session_pending_calls`, new centralized calls return `ResourceExhausted`; `max_session_memory_bytes` is shared across that session's pending centralized calls, queued publications, and retained Field values. Sibling applications keep their own session limits while sharing the global `centralized_memory_bytes` pool. Use `someipxctl config check` to inspect the merged `[runtime]` settings offline. After an application disconnects, any still-referenced publication batch or shared Field slice holds its session credit until its final reference drops.
+
+When multiple domains share a shard and one domain borrows idle publication queue space for large messages, a sibling domain arriving within its protected allowance can reclaim tail entries from the borrower; the affected publisher receives an `Event::Gap` notification. If `writer_history_exhausted` appears in the log, an older connection has reached its service-takeover history cap and is retiring; verify connection readiness and subscriptions after reconnection.
 
 ### 6. SDK Thread Pool Sizing: `[sdk]`
 

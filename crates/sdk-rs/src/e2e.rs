@@ -272,6 +272,22 @@ pub(super) struct PendingReplyCheck {
     request_stamp: Stamp,
 }
 
+pub(super) fn provider_field_key(
+    service: ServiceId,
+    accessors: FieldAccessors,
+) -> someipx_protocol::field::ProviderFieldKey {
+    someipx_protocol::field::ProviderFieldKey {
+        service: someipx_protocol::id::ServiceKey {
+            service: service.service_id,
+            instance: service.instance_id,
+            major: service.major,
+        },
+        getter: accessors.getter,
+        setter: accessors.setter,
+        notifier: accessors.notifier,
+    }
+}
+
 /// Field metadata attached to a Setter request so `ResponseSender` knows
 /// whether a committed OK reply must update the SDK cache and (for E2E fields)
 /// send `UpdateField` to update the daemon cache and notify subscribers.
@@ -279,6 +295,8 @@ pub(super) struct PendingReplyCheck {
 pub(super) struct FieldReplyInfo {
     pub(super) service: ServiceId,
     pub(super) accessors: FieldAccessors,
+    pub(super) registration_id: someipx_protocol::field::FieldRegistrationId,
+    pub(super) binding_id: someipx_protocol::id::SessionBindingId,
     pub(super) handle: u64,
     pub(super) notifier: Option<u16>,
     pub(super) notifier_e2e: Option<Arc<E2eConfig>>,
@@ -627,9 +645,8 @@ pub(super) struct E2eState {
     server_rx: HashMap<(ServiceId, u16, ServerSource), RxStream>,
     client_reply_sm: HashMap<(u64, u16), StateMachine>,
     client_event_rx: HashMap<(u64, u16), RxStream>,
-    field_seq: u64,
-    field_submitted_seq: HashMap<(ServiceId, FieldAccessors), u64>,
-    field_cache: HashMap<(ServiceId, FieldAccessors), (u64, Payload)>,
+    field_tracker: someipx_protocol::field::ProviderFieldTracker,
+    field_payloads: BTreeMap<someipx_protocol::field::ProviderFieldKey, Payload>,
 }
 
 impl E2eState {
@@ -646,63 +663,104 @@ impl E2eState {
         self.remote_services = remote_services;
     }
 
-    pub(super) fn next_field_seq(&mut self) -> u64 {
-        self.field_seq = self.field_seq.wrapping_add(1).max(1);
-        self.field_seq
-    }
-
-    pub(super) fn record_field_submission(
+    pub(super) fn register_field(
         &mut self,
         service: ServiceId,
         accessors: FieldAccessors,
-        seq: u64,
+        daemon_handle: u64,
+        initial: Option<Payload>,
+    ) -> (
+        someipx_protocol::field::FieldRegistrationId,
+        someipx_protocol::id::SessionBindingId,
     ) {
-        let entry = self
-            .field_submitted_seq
-            .entry((service, accessors))
-            .or_insert(0);
-        if seq > *entry {
-            *entry = seq;
+        let key = provider_field_key(service, accessors);
+        let (reg_id, binding_id) = self.field_tracker.register(
+            key,
+            someipx_protocol::id::HandleId(daemon_handle),
+            initial.is_some(),
+        );
+        if let Some(value) = initial {
+            self.field_payloads.insert(key, value);
+        } else {
+            self.field_payloads.remove(&key);
         }
+        (reg_id, binding_id)
     }
 
-    pub(super) fn field_submission_superseded(
-        &self,
+    pub(super) fn unregister_field(&mut self, service: ServiceId, accessors: FieldAccessors) {
+        let key = provider_field_key(service, accessors);
+        self.field_tracker.unregister(key);
+        self.field_payloads.remove(&key);
+    }
+
+    pub(super) fn detach_field_handle(
+        &mut self,
         service: ServiceId,
         accessors: FieldAccessors,
-        seq: u64,
+        registration_id: someipx_protocol::field::FieldRegistrationId,
+    ) -> Option<someipx_protocol::id::SessionBindingId> {
+        let key = provider_field_key(service, accessors);
+        self.field_tracker.detach_handle(key, registration_id)
+    }
+
+    pub(super) fn rebind_field_handle(
+        &mut self,
+        service: ServiceId,
+        accessors: FieldAccessors,
+        registration_id: someipx_protocol::field::FieldRegistrationId,
+        new_handle: u64,
+    ) -> Option<someipx_protocol::id::SessionBindingId> {
+        let key = provider_field_key(service, accessors);
+        self.field_tracker.rebind_handle(
+            key,
+            registration_id,
+            someipx_protocol::id::HandleId(new_handle),
+        )
+    }
+
+    pub(super) fn begin_field_commit(
+        &mut self,
+        service: ServiceId,
+        accessors: FieldAccessors,
+        registration_id: someipx_protocol::field::FieldRegistrationId,
+        binding_id: someipx_protocol::id::SessionBindingId,
+        daemon_handle: u64,
+    ) -> Option<someipx_protocol::field::FieldCommitToken> {
+        let key = provider_field_key(service, accessors);
+        self.field_tracker.begin_commit(
+            key,
+            registration_id,
+            binding_id,
+            someipx_protocol::id::HandleId(daemon_handle),
+        )
+    }
+
+    pub(super) fn record_field_submitted(
+        &mut self,
+        token: someipx_protocol::field::FieldCommitToken,
     ) -> bool {
-        self.field_submitted_seq
-            .get(&(service, accessors))
-            .is_some_and(|&latest| latest > seq)
+        self.field_tracker.record_submitted(token)
     }
 
-    pub(super) fn cache_field_value(
-        &mut self,
-        service: ServiceId,
-        accessors: FieldAccessors,
-        value: Payload,
-    ) {
-        let seq = self.next_field_seq();
-        self.record_field_submission(service, accessors, seq);
-        self.field_cache.insert((service, accessors), (seq, value));
+    pub(super) fn should_emit_setter_update(
+        &self,
+        token: someipx_protocol::field::FieldCommitToken,
+    ) -> bool {
+        self.field_tracker.should_emit_setter_update(token)
     }
 
-    /// Update the local Field cache only if `seq` is at least as new as the
-    /// currently cached sample, so out-of-order `UpdateField` acks never regress it.
-    pub(super) fn cache_field_value_if_newer(
+    /// Update the local Field recovery cache only if `token` still matches the
+    /// active registration incarnation, daemon handle, and monotonic confirmation order.
+    pub(super) fn confirm_field_value(
         &mut self,
-        service: ServiceId,
-        accessors: FieldAccessors,
-        seq: u64,
+        token: someipx_protocol::field::FieldCommitToken,
         value: Payload,
-    ) {
-        if self
-            .field_cache
-            .get(&(service, accessors))
-            .is_none_or(|(prev, _)| seq >= *prev)
-        {
-            self.field_cache.insert((service, accessors), (seq, value));
+    ) -> bool {
+        if self.field_tracker.try_confirm(token) {
+            self.field_payloads.insert(token.key, value);
+            true
+        } else {
+            false
         }
     }
 
@@ -711,14 +769,11 @@ impl E2eState {
         service: ServiceId,
         accessors: FieldAccessors,
     ) -> Option<Payload> {
-        self.field_cache
-            .get(&(service, accessors))
-            .map(|(_, v)| v.clone())
-    }
-
-    pub(super) fn remove_field_value(&mut self, service: ServiceId, accessors: FieldAccessors) {
-        self.field_cache.remove(&(service, accessors));
-        self.field_submitted_seq.remove(&(service, accessors));
+        let key = provider_field_key(service, accessors);
+        self.field_tracker
+            .has_confirmed_value(key)
+            .then(|| self.field_payloads.get(&key).cloned())
+            .flatten()
     }
 
     pub(super) fn release_server_service(&mut self, service: ServiceId) {
@@ -1156,15 +1211,17 @@ pub(super) fn prepare_request(
 
 /// Verify a received method reply: scatter-gather CRC and zero-copy header
 /// stripping run 100% outside `Mutex<E2eState>`.
-pub(super) fn verify_reply(
-    state: &Mutex<E2eState>,
+/// Pure, lock-free E2E reply header/CRC/sequence inspection. Does not acquire
+/// `Mutex<E2eState>` or advance the reply state machine, so callers can verify
+/// the payload outside locks and step the state machine via
+/// [`finish_reply_check`] only at the atomic commit point.
+pub(super) fn inspect_reply(
     check: &PendingReplyCheck,
     service: ServiceId,
     msg_type: u8,
-    _normalized_rc: u8,
     wire_prefix: Option<[u8; 8]>,
     payload: Payload,
-) -> (Payload, E2eStatus) {
+) -> (Payload, ProfileCheckStatus) {
     let is_method = check.cfg.protection.profile.method();
     let prefix = if is_method {
         None
@@ -1186,20 +1243,7 @@ pub(super) fn verify_reply(
                     ),
                 );
             }
-            let sm_state = state.lock().step_reply_sm(
-                Some(service),
-                check.token_handle,
-                check.method,
-                &check.cfg,
-                profile,
-            );
-            return (
-                Payload::new(),
-                E2eStatus {
-                    profile,
-                    state: sm_state,
-                },
-            );
+            return (Payload::new(), profile);
         };
         Some(p)
     };
@@ -1244,20 +1288,42 @@ pub(super) fn verify_reply(
             ),
         );
     }
-    let sm_state = state.lock().step_reply_sm(
+    (body, profile)
+}
+
+/// Step the E2E reply state machine once for a verified reply that has reached
+/// its atomic commit point.
+pub(super) fn finish_reply_check(
+    state: &mut E2eState,
+    check: &PendingReplyCheck,
+    service: ServiceId,
+    profile: ProfileCheckStatus,
+) -> E2eStatus {
+    let sm_state = state.step_reply_sm(
         Some(service),
         check.token_handle,
         check.method,
         &check.cfg,
         profile,
     );
-    (
-        body,
-        E2eStatus {
-            profile,
-            state: sm_state,
-        },
-    )
+    E2eStatus {
+        profile,
+        state: sm_state,
+    }
+}
+
+pub(super) fn verify_reply(
+    state: &Mutex<E2eState>,
+    check: &PendingReplyCheck,
+    service: ServiceId,
+    msg_type: u8,
+    _normalized_rc: u8,
+    wire_prefix: Option<[u8; 8]>,
+    payload: Payload,
+) -> (Payload, E2eStatus) {
+    let (body, profile) = inspect_reply(check, service, msg_type, wire_prefix, payload);
+    let status = finish_reply_check(&mut state.lock(), check, service, profile);
+    (body, status)
 }
 
 /// Verify an incoming server request (RR or FF). CRC verification, `source_hint`,
@@ -1449,20 +1515,6 @@ pub(super) fn prepare_notification(
         })?;
     drop(guard);
     Ok((Some(wire_prefix), Payload::from(out)))
-}
-
-/// Protect an E2E Field Notifier and allocate a monotonic `field_seq` for
-/// anti-regression cache updates.
-pub(super) fn prepare_field_notification(
-    state: &Mutex<E2eState>,
-    service: ServiceId,
-    cfg: &Arc<E2eConfig>,
-    event: u16,
-    payload: Payload,
-) -> Result<(u64, Option<[u8; 8]>, Payload), super::Error> {
-    let (prefix, protected) = prepare_notification(state, service, cfg, event, payload)?;
-    let seq = state.lock().next_field_seq();
-    Ok((seq, prefix, protected))
 }
 
 /// Verify an incoming Event or Field Notifier notification for one subscription:

@@ -3,7 +3,6 @@
 //!
 //! Lock hierarchy enforced across `someipx-runtime`:
 //! - Level 0: `GlobalState.authorizer_update_mu` (serializes `set_authorizer`)
-//! - Level 0.5: `SessionRecord.disconnect_mu` (serializes concurrent `disconnect` of one session)
 //! - Level 1: `ShardSlot.mutex` (Single-Shard Rule: at most one shard lock held at a time)
 //! - Level 2: `GlobalState.sessions`, `GlobalState.authorizer`, `GlobalState.health`,
 //!   `GlobalState.diagnostics`, `GlobalState.connections`
@@ -26,6 +25,8 @@ use crate::{
 use parking_lot::{Mutex, RwLock};
 use someipx_ipc::*;
 use someipx_observability::resource::{RejectionTracker, ResourceKind, ResourceReason};
+use someipx_protocol::call::SessionCallAdmission;
+use someipx_protocol::time::MonoTime;
 use someipx_wire::protocol::return_code;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -43,17 +44,43 @@ pub(crate) enum AppRole {
     NetworkIngress,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct InFlightOp {
-    pub(crate) shard: u8,
-    pub(crate) cancelled: Option<bool>,
+pub(crate) type AdmissionState = SessionCallAdmission;
+
+/// Linear RAII permit for one local session's pending centralized call slot.
+/// Non-`Copy` and non-`Clone` so each admitted call releases its slot at most once.
+#[must_use]
+pub(crate) struct PendingCallPermit {
+    counter: Arc<AtomicUsize>,
 }
 
-#[derive(Default)]
-pub(crate) struct AdmissionState {
-    pub(crate) seen: SeenWindow,
-    pub(crate) cancelled: BTreeMap<u64, bool>,
-    pub(crate) in_flight_ops: FastMap<u64, InFlightOp>,
+#[inline]
+fn checked_release_pending_call_counter(counter: &AtomicUsize) -> Result<(), ()> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_sub(1)
+        })
+        .map(|_| ())
+        .map_err(|_| ())
+}
+
+impl Drop for PendingCallPermit {
+    fn drop(&mut self) {
+        if checked_release_pending_call_counter(&self.counter).is_err() {
+            static UNDERFLOW_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = UNDERFLOW_RATE.check() {
+                log::error!(
+                    target: "runtime.quota",
+                    "event=session_pending_call_underflow{}",
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+            debug_assert!(
+                false,
+                "session pending call counter underflow on permit drop"
+            );
+        }
+    }
 }
 
 /// Per-local-session centralized admission quotas (anti-noisy-neighbor isolation).
@@ -63,7 +90,7 @@ pub(crate) struct AdmissionState {
 pub(crate) struct SessionQuota {
     memory: ByteBudget,
     pending_calls_limit: usize,
-    pending_calls_used: AtomicUsize,
+    pending_calls_used: Arc<AtomicUsize>,
 }
 
 impl SessionQuota {
@@ -71,7 +98,7 @@ impl SessionQuota {
         Self {
             memory,
             pending_calls_limit,
-            pending_calls_used: AtomicUsize::new(0),
+            pending_calls_used: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -85,26 +112,24 @@ impl SessionQuota {
         self.pending_calls_used.load(Ordering::Acquire)
     }
 
-    pub(crate) fn try_acquire_pending_call(&self) -> Result<(), (usize, usize)> {
-        let mut current = self.pending_calls_used.load(Ordering::Relaxed);
-        loop {
-            if current >= self.pending_calls_limit {
-                return Err((current, self.pending_calls_limit));
-            }
-            match self.pending_calls_used.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(actual) => current = actual,
-            }
-        }
+    pub(crate) fn try_acquire_pending_call(&self) -> Result<PendingCallPermit, (usize, usize)> {
+        self.pending_calls_used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.pending_calls_limit)
+                    .then(|| current.checked_add(1))
+                    .flatten()
+            })
+            .map(|_| PendingCallPermit {
+                counter: Arc::clone(&self.pending_calls_used),
+            })
+            .map_err(|actual| (actual, self.pending_calls_limit))
     }
 
-    pub(crate) fn release_pending_call(&self) {
-        self.pending_calls_used.fetch_sub(1, Ordering::Release);
+    /// Checked atomic release used for fault/underflow verification without
+    /// ever wrapping `0 -> usize::MAX` or racing a read-then-decrement.
+    #[cfg(test)]
+    pub(crate) fn try_release_pending_call_for_test(&self) -> Result<(), ()> {
+        checked_release_pending_call_counter(&self.pending_calls_used)
     }
 
     pub(crate) fn try_reserve_memory(
@@ -137,10 +162,24 @@ pub(crate) struct SessionRecord {
     pub(crate) touched_shards: AtomicU16,
     pub(crate) marked_failed: AtomicBool,
     pub(crate) cleaned_up: AtomicBool,
-    pub(crate) disconnect_mu: Mutex<()>,
+    pub(crate) cleaning: AtomicU16,
+    pub(crate) closed: tokio::sync::Notify,
 }
 
 impl SessionRecord {
+    pub(crate) fn record_memory_admission(&self) {
+        if self.rejections.has_active() {
+            self.rejections.record_recovered(
+                ResourceKind::DaemonCentralizedCalls,
+                ResourceReason::BytesExhausted,
+            );
+            self.rejections.record_recovered(
+                ResourceKind::DaemonCentralizedCalls,
+                ResourceReason::SingleItemTooLarge,
+            );
+        }
+    }
+
     #[inline]
     pub(crate) fn id(&self) -> u64 {
         self.session.id
@@ -261,17 +300,31 @@ impl SessionHandle {
 /// drops below `chunk`, guaranteeing exact single-shard boundaries and zero
 /// false OOM near capacity under multi-core load.
 pub(crate) struct ShardedQuota {
+    kind: ResourceKind,
+    pub(crate) rejections: RejectionTracker,
     limit: usize,
     chunk: usize,
     leased: AtomicUsize,
 }
 
 impl ShardedQuota {
-    pub(crate) const fn new(limit: usize, chunk: usize) -> Self {
+    pub(crate) const fn new(kind: ResourceKind, limit: usize, chunk: usize) -> Self {
         Self {
+            kind,
+            rejections: RejectionTracker::new(),
             limit,
             chunk,
             leased: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn admitted(&self) {
+        if self.rejections.has_active() {
+            self.rejections
+                .record_recovered(self.kind, ResourceReason::SingleItemTooLarge);
+            self.rejections
+                .record_recovered(self.kind, ResourceReason::BytesExhausted);
         }
     }
 
@@ -313,16 +366,49 @@ impl QuotaLease {
         self.reserved
     }
 
-    pub(crate) fn try_acquire(&mut self, global: &ShardedQuota, bytes: usize) -> bool {
-        if bytes > global.limit {
-            return false;
-        }
-        let Some(new_used) = self.used.checked_add(bytes) else {
-            return false;
+    // Keep the rejected global lease snapshot from the failed comparison.
+    // A later atomic load can already include a concurrent shard's return.
+    fn reject(
+        &self,
+        global: &ShardedQuota,
+        leased: usize,
+        bytes: usize,
+        detail: std::fmt::Arguments<'_>,
+    ) -> ResourceReason {
+        let reason = if bytes > global.limit {
+            ResourceReason::SingleItemTooLarge
+        } else {
+            ResourceReason::BytesExhausted
+        };
+        let slack = self.reserved - self.used;
+        global.rejections.record_rejection(
+            global.kind,
+            reason,
+            format_args!(
+                "{detail} leased={leased} limit={} shard_used={} shard_reserved={} reusable={slack} requested={bytes} needed={}",
+                global.limit, self.used, self.reserved, bytes.saturating_sub(slack)
+            ),
+        );
+        reason
+    }
+
+    pub(crate) fn reject_overflow(&self, global: &ShardedQuota, detail: std::fmt::Arguments<'_>) {
+        self.reject(global, global.leased(), usize::MAX, detail);
+    }
+
+    pub(crate) fn try_acquire(
+        &mut self,
+        global: &ShardedQuota,
+        bytes: usize,
+        detail: std::fmt::Arguments<'_>,
+    ) -> Result<(), ResourceReason> {
+        let Some(new_used) = self.used.checked_add(bytes).filter(|n| *n <= global.limit) else {
+            return Err(self.reject(global, global.leased(), bytes, detail));
         };
         if new_used <= self.reserved {
             self.used = new_used;
-            return true;
+            global.admitted();
+            return Ok(());
         }
         let needed = new_used - self.reserved;
         let preferred = needed.max(global.chunk);
@@ -330,7 +416,7 @@ impl QuotaLease {
         loop {
             let available = global.limit.saturating_sub(current);
             if available < needed {
-                return false;
+                return Err(self.reject(global, current, bytes, detail));
             }
             let borrow = if available >= preferred {
                 preferred
@@ -346,24 +432,71 @@ impl QuotaLease {
                 Ok(_) => {
                     self.reserved += borrow;
                     self.used = new_used;
-                    return true;
+                    global.admitted();
+                    return Ok(());
                 }
                 Err(actual) => current = actual,
             }
         }
     }
 
-    pub(crate) fn release(&mut self, global: &ShardedQuota, bytes: usize) {
-        self.used = self.used.saturating_sub(bytes);
+    /// Release `bytes` previously acquired from this shard lease. Rejects any
+    /// over-release (`bytes > self.used`) without mutating `used`, `reserved`,
+    /// or `global.leased`, so an illegal release can never zero active usage.
+    pub(crate) fn try_release(
+        &mut self,
+        global: &ShardedQuota,
+        bytes: usize,
+    ) -> Result<(), (usize, usize)> {
+        let Some(new_used) = self.used.checked_sub(bytes) else {
+            return Err((self.used, bytes));
+        };
+        self.used = new_used;
         let slack = self.reserved - self.used;
-        if self.used == 0 && self.reserved > 0 {
-            let give_back = self.reserved;
-            self.reserved = 0;
-            global.leased.fetch_sub(give_back, Ordering::Release);
+        let give_back = if self.used == 0 && self.reserved > 0 {
+            self.reserved
         } else if slack >= global.chunk.saturating_mul(2) {
-            let give_back = slack - global.chunk;
+            slack - global.chunk
+        } else {
+            0
+        };
+        if give_back > 0 {
             self.reserved -= give_back;
-            global.leased.fetch_sub(give_back, Ordering::Release);
+            let decremented =
+                global
+                    .leased
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        current.checked_sub(give_back)
+                    });
+            if decremented.is_ok() && global.rejections.has_active() {
+                global
+                    .rejections
+                    .record_recovered(global.kind, ResourceReason::BytesExhausted);
+            }
+            debug_assert!(
+                decremented.is_ok(),
+                "global sharded quota leased underflow: give_back={give_back}"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, global: &ShardedQuota, bytes: usize) {
+        if let Err((used, requested)) = self.try_release(global, bytes) {
+            static OVER_RELEASE_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = OVER_RELEASE_RATE.check() {
+                log::error!(
+                    target: "runtime.quota",
+                    "event=quota_lease_over_release used={used} requested={requested} reserved={}{}",
+                    self.reserved,
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+            debug_assert!(
+                false,
+                "quota lease over-release: used={used} requested={requested}"
+            );
         }
     }
 }
@@ -436,6 +569,7 @@ pub(crate) struct GlobalState {
     pub(crate) max_sessions: usize,
     pub(crate) max_session_memory_bytes: usize,
     pub(crate) max_session_pending_calls: usize,
+    pub(crate) origin: Instant,
     pub(crate) clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
     pub(crate) stopping: AtomicBool,
     pub(crate) sessions: RwLock<SessionTable>,
@@ -445,8 +579,6 @@ pub(crate) struct GlobalState {
     pub(crate) client_ids: Arc<ClientIdPool>,
     pub(crate) registry_quota: ShardedQuota,
     pub(crate) calls_quota: ShardedQuota,
-    pub(crate) registry_rejections: RejectionTracker,
-    pub(crate) calls_rejections: RejectionTracker,
     pub(crate) discovered_count: AtomicUsize,
     pub(crate) publish_remaining_rate: someipx_observability::RateLimiter,
     pub(crate) request_trace: request_trace::RequestTrace,
@@ -483,6 +615,10 @@ impl GlobalState {
             "quota_chunk_bytes must be positive"
         );
         let flight_recorder = Arc::new(flight_recorder::FlightRecorder::default());
+        let origin = match &config.clock {
+            Some(clock) => clock(),
+            None => Instant::now(),
+        };
         let client_ids = match &config.clock {
             Some(clock) => {
                 let c = Arc::clone(clock);
@@ -495,6 +631,7 @@ impl GlobalState {
             max_sessions: config.max_sessions,
             max_session_memory_bytes: config.max_session_memory_bytes,
             max_session_pending_calls: config.max_session_pending_calls,
+            origin,
             clock: config.clock.clone(),
             stopping: AtomicBool::new(false),
             sessions: RwLock::new(SessionTable::default()),
@@ -503,12 +640,15 @@ impl GlobalState {
             authorizer: RwLock::new(None),
             client_ids,
             registry_quota: ShardedQuota::new(
+                ResourceKind::DaemonRegistry,
                 config.registry_quota_bytes,
                 config.quota_chunk_bytes,
             ),
-            calls_quota: ShardedQuota::new(config.calls_quota_bytes, config.quota_chunk_bytes),
-            registry_rejections: RejectionTracker::new(),
-            calls_rejections: RejectionTracker::new(),
+            calls_quota: ShardedQuota::new(
+                ResourceKind::DaemonCentralizedCalls,
+                config.calls_quota_bytes,
+                config.quota_chunk_bytes,
+            ),
             discovered_count: AtomicUsize::new(0),
             publish_remaining_rate: someipx_observability::RateLimiter::data_path(),
             request_trace: Default::default(),
@@ -535,6 +675,21 @@ impl GlobalState {
             Some(clock) => clock(),
             None => Instant::now(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn mono_from_instant(&self, instant: Instant) -> MonoTime {
+        MonoTime::from_micros(
+            instant
+                .saturating_duration_since(self.origin)
+                .as_micros()
+                .min(u64::MAX as u128) as u64,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn mono_now(&self) -> MonoTime {
+        self.mono_from_instant(self.now())
     }
 
     #[inline]
@@ -804,7 +959,8 @@ impl GlobalState {
             touched_shards: AtomicU16::new(0),
             marked_failed: AtomicBool::new(false),
             cleaned_up: AtomicBool::new(false),
-            disconnect_mu: Mutex::new(()),
+            cleaning: AtomicU16::new(0),
+            closed: tokio::sync::Notify::new(),
         });
         table.apps.insert(id, Arc::clone(&record));
         let app_count = table.apps.len();
@@ -1278,7 +1434,12 @@ impl GlobalState {
                 }
                 Err(error) if response.is_some() && error.code == ErrorCode::ResourceExhausted => {
                     stage = "response_queue";
-                    result = Err(Self::err(error.code, "response queue byte/item budget"));
+                    result = Err(match error.resource_cause {
+                        Some(cause) => {
+                            Error::resource_exhausted(cause, "response queue byte/item budget")
+                        }
+                        None => Self::err(error.code, "response queue byte/item budget"),
+                    });
                 }
                 Err(error) => {
                     self.record_failure_on_shard(
@@ -1348,7 +1509,6 @@ impl GlobalState {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn session_by_id(&self, app: u64) -> Option<SessionHandle> {
         self.sessions
             .read()

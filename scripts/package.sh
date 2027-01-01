@@ -227,7 +227,7 @@ endif()
 """
 (out / 'lib/cmake/someipx/someipxConfigVersion.cmake').write_text(cmake_version)
 BUILD_DESCRIPTORS
-for crate in config ipc wire observability sdk-rs codegen; do
+for crate in config ipc wire protocol sim observability sdk-rs codegen; do
  mkdir -p "$out/rust/crates/$crate"
  cp "crates/$crate/Cargo.toml" "$out/rust/crates/$crate/"
 done
@@ -258,7 +258,7 @@ def copy_sources(source, destination, patterns):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(path, target)
 
-for crate in ('config', 'ipc', 'wire', 'observability', 'sdk-rs', 'codegen'):
+for crate in ('config', 'ipc', 'wire', 'protocol', 'sim', 'observability', 'sdk-rs', 'codegen'):
     copy_sources(f'crates/{crate}/src', out / f'rust/crates/{crate}/src', ('**/*.rs',))
 copy_sources('crates/codegen/tests', out / 'rust/crates/codegen/tests',
              ('*.rs', '*.py', '*.c', '*.cpp', '*.hpp', 'codec_vectors.json'))
@@ -298,7 +298,7 @@ for example in application_provider application_consumer; do
 done
 cat > "$out/rust/Cargo.toml" <<'WORKSPACE'
 [workspace]
-members = ["crates/config", "crates/ipc", "crates/wire", "crates/observability", "crates/sdk-rs", "crates/codegen"]
+members = ["crates/config", "crates/ipc", "crates/wire", "crates/protocol", "crates/sim", "crates/observability", "crates/sdk-rs", "crates/codegen"]
 resolver = "2"
 WORKSPACE
 cp Cargo.lock "$out/rust/Cargo.lock"

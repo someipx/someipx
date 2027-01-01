@@ -19,64 +19,6 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const IPC_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 pub use someipx_wire::ByteBudget;
 pub const VERSION: u16 = 2;
-pub const OPERATION_REORDER_WINDOW: u64 = 4096;
-/// Bounded duplicate detection for nonzero operation IDs on one connection.
-pub struct SeenWindow {
-    highest_id: u64,
-    bits: [u64; (OPERATION_REORDER_WINDOW as usize) / 64],
-}
-impl Default for SeenWindow {
-    fn default() -> Self {
-        const { assert!(OPERATION_REORDER_WINDOW == 4096) };
-        Self {
-            highest_id: 0,
-            bits: [0; 64],
-        }
-    }
-}
-impl SeenWindow {
-    pub fn highest_id(&self) -> u64 {
-        self.highest_id
-    }
-    pub fn count(&self) -> usize {
-        self.bits.iter().map(|w| w.count_ones() as usize).sum()
-    }
-    pub fn contains(&self, id: u64) -> bool {
-        if id == 0
-            || id > self.highest_id
-            || id <= self.highest_id.saturating_sub(OPERATION_REORDER_WINDOW)
-        {
-            return false;
-        }
-        let idx = (id & (OPERATION_REORDER_WINDOW - 1)) as usize;
-        (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
-    }
-    pub fn accepts(&self, id: u64) -> bool {
-        id != 0
-            && id > self.highest_id.saturating_sub(OPERATION_REORDER_WINDOW)
-            && !self.contains(id)
-    }
-    pub fn record(&mut self, id: u64) -> bool {
-        if !self.accepts(id) {
-            return false;
-        }
-        if id > self.highest_id {
-            let delta = id - self.highest_id;
-            if delta >= OPERATION_REORDER_WINDOW {
-                self.bits = [0; 64];
-            } else if delta > 1 {
-                for step in (self.highest_id + 1)..id {
-                    let idx = (step & (OPERATION_REORDER_WINDOW - 1)) as usize;
-                    self.bits[idx >> 6] &= !(1u64 << (idx & 63));
-                }
-            }
-            self.highest_id = id;
-        }
-        let idx = (id & (OPERATION_REORDER_WINDOW - 1)) as usize;
-        self.bits[idx >> 6] |= 1u64 << (idx & 63);
-        true
-    }
-}
 
 /// Opaque business payload. The inner `bytes::Bytes` is an implementation detail
 /// and is never part of the public SDK type surface. Stack-internal crates

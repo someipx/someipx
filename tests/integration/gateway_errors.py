@@ -48,16 +48,36 @@ with tempfile.TemporaryDirectory(prefix='someipx-gateway-errors-') as tmp:
  process=subprocess.Popen([str(ROOT/'target/debug/someipxd'),'--socket',str(path),'--config',str(cfg)],stdout=log,stderr=log)
  app=peer=None
  try:
-  for _ in range(300):
-   if path.exists():break
-   assert process.poll() is None;time.sleep(.01)
-  app=socket.socket(socket.AF_UNIX);app.settimeout(3);app.connect(str(path))
+  # Wait for the IPC socket to accept connections rather than stopping as soon
+  # as the path inode appears, and verify UDP/TCP service endpoints are bound
+  # before sending the first datagram or stream frame.
+  deadline=time.monotonic()+5
+  while True:
+   assert process.poll() is None, 'daemon exited before accepting IPC'
+   app=socket.socket(socket.AF_UNIX);app.settimeout(3)
+   try:
+    app.connect(str(path))
+    break
+   except (FileNotFoundError, ConnectionRefusedError):
+    app.close();app=None
+    if time.monotonic()>=deadline:raise
+    time.sleep(.01)
   session=request(app,None,1,{'Attach':{'name':'provider','config':config}})['Attached']['session']
   request(app,session,2,{'RegisterMethod':{'service':key,'method':1}})
   request(app,session,3,{'RegisterMethod':{'service':key,'method':2}})
   field=request(app,session,40,{'RegisterField':{'service':key,'field':1,'getter':3,'setter':None,'notifier':None,'initial':[42]}})
   request(app,session,42,{'RegisterField':{'service':key,'field':2,'getter':4,'setter':None,'notifier':None,'initial':[43]}})
   request(app,session,4,{'Provide':{'service':key}})
+  ep_deadline=time.monotonic()+5
+  while True:
+   assert process.poll() is None, 'daemon exited before binding service endpoints'
+   snap=request(app,session,43,'Snapshot')['Snapshot']['value']
+   active=snap['connections']['active']
+   udp_ready=any(c['transport']=='udp' and c['local']==f'127.0.0.1:{udp}' and c['socket_ready'] for c in active)
+   tcp_ready=any(c['transport']=='tcp' and c['local']==f'127.0.0.1:{tcp}' and c['socket_ready'] for c in active)
+   if udp_ready and tcp_ready:break
+   assert time.monotonic()<ep_deadline, active
+   time.sleep(.01)
   peer=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);peer.bind(('127.0.0.1',0));peer.settimeout(3)
   def invocation():
    deadline=time.monotonic()+3

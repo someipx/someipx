@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-codegen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "serde",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "ctrlc",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-ipc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "libc",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-observability"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jiff",
  "libc",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "foreign-types",
  "libc",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "someipx-sim",
  "someipx-wire",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "log",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -610,6 +610,7 @@ dependencies = [
  "someipx-config",
  "someipx-ipc",
  "someipx-observability",
+ "someipx-protocol",
  "someipx-wire",
  "tokio",
  "toml",
@@ -617,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-sdk-c"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "parking_lot",
  "someipx-ipc",
@@ -627,14 +628,15 @@ dependencies = [
 
 [[package]]
 name = "someipx-sim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "someipx-protocol",
+ "someipx-wire",
 ]
 
 [[package]]
 name = "someipx-transport"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom",
  "libc",
@@ -650,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "someipx-wire"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "serde",

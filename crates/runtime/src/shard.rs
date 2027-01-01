@@ -1,17 +1,27 @@
 //! Cache-line isolated domain shards (`ShardSlot` / `DomainShard`) and
 //! bit-packed shard-affinity identifier encoding.
+//!
+//! Protocol state (registrations, cooperative offering, lifecycles, service
+//! tokens, subscriptions, discovery, centralized calls, Field commit eligibility,
+//! and direct-grant coordination) is owned exclusively by `someipx_protocol`
+//! state machines (`ServiceRegistry`, `CentralizedCallTable`, `DirectGrantCoordinator`).
+//! `DomainShard` retains only execution-layer resources: session references,
+//! retained Field payloads, call quota leases/sites, Unix endpoint FDs, and
+//! Tokio watch/notify channels.
 
 use crate::Authorizer;
-use crate::direct::DirectCoordinator;
-use crate::global::{GlobalState, QuotaLease};
+use crate::direct::DirectGrantEndpoints;
+use crate::global::{GlobalState, QuotaLease, SessionRecord};
 use crate::limits::MAX_REACTORS;
-use crate::metrics::{FastMap, MemberIndexKey, ProvideIndexKey};
-use crate::registry::{AccessToken, Owned};
-use crate::routing::Pending;
+use crate::metrics::FastMap;
+use crate::routing::PendingCallResources;
 use crate::service_state::PublicationQueue;
 use parking_lot::{Mutex, MutexGuard};
-use someipx_ipc::{ServiceKey, SubscriptionState};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use someipx_ipc::Payload;
+use someipx_protocol::call::CentralizedCallTable;
+use someipx_protocol::direct::{DEFAULT_MAX_DIRECT_GRANTS, DirectGrantCoordinator, DirectGrantKey};
+use someipx_protocol::service::{LifetimeKey, ServiceRegistry};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::{
     Arc, Weak,
@@ -41,6 +51,18 @@ pub(crate) const fn decode_shard_id(id: u64, shard_count: usize) -> Option<usize
     }
 }
 
+/// Execution-layer ownership and metadata byte charge for one registered handle.
+pub(crate) struct HandleMeta {
+    pub(crate) owner: Arc<SessionRecord>,
+    pub(crate) charged_bytes: usize,
+}
+
+/// Execution-layer retained Field value payload and optional E2E wire prefix.
+pub(crate) struct RetainedFieldPayload {
+    pub(crate) value: Option<Payload>,
+    pub(crate) wire_prefix: Option<[u8; 8]>,
+}
+
 #[derive(Default)]
 #[repr(align(128))]
 pub(crate) struct LockCounters {
@@ -53,9 +75,9 @@ pub(crate) struct LockCounters {
 #[repr(align(128))]
 pub(crate) struct ShardSlot {
     mutex: Mutex<DomainShard>,
+    pub(crate) owner: std::sync::OnceLock<crate::owner::Mailbox>,
     pub(crate) control_revision: watch::Sender<u64>,
     pub(crate) domain_pause_tx: watch::Sender<u64>,
-    pub(crate) active_sd_domains_tx: watch::Sender<BTreeSet<String>>,
     pub(crate) counters: LockCounters,
 }
 
@@ -63,6 +85,7 @@ pub(crate) struct ShardGuard<'a> {
     guard: MutexGuard<'a, DomainShard>,
     counters: &'a LockCounters,
     acquired: Option<Instant>,
+    owner: Option<&'a crate::owner::Mailbox>,
 }
 
 impl Deref for ShardGuard<'_> {
@@ -76,6 +99,10 @@ impl Deref for ShardGuard<'_> {
 impl DerefMut for ShardGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut DomainShard {
+        assert!(
+            self.owner.is_none_or(|m| m.local() || m.stopped()),
+            "write outside domain owner"
+        );
         &mut self.guard
     }
 }
@@ -105,9 +132,9 @@ impl ShardSlot {
         );
         Self {
             mutex: Mutex::new(shard),
+            owner: std::sync::OnceLock::new(),
             control_revision,
             domain_pause_tx,
-            active_sd_domains_tx,
             counters: LockCounters::default(),
         }
     }
@@ -131,6 +158,7 @@ impl ShardSlot {
         ShardGuard {
             guard,
             counters: &self.counters,
+            owner: self.owner.get(),
             acquired: (calls & 63 == 0).then(Instant::now),
         }
     }
@@ -143,40 +171,33 @@ pub(crate) struct DomainShard {
     cached_authorizer: Option<Arc<dyn Authorizer>>,
     pub(crate) registry_lease: QuotaLease,
     pub(crate) calls_lease: QuotaLease,
-    pub(crate) resources: FastMap<u64, Owned>,
-    pub(crate) method_index: FastMap<MemberIndexKey, Vec<u64>>,
-    pub(crate) subscribers_index: FastMap<MemberIndexKey, Vec<u64>>,
-    pub(crate) provide_index: FastMap<ProvideIndexKey, Vec<u64>>,
-    pub(crate) provider_counts: FastMap<ServiceKey, usize>,
-    pub(crate) use_counts: FastMap<ServiceKey, usize>,
-    pub(crate) access_tokens: HashMap<u64, AccessToken>,
-    pub(crate) access_children: HashMap<u64, u64>,
-    pub(crate) calls: FastMap<u64, Pending>,
-    pub(crate) call_deadlines: BinaryHeap<std::cmp::Reverse<(Instant, u64)>>,
+    /// Bytes currently charged to `registry_lease` for `registry`'s shared
+    /// per-service Eventgroup demand index (`group_demand_index_bytes`).
+    /// Owned by the group demand lifecycle rather than any single subscriber handle.
+    pub(crate) group_demand_charged_bytes: usize,
+    /// Single authoritative protocol state machine for services, registrations,
+    /// lifecycles, tokens, subscriptions, discovery, and Field commit eligibility.
+    pub(crate) registry: ServiceRegistry,
+    /// Execution-layer owner session references and byte charges per handle.
+    pub(crate) handle_meta: FastMap<u64, HandleMeta>,
+    /// Execution-layer retained Field payload values keyed by Field handle.
+    pub(crate) field_payloads: FastMap<u64, RetainedFieldPayload>,
+    /// Single authoritative protocol state machine for centralized calls & deadlines.
+    pub(crate) calls: CentralizedCallTable,
+    /// Execution-layer session refs, sites, and byte quota reservations keyed by call token.
+    pub(crate) call_resources: FastMap<u64, PendingCallResources>,
     pub(crate) centralized_calls_forwarded: u64,
-    pub(crate) subscription_states: HashMap<u64, SubscriptionState>,
-    pub(crate) local_subscription_periods: HashMap<u64, u64>,
-    pub(crate) found: BTreeMap<ServiceKey, u32>,
-    pub(crate) discovery: HashMap<ServiceKey, bool>,
-    pub(crate) offline_domains: HashSet<String>,
-    pub(crate) paused_domains: HashSet<String>,
     pub(crate) domain_pause_tx: watch::Sender<u64>,
     pub(crate) active_sd_domains_tx: watch::Sender<BTreeSet<String>>,
     pub(crate) control_revision: watch::Sender<u64>,
-    pub(crate) direct: DirectCoordinator,
+    /// Single authoritative protocol state machine for direct-grant coordination.
+    pub(crate) direct: DirectGrantCoordinator,
+    /// Execution-layer session refs and unacked Unix FDs keyed by direct grant key.
+    pub(crate) direct_endpoints: HashMap<DirectGrantKey, DirectGrantEndpoints>,
     pub(crate) network_publications: PublicationQueue,
     pub(crate) publication_wakeups: HashMap<String, Weak<Notify>>,
-    pub(crate) provider_epochs: HashMap<(u64, ServiceKey), u64>,
-    pub(crate) local_offers: BTreeMap<ServiceKey, u64>,
-    pub(crate) service_interests: BTreeMap<ServiceKey, u64>,
-    pub(crate) local_interest_counts: HashMap<ServiceKey, usize>,
+    pub(crate) publication_lifetimes: HashMap<LifetimeKey, watch::Sender<bool>>,
     pub(crate) uncovered_remote_interests: bool,
-    pub(crate) publication_lifetimes: HashMap<u64, watch::Sender<bool>>,
-    pub(crate) network_active: HashMap<u64, HashSet<u16>>,
-    pub(crate) transport_ready: HashMap<ServiceKey, bool>,
-    pub(crate) service_epochs: HashMap<ServiceKey, u64>,
-    pub(crate) live_services: HashSet<ServiceKey>,
-    pub(crate) suspended_services: HashSet<ServiceKey>,
 }
 
 impl DomainShard {
@@ -193,40 +214,22 @@ impl DomainShard {
             cached_authorizer: None,
             registry_lease: QuotaLease::default(),
             calls_lease: QuotaLease::default(),
-            resources: FastMap::default(),
-            method_index: FastMap::default(),
-            subscribers_index: FastMap::default(),
-            provide_index: FastMap::default(),
-            provider_counts: FastMap::default(),
-            use_counts: FastMap::default(),
-            access_tokens: HashMap::new(),
-            access_children: HashMap::new(),
-            calls: FastMap::default(),
-            call_deadlines: BinaryHeap::new(),
+            group_demand_charged_bytes: 0,
+            registry: ServiceRegistry::default(),
+            handle_meta: FastMap::default(),
+            field_payloads: FastMap::default(),
+            calls: CentralizedCallTable::new(),
+            call_resources: FastMap::default(),
             centralized_calls_forwarded: 0,
-            subscription_states: HashMap::new(),
-            local_subscription_periods: HashMap::new(),
-            found: BTreeMap::new(),
-            discovery: HashMap::new(),
-            offline_domains: HashSet::new(),
-            paused_domains: HashSet::new(),
             domain_pause_tx,
             active_sd_domains_tx,
             control_revision,
-            direct: DirectCoordinator::new(shard_id),
+            direct: DirectGrantCoordinator::new(shard_id, SHARD_BITS, DEFAULT_MAX_DIRECT_GRANTS),
+            direct_endpoints: HashMap::new(),
             network_publications: PublicationQueue::default(),
             publication_wakeups: HashMap::new(),
-            provider_epochs: HashMap::new(),
-            local_offers: BTreeMap::new(),
-            service_interests: BTreeMap::new(),
-            local_interest_counts: HashMap::new(),
-            uncovered_remote_interests: false,
             publication_lifetimes: HashMap::new(),
-            network_active: HashMap::new(),
-            transport_ready: HashMap::new(),
-            service_epochs: HashMap::new(),
-            live_services: HashSet::new(),
-            suspended_services: HashSet::new(),
+            uncovered_remote_interests: false,
         }
     }
 

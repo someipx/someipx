@@ -12,6 +12,8 @@ mod global;
 pub mod health;
 pub mod limits;
 mod metrics;
+mod owner;
+pub use owner::ShardDriver;
 mod registry;
 pub mod request_trace;
 mod routing;
@@ -30,19 +32,16 @@ pub use snapshot::{QuotaInspection, RuntimeInspection, ShardInspection, Snapshot
 
 #[cfg(test)]
 use channel::*;
-#[cfg(test)]
-use client_id::ClientIds;
 use global::{AppRole, GlobalState, SessionRecord};
 use limits::*;
 use parking_lot::Mutex;
-pub(crate) use registry::Resource;
 #[cfg(test)]
-pub(crate) use routing::{CallSite, Pending};
+pub(crate) use routing::{CallSite, PendingCallResources};
 #[cfg(test)]
 pub(crate) use service_state::PublicationQueue;
 use shard::{DomainShard, ShardSlot};
 use someipx_ipc::*;
-use someipx_observability::resource::{ResourceKind, ResourceReason};
+use someipx_protocol::id::{RemoteInterestPeriod, SessionId};
 #[cfg(test)]
 use someipx_wire::protocol::{message_type, return_code};
 #[cfg(test)]
@@ -189,6 +188,7 @@ impl Drop for RuntimeTraceWindow {
 pub struct Runtime {
     pub(crate) global: Arc<GlobalState>,
     pub(crate) shards: Box<[ShardSlot]>,
+    worker_failed: tokio::sync::Notify,
 }
 
 impl Runtime {
@@ -220,7 +220,11 @@ impl Runtime {
             .map(|s| ShardSlot::new(s as u8))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { global, shards }
+        Self {
+            global,
+            shards,
+            worker_failed: tokio::sync::Notify::new(),
+        }
     }
 
     #[inline]
@@ -295,14 +299,21 @@ impl Runtime {
         self.global
             .direct_trace_paused_service
             .store(u32::from(service_id), Ordering::Release);
-        let mut total_drained = 0usize;
-        for slot in &self.shards {
-            let mut shard = slot.lock();
-            total_drained += shard.drain_grants_matching(
-                &self.global,
-                |g| g.service.service_id == service_id && g.subscription.is_none(),
-                "trace --include-direct",
-            );
+        let trace = RuntimeTraceWindow {
+            window: Some(window),
+            direct_pause: Some((Arc::clone(self), service_id, method)),
+        };
+        let mut total_drained = 0;
+        for index in 0..self.shards.len() {
+            total_drained += self.control(index, move |rt| {
+                rt.shards[index].lock().revoke_direct_scope(
+                    &rt.global,
+                    someipx_protocol::direct::DirectRevokeScope::ServiceMethodsOnly { service_id },
+                    ErrorCode::Cancelled,
+                    "trace --include-direct",
+                    true,
+                )
+            })?;
         }
         self.global.flight_recorder.record(
             "direct",
@@ -317,10 +328,7 @@ impl Runtime {
             "boot={} event=trace_pause svc=0x{service_id:04x} method=0x{method:04x} seconds={seconds} revoked_grants={total_drained}",
             self.global.boot
         );
-        Ok(RuntimeTraceWindow {
-            window: Some(window),
-            direct_pause: Some((Arc::clone(self), service_id, method)),
-        })
+        Ok(trace)
     }
 
     fn resume_direct_after_trace(&self, service_id: u16, method: u16) {
@@ -337,23 +345,12 @@ impl Runtime {
         {
             return;
         }
-        let mut plans = Vec::new();
-        for slot in &self.shards {
-            let mut shard = slot.lock();
-            let services: Vec<ServiceKey> = shard
-                .local_offers
-                .keys()
-                .filter(|s| s.service_id == service_id)
-                .cloned()
-                .collect();
-            for service in services {
-                shard.maybe_propose_direct_for_service(&self.global, &service, &mut plans);
+        for index in 0..self.shards.len() {
+            if let Some(owner) = self.remote_owner(index) {
+                owner.schedule_resume(service_id);
+            } else {
+                self.restore_trace_shard(index, service_id);
             }
-        }
-        let restored = plans.len();
-        for plan in plans {
-            let pair = plan.socket_pair();
-            self.finish_direct_attachment(plan, pair);
         }
         self.global.flight_recorder.record(
             "direct",
@@ -361,16 +358,40 @@ impl Runtime {
             None,
             Some(service_id),
             None,
-            format!("method=0x{method:04x} restored_grants={restored}"),
+            format!("method=0x{method:04x}"),
         );
         log::info!(
             target: "runtime.direct",
-            "boot={} event=trace_resume svc=0x{service_id:04x} method=0x{method:04x} restored_grants={restored}",
+            "boot={} event=trace_resume svc=0x{service_id:04x} method=0x{method:04x}",
             self.global.boot
         );
     }
 
     #[inline]
+    fn restore_trace_shard(&self, index: usize, service_id: u16) {
+        if self.is_stopping() {
+            return;
+        }
+        let mut plans = Vec::new();
+        {
+            let mut shard = self.shards[index].lock();
+            let services: Vec<_> = shard
+                .registry
+                .local_offers()
+                .keys()
+                .filter(|s| s.service.service == service_id)
+                .map(registry::from_proto_service)
+                .collect();
+            for service in services {
+                shard.maybe_propose_direct_for_service(&self.global, &service, &mut plans);
+            }
+        }
+        for plan in plans {
+            let pair = plan.socket_pair();
+            self.finish_direct_attachment(plan, pair);
+        }
+    }
+
     pub fn flight_recorder(&self) -> &Arc<flight_recorder::FlightRecorder> {
         &self.global.flight_recorder
     }
@@ -497,6 +518,7 @@ impl Runtime {
             total_hold = total_hold.saturating_add(hold);
             shards.push(serde_json::json!({
                 "shard": s,
+                "execution":slot.owner.get().map(owner::Mailbox::metrics),
                 "lock_calls": calls,
                 "lock_contended": contended,
                 "lock_wait_ns": wait,
@@ -504,6 +526,7 @@ impl Runtime {
             }));
         }
         serde_json::json!({
+            "consistency": "per_shard",
             "lock_calls": total_calls,
             "lock_contended": total_contended,
             "lock_wait_ns": total_wait,
@@ -619,10 +642,14 @@ impl Runtime {
             *self.global.authorizer.write() = Some(arc);
             self.global.authorizer_gen.fetch_add(1, Ordering::SeqCst);
         }
-        for slot in &self.shards {
-            let mut shard = slot.lock();
-            let _ = shard.current_authorizer(&self.global);
-            shard.revalidate_direct_grants(&self.global, "authorizer updated");
+        for index in 0..self.shards.len() {
+            if let Err(error) = self.control(index, move |rt| {
+                let mut shard = rt.shards[index].lock();
+                let _ = shard.current_authorizer(&rt.global);
+                shard.revalidate_direct_grants(&rt.global, "authorizer updated");
+            }) {
+                log::error!("policy revalidation failed on shard {index}: {error:?}");
+            }
         }
     }
 
@@ -678,7 +705,12 @@ impl Runtime {
         // `sessions.write()` (Level 2) so `period` cannot roll over mid-attach.
         let mut shard = self.shards[shard_idx].lock();
         shard.refresh_service_interests(&self.global);
-        if shard.service_interests.get(&service) != Some(&period) {
+        if shard
+            .registry
+            .service_interests()
+            .get(&registry::to_proto_service(&service))
+            != Some(&RemoteInterestPeriod(period))
+        {
             return Err(GlobalState::err(
                 ErrorCode::StaleHandle,
                 "remote interest period ended",
@@ -697,27 +729,11 @@ impl Runtime {
         self.disconnect_with_reason(session, TerminationReason::GracefulShutdown);
     }
 
-    /// Dekker-ordered multi-shard session teardown:
-    /// 1. `session.alive.store(false, SeqCst)`
-    /// 2. `touched_shards.load(SeqCst)`
-    /// 3. Lock and release each touched `Shard[s]` sequentially to clean resources,
-    ///    pending calls, and direct grants and broadcast service state updates.
-    /// 4. Lock `sessions.write()` (Level 2) to remove the session and name reservation,
-    ///    then drop the outbound `RuntimeSender` and E2E Client ID leases.
-    pub fn disconnect_with_reason(&self, session: &SessionHandle, reason: TerminationReason) {
-        let record = &session.0;
-        record.alive.store(false, Ordering::SeqCst);
-        let _serial = record.disconnect_mu.lock();
-        if record.cleaned_up.load(Ordering::Acquire) {
-            return;
-        }
-        let mask = record.touched_shards.load(Ordering::SeqCst);
-        for s in 0..self.shards.len() {
-            if (mask & (1u16 << s)) != 0 {
-                let mut shard = self.shards[s].lock();
-                shard.cleanup_disconnected_session(&self.global, record, reason);
-            }
-        }
+    fn finish_disconnect(&self, record: &Arc<SessionRecord>, reason: TerminationReason) {
+        // Return identity resources before a new attach can reuse the name.
+        *record.admission.lock() = Default::default();
+        record.tx.write().take();
+        record.e2e_client_ids.write().clear();
         let app_id = record.id();
         let removed = {
             let mut table = self.global.sessions.write();
@@ -749,54 +765,59 @@ impl Runtime {
                 self.global.boot
             );
         }
-        record.tx.write().take();
-        record.e2e_client_ids.write().clear();
         record.cleaned_up.store(true, Ordering::Release);
+        record.closed.notify_waiters();
     }
 
+    fn stop_shard(&self, index: usize) {
+        let now_mono = self.global.mono_now();
+        let mut shard = self.shards[index].lock();
+        shard.revoke_direct_scope(
+            &self.global,
+            someipx_protocol::direct::DirectRevokeScope::All,
+            ErrorCode::Cancelled,
+            "daemon stopping",
+            false,
+        );
+        let terminated = shard.calls.drain_scope(
+            someipx_protocol::call::CentralizedCleanupScope::All,
+            someipx_protocol::call::TerminalKind::Disconnected,
+            now_mono,
+        );
+        for term in terminated {
+            if let Some(res) = shard.release_call_resources(&self.global, &term.record, true) {
+                shard.finish_call(
+                    &self.global,
+                    &term.record,
+                    &res,
+                    Err(GlobalState::err(
+                        ErrorCode::Disconnected,
+                        "daemon stopping; execution may have occurred",
+                    )),
+                    "lifecycle",
+                );
+            }
+        }
+        let released = shard.network_publications.clear();
+        if released > 0 {
+            shard
+                .calls_lease
+                .release(&self.global.calls_quota, released);
+        }
+    }
     pub fn shutdown(&self) {
         if self.global.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
         let app_count = self.global.sessions.read().apps.len();
-        let (mut pending_total, mut resource_total) = (0usize, 0usize);
-        for slot in &self.shards {
-            let shard = slot.lock();
-            pending_total += shard.calls.len();
-            resource_total += shard.resources.len();
-        }
-        log::info!(
-            target: "runtime.lifecycle",
-            "shutdown started boot={} applications={app_count} pending_calls={pending_total} resources={resource_total}",
-            self.global.boot
-        );
-        // Deliver direct revocations and pending call terminals before closing
-        // any session so peers observe DirectDetach before control EOF.
-        for slot in &self.shards {
-            let mut shard = slot.lock();
-            shard.revoke_grants_matching(&self.global, |_| true, "daemon stopping");
-            let tokens: Vec<_> = shard.calls.keys().copied().collect();
-            for token in tokens {
-                if let Some(pending) = shard.remove_call(&self.global, token) {
-                    shard.finish_call(
-                        &self.global,
-                        &pending,
-                        Err(GlobalState::err(
-                            ErrorCode::Disconnected,
-                            "daemon stopping; execution may have occurred",
-                        )),
-                        "lifecycle",
-                    );
-                }
-            }
-            let released = shard.network_publications.clear();
-            if released > 0 {
-                shard
-                    .calls_lease
-                    .release(&self.global.calls_quota, released);
+        log::info!(target:"runtime.lifecycle","shutdown started boot={} applications={app_count}",self.global.boot);
+        for index in 0..self.shards.len() {
+            if self.control(index, move |rt| rt.stop_shard(index)).is_err() {
+                // Only a failed, no-longer-running owner permits supervisor reclamation.
+                self.stop_shard(index);
             }
         }
-        let handles: Vec<SessionHandle> = self
+        let mut handles: Vec<SessionHandle> = self
             .global
             .sessions
             .read()
@@ -805,6 +826,7 @@ impl Runtime {
             .cloned()
             .map(SessionHandle)
             .collect();
+        handles.sort_by_key(|h| h.0.id());
         for handle in handles {
             self.global.event_to(
                 MAX_REACTORS,
@@ -829,80 +851,67 @@ impl DomainShard {
         let app = disconnected.id();
         let shard_idx = self.shard_index();
         self.handle_direct_disconnect(global, app, reason);
-        let mut removed_handles = Vec::new();
-        let mut affected = Vec::new();
-        for (&handle, r) in &self.resources {
-            if r.owner.id() == app {
-                removed_handles.push(handle);
-                if let Resource::Provide(s) = &r.resource {
-                    affected.push(s.clone());
-                }
-            }
-        }
-        let had_registry_release = !removed_handles.is_empty();
-        for handle in removed_handles {
-            if let Some(r) = self.resources.remove(&handle) {
-                self.registry_lease
-                    .release(&global.registry_quota, r.charged_bytes);
-                self.unindex_resource(handle, &r.owner, &r.resource);
-                r.resource
-                    .log_change(global.boot, app, handle, "session_ended");
-            }
-        }
-        if had_registry_release && global.registry_rejections.has_active() {
-            global
-                .registry_rejections
-                .record_recovered(ResourceKind::DaemonRegistry, ResourceReason::BytesExhausted);
-        }
-        self.access_tokens
-            .retain(|handle, _| self.resources.contains_key(handle));
-        self.access_children.retain(|handle, parent| {
-            self.resources.contains_key(handle) && self.access_tokens.contains_key(parent)
-        });
-        self.invalidate_changed_access(global);
-        self.network_active
-            .retain(|h, _| self.resources.contains_key(h));
-        self.subscription_states
-            .retain(|h, _| self.resources.contains_key(h));
-        self.local_subscription_periods
-            .retain(|h, _| self.resources.contains_key(h));
 
-        let ids: Vec<_> = self
-            .calls
-            .iter()
-            .filter(|(_, p)| p.caller.id() == app || p.handler.id() == app)
-            .map(|(id, _)| *id)
+        let active_remote = self.active_remote_call_services(global.mono_now());
+        let live_contracts = self.live_contract_services(global);
+        let mut actions = Vec::new();
+        let outcome = self.registry.disconnect_session(
+            SessionId(app),
+            &active_remote,
+            &live_contracts,
+            &mut actions,
+        );
+        self.apply_service_actions(global, actions);
+        let finalized: Vec<_> = outcome
+            .removed_handles
+            .into_iter()
+            .map(|(h, kind)| {
+                let owner = self
+                    .handle_meta
+                    .get(&h.raw())
+                    .map_or(SessionId(app), |m| SessionId(m.owner.id()));
+                (h, owner, kind, "session_ended")
+            })
             .collect();
-        for id in ids {
-            if let Some(mut p) = self.remove_call(global, id) {
-                if p.caller.id() == app {
-                    if p.site.progress.last_confirmed == "handler_queue"
-                        && p.handler.wrote_ipc(p.site.trace_id)
+        self.finalize_removed_handles(global, finalized);
+
+        let now_mono = global.mono_now();
+        let terminated = self.calls.drain_scope(
+            someipx_protocol::call::CentralizedCleanupScope::SessionDisconnect(SessionId(app)),
+            someipx_protocol::call::TerminalKind::Disconnected,
+            now_mono,
+        );
+        for term in terminated {
+            if let Some(mut res) = self.release_call_resources(global, &term.record, true) {
+                if term.record.caller == SessionId(app) {
+                    if res.site.progress.last_confirmed == "handler_queue"
+                        && res.handler.wrote_ipc(res.site.trace_id)
                     {
-                        p.site.progress.last_confirmed = "handler_ipc_write_complete";
+                        res.site.progress.last_confirmed = "handler_ipc_write_complete";
                     }
                     global.record_failure_on_shard(
                         shard_idx,
                         "abandoned_calls",
                         serde_json::json!({
                             "app": app,
-                            "operation": p.operation,
+                            "operation": term.record.operation,
                             "stage": "lifecycle",
                             "reason": "caller_disconnected",
-                            "call": p.site,
+                            "call": res.site,
                         }),
                     );
                     continue;
                 }
-                if p.handler.id() == app
-                    && p.site.progress.last_confirmed == "handler_queue"
-                    && disconnected.wrote_ipc(p.site.trace_id)
+                if term.record.handler == SessionId(app)
+                    && res.site.progress.last_confirmed == "handler_queue"
+                    && disconnected.wrote_ipc(res.site.trace_id)
                 {
-                    p.site.progress.last_confirmed = "handler_ipc_write_complete";
+                    res.site.progress.last_confirmed = "handler_ipc_write_complete";
                 }
                 self.finish_call(
                     global,
-                    &p,
+                    &term.record,
+                    &res,
                     Err(GlobalState::err(
                         ErrorCode::Disconnected,
                         "handler disconnected; execution may have occurred",
@@ -910,9 +919,6 @@ impl DomainShard {
                     "lifecycle",
                 );
             }
-        }
-        for s in affected {
-            self.notify_service(global, &s);
         }
         self.refresh_service_interests(global);
         self.notify_control();
@@ -950,7 +956,9 @@ impl Runtime {
     }
 
     pub(crate) fn owns_event(&self, s: &ServiceKey, e: u16) -> bool {
-        self.test_shard_for_domain(&s.domain).owns_event(s, e)
+        self.test_shard_for_domain(&s.domain)
+            .registry
+            .owns_event(&registry::to_proto_service(s), e)
     }
 
     pub(crate) fn service_minor(&self, s: &ServiceKey) -> Option<u32> {

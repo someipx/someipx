@@ -666,12 +666,11 @@ mod tests {
                 .push((info.role, info.index, info.name.to_owned()));
         })));
         let _reset = Reset;
-        let daemon = DaemonContext::new(Arc::new(someipx_runtime::Runtime::new(9)));
+        let daemon = DaemonContext::new(Arc::new(someipx_runtime::Runtime::with_shards(9, 2)));
         let (configuration, config_worker) =
             Configuration::new(someipx_config::ConfigStore::new(), Arc::clone(&daemon)).unwrap();
         let (stopping, shutdown) = tokio::sync::watch::channel(false);
         let pool = execution::WorkerPool::start(
-            2,
             daemon,
             configuration.clone(),
             crate::ipc_session::AdminPolicy::for_current_user(),
