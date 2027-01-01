@@ -2080,3 +2080,34 @@ fn b3_direct_grant_partial_delivery_rollback_fd_reclaim_and_zero_centralized_cha
         assert_eq!(r.global.registry_quota.leased(), 0);
     }
 }
+
+#[test]
+fn token_release_detaches_direct_grants_with_stale_handle_not_cancelled() {
+    let (r, provider, mut prx, caller, mut crx, _, token) = setup_direct_runtime();
+    while prx.try_recv().is_ok() {}
+    while crx.try_recv().is_ok() {}
+
+    r.execute(caller.id(), 77, Command::Release { handle: token })
+        .unwrap();
+
+    let mut provider_detach_codes = Vec::new();
+    while let Ok(msg) = prx.try_recv() {
+        if let ServerMessage::Event(Event::DirectDetach { reason, drain, .. }) = msg {
+            assert!(!drain);
+            provider_detach_codes.push(reason.code);
+        }
+    }
+    assert!(
+        !provider_detach_codes.is_empty(),
+        "releasing caller access token must emit DirectDetach to provider"
+    );
+    assert!(
+        provider_detach_codes
+            .iter()
+            .all(|c| *c == ErrorCode::StaleHandle),
+        "normal caller token release must detach with StaleHandle, got {provider_detach_codes:?}"
+    );
+
+    r.disconnect(&caller);
+    r.disconnect(&provider);
+}

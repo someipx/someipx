@@ -831,12 +831,14 @@ impl DomainShard {
                             session,
                             handle: token_handle,
                         });
-                        let grant_code =
-                            if matches!(code, ErrorCode::StaleHandle | ErrorCode::Disconnected) {
-                                code.clone()
-                            } else {
-                                ErrorCode::Cancelled
-                            };
+                        // Normal caller token release (`release_service` / `stop_watch_service`)
+                        // must detach with `StaleHandle` so providers drain already-sent
+                        // Fire-and-Forget frames rather than treating it as hard revocation.
+                        let grant_code = if matches!(reason, TokenEndReason::Released) {
+                            ErrorCode::StaleHandle
+                        } else {
+                            ErrorCode::Cancelled
+                        };
                         self.revoke_direct_scope(
                             global,
                             DirectRevokeScope::TokenResource(token_ref),

@@ -2716,6 +2716,10 @@ fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
     for c in &clients {
         assert_eq!(c.direct_connection_count_for_test(), 1);
     }
+    // 4 concurrent clients submit 40 unpaced serialized FF calls each (160 total)
+    // alongside RR calls; expand provider test slots beyond the 64-invocation
+    // default (`CALLBACK_SLOTS / 2`) so loaded CI hosts never shed RR calls.
+    provider.add_business_incoming_slots_for_test(4 * 40 * 2);
 
     // 4 concurrent clients hammering RR (1 & 3) + FF (2) while provider publishes events.
     let mut handles = Vec::new();
@@ -2761,7 +2765,12 @@ fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
                 for rx in [rx1, rx3] {
                     match rx.recv_timeout(WAIT).unwrap().outcome {
                         RequestOutcome::Response(resp) => {
-                            assert_eq!(resp.payload.as_slice(), tag.as_bytes())
+                            assert_eq!(
+                                resp.return_code,
+                                ReturnCode::Ok,
+                                "client {idx} iter {iter} non-Ok response: {resp:?}"
+                            );
+                            assert_eq!(resp.payload.as_slice(), tag.as_bytes());
                         }
                         other => panic!("client {idx} iter {iter} failed: {other:?}"),
                     }

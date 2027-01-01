@@ -834,6 +834,10 @@ impl Application {
         self.inner.direct.connection_count()
     }
     #[cfg(all(test, unix))]
+    pub(crate) fn add_business_incoming_slots_for_test(&self, extra: usize) {
+        self.inner.pools.business.incoming_slots.add_permits(extra);
+    }
+    #[cfg(all(test, unix))]
     pub(crate) fn lane_io_threads_for_test(
         &self,
     ) -> (Option<std::thread::ThreadId>, Option<std::thread::ThreadId>) {
@@ -3106,6 +3110,7 @@ impl Inner {
     fn retire_token(&self, token: &ServiceToken) {
         let offline = self.control_offline();
         self.forget_token(token);
+        self.direct.revoke_token_grants(token.0.handle);
         if !offline {
             cleanup_handle(&self.client(), token.0.handle);
         }
