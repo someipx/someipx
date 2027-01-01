@@ -797,7 +797,7 @@ impl Application {
     pub fn control_timeout(&self) -> Duration {
         self.inner.control_timeout
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn results_semaphores_for_test(
         &self,
     ) -> (&Arc<tokio::sync::Semaphore>, &Arc<tokio::sync::Semaphore>) {

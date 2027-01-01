@@ -1867,17 +1867,12 @@ fn full_owner_queue_preserves_close_ack_and_rejects_stale_work() {
                 .code,
             ErrorCode::Conflict
         );
-        let mut done = Box::pin(session.disconnected());
+        let mut done = std::pin::pin!(session.disconnected());
         assert!(done.as_mut().poll(&mut cx).is_pending());
         release.send(()).unwrap();
         worker.join().unwrap();
         assert!(done.as_mut().poll(&mut cx).is_ready());
-        assert!(
-            Box::pin(r.worker_failure())
-                .as_mut()
-                .poll(&mut cx)
-                .is_ready()
-        );
+        assert!(std::pin::pin!(r.worker_failure()).poll(&mut cx).is_ready());
         for mut future in submitted {
             let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) else {
                 panic!("stranded sender")
