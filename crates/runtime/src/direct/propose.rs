@@ -208,72 +208,90 @@ impl DomainShard {
     ) -> (u64, Vec<DirectCandidate>) {
         let policy = self.current_authorizer(global);
         let auth_gen = self.cached_auth_gen();
-        let mut candidates = Vec::with_capacity(raw_members.len());
+        // Group raw members by subscription (`None` = token methods, `Some(sub)` = subscription events)
+        // so unchanged scopes already covered under the current `auth_gen` skip re-invoking the authorizer.
+        let mut grouped: std::collections::BTreeMap<Option<HandleId>, Vec<DirectGrantMember>> =
+            std::collections::BTreeMap::new();
         for member in raw_members {
-            // Skip external policy invocation if an active/planned grant already exists
-            // (a `Draining` grant must not block restoring a fresh replacement after trace).
-            let already_present = self.direct.iter().any(|(_, g)| {
-                !g.is_draining()
-                    && g.token_resource == proto_token_ref
-                    && g.member.subscription() == member.subscription()
-                    && g.member.member_id() == member.member_id()
+            grouped
+                .entry(member.subscription())
+                .or_default()
+                .push(member);
+        }
+        let mut candidates = Vec::new();
+        for (sub, group_members) in grouped {
+            let expected_ids: std::collections::BTreeSet<u16> =
+                group_members.iter().map(|m| m.member_id()).collect();
+            let already_covered = self.direct.iter().any(|(_, g)| {
+                g.token_resource == proto_token_ref
+                    && g.auth_gen == auth_gen
+                    && g.scope.subscription() == sub
+                    && g.scope.members() == &expected_ids
             });
-            if already_present {
+            if already_covered {
+                for member in group_members {
+                    candidates.push(DirectCandidate {
+                        member,
+                        policy_allowed: true,
+                    });
+                }
                 continue;
             }
-            let policy_allowed = if let Some(policy) = &policy {
-                let direct_member = match member {
-                    DirectGrantMember::Event { id, subscription } => DirectMember::Event {
-                        id,
-                        subscription: subscription.raw(),
-                    },
-                    DirectGrantMember::Method {
-                        id,
-                        fire_and_forget,
-                    } => DirectMember::Method {
-                        id,
-                        fire_and_forget,
-                    },
-                };
-                let ctx = DirectGrantContext {
-                    caller_application: &caller.name,
-                    caller_session: caller.session,
-                    caller_identity,
-                    provider_application: &provider.name,
-                    provider_session: provider.session,
-                    provider_identity,
-                    service,
-                    minor,
-                    member: direct_member,
-                };
-                match policy.authorize_direct(&ctx) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        static AUTHZ_RATE: someipx_observability::RateLimiter =
-                            someipx_observability::RateLimiter::protocol();
-                        if let Some(suppressed) = AUTHZ_RATE.check() {
-                            log::warn!(
-                                target: "runtime.direct",
-                                "boot={} event=grant_denied {} member=0x{:04x} caller={} provider={} error={:?}{}",
-                                global.boot,
-                                crate::file_diagnostics::FmtService(service),
-                                member.member_id(),
-                                caller.id(),
-                                provider.id(),
-                                err.code,
-                                someipx_observability::Suppressed(suppressed)
-                            );
+            for member in group_members {
+                let policy_allowed = if let Some(policy) = &policy {
+                    let direct_member = match member {
+                        DirectGrantMember::Event { id, subscription } => DirectMember::Event {
+                            id,
+                            subscription: subscription.raw(),
+                        },
+                        DirectGrantMember::Method {
+                            id,
+                            fire_and_forget,
+                        } => DirectMember::Method {
+                            id,
+                            fire_and_forget,
+                        },
+                    };
+                    let ctx = DirectGrantContext {
+                        caller_application: &caller.name,
+                        caller_session: caller.session,
+                        caller_identity,
+                        provider_application: &provider.name,
+                        provider_session: provider.session,
+                        provider_identity,
+                        service,
+                        minor,
+                        member: direct_member,
+                    };
+                    match policy.authorize_direct(&ctx) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            static AUTHZ_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = AUTHZ_RATE.check() {
+                                log::warn!(
+                                    target: "runtime.direct",
+                                    "boot={} event=grant_denied {} member=0x{:04x} caller={} provider={} error={:?}{}",
+                                    global.boot,
+                                    crate::file_diagnostics::FmtService(service),
+                                    member.member_id(),
+                                    caller.id(),
+                                    provider.id(),
+                                    err.code,
+                                    someipx_observability::Suppressed(suppressed)
+                                );
+                            }
+                            false
                         }
-                        false
                     }
-                }
-            } else {
-                true
-            };
-            candidates.push(DirectCandidate {
-                member,
-                policy_allowed,
-            });
+                } else {
+                    true
+                };
+                candidates.push(DirectCandidate {
+                    member,
+                    policy_allowed,
+                });
+            }
         }
         (auth_gen, candidates)
     }
@@ -307,20 +325,20 @@ impl DomainShard {
                     caller_fd: None,
                 },
             );
-            let fire_and_forget = if plan.member.is_fire_and_forget() {
-                vec![plan.member.member_id()]
-            } else {
-                Vec::new()
-            };
+            let methods: Vec<u16> = plan.scope.members().iter().copied().collect();
+            let fire_and_forget: Vec<u16> = plan
+                .scope
+                .fire_and_forget()
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
             let grant = Box::new(DirectGrant {
-                channel: plan.planned_channel,
                 key: ipc_key,
                 generation: plan.generation,
                 role: DirectRole::Provider,
                 service: service.clone(),
                 minor,
-                methods: vec![plan.member.member_id()],
-                subscription: plan.member.subscription().map(HandleId::raw),
+                methods,
+                subscription: plan.scope.subscription().map(HandleId::raw),
                 fire_and_forget,
                 provider_resource,
                 token_resource,
@@ -334,7 +352,6 @@ impl DomainShard {
             out.push(DirectAttachment {
                 shard_id: shard_idx,
                 auth_gen: plan.auth_gen,
-                needs_socket_pair: plan.needs_socket_pair,
                 provider: Arc::clone(provider),
                 caller: Arc::clone(caller),
                 grant,
@@ -403,7 +420,7 @@ impl DomainShard {
             proto_token_ref,
             raw_members,
         );
-        let plans = self.direct.propose_for_token(DirectProposalInput {
+        let outcome = self.direct.propose_for_token(DirectProposalInput {
             issuer_boot: global.boot,
             auth_gen,
             platform_supports_direct: cfg!(unix),
@@ -422,8 +439,11 @@ impl DomainShard {
             provider_resource: to_proto_resource_ref(provider_resource),
             candidates,
         });
+        if !outcome.revocations.is_empty() {
+            self.execute_direct_actions(global, outcome.revocations, "direct grant scope updated");
+        }
         self.push_planned_direct_attachments(
-            plans,
+            outcome.plans,
             shard_idx,
             caller,
             &provider,
@@ -451,27 +471,32 @@ impl DomainShard {
             .is_some_and(|t| {
                 !t.invalidated && t.owner == SessionId(caller.id()) && t.service == *proto_svc
             });
-        let member_valid = match grant.subscription {
-            Some(sub) => {
-                self.scoped_subscription_available(sub)
-                    && self.registry.registrations().values().any(|r| {
+        let scope_valid = !grant.methods.is_empty()
+            && match grant.subscription {
+                Some(sub) => {
+                    self.scoped_subscription_available(sub)
+                        && grant.methods.iter().all(|event_id| {
+                            self.registry.registrations().values().any(|r| {
+                                r.owner == SessionId(provider.id())
+                                    && matches!(
+                                        &r.kind,
+                                        RegistrationKind::Event { service: k, event }
+                                        if k == proto_svc && event == event_id
+                                    )
+                            })
+                        })
+                }
+                None => grant.methods.iter().all(|method_id| {
+                    self.registry.registrations().values().any(|r| {
                         r.owner == SessionId(provider.id())
                             && matches!(
                                 &r.kind,
-                                RegistrationKind::Event { service: k, event }
-                                if k == proto_svc && grant.methods.contains(event)
+                                RegistrationKind::Method { service: k, method }
+                                if k == proto_svc && method == method_id
                             )
                     })
-            }
-            None => self.registry.registrations().values().any(|r| {
-                r.owner == SessionId(provider.id())
-                    && matches!(
-                        &r.kind,
-                        RegistrationKind::Method { service: k, method }
-                        if k == proto_svc && grant.methods.contains(method)
-                    )
-            }),
-        };
+                }),
+            };
         DirectRecheckFacts {
             stopping: global.is_stopping(),
             current_auth_gen: global
@@ -484,7 +509,7 @@ impl DomainShard {
             local_available: self.registry.local_available(proto_svc),
             sole_provider_valid: self.is_sole_local_provider(provider, &grant.service),
             token_valid,
-            member_valid,
+            scope_valid,
         }
     }
 
@@ -493,40 +518,25 @@ impl DomainShard {
         grant: &DirectGrant,
         caller: &SessionRecord,
         provider: &SessionRecord,
-        pair: io::Result<Option<DirectPair>>,
+        pair: io::Result<DirectPair>,
     ) {
-        match pair {
-            Err(error) => {
-                static PAIR_ERR_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = PAIR_ERR_RATE.check() {
-                    log::warn!(
-                        target: "runtime.direct",
-                        "boot={} event=socketpair_failed grant={} gen={} {} caller={} provider={} kind={:?} error={error}{}",
-                        global.boot,
-                        grant.key.grant_id,
-                        grant.generation,
-                        crate::file_diagnostics::FmtService(&grant.service),
-                        caller.id(),
-                        provider.id(),
-                        error.kind(),
-                        someipx_observability::Suppressed(suppressed)
-                    );
-                }
-            }
-            Ok(None) => {
-                log::debug!(
+        if let Err(error) = pair {
+            static PAIR_ERR_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = PAIR_ERR_RATE.check() {
+                log::warn!(
                     target: "runtime.direct",
-                    "boot={} event=attach_aborted_missing_pair grant={} gen={} {} caller={} provider={}",
+                    "boot={} event=socketpair_failed grant={} gen={} {} caller={} provider={} kind={:?} error={error}{}",
                     global.boot,
                     grant.key.grant_id,
                     grant.generation,
                     crate::file_diagnostics::FmtService(&grant.service),
                     caller.id(),
-                    provider.id()
+                    provider.id(),
+                    error.kind(),
+                    someipx_observability::Suppressed(suppressed)
                 );
             }
-            Ok(Some(_)) => {}
         }
     }
 
@@ -534,16 +544,15 @@ impl DomainShard {
         &mut self,
         global: &GlobalState,
         plan: DirectAttachment,
-        pair: io::Result<Option<DirectPair>>,
+        pair: io::Result<DirectPair>,
     ) {
         let DirectAttachment {
             shard_id,
             auth_gen,
             provider,
             caller,
-            mut grant,
-            mut caller_grant,
-            ..
+            grant,
+            caller_grant,
         } = plan;
         let ipc_key = grant.key;
         let proto_key = to_proto_grant_key(ipc_key);
@@ -552,8 +561,7 @@ impl DomainShard {
         let recheck =
             self.build_direct_recheck_facts(global, &grant, &caller, &provider, &proto_svc);
         let pair_outcome = match &pair {
-            Ok(Some(_)) => DirectPairOutcome::Created,
-            Ok(None) => DirectPairOutcome::NotNeeded,
+            Ok(_) => DirectPairOutcome::Created,
             Err(_) => DirectPairOutcome::Failed,
         };
 
@@ -569,46 +577,37 @@ impl DomainShard {
             fd_hold,
         );
 
-        let (channel, send_fds, first_role, second_role) = match decision {
+        let (first_role, second_role) = match decision {
             DirectFinishDecision::Aborted => {
                 self.direct_endpoints.remove(&proto_key);
                 Self::log_aborted_direct_attachment(global, &grant, &caller, &provider, pair);
                 return;
             }
             DirectFinishDecision::Deliver {
-                channel,
-                send_fds,
                 first_role,
                 second_role,
                 ..
-            } => (channel, send_fds, first_role, second_role),
+            } => (first_role, second_role),
         };
 
-        grant.channel = channel;
-        caller_grant.channel = channel;
-
         #[cfg(unix)]
-        let (provider_fd, caller_fd) = if send_fds {
-            let Ok(Some((left, right))) = pair else {
-                unreachable!("protocol coordinator requires Created pair when send_fds is true");
+        let (provider_fd, caller_fd) = {
+            let Ok((left, right)) = pair else {
+                unreachable!("protocol coordinator requires Created pair before delivery");
             };
             (Some(Arc::new(left.into())), Some(Arc::new(right.into())))
-        } else {
-            (None, None)
         };
         #[cfg(not(unix))]
         let (provider_fd, caller_fd): (
             Option<someipx_ipc::DirectEndpoint>,
             Option<someipx_ipc::DirectEndpoint>,
         ) = {
-            let _ = (pair, send_fds);
+            let _ = pair;
             (None, None)
         };
 
         #[cfg(unix)]
-        if (provider_fd.is_some() || caller_fd.is_some())
-            && let Some(ep) = self.direct_endpoints.get_mut(&proto_key)
-        {
+        if let Some(ep) = self.direct_endpoints.get_mut(&proto_key) {
             ep.provider_fd = provider_fd.clone();
             ep.caller_fd = caller_fd.clone();
         }
@@ -629,11 +628,10 @@ impl DomainShard {
         );
         log::debug!(
             target: "runtime.direct",
-            "boot={} event=grant_issued grant={} gen={} channel={} {} caller={} provider={}",
+            "boot={} event=grant_issued grant={} gen={} {} caller={} provider={}",
             global.boot,
             ipc_key.grant_id,
             generation,
-            grant.channel,
             crate::file_diagnostics::FmtService(&grant.service),
             caller.id(),
             provider.id()

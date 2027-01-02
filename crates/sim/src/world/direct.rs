@@ -1,5 +1,5 @@
 //! Local direct IPC provider setup, grant attachment, direct call submission,
-//! and soft-drain / hard-revocation control on ECU-A.
+//! and direct-revocation control on ECU-A.
 
 use super::IntegratedWorld;
 use super::types::{
@@ -10,9 +10,10 @@ use crate::oracle::OracleCallOutcome;
 use crate::scenario::DirectGrantMode;
 use someipx_protocol::direct::{
     DIRECT_ATTACH_FD_HOLD_MICROS, DirectCallerSlot, DirectCandidate, DirectDetachCode,
-    DirectFinishDecision, DirectGrantKey, DirectGrantMember, DirectGrantPlan, DirectPairOutcome,
-    DirectProposalInput, DirectProviderAdmit, DirectRecheckFacts, DirectResourceRef,
-    DirectRevokeScope, DirectRouteDecision,
+    DirectFinishDecision, DirectGrantKey, DirectGrantMember, DirectGrantPlan, DirectGrantScope,
+    DirectPairOutcome, DirectProposalInput, DirectProviderAdmit, DirectProviderCore,
+    DirectRecheckFacts, DirectResourceRef, DirectRevokeScope, DirectRouteDecision,
+    DirectSubmitCore,
 };
 use someipx_protocol::id::{HandleId, SessionId};
 use someipx_protocol::service::RegistrationKind;
@@ -124,7 +125,7 @@ impl IntegratedWorld {
             format!(
                 "mode={} granted={:?}",
                 mode.as_str(),
-                self.ecu_a.direct_submit.caller_grant_keys()
+                self.ecu_a.direct_submit.caller_grant_key()
             ),
         )
     }
@@ -182,7 +183,7 @@ impl IntegratedWorld {
             return Ok(());
         }
 
-        let plans = self
+        let outcome = self
             .ecu_a
             .direct_coord
             .propose_for_token(DirectProposalInput {
@@ -224,9 +225,9 @@ impl IntegratedWorld {
             local_available: self.ecu_a.registry.local_available(&dir_dom),
             sole_provider_valid: unique_owners.len() == 1,
             token_valid,
-            member_valid: true,
+            scope_valid: true,
         };
-        for plan in plans {
+        for plan in outcome.plans {
             self.finish_direct_plan(plan, provider_sess, token_handle, recheck)?;
         }
         Ok(())
@@ -245,62 +246,54 @@ impl IntegratedWorld {
             plan.generation,
             1,
             recheck,
-            if plan.needs_socket_pair {
-                DirectPairOutcome::Created
-            } else {
-                DirectPairOutcome::NotNeeded
-            },
+            DirectPairOutcome::Created,
             self.now(),
             hold,
         );
         let DirectFinishDecision::Deliver {
-            key,
-            generation,
-            send_fds,
-            ..
+            key, generation, ..
         } = dec
         else {
             return Ok(());
         };
-        if send_fds {
-            let provider =
-                self.ecu_a
-                    .direct_coord
-                    .handle_attach_ack(provider_sess, key, generation);
-            let caller = self
-                .ecu_a
-                .direct_coord
-                .handle_attach_ack(SESS_LOCAL_A, key, generation);
-            if !provider.release_provider_fd || !caller.release_caller_fd {
-                self.ecu_a.direct_coord.on_attach_delivery_failed(
-                    key,
-                    generation,
-                    provider.release_provider_fd.then_some(provider_sess),
-                );
-                return Err(WorldFailure::InvalidScenario(
-                    "direct attachment was not acknowledged".into(),
-                ));
-            }
+        let provider = self
+            .ecu_a
+            .direct_coord
+            .handle_attach_ack(provider_sess, key, generation);
+        let caller = self
+            .ecu_a
+            .direct_coord
+            .handle_attach_ack(SESS_LOCAL_A, key, generation);
+        if !provider.release_provider_fd || !caller.release_caller_fd {
+            self.ecu_a.direct_coord.on_attach_delivery_failed(
+                key,
+                generation,
+                provider.release_provider_fd.then_some(provider_sess),
+            );
+            return Err(WorldFailure::InvalidScenario(
+                "direct attachment was not acknowledged".into(),
+            ));
         }
-        let DirectGrantMember::Method {
-            id,
+        let DirectGrantScope::Methods {
+            methods,
             fire_and_forget,
-        } = plan.member
+        } = plan.scope
         else {
             return Err(WorldFailure::InvalidScenario(
-                "expected a direct method".into(),
+                "expected a direct method scope".into(),
             ));
         };
-        let methods = BTreeSet::from([id]);
+        // Each 1:1 grant owns a fresh dedicated DirectSubmitCore + DirectProviderCore.
+        self.ecu_a.direct_submit = DirectSubmitCore::new(64 * 1024, 128, 64);
+        self.ecu_a.direct_provider = DirectProviderCore::new();
         if !self.ecu_a.direct_submit.install_grant(
             generation,
             Some(DirectCallerSlot {
                 key,
                 token_handle,
                 methods: methods.clone(),
-                fire_and_forget: fire_and_forget.then_some(id).into_iter().collect(),
+                fire_and_forget,
                 active: true,
-                draining: false,
             }),
         ) {
             self.ecu_a
@@ -312,12 +305,12 @@ impl IntegratedWorld {
         }
         self.ecu_a
             .direct_provider
-            .install_slot(generation, key, methods);
+            .install_slot(generation, key, methods.clone());
         self.record_trace(
             "ecu-a",
             format!("direct_grant:gen={generation}"),
             "direct_attached",
-            format!("send_fds={send_fds} method={id}"),
+            format!("methods={methods:?}"),
         )
     }
 
@@ -382,8 +375,8 @@ impl IntegratedWorld {
         self.oracle.record_call_written(op_label, written_at);
 
         if fire_and_forget {
-            self.ecu_a.direct_submit.record_write_queued(grant_gen);
-            self.ecu_a.direct_submit.record_write_finished(grant_gen);
+            self.ecu_a.direct_submit.record_write_queued();
+            self.ecu_a.direct_submit.record_write_finished();
             self.direct_calls_completed += 1;
             self.oracle
                 .check_call_terminal(
@@ -439,8 +432,8 @@ impl IntegratedWorld {
         fire_and_forget: bool,
         deadline: MonoTime,
     ) -> Result<Option<(u64, DirectGrantKey)>, WorldFailure> {
-        let grants = self.ecu_a.direct_submit.caller_grant_keys();
-        let route = grants.iter().copied().find(|&(generation, key)| {
+        let grant = self.ecu_a.direct_submit.caller_grant_key();
+        let route = grant.filter(|&(generation, key)| {
             self.ecu_a
                 .direct_submit
                 .check_caller_route(generation, key, method, false)
@@ -451,7 +444,7 @@ impl IntegratedWorld {
         if route.is_none() {
             // CallDirect explicitly asks for a direct route. Report the denial
             // rather than silently submitting on a different transport.
-            let action = if grants.is_empty() || self.ecu_a.direct_submit.has_soft_draining() {
+            let action = if grant.is_none() {
                 self.cooperative_direct_denied += 1;
                 "direct_denied_no_grant"
             } else {
@@ -522,71 +515,49 @@ impl IntegratedWorld {
         Ok(Some(direct_op))
     }
 
-    pub(super) fn revoke_local_direct(&mut self, hard_revoke: bool) -> Result<(), WorldFailure> {
-        let (_cnt, _actions) = self.ecu_a.direct_coord.revoke_scope(
-            DirectRevokeScope::All,
-            DirectDetachCode::Cancelled,
-            !hard_revoke,
-        );
-        for (gen_id, key) in self.ecu_a.direct_submit.caller_grant_keys() {
-            if hard_revoke {
-                let (_empty, calls, _acks) = self.ecu_a.direct_submit.detach_grant(gen_id);
-                self.ecu_a.direct_provider.detach_slot(gen_id, true);
-                for direct_op in calls {
-                    if let Some((&op_label, _)) = self
-                        .direct_ops
-                        .iter()
-                        .find(|&(_, &(g, d))| g == gen_id && d == direct_op)
-                    {
-                        self.direct_ops.remove(&op_label);
-                        self.oracle
-                            .check_call_terminal(
-                                self.step_index,
-                                self.now(),
-                                op_label,
-                                OracleCallOutcome::Revoked,
-                                None,
-                                None,
-                            )
-                            .map_err(WorldFailure::Oracle)?;
-                        self.oracle
-                            .release_resource(
-                                self.step_index,
-                                self.now(),
-                                "direct_call_a",
-                                format!("op={op_label}"),
-                                1,
-                            )
-                            .map_err(WorldFailure::Oracle)?;
-                    }
+    pub(super) fn revoke_local_direct(&mut self, _hard_revoke: bool) -> Result<(), WorldFailure> {
+        let (_cnt, _actions) = self
+            .ecu_a
+            .direct_coord
+            .revoke_scope(DirectRevokeScope::All, DirectDetachCode::Cancelled);
+        if let Some((gen_id, key)) = self.ecu_a.direct_submit.caller_grant_key() {
+            let (_, calls, _acks) = self.ecu_a.direct_submit.fail_all();
+            let _ = self.ecu_a.direct_provider.fail_all(false);
+            for direct_op in calls {
+                if let Some((&op_label, _)) = self
+                    .direct_ops
+                    .iter()
+                    .find(|&(_, &(g, d))| g == gen_id && d == direct_op)
+                {
+                    self.direct_ops.remove(&op_label);
+                    self.oracle
+                        .check_call_terminal(
+                            self.step_index,
+                            self.now(),
+                            op_label,
+                            OracleCallOutcome::Revoked,
+                            None,
+                            None,
+                        )
+                        .map_err(WorldFailure::Oracle)?;
+                    self.oracle
+                        .release_resource(
+                            self.step_index,
+                            self.now(),
+                            "direct_call_a",
+                            format!("op={op_label}"),
+                            1,
+                        )
+                        .map_err(WorldFailure::Oracle)?;
                 }
-            } else {
-                let _ = self.ecu_a.direct_submit.begin_soft_drain(gen_id);
-                let _ = self.ecu_a.direct_provider.close_peer_detached(gen_id);
             }
             self.record_trace(
                 "ecu-a",
                 format!("direct_grant:key={}:gen={gen_id}", key.grant_id),
-                if hard_revoke {
-                    "direct_hard_revoke"
-                } else {
-                    "direct_soft_drain"
-                },
+                "direct_revoked",
                 "ok",
             )?;
-            self.finish_direct_drain(gen_id);
         }
         Ok(())
-    }
-
-    pub(super) fn finish_direct_drain(&mut self, generation: u64) {
-        if self
-            .ecu_a
-            .direct_submit
-            .try_complete_soft_drain(generation)
-            .is_some()
-        {
-            self.ecu_a.direct_provider.detach_slot(generation, false);
-        }
     }
 }

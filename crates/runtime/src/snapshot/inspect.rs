@@ -248,35 +248,36 @@ fn check_shard_calls_and_direct(
                         && t.incarnation
                             == ServiceIncarnation(shard.provider_generation(&ep.service))
                 });
-        let member_id = g.member.member_id();
-        let members_ok = match g.member.subscription() {
-            Some(sub) => {
-                shard.registry.registration(sub).is_some_and(|r| {
-                    r.owner == g.caller
-                        && matches!(
-                            &r.kind,
-                            RegistrationKind::Subscribe { service: svc, events, .. }
-                            if svc == &proto_svc && events.contains(&member_id)
-                        )
-                }) && shard.registry.registrations().values().any(|r| {
+        let members_ok = !g.scope.members().is_empty() && match g.scope.subscription() {
+            Some(sub) => shard.registry.registration(sub).is_some_and(|r| {
+                r.owner == g.caller
+                    && matches!(
+                        &r.kind,
+                        RegistrationKind::Subscribe { service: svc, events, .. }
+                        if svc == &proto_svc && g.scope.members().iter().all(|m| events.contains(m))
+                    )
+            }) && g.scope.members().iter().all(|member_id| {
+                shard.registry.registrations().values().any(|r| {
                     r.owner == g.provider
                         && matches!(
                             &r.kind,
                             RegistrationKind::Event { service: svc, event }
-                            if svc == &proto_svc && *event == member_id
+                            if svc == &proto_svc && event == member_id
                         )
                 })
-            }
-            None => shard.registry.registrations().values().any(|r| {
-                r.owner == g.provider
-                    && matches!(
-                        &r.kind,
-                        RegistrationKind::Method { service: svc, method }
-                        if svc == &proto_svc && *method == member_id
-                    )
+            }),
+            None => g.scope.members().iter().all(|member_id| {
+                shard.registry.registrations().values().any(|r| {
+                    r.owner == g.provider
+                        && matches!(
+                            &r.kind,
+                            RegistrationKind::Method { service: svc, method }
+                            if svc == &proto_svc && method == member_id
+                        )
+                })
             }),
         };
-        if g.active_channel().is_none()
+        if !g.is_active()
             || !ep.caller.is_alive()
             || !ep.provider.is_alive()
             || shard.domain_effectively_offline(&ep.service.domain)

@@ -245,11 +245,10 @@ pub struct DirectPeerRef {
 }
 
 /// Control-plane authorization grant for direct peer-to-peer methods or a scoped event subscription.
+/// Each grant owns one dedicated Unix `socketpair` for its entire lifetime (no cross-generation reuse).
 /// Contains no lease TTL or expiry; remains valid until revoked, released, or closed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectGrant {
-    /// First grant generation that opened the shared `(caller, provider, service)` socket.
-    pub channel: u64,
     pub key: GrantKey,
     pub generation: u64,
     pub role: DirectRole,
@@ -557,8 +556,6 @@ pub enum Event {
         key: GrantKey,
         generation: u64,
         reason: Error,
-        #[serde(default)]
-        drain: bool,
     },
 }
 impl std::fmt::Debug for Event {
@@ -636,13 +633,11 @@ impl std::fmt::Debug for Event {
                 key,
                 generation,
                 reason,
-                drain,
             } => f
                 .debug_struct("DirectDetach")
                 .field("key", key)
                 .field("generation", generation)
                 .field("reason", reason)
-                .field("drain", drain)
                 .finish(),
         }
     }

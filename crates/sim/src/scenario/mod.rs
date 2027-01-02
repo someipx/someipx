@@ -560,7 +560,7 @@ pub enum SimAction {
     /// Register a second provider on `0x5678` (cooperative takeover), triggering hard
     /// direct-grant revocation per PR-011.
     AddDirectCoProvider,
-    /// Trigger local direct soft-drain or hard revoke on ECU-A.
+    /// Trigger local direct trace revocation or hard policy revoke on ECU-A.
     DirectControl { hard_revoke: bool },
     /// No-op noise action (used in shrinker tests to verify noise removal & 1-minimality).
     NoopNoise { tag: u32 },

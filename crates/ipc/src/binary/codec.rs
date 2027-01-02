@@ -285,7 +285,6 @@ impl Encoder {
     }
 
     pub(super) fn direct_grant(&mut self, v: &DirectGrant) {
-        self.u64(&v.channel);
         self.grant_key(&v.key);
         self.u64(&v.generation);
         self.direct_role(&v.role);
@@ -538,7 +537,6 @@ impl<'a> Decoder<'a> {
 
     pub(super) fn direct_grant(&mut self) -> io::Result<DirectGrant> {
         Ok(DirectGrant {
-            channel: self.u64()?,
             key: self.grant_key()?,
             generation: self.u64()?,
             role: self.direct_role()?,

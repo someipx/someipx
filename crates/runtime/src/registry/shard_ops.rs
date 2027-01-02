@@ -523,7 +523,6 @@ impl DomainShard {
                 },
                 ErrorCode::Cancelled,
                 "additional local provider",
-                false,
             );
         }
         if let Some(reg) = self.registry.registration(HandleId(handle)) {

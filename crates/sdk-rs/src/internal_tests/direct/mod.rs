@@ -63,7 +63,6 @@ fn make_pair_on_reactor(
         Arc::new(a.into()),
         manager.rejections.clone(),
         Arc::new(AtomicBool::new(true)),
-        None,
     );
     let path = std::env::temp_dir().join(format!(
         "sx-direct-dummy-{}-{}.sock",
@@ -97,14 +96,13 @@ fn make_pair_on_reactor(
                 _ = stop.changed() => break,
                 item = queue.recv() => match item { Some(j) => j, None => break },
             };
-            let generation = job.generation;
             if drain_direct_frame(&writer_conn, &writer_out, job)
                 .await
                 .is_err()
             {
                 break;
             }
-            writer_conn.finish_queued_write(generation);
+            writer_conn.finish_queued_write();
             writer_conn.outstanding.fetch_sub(1, Ordering::Release);
         }
     });
@@ -136,7 +134,6 @@ fn make_live_pair_on_reactor(
         Arc::new(output),
         manager.rejections.clone(),
         Arc::new(AtomicBool::new(true)),
-        None,
     );
     conn.spawn_tasks(&app, rx, &io).unwrap();
     (conn, b, app)
@@ -148,7 +145,5 @@ mod claimed_reply;
 mod e2e_and_post_eof;
 mod fire_and_forget;
 mod framing_and_admission;
-mod grant_drain;
 mod retry_state_and_epipe;
 mod routing_and_events;
-mod shared_channel_churn;

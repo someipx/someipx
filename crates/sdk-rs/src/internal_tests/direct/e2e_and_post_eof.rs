@@ -84,7 +84,6 @@ transport = 'tcp'
         let make_grant = |generation: u64, method: u16| DirectGrant {
             key: test_grant_key(generation),
             generation,
-            channel: 7,
             role: DirectRole::Caller,
             service: ServiceKey {
                 domain: "local".into(),
@@ -120,7 +119,6 @@ transport = 'tcp'
         app.inner
             .direct
             .attach(&app.inner, make_grant(1, 1), Some(Arc::new(local.into())));
-        app.inner.direct.attach(&app.inner, make_grant(2, 2), None);
         let conn = app
             .inner
             .direct
@@ -234,7 +232,6 @@ transport = 'tcp'
                     key: test_grant_key(1),
                     generation: 1,
                     reason: err(ErrorCode::Cancelled, "withdrawn").to_ipc(),
-                    drain: false,
                 },
             );
         }
@@ -242,14 +239,14 @@ transport = 'tcp'
 
         let (id, result) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(id, op);
-        peer.read_exact(&mut h).unwrap();
-        let hdr = decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
-        let mut m = vec![0u8; hdr.body_len];
-        peer.read_exact(&mut m).unwrap();
-        let ack = decode_direct_frame(hdr, &m, Default::default()).unwrap();
         match mode {
             "baseline" => {
                 assert_eq!(result, Ok(b"ping".to_vec()));
+                peer.read_exact(&mut h).unwrap();
+                let hdr = decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
+                let mut m = vec![0u8; hdr.body_len];
+                peer.read_exact(&mut m).unwrap();
+                let ack = decode_direct_frame(hdr, &m, Default::default()).unwrap();
                 assert!(matches!(
                     ack,
                     DirectMessage::ReplyAck {
@@ -261,17 +258,15 @@ transport = 'tcp'
             }
             "hard" => {
                 assert_eq!(result, Err(ErrorCode::Cancelled));
-                assert!(matches!(
-                    ack,
-                    DirectMessage::ReplyAck {
-                        generation: 1,
-                        operation_id,
-                        status: ReplyAckStatus::StaleHandle,
-                    } if operation_id == op
-                ));
+                assert!(conn.is_closed_for_test());
             }
             "timeout" => {
                 assert_eq!(result, Err(ErrorCode::Timeout));
+                peer.read_exact(&mut h).unwrap();
+                let hdr = decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
+                let mut m = vec![0u8; hdr.body_len];
+                peer.read_exact(&mut m).unwrap();
+                let ack = decode_direct_frame(hdr, &m, Default::default()).unwrap();
                 assert!(matches!(
                     ack,
                     DirectMessage::ReplyAck {
@@ -300,7 +295,7 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
     use crate::{Application, Config};
     use someipx_ipc::{ControlResourceRef, DirectPeerRef, Event, ServiceKey};
 
-    for mode in ["soft_only", "hard_detach", "provider_withdraw"] {
+    for mode in ["eof_only", "hard_detach", "provider_withdraw"] {
         let spawn_app = |tag: &str, sess_id: u64| {
             let listener_path = std::env::temp_dir().join(format!(
                 "sx-post-eof-{mode}-{tag}-{}-{}.sock",
@@ -385,7 +380,6 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
         let make_grant = |role: DirectRole| DirectGrant {
             key: test_grant_key(99),
             generation: 99,
-            channel: 1,
             role,
             service: svc_key.clone(),
             minor: 0,
@@ -467,32 +461,30 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
             .provider
             .lock()
             .slot_resources
-            .get(&99)
-            .is_some_and(|s| s.active_ff.load(Ordering::Acquire) < 2)
+            .as_ref()
+            .filter(|(g, _)| *g == 99)
+            .is_some_and(|(_, s)| s.active_ff.load(Ordering::Acquire) < 2)
         {
             assert!(Instant::now() < wait_two);
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        // Soft-drain sole grant -> caller closes socketpair -> provider closes connection
-        // and moves retained FF authority into `ff_draining_conns`.
-        let soft = Event::DirectDetach {
-            key: test_grant_key(99),
-            generation: 99,
-            reason: err(ErrorCode::Cancelled, "trace drain").to_ipc(),
-            drain: true,
-        };
-        prov_app
-            .inner
-            .dispatch(&prov_app.inner.client().inner, soft.clone());
-        caller_app
-            .inner
-            .dispatch(&caller_app.inner.client().inner, soft);
+        // Normal caller release closes the 1:1 socketpair after flushing -> provider
+        // receives EOF, closes connection, and moves retained FF authority into `ff_draining_conns`.
+        prov_app.inner.dispatch(
+            &prov_app.inner.client().inner,
+            Event::DirectDetach {
+                key: test_grant_key(99),
+                generation: 99,
+                reason: err(ErrorCode::StaleHandle, "released").to_ipc(),
+            },
+        );
+        caller_app.inner.direct.revoke_token_grants(99);
 
         let wait_closed = Instant::now() + Duration::from_secs(2);
         loop {
             let st = prov_app.inner.direct.state.lock();
-            let gone = st.grants.is_empty() && st.draining.is_empty();
+            let gone = st.grants.is_empty();
             let tracked = st.ff_draining_conns.contains_key(&(test_grant_key(99), 99));
             drop(st);
             if gone && tracked && prov_conn.closed.load(Ordering::Acquire) {
@@ -510,23 +502,22 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
                         key: test_grant_key(99),
                         generation: 99,
                         reason: err(ErrorCode::Cancelled, "policy tightened").to_ipc(),
-                        drain: false,
                     },
                 );
             }
             "provider_withdraw" => {
                 prov_app.inner.direct.revoke_provider_methods(svc, &[2]);
             }
-            "soft_only" => {}
+            "eof_only" => {}
             _ => unreachable!(),
         }
 
         ff_mode.store(0, Ordering::Release);
         let _ = ff_release_tx.send(());
-        let expected_hits = if mode == "soft_only" { 2 } else { 1 };
+        let expected_hits = if mode == "eof_only" { 2 } else { 1 };
         let wait_done = Instant::now() + Duration::from_secs(2);
         loop {
-            let gates = prov_conn.provider.lock().retained_authority_gates.len();
+            let gates = usize::from(prov_conn.provider.lock().retained_authority_gate.is_some());
             let ff_map = prov_app.inner.direct.state.lock().ff_draining_conns.len();
             if gates == 0 && ff_map == 0 && ff_hits.load(Ordering::Acquire) == expected_hits {
                 break;

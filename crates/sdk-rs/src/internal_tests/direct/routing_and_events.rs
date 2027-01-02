@@ -367,7 +367,6 @@ fn second_control_loss_during_reconnect_drops_grants() {
         &current.inner,
         Event::DirectAttach {
             grant: Box::new(DirectGrant {
-                channel: 1,
                 key: test_grant_key(931),
                 generation: 1,
                 role: DirectRole::Provider,
@@ -413,7 +412,7 @@ fn closed_route_returns_unsent_work_and_removes_route_before_reentry() {
         generation: 1,
     };
     let manager = Arc::new(DirectManager::new("caller".into(), session, test_pools()));
-    let (conn, peer, app) = make_pair_on_reactor(
+    let (conn, _peer, app) = make_pair_on_reactor(
         &manager,
         DirectRole::Caller,
         Session { id: 2, ..session },
@@ -449,20 +448,17 @@ fn closed_route_returns_unsent_work_and_removes_route_before_reentry() {
     manager.routes.write().get_mut(&(100, 1)).unwrap().key = test_grant_key(999);
     assert!(matches!(attempt(), Err(DirectMiss::Err(e)) if e.code == ErrorCode::StaleHandle));
     manager.routes.write().get_mut(&(100, 1)).unwrap().key = key;
-    // Detached slot -> FallbackCentralized (NoRoute with unsent payload).
-    conn.submit.lock().core.detach_grant(1);
+    // Deactivated caller slot -> FallbackCentralized (NoRoute with unsent payload).
+    conn.submit.lock().core.deactivate_caller_slot();
     assert!(matches!(attempt(), Err(DirectMiss::NoRoute(p, _)) if p.as_slice() == b"unsent"));
-    conn.submit.lock().core.install_grant(
-        1,
-        Some(DirectCallerSlot {
-            key: to_proto_grant_key(key),
-            token_handle: HandleId(100),
-            methods: [1].into_iter().collect(),
-            fire_and_forget: Default::default(),
-            active: true,
-            draining: false,
-        }),
+    // Re-install fresh active slot on a fresh connection to verify closed-connection fallback.
+    let (conn, peer, _app) = make_pair_on_reactor(
+        &manager,
+        DirectRole::Caller,
+        Session { id: 2, ..session },
+        "provider",
     );
+    manager.install_test_caller_grant(key, 1, test_service(), vec![1], 100, conn.clone());
     conn.closed.store(true, Ordering::Release);
     assert!(matches!(attempt(), Err(DirectMiss::NoRoute(p, _)) if p.as_slice() == b"unsent"));
     conn.closed.store(false, Ordering::Release);
@@ -500,10 +496,10 @@ fn closed_route_returns_unsent_work_and_removes_route_before_reentry() {
 }
 
 #[test]
-fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_alive() {
+fn direct_attach_without_fd_is_rejected_without_affecting_existing_1to1_grants() {
     use someipx_ipc::{ControlResourceRef, DirectPeerRef, Event, ServiceKey};
     let listener_path = std::env::temp_dir().join(format!(
-        "sx-shared-sock-{}-{}.sock",
+        "sx-reject-nofd-{}-{}.sock",
         std::process::id(),
         NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed)
     ));
@@ -540,8 +536,7 @@ fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_ali
     let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     socket.set_nonblocking(true).unwrap();
     peer.set_nonblocking(true).unwrap();
-    let make_grant = |id: u64, method: u16| DirectGrant {
-        channel: 1,
+    let make_grant = |id: u64, methods: Vec<u16>| DirectGrant {
         key: test_grant_key(id),
         generation: id,
         role: DirectRole::Caller,
@@ -552,7 +547,7 @@ fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_ali
             major: 1,
         },
         minor: 0,
-        methods: vec![method],
+        methods,
         fire_and_forget: vec![],
         subscription: None,
         provider_resource: ControlResourceRef {
@@ -572,209 +567,37 @@ fn shared_socket_reuses_connection_and_single_grant_detach_keeps_peer_grants_ali
     app.inner.dispatch(
         &current.inner,
         Event::DirectAttach {
-            grant: Box::new(make_grant(1, 1)),
+            grant: Box::new(make_grant(1, vec![1, 2])),
             endpoint: Some(Arc::new(socket.into())),
         },
     );
+    assert_eq!(app.inner.direct.grant_count(), 1);
+    assert!(app.inner.direct.route_status(42, 1));
+    assert!(app.inner.direct.route_status(42, 2));
+    let conn = app.inner.direct.routes.read()[&(42, 1)].conn.clone();
+
+    // Descriptor-less DirectAttach is invalid in the 1:1 model and must be rejected.
     app.inner.dispatch(
         &current.inner,
         Event::DirectAttach {
-            grant: Box::new(make_grant(2, 2)),
+            grant: Box::new(make_grant(2, vec![3])),
             endpoint: None,
         },
     );
-    assert_eq!(app.inner.direct.grant_count(), 2);
-    assert!(app.inner.direct.route_status(42, 1));
-    assert!(app.inner.direct.route_status(42, 2));
-    let (conn1, conn2) = {
-        let routes = app.inner.direct.routes.read();
-        (routes[&(42, 1)].conn.clone(), routes[&(42, 2)].conn.clone())
-    };
-    assert!(Arc::ptr_eq(&conn1, &conn2));
+    assert_eq!(app.inner.direct.grant_count(), 1);
+    assert!(!app.inner.direct.route_status(42, 3));
+    assert!(!conn.is_closed_for_test());
 
-    // Attach a pending call on grant 1 and a pending call on grant 2.
-    let (tx1, rx1) = mpsc::channel();
-    let (tx2, rx2) = mpsc::channel();
-    {
-        let mut submit = conn1.submit.lock();
-        submit
-            .insert_call(
-                DIRECT_OP_BIT | 10,
-                PendingDirectCall {
-                    key: test_grant_key(1),
-                    generation: 1,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    deliver: DirectDeliver::TestHook(Box::new(move |_, r| {
-                        tx1.send(r).unwrap();
-                    })),
-                    e2e_check: None,
-                },
-            )
-            .unwrap();
-        submit.core.mark_call_sent(DIRECT_OP_BIT | 10, 1);
-        submit
-            .insert_call(
-                DIRECT_OP_BIT | 20,
-                PendingDirectCall {
-                    key: test_grant_key(2),
-                    generation: 2,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    deliver: DirectDeliver::TestHook(Box::new(move |_, r| {
-                        tx2.send(r).unwrap();
-                    })),
-                    e2e_check: None,
-                },
-            )
-            .unwrap();
-        submit.core.mark_call_sent(DIRECT_OP_BIT | 20, 2);
-    }
-
-    // Revoking grant 1 removes only grant 1 and keeps the shared socket and grant 2 alive.
+    // Revoking the 1:1 grant closes its dedicated socket immediately.
     app.inner.direct.handle_direct_revoke(
         test_grant_key(1),
         1,
-        err(ErrorCode::Cancelled, "method 1 released"),
-        false,
+        err(ErrorCode::Cancelled, "revoked"),
     );
-    assert!(rx1.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
-    assert!(rx2.try_recv().is_err());
-    assert!(!conn1.is_closed_for_test());
+    assert!(conn.is_closed_for_test());
     assert!(!app.inner.direct.route_status(42, 1));
-    assert!(app.inner.direct.route_status(42, 2));
-    assert_eq!(app.inner.direct.grant_count(), 1);
-
-    // Revoking grant 2 (last grant) closes the shared socket and fails grant 2's call.
-    app.inner.direct.handle_direct_revoke(
-        test_grant_key(2),
-        2,
-        err(ErrorCode::Cancelled, "method 2 released"),
-        false,
-    );
-    assert!(rx2.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
-    assert!(conn1.is_closed_for_test());
     assert!(!app.inner.direct.route_status(42, 2));
     assert_eq!(app.inner.direct.grant_count(), 0);
-    drop(peer);
-    drop(app);
-    let _ = server.join();
-}
-
-#[test]
-fn detached_grants_survive_global_id_jumps_and_record_eviction() {
-    use someipx_protocol::direct::{DETACHED_GRANTS_CAPACITY, DetachedGrants};
-    let mut detached = DetachedGrants::default();
-    detached.record(10);
-    detached.record(10 + 10_000);
-    assert!(detached.contains(10));
-    assert!(detached.contains(10_010));
-    assert!(!detached.maybe_evicted(10));
-
-    for i in 1..=DETACHED_GRANTS_CAPACITY as u64 {
-        detached.record(20_000 + i);
-    }
-    assert!(!detached.contains(10));
-    assert!(detached.maybe_evicted(10));
-    assert!(detached.contains(20_000 + DETACHED_GRANTS_CAPACITY as u64));
-    assert!(!detached.maybe_evicted(20_000 + DETACHED_GRANTS_CAPACITY as u64));
-}
-
-#[test]
-fn rejected_incremental_grant_records_generation_on_shared_socket() {
-    use crate::engine::test_support::Peer;
-    use crate::engine::{Reply, ServerMessage};
-    use crate::{Application, Config};
-    use someipx_ipc::{ControlResourceRef, DirectPeerRef, Event, ServiceKey};
-    let listener_path = std::env::temp_dir().join(format!(
-        "someipx-reject-inc-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&listener_path);
-    let listener = std::os::unix::net::UnixListener::bind(&listener_path).unwrap();
-    let server = std::thread::spawn(move || {
-        let mut peer = Peer::accept(
-            &listener,
-            Session {
-                boot: 1,
-                id: 1,
-                generation: 1,
-            },
-        );
-        let req = peer.read().unwrap();
-        peer.write(&ServerMessage::Result {
-            id: req.id,
-            result: Ok(Reply::Accepted),
-        });
-        while peer.read().is_ok() {}
-    });
-    let cfg = Config::from_toml(include_str!("../../../../../examples/sdk-example.toml"))
-        .unwrap()
-        .with_control_timeout(Duration::from_millis(200))
-        .unwrap();
-    let app = Application::connect_blocking(&listener_path, "app", cfg).unwrap();
-    let _ = std::fs::remove_file(&listener_path);
-    let current = app.inner.client();
-    let session = current.session();
-    let provider = Session {
-        id: session.id + 1,
-        ..session
-    };
-    let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    peer.set_nonblocking(true).unwrap();
-    let make_grant = |id: u64, method: u16, token_session: Session| DirectGrant {
-        channel: 77,
-        key: test_grant_key(id),
-        generation: id,
-        role: DirectRole::Caller,
-        service: ServiceKey {
-            domain: "local".into(),
-            service_id: 0x1234,
-            instance_id: 1,
-            major: 1,
-        },
-        minor: 0,
-        methods: vec![method],
-        fire_and_forget: vec![],
-        subscription: None,
-        provider_resource: ControlResourceRef {
-            session: provider,
-            handle: 11,
-        },
-        token_resource: ControlResourceRef {
-            session: token_session,
-            handle: 42,
-        },
-        peer: DirectPeerRef {
-            session: provider,
-            application: "provider".into(),
-        },
-    };
-    let _enter = app.inner.pools.io.handle().unwrap().enter();
-    app.inner.dispatch(
-        &current.inner,
-        Event::DirectAttach {
-            grant: Box::new(make_grant(1, 1, session)),
-            endpoint: Some(Arc::new(socket.into())),
-        },
-    );
-    let conn = app.inner.direct.routes.read()[&(42, 1)].conn.clone();
-    let stale_session = Session {
-        boot: 9,
-        id: 9,
-        generation: 9,
-    };
-    app.inner
-        .direct
-        .attach(&app.inner, make_grant(99, 2, stale_session), None);
-    assert_eq!(
-        conn.submit.lock().core.lookup_incoming(99),
-        DirectIncomingLookup::Detached
-    );
-    assert!(!conn.is_closed_for_test());
     drop(peer);
     drop(app);
     let _ = server.join();

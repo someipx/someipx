@@ -45,14 +45,12 @@ const KIND_REQUEST: u8 = 3;
 const KIND_REPLY: u8 = 4;
 const KIND_REPLY_ACK: u8 = 5;
 const KIND_CANCEL: u8 = 6;
-const KIND_GRANT_DRAINED: u8 = 7;
 
 pub const REQUEST_BODY_LEN: usize = 28;
 pub const REPLY_BODY_LEN: usize = 20;
 pub const REPLY_WITH_CAUSE_BODY_LEN: usize = 21;
 pub const REPLY_ACK_BODY_LEN: usize = 20;
 pub const CANCEL_BODY_LEN: usize = 20;
-pub const GRANT_DRAINED_BODY_LEN: usize = 8;
 
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid direct IPC frame")
@@ -89,11 +87,6 @@ pub enum DirectMessage {
         operation_id: u64,
         deadline_elapsed: bool,
     },
-    /// In-band end-of-generation marker sent on a shared direct socketpair by
-    /// the caller strictly after all in-flight RR/FF frames for `generation`
-    /// have been written, allowing the provider to retire `generation` in FIFO
-    /// order without closing sibling grants on the same socket.
-    GrantDrained { generation: u64 },
 }
 
 impl std::fmt::Debug for DirectMessage {
@@ -156,10 +149,6 @@ impl std::fmt::Debug for DirectMessage {
                 .field("generation", generation)
                 .field("operation_id", operation_id)
                 .field("deadline_elapsed", deadline_elapsed)
-                .finish(),
-            Self::GrantDrained { generation } => f
-                .debug_struct("GrantDrained")
-                .field("generation", generation)
                 .finish(),
         }
     }
@@ -365,11 +354,6 @@ pub fn encode_direct_head(msg: &DirectMessage, out: &mut [u8; 64]) -> io::Result
             out[33..36].fill(0);
             Ok(HEADER_LEN + CANCEL_BODY_LEN)
         }
-        DirectMessage::GrantDrained { generation } => {
-            write_header(out, KIND_GRANT_DRAINED, 0, GRANT_DRAINED_BODY_LEN, 0);
-            out[16..24].copy_from_slice(&generation.to_be_bytes());
-            Ok(HEADER_LEN + GRANT_DRAINED_BODY_LEN)
-        }
     }
 }
 
@@ -436,11 +420,6 @@ pub fn decode_direct_header(
         }
         KIND_CANCEL => {
             if flags != 0 || payload_len != 0 || body_len != CANCEL_BODY_LEN {
-                return Err(bad());
-            }
-        }
-        KIND_GRANT_DRAINED => {
-            if flags != 0 || payload_len != 0 || body_len != GRANT_DRAINED_BODY_LEN {
                 return Err(bad());
             }
         }
@@ -559,14 +538,6 @@ pub fn decode_direct_frame(
                 generation: read_u64(body, 0),
                 operation_id: read_u64(body, 8),
                 deadline_elapsed,
-            }
-        }
-        KIND_GRANT_DRAINED => {
-            if !payload.is_empty() {
-                return Err(bad());
-            }
-            DirectMessage::GrantDrained {
-                generation: read_u64(body, 0),
             }
         }
         _ => return Err(bad()),

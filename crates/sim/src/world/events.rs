@@ -689,7 +689,6 @@ impl IntegratedWorld {
         self.ecu_a
             .direct_submit
             .abort_claimed_reply(grant_gen, direct_op, now);
-        self.finish_direct_drain(grant_gen);
         if matches!(complete, DirectClaimedReplyDecision::ReadyToCommit { .. }) {
             self.direct_ops.remove(&op_label);
             self.direct_calls_completed += 1;

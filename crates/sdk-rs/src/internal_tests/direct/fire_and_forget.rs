@@ -158,7 +158,6 @@ fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions
     socket.set_nonblocking(true).unwrap();
     peer.set_nonblocking(true).unwrap();
     let event_grant = DirectGrant {
-        channel: 91,
         key: test_grant_key(91),
         generation: 91,
         role: DirectRole::Caller,
@@ -240,7 +239,6 @@ fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions
         test_grant_key(91),
         91,
         err(ErrorCode::Cancelled, "direct policy revoked"),
-        false,
     );
     assert_eq!(
         app.event_path(&tok, 32769),
@@ -472,7 +470,6 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
         let (provider_sock, mut caller_sock) = std::os::unix::net::UnixStream::pair().unwrap();
         let key = test_grant_key(401);
         let grant = DirectGrant {
-            channel: 1,
             key,
             generation: 1,
             role: DirectRole::Provider,
@@ -517,8 +514,14 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
         assert_eq!(manager.grant_count(), 1);
 
         // Deliver DirectDetach on control plane BEFORE the reader sees the FF frame + EOF.
-        manager.handle_direct_revoke(key, 1, reason, false);
-        assert_eq!(manager.grant_count(), 0);
+        let is_caller_release = reason.code == ErrorCode::StaleHandle;
+        manager.handle_direct_revoke(key, 1, reason);
+        if is_caller_release {
+            // Kept in `grants` while draining until EOF so hard revocation can still abort it.
+            assert_eq!(manager.grant_count(), 1);
+        } else {
+            assert_eq!(manager.grant_count(), 0);
+        }
 
         let frame_msg = DirectMessage::Request {
             generation: 1,
@@ -534,7 +537,13 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
         let _ = caller_sock.write_all(b"overtaken-ff");
         drop(caller_sock);
 
-        ff_rx.recv_timeout(Duration::from_millis(250)).ok()
+        let out = ff_rx.recv_timeout(Duration::from_millis(250)).ok();
+        let end = Instant::now() + Duration::from_secs(1);
+        while manager.grant_count() != 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(manager.grant_count(), 0);
+        out
     };
 
     assert_eq!(
@@ -583,7 +592,6 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
     );
 
     let make_grant = |grant_id: u64, generation: u64, peer_id: u64, sub_handle: u64| DirectGrant {
-        channel: grant_id,
         key: test_grant_key(grant_id),
         generation,
         role: DirectRole::Provider,
@@ -625,8 +633,8 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
 
     let grant_dead = Arc::new(make_grant(501, 1, 10, 701));
     let grant_live = Arc::new(make_grant(502, 2, 11, 702));
-    conn_dead.submit.lock().grants.insert(1, grant_dead.clone());
-    conn_live.submit.lock().grants.insert(2, grant_live.clone());
+    conn_dead.submit.lock().grant = Some(grant_dead.clone());
+    conn_live.submit.lock().grant = Some(grant_live.clone());
     {
         let mut st = manager.state.lock();
         st.daemon_online = true;

@@ -64,7 +64,7 @@ impl DomainShard {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn expire_direct_attach_fds_instant(
         &mut self,
         global: &GlobalState,
@@ -108,11 +108,8 @@ impl DomainShard {
         scope: DirectRevokeScope<'_>,
         code: ErrorCode,
         reason: &str,
-        drain: bool,
     ) -> usize {
-        let (count, actions) = self
-            .direct
-            .revoke_scope(scope, to_proto_detach_code(&code), drain);
+        let (count, actions) = self.direct.revoke_scope(scope, to_proto_detach_code(&code));
         self.execute_direct_actions(global, actions, reason);
         count
     }
@@ -130,15 +127,6 @@ impl DomainShard {
             std::collections::HashMap::new();
         for action in actions {
             match action {
-                DirectCoordAction::ReleaseHeldFds { key } => {
-                    #[cfg(unix)]
-                    if let Some(ep) = self.direct_endpoints.get_mut(&key) {
-                        ep.provider_fd = None;
-                        ep.caller_fd = None;
-                    }
-                    #[cfg(not(unix))]
-                    let _ = key;
-                }
                 DirectCoordAction::DropEndpoints { key } => {
                     if let Some(ep) = self.direct_endpoints.remove(&key) {
                         // Drop OS FDs immediately upon removal while keeping session refs
@@ -157,7 +145,6 @@ impl DomainShard {
                     key,
                     generation,
                     code,
-                    drain,
                 } => {
                     let ipc_key = from_proto_grant_key(key);
                     let ep = dropped_eps
@@ -179,24 +166,19 @@ impl DomainShard {
                     {
                         global.flight_recorder.record(
                             "direct",
-                            if drain {
-                                "grant_drained"
-                            } else {
-                                "grant_revoked"
-                            },
+                            "grant_revoked",
                             Some(&ep.service.domain),
                             Some(ep.service.service_id),
                             Some(ep.service.instance_id),
                             format!(
-                                "grant={} gen={} drain={drain} reason={reason}",
+                                "grant={} gen={} reason={reason}",
                                 ipc_key.grant_id, generation
                             ),
                         );
                         log::debug!(
                             target: "runtime.direct",
-                            "boot={} event={} grant={} gen={} {} caller={} provider={} drain={drain} reason={reason}",
+                            "boot={} event=grant_revoked grant={} gen={} {} caller={} provider={} reason={reason}",
                             global.boot,
-                            if drain { "grant_drained" } else { "grant_revoked" },
                             ipc_key.grant_id,
                             generation,
                             crate::file_diagnostics::FmtService(&ep.service),
@@ -213,7 +195,6 @@ impl DomainShard {
                                 key: ipc_key,
                                 generation,
                                 reason: err,
-                                drain,
                             },
                         );
                     }
@@ -235,7 +216,7 @@ impl DomainShard {
                 let ep = self.direct_endpoints.get(&key)?;
                 let caller_peer = ep.caller.peer_identity.read();
                 let provider_peer = ep.provider.peer_identity.read();
-                let methods = [g.member.member_id()];
+                let methods: Vec<u16> = g.scope.members().iter().copied().collect();
                 let info = DirectGrantInfo {
                     key: from_proto_grant_key(key),
                     generation: g.generation,
@@ -247,7 +228,7 @@ impl DomainShard {
                     provider_identity: provider_peer.as_ref(),
                     service: &ep.service,
                     methods: &methods,
-                    subscription: g.member.subscription().map(HandleId::raw),
+                    subscription: g.scope.subscription().map(HandleId::raw),
                 };
                 predicate(&info).then_some((key, g.generation))
             })
@@ -257,7 +238,6 @@ impl DomainShard {
             DirectRevokeScope::ExplicitKeys(targets),
             ErrorCode::Cancelled,
             reason,
-            false,
         )
     }
 
@@ -283,34 +263,35 @@ impl DomainShard {
                     return Some((key, g.generation));
                 };
                 let minor = self.service_minor(global, &ep.service).unwrap_or(0);
-                let id = g.member.member_id();
-                let member = match g.member.subscription() {
-                    Some(subscription) => DirectMember::Event {
-                        id,
-                        subscription: subscription.raw(),
-                    },
-                    None => DirectMember::Method {
-                        id,
-                        fire_and_forget: matches!(
-                            self.method_mode(&ep.provider, &ep.service, id),
-                            Ok(true)
-                        ),
-                    },
-                };
-                let allowed = policy
-                    .authorize_direct(&DirectGrantContext {
-                        caller_application: &ep.caller.name,
-                        caller_session: ep.caller.session,
-                        caller_identity,
-                        provider_application: &ep.provider.name,
-                        provider_session: ep.provider.session,
-                        provider_identity,
-                        service: &ep.service,
-                        minor,
-                        member,
-                    })
-                    .is_ok();
-                (!allowed).then_some((key, g.generation))
+                let all_allowed = g.scope.members().iter().all(|&id| {
+                    let member = match g.scope.subscription() {
+                        Some(subscription) => DirectMember::Event {
+                            id,
+                            subscription: subscription.raw(),
+                        },
+                        None => DirectMember::Method {
+                            id,
+                            fire_and_forget: matches!(
+                                self.method_mode(&ep.provider, &ep.service, id),
+                                Ok(true)
+                            ),
+                        },
+                    };
+                    policy
+                        .authorize_direct(&DirectGrantContext {
+                            caller_application: &ep.caller.name,
+                            caller_session: ep.caller.session,
+                            caller_identity,
+                            provider_application: &ep.provider.name,
+                            provider_session: ep.provider.session,
+                            provider_identity,
+                            service: &ep.service,
+                            minor,
+                            member,
+                        })
+                        .is_ok()
+                });
+                (!all_allowed).then_some((key, g.generation))
             })
             .collect();
         self.revoke_direct_scope(
@@ -318,7 +299,6 @@ impl DomainShard {
             DirectRevokeScope::ExplicitKeys(targets),
             ErrorCode::Cancelled,
             reason,
-            false,
         )
     }
 
@@ -334,7 +314,6 @@ impl DomainShard {
             DirectRevokeScope::SessionDisconnect(SessionId(app)),
             ErrorCode::Cancelled,
             &msg,
-            false,
         );
     }
 }

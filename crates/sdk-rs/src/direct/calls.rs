@@ -522,7 +522,6 @@ impl DirectConnection {
                 "direct request cancelled locally; remote execution may have occurred",
             ),
         );
-        self.try_complete_soft_drain(generation);
         Ok(())
     }
 
@@ -568,7 +567,12 @@ impl DirectConnection {
             MethodCompletion,
         )>,
     ) -> Result<(u64, Option<DirectSentCommitter>), Error> {
-        let Some(grant) = submit.grants.get(&generation).cloned() else {
+        let Some(grant) = submit
+            .grant
+            .as_ref()
+            .filter(|g| g.generation == generation)
+            .cloned()
+        else {
             return Err(Self::disconnected_err());
         };
         let id = next_direct_op_id().map_err(|used| {
@@ -840,14 +844,10 @@ impl DirectManager {
     pub(in crate::engine::application) fn cancel(&self, request_id: u64) -> Result<(), Error> {
         let conns: Vec<Arc<DirectConnection>> = {
             let state = self.state.lock();
-            let mut seen = HashSet::new();
             state
                 .grants
                 .values()
-                .chain(state.draining.values())
-                .filter(|g| {
-                    g.role == DirectRole::Caller && seen.insert(Arc::as_ptr(&g.conn) as usize)
-                })
+                .filter(|g| g.role == DirectRole::Caller)
                 .map(|g| g.conn.clone())
                 .collect()
         };

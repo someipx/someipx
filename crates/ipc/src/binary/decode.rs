@@ -307,7 +307,6 @@ pub(super) fn decode_event(d: &mut Decoder<'_>) -> io::Result<Event> {
             key: d.grant_key()?,
             generation: d.u64()?,
             reason: d.error()?,
-            drain: d.bool()?,
         },
         _ => return Err(bad()),
     })

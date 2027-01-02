@@ -176,15 +176,14 @@ impl Runtime {
             window: Some(window),
             direct_pause: Some((Arc::clone(self), service_id, method)),
         };
-        let mut total_drained = 0;
+        let mut total_revoked = 0;
         for index in 0..self.shards.len() {
-            total_drained += self.control(index, move |rt| {
+            total_revoked += self.control(index, move |rt| {
                 rt.shards[index].lock().revoke_direct_scope(
                     &rt.global,
                     someipx_protocol::direct::DirectRevokeScope::ServiceMethodsOnly { service_id },
                     ErrorCode::Cancelled,
                     "trace --include-direct",
-                    true,
                 )
             })?;
         }
@@ -194,11 +193,11 @@ impl Runtime {
             None,
             Some(service_id),
             None,
-            format!("method=0x{method:04x} seconds={seconds} revoked_grants={total_drained}"),
+            format!("method=0x{method:04x} seconds={seconds} revoked_grants={total_revoked}"),
         );
         log::info!(
             target: "runtime.direct",
-            "boot={} event=trace_pause svc=0x{service_id:04x} method=0x{method:04x} seconds={seconds} revoked_grants={total_drained}",
+            "boot={} event=trace_pause svc=0x{service_id:04x} method=0x{method:04x} seconds={seconds} revoked_grants={total_revoked}",
             self.global.boot
         );
         Ok(trace)
@@ -650,7 +649,6 @@ impl Runtime {
             someipx_protocol::direct::DirectRevokeScope::All,
             ErrorCode::Cancelled,
             "daemon stopping",
-            false,
         );
         let terminated = shard.calls.drain_scope(
             someipx_protocol::call::CentralizedCleanupScope::All,

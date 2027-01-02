@@ -645,7 +645,6 @@ impl DomainShard {
                         },
                         ErrorCode::Cancelled,
                         "provider released",
-                        false,
                     );
                 }
                 RegistrationKind::Subscribe { .. } => {
@@ -654,7 +653,6 @@ impl DomainShard {
                         DirectRevokeScope::Subscription(HandleId(handle)),
                         ErrorCode::Cancelled,
                         "subscription released",
-                        false,
                     );
                 }
                 RegistrationKind::Event {
@@ -674,7 +672,6 @@ impl DomainShard {
                         },
                         ErrorCode::Cancelled,
                         "method released",
-                        false,
                     );
                 }
                 _ => {}

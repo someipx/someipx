@@ -123,7 +123,7 @@ impl SimWorld {
                 );
             }
             3 => {
-                // Exercise trace `--include-direct` soft-drain + automatic resume on drop.
+                // Exercise trace `--include-direct` direct revocation + automatic resume on drop.
                 let svc =
                     &self.contracts.sole_services[rng.range(self.contracts.sole_services.len())];
                 if let Ok(win) =

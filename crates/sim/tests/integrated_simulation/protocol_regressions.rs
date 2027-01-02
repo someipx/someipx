@@ -600,15 +600,16 @@ step id=9 advance_us 50000",
 }
 
 #[test]
-fn mixed_direct_grants_route_separately_and_close_to_new_work() {
+fn mixed_direct_grant_shares_token_socketpair_and_revokes_cleanly() {
     let rep = run_timeline(
         "step id=1 start_direct_provider mode=mixed
 step id=2 call_direct op=1 ff=true len=64 timeout_ms=500 rc=0
 step id=3 call_direct op=2 ff=false len=64 timeout_ms=500 rc=0
-step id=4 direct_control hard=false
-step id=5 call_direct op=3 ff=true len=64 timeout_ms=500 rc=0
-step id=6 call_direct op=4 ff=false len=64 timeout_ms=500 rc=0
-step id=7 advance_us 20000",
+step id=4 advance_us 2000
+step id=5 direct_control hard=true
+step id=6 call_direct op=3 ff=true len=64 timeout_ms=500 rc=0
+step id=7 call_direct op=4 ff=false len=64 timeout_ms=500 rc=0
+step id=8 advance_us 20000",
     );
     let generation = |action: &str| {
         rep.trace
@@ -622,7 +623,7 @@ step id=7 advance_us 20000",
             .unwrap()
             .to_owned()
     };
-    assert_ne!(generation("direct_ff_sent"), generation("direct_rr_submit"));
+    assert_eq!(generation("direct_ff_sent"), generation("direct_rr_submit"));
     assert_eq!(rep.call_outcomes[&1], OracleCallOutcome::FfSent);
     assert_eq!(rep.call_outcomes[&2], OracleCallOutcome::ResponseOk);
     assert_eq!(rep.call_outcomes[&3], OracleCallOutcome::Rejected);

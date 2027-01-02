@@ -360,12 +360,9 @@ pub(super) fn event_identity(e: &Event) -> String {
             grant.key.issuer_boot, grant.key.grant_id, grant.generation
         ),
         Event::DirectDetach {
-            key,
-            generation,
-            drain,
-            ..
+            key, generation, ..
         } => format!(
-            "kind=direct_revoke grant_boot={} grant_id={} generation={generation} drain={drain}",
+            "kind=direct_revoke grant_boot={} grant_id={} generation={generation}",
             key.issuer_boot, key.grant_id
         ),
     }

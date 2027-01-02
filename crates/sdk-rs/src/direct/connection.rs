@@ -64,51 +64,21 @@ impl DirectQueued {
 
 /// Execution-layer container around [`DirectSubmitCore`] holding only
 /// non-protocol objects (IPC grant metadata, delivery closures, ACK condvars,
-/// and weak control-session handle).
+/// and weak control-session handle) for one 1:1 direct connection.
 pub(super) struct DirectSubmit {
     origin: Instant,
     pub(super) core: DirectSubmitCore,
-    pub(super) grants: HashMap<u64, Arc<DirectGrant>>,
-    pub(super) soft_draining_reasons: HashMap<u64, (GrantKey, Error)>,
+    pub(super) grant: Option<Arc<DirectGrant>>,
     pub(super) pending_deliveries: HashMap<u64, PendingDirectCall>,
     pub(super) pending_acks: HashMap<u64, Arc<AckCompletion>>,
-    /// Grant generations whose caller-side data frames have finished writing
-    /// and that still owe an in-band FIFO `DirectMessage::GrantDrained` frame
-    /// to the peer. Drained by the writer task without competing for data
-    /// `send_budget` or `send_queue`. Each item is `(generation, written)`.
-    pub(super) pending_grant_drains: VecDeque<(u64, usize)>,
-    /// Generations detached while queued frames of that generation were still
-    /// in `send_queue`; promoted to `pending_grant_drains` once their final
-    /// queued write completes (`outstanding_write_count == 0`).
-    pub(super) deferred_grant_drains: HashSet<u64>,
-    /// True iff the head frame in `send_queue` was partially written by a
-    /// direct `try_write_vectored`, so the writer task must finish that frame
-    /// before emitting any `pending_grant_drains` control frame.
-    pub(super) partial_frame_in_queue: bool,
-    /// True while the writer task has popped one entry from
-    /// `pending_grant_drains` and is actively writing that `GrantDrained` frame.
-    pub(super) in_flight_grant_drain: bool,
-    /// Caller generations that suffered hard authority revocation while still
-    /// having queued frames in `send_queue`; `written == 0` one-way frames for
-    /// these generations fail with the revocation error instead of being sent.
-    pub(super) hard_revoked_writes: HashMap<u64, Error>,
-    /// Deferred socket teardown for a sole-grant normal `local_detach` while
+    /// Deferred socket teardown for normal caller `local_detach` while
     /// already-accepted one-way frames are still flushing from `send_queue`.
     pub(super) deferred_local_close: Option<Error>,
     pub(super) client: Weak<Client>,
 }
 
-pub(super) struct DetachedGrantOutcome {
-    pub(super) is_empty: bool,
-    pub(super) defer_close: bool,
-    pub(super) drain_transport_err: Option<Error>,
-    pub(super) calls: Vec<(u64, PendingDirectCall)>,
-    pub(super) acks: Vec<Arc<AckCompletion>>,
-    pub(super) retained_ff: Option<RetainedFfHandle>,
-}
-
 pub(super) struct DrainedDirectSubmit {
-    pub(super) keys: Vec<(u64, GrantKey)>,
+    pub(super) key: Option<(u64, GrantKey)>,
     pub(super) calls: Vec<(u64, PendingDirectCall)>,
     pub(super) acks: Vec<Arc<AckCompletion>>,
 }
@@ -122,29 +92,12 @@ impl DirectSubmit {
                 DIRECT_PENDING_REQUEST_WEIGHT,
                 DIRECT_PENDING_ACK_WEIGHT,
             ),
-            grants: HashMap::new(),
-            soft_draining_reasons: HashMap::new(),
+            grant: None,
             pending_deliveries: HashMap::new(),
             pending_acks: HashMap::new(),
-            pending_grant_drains: VecDeque::new(),
-            deferred_grant_drains: HashSet::new(),
-            partial_frame_in_queue: false,
-            in_flight_grant_drain: false,
-            hard_revoked_writes: HashMap::new(),
             deferred_local_close: None,
             client: Weak::new(),
         }
-    }
-
-    /// Total caller-side drain obligations currently reserved on this
-    /// connection: installed caller grants + deferred + queued + in-flight
-    /// `GrantDrained` frames. Bounded at `DIRECT_MAX_PENDING_GRANT_DRAINS`.
-    #[inline]
-    pub(super) fn grant_drain_obligations(&self) -> usize {
-        self.grants.len()
-            + self.deferred_grant_drains.len()
-            + self.pending_grant_drains.len()
-            + usize::from(self.in_flight_grant_drain)
     }
 
     #[inline]
@@ -213,19 +166,10 @@ impl DirectSubmit {
                 client.remove_direct_deadline(call.deadline, id)
             }
         }
-        let (keys, call_ids, ack_ids) = self.core.fail_all();
-        self.soft_draining_reasons.clear();
-        self.grants.clear();
-        self.pending_grant_drains.clear();
-        self.deferred_grant_drains.clear();
-        self.partial_frame_in_queue = false;
-        self.in_flight_grant_drain = false;
-        self.hard_revoked_writes.clear();
+        let (key, call_ids, ack_ids) = self.core.fail_all();
+        self.grant = None;
         self.deferred_local_close = None;
-        let keys = keys
-            .into_iter()
-            .map(|(g, k)| (g, from_proto_grant_key(k)))
-            .collect();
+        let key = key.map(|(g, k)| (g, from_proto_grant_key(k)));
         let mut calls = Vec::with_capacity(call_ids.len());
         for id in call_ids {
             if let Some(call) = self.pending_deliveries.remove(&id) {
@@ -238,16 +182,13 @@ impl DirectSubmit {
                 acks.push(ack);
             }
         }
-        DrainedDirectSubmit { keys, calls, acks }
+        DrainedDirectSubmit { key, calls, acks }
     }
 }
 
-/// One daemon-authorized socket pair endpoint.
+/// One daemon-authorized 1:1 socket pair endpoint.
 pub(in crate::engine) struct DirectConnection {
     pub(super) manager: Weak<DirectManager>,
-    pub(super) channel: Option<u64>,
-    pub(super) attached: tokio::sync::Notify,
-    pub(super) control_drain_notify: tokio::sync::Notify,
     pub(super) owner_app: String,
     pub(super) owner_boot: u64,
     pub(super) owner_session: u64,
@@ -284,7 +225,6 @@ impl DirectConnection {
         output: Arc<local_transport::Output>,
         rejections: Arc<RejectionTracker>,
         session_authority_gate: Arc<AtomicBool>,
-        channel: Option<u64>,
     ) -> (Arc<Self>, tokio::sync::mpsc::Receiver<DirectQueued>) {
         let (send_queue, rx) = tokio::sync::mpsc::channel(DIRECT_SEND_QUEUE_ITEMS);
         let (stop, _) = tokio::sync::watch::channel(false);
@@ -292,9 +232,6 @@ impl DirectConnection {
         (
             Arc::new(Self {
                 manager,
-                channel,
-                attached: tokio::sync::Notify::new(),
-                control_drain_notify: tokio::sync::Notify::new(),
                 owner_app,
                 owner_boot,
                 owner_session,
@@ -352,84 +289,7 @@ impl DirectConnection {
                 e2e_effect,
             );
             call.deliver.commit_error(op_id, timeout);
-            self.try_complete_soft_drain(generation);
         }
-    }
-
-    pub(super) fn enqueue_grant_drained_locked(
-        &self,
-        submit: &mut DirectSubmit,
-        generation: u64,
-    ) -> Result<(), Error> {
-        if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if submit
-            .pending_grant_drains
-            .iter()
-            .any(|(g, _)| *g == generation)
-        {
-            return Ok(());
-        }
-        let (head, _) =
-            encode_direct_frame(&DirectMessage::GrantDrained { generation }, IPC_QUEUE_BYTES)
-                .map_err(io_error)?;
-        let mut written = 0usize;
-        if self.outstanding.load(Ordering::Acquire) == 0 {
-            let bytes = head.as_slice();
-            match self.output.try_write_vectored(&[io::IoSlice::new(bytes)]) {
-                Ok(0) => {
-                    return Err(err(
-                        ErrorCode::Transport,
-                        "direct socket write returned zero",
-                    ));
-                }
-                Ok(n) if n == bytes.len() => {
-                    self.maybe_recover_flag(
-                        REJ_GRANT_DRAINS,
-                        ResourceKind::DirectSendQueue,
-                        ResourceCause::ItemsExhausted,
-                    );
-                    return Ok(());
-                }
-                Ok(n) => written = n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => return Err(Error::new(ErrorCode::Transport, e.to_string())),
-            }
-        }
-        self.outstanding.fetch_add(1, Ordering::Release);
-        submit.pending_grant_drains.push_back((generation, written));
-        self.control_drain_notify.notify_one();
-        Ok(())
-    }
-
-    pub(super) fn pop_pending_grant_drain(&self) -> Option<(u64, usize)> {
-        let mut submit = self.submit.lock();
-        if submit.partial_frame_in_queue {
-            return None;
-        }
-        let item = submit.pending_grant_drains.pop_front()?;
-        submit.in_flight_grant_drain = true;
-        Some(item)
-    }
-
-    pub(super) fn finish_grant_drain_write(&self) {
-        self.submit.lock().in_flight_grant_drain = false;
-        self.outstanding.fetch_sub(1, Ordering::AcqRel);
-        self.maybe_recover_flag(
-            REJ_GRANT_DRAINS,
-            ResourceKind::DirectSendQueue,
-            ResourceCause::ItemsExhausted,
-        );
-    }
-
-    pub(super) fn has_ready_grant_drain(&self) -> bool {
-        let submit = self.submit.lock();
-        !submit.partial_frame_in_queue && !submit.pending_grant_drains.is_empty()
     }
 
     pub(super) fn abort_claimed_reply(self: &Arc<Self>, generation: u64, op_id: u64) {
@@ -457,7 +317,6 @@ impl DirectConnection {
             };
             call.deliver.commit_error(op_id, error);
         }
-        self.try_complete_soft_drain(generation);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,10 +499,7 @@ impl DirectConnection {
             Some(c) => QueuedOp::OneWay(Box::new(PendingOneWaySend::new(c))),
             None => op,
         };
-        submit.core.record_write_queued(generation);
-        if written > 0 {
-            submit.partial_frame_in_queue = true;
-        }
+        submit.core.record_write_queued();
         self.outstanding.fetch_add(1, Ordering::Release);
         tx_slot.send(DirectQueued {
             op: queued_op,
@@ -706,7 +562,6 @@ impl DirectConnection {
         let generation = match msg {
             DirectMessage::Cancel { generation, .. }
             | DirectMessage::ReplyAck { generation, .. }
-            | DirectMessage::GrantDrained { generation }
             | DirectMessage::Request { generation, .. }
             | DirectMessage::Reply { generation, .. } => *generation,
         };

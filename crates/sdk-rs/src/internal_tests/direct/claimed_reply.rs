@@ -4,7 +4,7 @@ use super::super::*;
 use super::*;
 
 #[test]
-fn claimed_reply_body_rejection_delivers_once_acks_exhausted_and_completes_soft_drain() {
+fn claimed_reply_body_rejection_delivers_once_and_acks_exhausted() {
     let manager = Arc::new(DirectManager::new(
         "caller".into(),
         Session {
@@ -54,21 +54,10 @@ fn claimed_reply_body_rejection_delivers_once_acks_exhausted_and_completes_soft_
         submit.core.mark_call_sent(op_id, 1);
     }
 
-    // Claim waiter at header decode time, then begin soft-drain BEFORE body finishes.
+    // Claim waiter at header decode time, then fail body receive byte budget ->
+    // delivers single ResourceExhausted error and sends ResourceExhausted ACK.
     let claimed = conn.claim_reply_waiter(1, op_id);
     assert!(matches!(claimed, ClaimedReply::Waiter(_)));
-    conn.begin_caller_soft_drain(
-        test_grant_key(701),
-        1,
-        err(ErrorCode::Cancelled, "trace drain"),
-    );
-    assert!(
-        !conn.is_closed_for_test(),
-        "soft drain must wait while claimed reply is in flight"
-    );
-
-    // Body fails receive byte budget -> delivers single ResourceExhausted error,
-    // sends ResourceExhausted ACK, and dropping ClaimedWaiter finishes soft drain.
     conn.handle_reply(
         1,
         op_id,
@@ -90,10 +79,7 @@ fn claimed_reply_body_rejection_delivers_once_acks_exhausted_and_completes_soft_
     assert_eq!(id, op_id);
     assert_eq!(res.unwrap_err().code, ErrorCode::ResourceExhausted);
     assert!(rx.try_recv().is_err());
-    assert!(
-        conn.is_closed_for_test(),
-        "soft drain must complete once claimed reply drops"
-    );
+    assert_eq!(conn.submit.lock().core.claimed_reply_count(), 0);
 
     let (ack_tx, ack_rx) = mpsc::channel();
     manager.pools.io.handle().unwrap().spawn(async move {
@@ -163,7 +149,7 @@ fn disconnect_while_reply_claimed_delivers_disconnected_once_and_releases_in_fli
 
     // Claim waiter, then connection fails before body completes -> reader drops ClaimedWaiter.
     let claimed = conn.claim_reply_waiter(1, op_id);
-    assert_eq!(conn.submit.lock().core.in_flight_reply_count(1), 1);
+    assert_eq!(conn.submit.lock().core.claimed_reply_count(), 1);
     conn.fail_all("read_error", DirectConnection::disconnected_err());
     drop(claimed);
 
@@ -171,7 +157,7 @@ fn disconnect_while_reply_claimed_delivers_disconnected_once_and_releases_in_fli
     assert_eq!(id, op_id);
     assert_eq!(res.unwrap_err().code, ErrorCode::Disconnected);
     assert!(rx.try_recv().is_err());
-    assert_eq!(conn.submit.lock().core.in_flight_reply_count(1), 0);
+    assert_eq!(conn.submit.lock().core.claimed_reply_count(), 0);
 }
 
 #[test]
@@ -323,8 +309,6 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
     for mode in [
         "control_then_revoke",
         "claimed_hard_revoke",
-        "pending_soft_then_hard",
-        "claimed_soft_then_hard",
         "claimed_timeout_blocked_body",
         "claimed_eof_after_timeout",
     ] {
@@ -376,7 +360,6 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         let make_grant = |generation: u64, method: u16| DirectGrant {
             key: test_grant_key(generation),
             generation,
-            channel: 7,
             role: DirectRole::Caller,
             service: ServiceKey {
                 domain: "local".into(),
@@ -412,7 +395,6 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         app.inner
             .direct
             .attach(&app.inner, make_grant(1, 1), Some(Arc::new(local.into())));
-        app.inner.direct.attach(&app.inner, make_grant(2, 2), None);
         let conn = app
             .inner
             .direct
@@ -481,12 +463,10 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         )
         .unwrap();
 
-        if !mode.starts_with("pending") {
-            peer.write_all(head.as_slice()).unwrap();
-            while conn.submit.lock().core.in_flight_reply_count(1) != 1 {
-                assert!(started.elapsed() < Duration::from_secs(1));
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        peer.write_all(head.as_slice()).unwrap();
+        while conn.submit.lock().core.claimed_reply_count() != 1 {
+            assert!(started.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(1));
         }
 
         if mode == "control_then_revoke" {
@@ -494,16 +474,6 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
             let (id, res, _) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(id, op);
             assert_eq!(res, Ok(vec![42]));
-            // Hard revoke AFTER commit must NOT overwrite or double-deliver.
-            app.inner.dispatch(
-                &current.inner,
-                Event::DirectDetach {
-                    key: test_grant_key(1),
-                    generation: 1,
-                    reason: err(ErrorCode::Cancelled, "post-commit revoke").to_ipc(),
-                    drain: false,
-                },
-            );
             let mut h = [0u8; 16];
             peer.read_exact(&mut h).unwrap();
             let hdr = someipx_ipc::direct::decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
@@ -519,57 +489,31 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
                     status: ReplyAckStatus::Accepted,
                 } if operation_id == op
             ));
-        } else if mode.contains("hard") {
-            if mode.contains("soft") {
-                app.inner.dispatch(
-                    &current.inner,
-                    Event::DirectDetach {
-                        key: test_grant_key(1),
-                        generation: 1,
-                        reason: err(ErrorCode::Cancelled, "soft drain").to_ipc(),
-                        drain: true,
-                    },
-                );
-            }
+            // Revoke AFTER commit closes the 1:1 socket and must NOT overwrite or double-deliver.
+            app.inner.dispatch(
+                &current.inner,
+                Event::DirectDetach {
+                    key: test_grant_key(1),
+                    generation: 1,
+                    reason: err(ErrorCode::Cancelled, "post-commit revoke").to_ipc(),
+                },
+            );
+            assert!(conn.is_closed_for_test());
+        } else if mode == "claimed_hard_revoke" {
             app.inner.dispatch(
                 &current.inner,
                 Event::DirectDetach {
                     key: test_grant_key(1),
                     generation: 1,
                     reason: err(ErrorCode::Cancelled, "hard revoke").to_ipc(),
-                    drain: false,
                 },
             );
             assert!(!app.inner.direct.route_status(42, 1));
-            assert!(
-                app.inner.direct.route_status(42, 2),
-                "sibling grant on shared channel must remain active"
-            );
-            if mode.starts_with("pending") {
-                peer.write_all(head.as_slice()).unwrap();
-            }
-            peer.write_all(&body).unwrap();
+            assert!(conn.is_closed_for_test());
+            let _ = peer.write_all(&body);
             let (id, res, _) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(id, op);
             assert_eq!(res, Err(ErrorCode::Cancelled));
-            let mut h = [0u8; 16];
-            peer.read_exact(&mut h).unwrap();
-            let hdr = someipx_ipc::direct::decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
-            let mut bytes = vec![0u8; hdr.body_len];
-            peer.read_exact(&mut bytes).unwrap();
-            let ack =
-                someipx_ipc::direct::decode_direct_frame(hdr, &bytes, Default::default()).unwrap();
-            assert!(
-                matches!(
-                    ack,
-                    DirectMessage::ReplyAck {
-                        generation: 1,
-                        operation_id,
-                        status: ReplyAckStatus::StaleHandle,
-                    } if operation_id == op
-                ),
-                "mode={mode} expected StaleHandle ACK, got {ack:?}"
-            );
         } else {
             // Timeout while body is stalled: caller receives Timeout at original deadline
             // BEFORE body or EOF ever arrives!
@@ -594,7 +538,7 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         );
         assert_eq!(conn.submit.lock().pending_deliveries.len(), 0);
         assert_eq!(conn.submit.lock().core.pending_bytes(), 0);
-        assert_eq!(conn.submit.lock().core.in_flight_reply_count(1), 0);
+        assert_eq!(conn.submit.lock().core.claimed_reply_count(), 0);
         drop(peer);
         drop(app);
         let _ = server.join();

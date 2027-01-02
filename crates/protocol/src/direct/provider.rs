@@ -1,6 +1,6 @@
 use super::types::DirectGrantKey;
 use crate::call::SeenWindow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Admission result when a direct Request arrives at the provider I/O reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,10 +24,11 @@ pub enum DirectProviderFinalAdmit {
     Reject { return_code: u8 },
 }
 
-/// Pure-data state of one provider-side direct grant slot.
+/// Pure-data state of the single provider-side direct grant slot on a 1:1 connection.
 #[derive(Clone, Debug)]
 pub struct DirectProviderSlotCore {
     pub key: DirectGrantKey,
+    pub generation: u64,
     pub methods: BTreeSet<u16>,
     pub open: bool,
     pub caller_detached: bool,
@@ -37,9 +38,10 @@ pub struct DirectProviderSlotCore {
 }
 
 impl DirectProviderSlotCore {
-    pub fn new(key: DirectGrantKey, methods: BTreeSet<u16>, open: bool) -> Self {
+    pub fn new(generation: u64, key: DirectGrantKey, methods: BTreeSet<u16>, open: bool) -> Self {
         Self {
             key,
+            generation,
             methods,
             open,
             caller_detached: false,
@@ -49,8 +51,9 @@ impl DirectProviderSlotCore {
         }
     }
 
-    /// Soft peer detach (caller closed token/socket): closes RR (`open = false`),
-    /// preserves already-transmitted FF draining unless hard-revoked.
+    /// Normal peer close (caller released token or closed socket): closes RR
+    /// (`open = false`), while allowing already-buffered FF frames on the 1:1
+    /// Unix stream to finish draining until EOF unless hard authority revocation occurs.
     pub fn close_peer_detached(&mut self) {
         self.open = false;
         if !self.authority_revoked {
@@ -58,7 +61,7 @@ impl DirectProviderSlotCore {
         }
     }
 
-    /// Hard authority revocation: ALWAYS overrides prior soft peer-detach drain!
+    /// Hard authority revocation: ALWAYS overrides prior peer-detach FF draining.
     pub fn close_authority_revoked(&mut self) {
         self.open = false;
         self.caller_detached = false;
@@ -74,11 +77,11 @@ impl DirectProviderSlotCore {
     }
 }
 
-/// Pure-data state machine for one SDK `DirectConnection`'s provider side.
+/// Pure-data state machine for one 1:1 SDK `DirectConnection`'s provider side.
 #[derive(Default, Debug)]
 pub struct DirectProviderCore {
     closed: bool,
-    slots: BTreeMap<u64, DirectProviderSlotCore>,
+    slot: Option<DirectProviderSlotCore>,
 }
 
 impl DirectProviderCore {
@@ -93,22 +96,25 @@ impl DirectProviderCore {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.slot.is_none()
     }
 
     pub fn install_slot(&mut self, generation: u64, key: DirectGrantKey, methods: BTreeSet<u16>) {
-        self.slots
-            .insert(generation, DirectProviderSlotCore::new(key, methods, true));
+        self.slot = Some(DirectProviderSlotCore::new(generation, key, methods, true));
     }
 
     pub fn record_cancel(&mut self, generation: u64, op_id: u64) {
-        if let Some(slot) = self.slots.get_mut(&generation) {
+        if let Some(slot) = self.slot.as_mut()
+            && slot.generation == generation
+        {
             slot.cancelled.record(op_id);
         }
     }
 
     pub fn close_peer_detached(&mut self, generation: u64) -> bool {
-        if let Some(slot) = self.slots.get_mut(&generation) {
+        if let Some(slot) = self.slot.as_mut()
+            && slot.generation == generation
+        {
             slot.close_peer_detached();
             true
         } else {
@@ -116,33 +122,15 @@ impl DirectProviderCore {
         }
     }
 
-    pub fn detach_slot(&mut self, generation: u64, revoke_authority: bool) -> bool {
-        if let Some(mut slot) = self.slots.remove(&generation) {
-            if revoke_authority {
-                slot.close_authority_revoked();
-            } else {
-                slot.close_peer_detached();
-            }
-        }
-        self.slots.is_empty()
-    }
-
-    pub fn fail_all(&mut self, peer_closed: bool) -> Vec<(u64, DirectGrantKey)> {
+    pub fn fail_all(&mut self, peer_closed: bool) -> Option<(u64, DirectGrantKey)> {
         self.closed = true;
-        let keys: Vec<(u64, DirectGrantKey)> = self
-            .slots
-            .iter_mut()
-            .map(|(&g, slot)| {
-                if peer_closed {
-                    slot.close_peer_detached();
-                } else {
-                    slot.close_authority_revoked();
-                }
-                (g, slot.key)
-            })
-            .collect();
-        self.slots.clear();
-        keys
+        let mut slot = self.slot.take()?;
+        if peer_closed {
+            slot.close_peer_detached();
+        } else {
+            slot.close_authority_revoked();
+        }
+        Some((slot.generation, slot.key))
     }
 
     /// Initial admission check on receiving a direct Request frame.
@@ -159,7 +147,7 @@ impl DirectProviderCore {
         handler_available: bool,
     ) -> DirectProviderAdmit {
         use someipx_wire::protocol::return_code;
-        let Some(slot) = self.slots.get_mut(&generation) else {
+        let Some(slot) = self.slot.as_mut().filter(|s| s.generation == generation) else {
             return DirectProviderAdmit::Reject {
                 return_code: return_code::NOT_READY,
             };
@@ -212,7 +200,7 @@ impl DirectProviderCore {
             if !authority_gate_open || expired || !handler_still_admitted {
                 return DirectProviderFinalAdmit::DropSilent;
             }
-            if let Some(slot) = self.slots.get(&generation)
+            if let Some(slot) = self.slot.as_ref().filter(|s| s.generation == generation)
                 && (slot.authority_revoked
                     || slot.key != expected_key
                     || !slot.methods.contains(&method)
@@ -227,7 +215,7 @@ impl DirectProviderCore {
                 return_code: return_code::NOT_READY,
             };
         }
-        let Some(slot) = self.slots.get(&generation) else {
+        let Some(slot) = self.slot.as_ref().filter(|s| s.generation == generation) else {
             return DirectProviderFinalAdmit::Reject {
                 return_code: return_code::NOT_READY,
             };

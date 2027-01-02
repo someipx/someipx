@@ -357,10 +357,9 @@ impl Inner {
                 key,
                 generation,
                 reason,
-                drain,
             } => {
                 self.direct
-                    .handle_direct_revoke(key, generation, reason.into(), drain);
+                    .handle_direct_revoke(key, generation, reason.into());
             }
             Event::InspectCallback { token } => self.dispatch_inspect_callback(&client, token),
             Event::Service {

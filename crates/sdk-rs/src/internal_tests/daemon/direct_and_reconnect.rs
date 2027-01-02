@@ -107,9 +107,9 @@ fn direct_ff_and_event_without_rr_auto_direct_and_granular_unsubscribe() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(provider.direct_connection_count_for_test(), 2);
-    assert_eq!(caller_direct.direct_connection_count_for_test(), 1);
-    assert_eq!(caller_central.direct_connection_count_for_test(), 1);
+    assert_eq!(provider.direct_connection_count_for_test(), 4);
+    assert_eq!(caller_direct.direct_connection_count_for_test(), 2);
+    assert_eq!(caller_central.direct_connection_count_for_test(), 2);
     assert_eq!(
         caller_direct.method_path(&tok_direct, 2).route,
         MethodRoute::DirectOnline
@@ -193,7 +193,7 @@ fn direct_ff_and_event_without_rr_auto_direct_and_granular_unsubscribe() {
         assert!(Instant::now() < deadline, "event grant did not detach");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(provider.direct_connection_count_for_test(), 2);
+    assert_eq!(provider.direct_connection_count_for_test(), 3);
     assert_eq!(caller_direct.direct_connection_count_for_test(), 1);
     assert_eq!(
         caller_direct.method_path(&tok_direct, 2).route,
@@ -228,7 +228,7 @@ fn direct_ff_and_event_without_rr_auto_direct_and_granular_unsubscribe() {
 }
 
 #[test]
-fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
+fn direct_four_clients_1to1_concurrency_and_reconnect_fallback() {
     let sock = unique_path("sx-direct-4c", "sock");
     let mut daemon = daemon_spawn(&sock);
     let svc = ServiceId {
@@ -307,11 +307,12 @@ fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
         .wait_blocking(WAIT)
         .unwrap();
 
-    // All 4 clients attach all 4 members (16 grants on provider, 4 per client)
-    // while sharing exactly 1 socketpair per (caller, provider, service)!
+    // All 4 clients attach 1 Methods grant (covering methods 1, 2, 3) and
+    // 1 Events grant (covering 0x8001): 2 grants / 2 dedicated 1:1 socketpairs per client
+    // (8 grants / 8 connections on provider).
     let deadline = Instant::now() + WAIT;
-    while provider.direct_grant_count_for_test() < 16
-        || clients.iter().any(|c| c.direct_grant_count_for_test() < 4)
+    while provider.direct_grant_count_for_test() < 8
+        || clients.iter().any(|c| c.direct_grant_count_for_test() < 2)
     {
         assert!(
             Instant::now() < deadline,
@@ -320,9 +321,9 @@ fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(provider.direct_connection_count_for_test(), 4);
+    assert_eq!(provider.direct_connection_count_for_test(), 8);
     for c in &clients {
-        assert_eq!(c.direct_connection_count_for_test(), 1);
+        assert_eq!(c.direct_connection_count_for_test(), 2);
     }
     // 4 concurrent clients submit 40 unpaced serialized FF calls each (160 total)
     // alongside RR calls; expand provider test slots beyond the 64-invocation
@@ -414,11 +415,11 @@ fn direct_four_clients_shared_socket_concurrency_and_reconnect_fallback() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // Drop client-0's subscription and verify RR methods 1 & 3 stay direct on same connection.
+    // Drop client-0's subscription and verify RR methods 1 & 3 stay direct on its 1:1 methods socket.
     drop(subs.remove(0));
     clients[0].unsubscribe(&tokens[0], 0x8001).unwrap();
     let deadline = Instant::now() + WAIT;
-    while clients[0].direct_grant_count_for_test() != 3 {
+    while clients[0].direct_grant_count_for_test() != 1 {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }

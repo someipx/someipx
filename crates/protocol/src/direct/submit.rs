@@ -5,54 +5,9 @@ use crate::call::{
 };
 use crate::id::HandleId;
 use crate::time::{FineMonoTime, MonoTime};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 
-/// Bounded connection-local detached-grant history (immune to global grant_id jumps).
-pub const DETACHED_GRANTS_CAPACITY: usize = 4096;
-
-#[derive(Default, Clone, Debug)]
-pub struct DetachedGrants {
-    order: VecDeque<u64>,
-    set: HashSet<u64>,
-    evicted_max: Option<u64>,
-}
-
-impl DetachedGrants {
-    pub fn record(&mut self, generation: u64) {
-        if !self.set.insert(generation) {
-            return;
-        }
-        if self.order.len() >= DETACHED_GRANTS_CAPACITY
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.set.remove(&oldest);
-            self.evicted_max = Some(self.evicted_max.map_or(oldest, |m| m.max(oldest)));
-        }
-        self.order.push_back(generation);
-    }
-
-    #[inline]
-    pub fn contains(&self, generation: u64) -> bool {
-        self.set.contains(&generation)
-    }
-
-    #[inline]
-    pub fn maybe_evicted(&self, generation: u64) -> bool {
-        self.evicted_max.is_some_and(|max| generation <= max)
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.set.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.set.is_empty()
-    }
-}
-
-/// Caller-side direct grant slot metadata.
+/// Caller-side direct grant slot metadata on a 1:1 connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectCallerSlot {
     pub key: DirectGrantKey,
@@ -60,7 +15,6 @@ pub struct DirectCallerSlot {
     pub methods: BTreeSet<u16>,
     pub fire_and_forget: BTreeSet<u16>,
     pub active: bool,
-    pub draining: bool,
 }
 
 /// Uncommitted route-selection decision (`try_submit_call`).
@@ -68,7 +22,7 @@ pub struct DirectCallerSlot {
 pub enum DirectRouteDecision {
     /// Route admitted; proceed to submit on this direct connection (no replay after this).
     Admit { is_ff: bool },
-    /// Route closed/draining before any write or E2E TX state advance: legal centralized fallback.
+    /// Route closed before any write or E2E TX state advance: legal centralized fallback.
     FallbackCentralized,
     /// Route closed after E2E TX state already advanced: fail without replay.
     RejectClosedAfterE2e,
@@ -89,8 +43,8 @@ pub struct DirectPendingCallCore {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectClaimDecision {
     /// Request was fully written; waiter moved from `Waiting` -> `Claimed` while
-    /// remaining in `pending_calls` so timeout, hard revocation, cancellation,
-    /// and disconnect still retain termination authority until actual commit.
+    /// remaining in `pending_calls` so timeout, revocation, cancellation, and
+    /// disconnect still retain termination authority until actual commit.
     Claimed { key: DirectGrantKey },
     /// Reply arrived before full request write completed; waiter left intact.
     Early,
@@ -110,8 +64,8 @@ pub enum DirectAckStatus {
 /// Decision produced when finalizing a claimed reply body under `submit` lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectClaimedReplyDecision {
-    /// Call was already terminated while reading the reply body (timeout, hard
-    /// revoke, cancel, or disconnect). Never deliver again; reply `StaleHandle`.
+    /// Call was already terminated while reading the reply body (timeout, revoke,
+    /// cancel, or disconnect). Never deliver again; reply `StaleHandle`.
     AlreadyTerminated { ack: DirectAckStatus },
     /// Receive budget rejected body bytes before full read.
     BodyRejected { ack: DirectAckStatus },
@@ -155,15 +109,7 @@ pub enum DirectQueuedWriteCheck {
     },
 }
 
-/// Lookup result for an incoming direct Request frame on a shared channel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirectIncomingLookup {
-    Active,
-    Detached,
-    Missing { evicted: bool },
-}
-
-/// Pure-data state machine for one SDK `DirectConnection`'s submit/reply/ack side.
+/// Pure-data state machine for one 1:1 SDK `DirectConnection`'s submit/reply/ack side.
 #[derive(Debug)]
 pub struct DirectSubmitCore {
     max_pending_bytes: usize,
@@ -171,12 +117,9 @@ pub struct DirectSubmitCore {
     ack_weight: usize,
     pending_bytes: usize,
     closed: bool,
-    pub(super) attached_grants: BTreeSet<u64>,
-    detached: DetachedGrants,
-    pub(super) caller_slots: BTreeMap<u64, DirectCallerSlot>,
-    pub(super) soft_draining: BTreeSet<u64>,
-    pub(super) outstanding_writes: BTreeMap<u64, usize>,
-    in_flight_replies: BTreeMap<u64, usize>,
+    generation: Option<u64>,
+    caller_slot: Option<DirectCallerSlot>,
+    outstanding_writes: usize,
     pub(super) pending_calls: HashMap<u64, DirectPendingCallCore>,
     pub(super) pending_acks: HashMap<u64, DirectPendingAckCore>,
 }
@@ -189,41 +132,25 @@ impl DirectSubmitCore {
             ack_weight,
             pending_bytes: 0,
             closed: false,
-            attached_grants: BTreeSet::new(),
-            detached: DetachedGrants::default(),
-            caller_slots: BTreeMap::new(),
-            soft_draining: BTreeSet::new(),
-            outstanding_writes: BTreeMap::new(),
-            in_flight_replies: BTreeMap::new(),
+            generation: None,
+            caller_slot: None,
+            outstanding_writes: 0,
             pending_calls: HashMap::new(),
             pending_acks: HashMap::new(),
         }
     }
 
-    pub fn record_write_queued(&mut self, generation: u64) {
-        *self.outstanding_writes.entry(generation).or_insert(0) += 1;
+    pub fn record_write_queued(&mut self) {
+        self.outstanding_writes = self.outstanding_writes.saturating_add(1);
     }
 
-    pub fn record_write_finished(&mut self, generation: u64) {
-        if let Some(count) = self.outstanding_writes.get_mut(&generation) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.outstanding_writes.remove(&generation);
-            }
-        }
+    pub fn record_write_finished(&mut self) {
+        self.outstanding_writes = self.outstanding_writes.saturating_sub(1);
     }
 
     #[inline]
-    pub fn outstanding_write_count(&self, generation: u64) -> usize {
+    pub fn outstanding_writes(&self) -> usize {
         self.outstanding_writes
-            .get(&generation)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    #[inline]
-    pub fn has_any_outstanding_writes(&self) -> bool {
-        !self.outstanding_writes.is_empty()
     }
 
     #[inline]
@@ -237,55 +164,43 @@ impl DirectSubmitCore {
     }
 
     #[inline]
-    pub fn in_flight_reply_count(&self, generation: u64) -> usize {
-        self.in_flight_replies
-            .get(&generation)
-            .copied()
-            .unwrap_or(0)
+    pub fn claimed_reply_count(&self) -> usize {
+        self.pending_calls
+            .values()
+            .filter(|call| call.slot.termination == TerminationState::Claimed)
+            .count()
     }
 
     #[inline]
-    pub fn has_soft_draining(&self) -> bool {
-        !self.soft_draining.is_empty()
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    #[inline]
+    pub fn matches_generation(&self, generation: u64) -> bool {
+        !self.closed && self.generation == Some(generation)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.attached_grants.is_empty()
-            && self.caller_slots.is_empty()
+        self.generation.is_none()
+            && self.caller_slot.is_none()
             && self.pending_calls.is_empty()
             && self.pending_acks.is_empty()
     }
 
-    pub fn record_detached(&mut self, generation: u64) {
-        self.detached.record(generation);
-    }
-
+    /// Install the single grant owned by this 1:1 connection.
     pub fn install_grant(
         &mut self,
         generation: u64,
         caller_slot: Option<DirectCallerSlot>,
     ) -> bool {
-        if self.closed {
+        if self.closed || self.generation.is_some() {
             return false;
         }
-        self.attached_grants.insert(generation);
-        if let Some(slot) = caller_slot {
-            self.caller_slots.insert(generation, slot);
-        }
+        self.generation = Some(generation);
+        self.caller_slot = caller_slot;
         true
-    }
-
-    pub fn lookup_incoming(&self, generation: u64) -> DirectIncomingLookup {
-        if self.attached_grants.contains(&generation) {
-            DirectIncomingLookup::Active
-        } else if self.detached.contains(generation) {
-            DirectIncomingLookup::Detached
-        } else {
-            DirectIncomingLookup::Missing {
-                evicted: self.detached.maybe_evicted(generation),
-            }
-        }
     }
 
     /// Evaluate uncommitted caller route selection (`try_submit_call`).
@@ -296,11 +211,11 @@ impl DirectSubmitCore {
         method: u16,
         e2e_already_prepared: bool,
     ) -> DirectRouteDecision {
-        let slot = self.caller_slots.get(&generation);
-        if self.closed
-            || slot.is_none()
-            || (!e2e_already_prepared && slot.is_some_and(|s| s.draining))
-        {
+        let slot = self
+            .caller_slot
+            .as_ref()
+            .filter(|_| self.generation == Some(generation));
+        if self.closed || slot.is_none() {
             return if e2e_already_prepared {
                 DirectRouteDecision::RejectClosedAfterE2e
             } else {
@@ -407,10 +322,6 @@ impl DirectSubmitCore {
 
     /// Atomically check `sent == true` and transition a waiting RR call to
     /// `TerminationState::Claimed` at Reply header decode time.
-    ///
-    /// Keeps the call inside `pending_calls` so timeout, hard revocation,
-    /// cancellation, and disconnect retain full termination authority until
-    /// [`Self::complete_claimed_reply`] commits an outcome.
     pub fn claim_reply_waiter(&mut self, generation: u64, op_id: u64) -> DirectClaimDecision {
         let Some(call) = self.pending_calls.get_mut(&op_id) else {
             return DirectClaimDecision::Missing;
@@ -420,10 +331,7 @@ impl DirectSubmitCore {
         }
         let key = call.key;
         match call.slot.claim_for_reply(None) {
-            Ok(()) => {
-                *self.in_flight_replies.entry(generation).or_insert(0) += 1;
-                DirectClaimDecision::Claimed { key }
-            }
+            Ok(()) => DirectClaimDecision::Claimed { key },
             Err(CallEventReject::BeforeSendCompleted) => DirectClaimDecision::Early,
             Err(_) => DirectClaimDecision::Missing,
         }
@@ -431,9 +339,7 @@ impl DirectSubmitCore {
 
     /// Non-mutating pre-check for a claimed reply after its body finishes
     /// reading, BEFORE releasing the submit lock to run E2E inspection and
-    /// result-capacity reservation. Keeps the call in `pending_calls` so
-    /// timeout, hard revocation, cancellation, and disconnect retain full
-    /// termination authority until [`Self::complete_claimed_reply`] commits.
+    /// result-capacity reservation.
     pub fn inspect_claimed_reply(
         &self,
         generation: u64,
@@ -479,9 +385,6 @@ impl DirectSubmitCore {
 
     /// Finalize a claimed reply after the body bytes finish arriving (or fail
     /// receive budget) and any E2E / result-budget preparation completes.
-    /// Atomically checks whether the call is still `Claimed` (not already
-    /// terminated by timeout, hard revocation, cancel, or disconnect),
-    /// removes it on commit/failure, and enforces deadline + [`validate_reply_header`].
     pub fn complete_claimed_reply(
         &mut self,
         generation: u64,
@@ -535,23 +438,13 @@ impl DirectSubmitCore {
         }
     }
 
-    /// Release one claimed-reply guard when the reader finishes or drops early
-    /// (e.g. peer EOF mid-body). If the call is still `Claimed` (not already
-    /// terminated by `complete_claimed_reply`, timeout, cancel, or revoke),
-    /// removes it and returns the single terminal decision (normalizing to
-    /// `Timeout` if `now >= deadline`, otherwise `Disconnected`).
+    /// Release one claimed-reply guard when the reader finishes or drops early.
     pub fn abort_claimed_reply(
         &mut self,
         generation: u64,
         op_id: u64,
         now: MonoTime,
     ) -> Option<(TerminalKind, E2eTimeoutEffect)> {
-        if let Some(count) = self.in_flight_replies.get_mut(&generation) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.in_flight_replies.remove(&generation);
-            }
-        }
         let still_claimed = self.pending_calls.get(&op_id).is_some_and(|c| {
             c.generation == generation && c.slot.termination == TerminationState::Claimed
         });
@@ -659,89 +552,28 @@ impl DirectSubmitCore {
         }
     }
 
-    pub fn begin_soft_drain(&mut self, generation: u64) -> bool {
-        if self.closed {
-            return false;
-        }
-        if let Some(slot) = self.caller_slots.get_mut(&generation) {
-            slot.draining = true;
-        }
-        self.soft_draining.insert(generation);
-        true
+    pub fn caller_grant_key(&self) -> Option<(u64, DirectGrantKey)> {
+        let gen_id = self.generation?;
+        let slot = self.caller_slot.as_ref()?;
+        Some((gen_id, slot.key))
     }
 
-    /// Check whether a soft-draining generation has zero per-generation
-    /// outstanding writes, zero claimed replies in flight, zero pending calls,
-    /// and zero pending acks. Returns `Some((submit_now_empty, still_other_soft_draining))`
-    /// when complete.
-    pub fn try_complete_soft_drain(&mut self, generation: u64) -> Option<(bool, bool)> {
-        if self.closed || !self.soft_draining.contains(&generation) {
-            return None;
-        }
-        if self.outstanding_write_count(generation) > 0
-            || self.in_flight_reply_count(generation) > 0
-            || self
-                .pending_calls
-                .values()
-                .any(|c| c.generation == generation)
-            || self
-                .pending_acks
-                .values()
-                .any(|a| a.generation == generation)
-        {
-            return None;
-        }
-        self.soft_draining.remove(&generation);
-        self.detached.record(generation);
-        self.caller_slots.remove(&generation);
-        self.attached_grants.remove(&generation);
-        Some((self.is_empty(), !self.soft_draining.is_empty()))
-    }
-
-    pub fn caller_grant_keys(&self) -> Vec<(u64, DirectGrantKey)> {
-        self.caller_slots.iter().map(|(&g, s)| (g, s.key)).collect()
-    }
-
-    /// Hard-detach one grant generation, returning sorted `(submit_empty, call_ids, ack_ids)`.
-    ///
-    /// Intentionally preserves `outstanding_writes[generation]` because queued
-    /// write tasks in the socket writer own that counter until each queued job
-    /// finishes (`record_write_finished`) or the whole link tears down
-    /// (`fail_all`). Removing it here would let in-band `GrantDrained` overtake
-    /// still-queued frames of the same generation.
-    pub fn detach_grant(&mut self, generation: u64) -> (bool, Vec<u64>, Vec<u64>) {
-        self.soft_draining.remove(&generation);
-        self.attached_grants.remove(&generation);
-        self.caller_slots.remove(&generation);
-        self.detached.record(generation);
-        let mut call_ids: Vec<u64> = self
-            .pending_calls
-            .iter()
-            .filter_map(|(&id, c)| (c.generation == generation).then_some(id))
-            .collect();
+    /// Close caller submission on a 1:1 connection (e.g. normal `local_detach`
+    /// while accepted one-way frames finish flushing before closing the socket).
+    pub fn deactivate_caller_slot(&mut self) -> Vec<u64> {
+        self.caller_slot = None;
+        let mut call_ids: Vec<u64> = self.pending_calls.keys().copied().collect();
         call_ids.sort_unstable();
         for &id in &call_ids {
             let _ = self.remove_call(id);
         }
-        let mut ack_ids: Vec<u64> = self
-            .pending_acks
-            .iter()
-            .filter_map(|(&id, a)| (a.generation == generation).then_some(id))
-            .collect();
-        ack_ids.sort_unstable();
-        for &id in &ack_ids {
-            let _ = self.remove_ack(id);
-        }
-        (self.is_empty(), call_ids, ack_ids)
+        call_ids
     }
 
-    /// Drain only pending acks for `generation` (caller-detach FF drain window).
-    pub fn drain_acks_for_generation(&mut self, generation: u64) -> Vec<u64> {
-        let mut ack_ids: Vec<u64> = self
-            .pending_acks
-            .iter()
-            .filter_map(|(&id, a)| (a.generation == generation).then_some(id))
-            .collect();
+    /// Drain pending provider reply ACKs on normal caller detach while buffered
+    /// FF frames finish reading until EOF.
+    pub fn drain_acks(&mut self) -> Vec<u64> {
+        let mut ack_ids: Vec<u64> = self.pending_acks.keys().copied().collect();
         ack_ids.sort_unstable();
         for &id in &ack_ids {
             let _ = self.remove_ack(id);
@@ -749,19 +581,18 @@ impl DirectSubmitCore {
         ack_ids
     }
 
-    /// Close the connection and drain all pending calls and acks in deterministic order.
-    pub fn fail_all(&mut self) -> (Vec<(u64, DirectGrantKey)>, Vec<u64>, Vec<u64>) {
+    /// Close the 1:1 connection and drain all pending calls and acks in deterministic order.
+    pub fn fail_all(&mut self) -> (Option<(u64, DirectGrantKey)>, Vec<u64>, Vec<u64>) {
         self.closed = true;
-        let keys = self.caller_grant_keys();
+        let key = self.caller_grant_key();
         self.pending_bytes = 0;
-        self.caller_slots.clear();
-        self.soft_draining.clear();
-        self.outstanding_writes.clear();
-        self.attached_grants.clear();
+        self.caller_slot = None;
+        self.generation = None;
+        self.outstanding_writes = 0;
         let mut call_ids: Vec<u64> = self.pending_calls.drain().map(|(id, _)| id).collect();
         call_ids.sort_unstable();
         let mut ack_ids: Vec<u64> = self.pending_acks.drain().map(|(id, _)| id).collect();
         ack_ids.sort_unstable();
-        (keys, call_ids, ack_ids)
+        (key, call_ids, ack_ids)
     }
 }

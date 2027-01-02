@@ -210,8 +210,11 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
     .unwrap();
     assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
     let grant = r.test_sole_shard().direct.iter().next().unwrap().1.clone();
-    assert_eq!(grant.member.member_id(), 1);
-    assert!(grant.member.subscription().is_none());
+    assert_eq!(
+        grant.scope.members().iter().copied().collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(grant.scope.subscription().is_none());
     let grant_ipc_key = from_proto_grant_key(grant.key);
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
@@ -276,7 +279,7 @@ fn set_authorizer_revokes_previously_unrestricted_direct_grants() {
         }
     }
     let (r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
     r.set_authorizer(Box::new(DenyDirect));
@@ -286,14 +289,14 @@ fn set_authorizer_revokes_previously_unrestricted_direct_grants() {
             .iter()
             .filter(|e| matches!(e, Event::DirectDetach { .. }))
             .count(),
-        2
+        1
     );
     assert_eq!(
         drain_events(&mut crx)
             .iter()
             .filter(|e| matches!(e, Event::DirectDetach { .. }))
             .count(),
-        2
+        1
     );
 }
 
@@ -301,7 +304,7 @@ fn set_authorizer_revokes_previously_unrestricted_direct_grants() {
 fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
     let (r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
     let service = sample_service();
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
 
@@ -312,37 +315,37 @@ fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
             .iter()
             .filter(|e| matches!(e, Event::DirectDetach { .. }))
             .count(),
-        2
+        1
     );
     assert_eq!(
         drain_events(&mut crx)
             .iter()
             .filter(|e| matches!(e, Event::DirectDetach { .. }))
             .count(),
-        2
+        1
     );
 
     let (resumed, plans) = r.resume_domain(&service.domain);
     assert!(resumed);
-    assert_eq!(plans.len(), 2);
+    assert_eq!(plans.len(), 1);
     for plan in plans {
         let pair = plan.socket_pair();
         r.finish_direct_attachment(plan, pair);
     }
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
     assert_eq!(
         drain_events(&mut prx)
             .iter()
             .filter(|e| matches!(e, Event::DirectAttach { .. }))
             .count(),
-        2
+        1
     );
     assert_eq!(
         drain_events(&mut crx)
             .iter()
             .filter(|e| matches!(e, Event::DirectAttach { .. }))
             .count(),
-        2
+        1
     );
 }
 
@@ -363,7 +366,7 @@ fn finish_direct_attachment_drops_grant_when_authorizer_gen_advances_before_shar
 
     let (resumed, plans) = r.resume_domain(&service.domain);
     assert!(resumed);
-    assert_eq!(plans.len(), 2);
+    assert_eq!(plans.len(), 1);
     let pairs: Vec<_> = plans.iter().map(DirectAttachment::socket_pair).collect();
 
     // Simulate `set_authorizer` having published a stricter policy and bumped
@@ -372,7 +375,7 @@ fn finish_direct_attachment_drops_grant_when_authorizer_gen_advances_before_shar
     r.global
         .authorizer_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
 
     for (plan, pair) in plans.into_iter().zip(pairs) {
         r.finish_direct_attachment(plan, pair);

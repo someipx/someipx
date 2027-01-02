@@ -168,7 +168,7 @@ class Decoder:
     def control_resource_ref(self):
         return dict(session=self.session(), handle=self.number('Q'))
     def direct_grant(self):
-        return dict(channel=self.number('Q'),key=self.grant_key(),generation=self.number('Q'),role=self.direct_role(),
+        return dict(key=self.grant_key(),generation=self.number('Q'),role=self.direct_role(),
                     service=self.key(),minor=self.number('I'),
                     methods=[self.number('H') for _ in range(self.number('I'))],
                     fire_and_forget=[self.number('H') for _ in range(self.number('I'))],
@@ -225,7 +225,7 @@ class Decoder:
         if tag==6: return {'Gap':dict(dropped=self.number('Q'))}
         if tag==7: return {'Closed':dict(reason=self.error())}
         if tag==11: return {'DirectAttach':dict(grant=self.direct_grant())}
-        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),generation=self.number('Q'),reason=self.error(),drain=bool(self.number('B')))}
+        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),generation=self.number('Q'),reason=self.error())}
         raise AssertionError(('event tag',tag))
 
 def read(stream):

@@ -61,7 +61,6 @@ mod stub {
             _key: GrantKey,
             _generation: u64,
             _reason: Error,
-            _drain: bool,
         ) {
         }
 
@@ -162,9 +161,8 @@ use someipx_protocol::call::{E2eTimeoutEffect, ReplyKind, TerminalKind};
 #[cfg(unix)]
 use someipx_protocol::direct::{
     DirectAckStatus, DirectCallerSlot, DirectClaimDecision, DirectClaimedReplyDecision,
-    DirectGrantKey, DirectIncomingLookup, DirectProviderAdmit, DirectProviderCore,
-    DirectProviderFinalAdmit, DirectQueuedWriteCheck, DirectReplyAckDecision, DirectRouteDecision,
-    DirectSubmitCore,
+    DirectGrantKey, DirectProviderAdmit, DirectProviderCore, DirectProviderFinalAdmit,
+    DirectQueuedWriteCheck, DirectReplyAckDecision, DirectRouteDecision, DirectSubmitCore,
 };
 #[cfg(unix)]
 use someipx_protocol::id::HandleId;
@@ -173,7 +171,7 @@ use someipx_protocol::time::MonoTime;
 #[cfg(unix)]
 use someipx_wire::ByteBudgetRejection;
 #[cfg(unix)]
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::future::Future;
 #[cfg(unix)]
@@ -202,15 +200,6 @@ const DIRECT_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const DIRECT_PENDING_REQUEST_WEIGHT: usize = 512;
 #[cfg(unix)]
 const DIRECT_PENDING_ACK_WEIGHT: usize = 256;
-/// Maximum caller-side grant drain obligations (active/soft-draining caller
-/// grants + deferred + queued + in-flight `GrantDrained` frames) permitted on
-/// one shared direct connection. Pre-reserving against this cap at grant
-/// attachment bounds `pending_grant_drains` to at most
-/// `DIRECT_MAX_PENDING_GRANT_DRAINS * 24` bytes (12 KiB per connection) while
-/// ensuring every admitted caller grant delivers its FIFO `GrantDrained`
-/// without silent drops or tearing down healthy sibling grants.
-#[cfg(unix)]
-pub(super) const DIRECT_MAX_PENDING_GRANT_DRAINS: usize = 512;
 /// Maximum deduplicated `Command::DirectDetach` retries buffered per session
 /// when the control lane is temporarily saturated (includes both queued and
 /// currently in-flight batch items so re-enqueue never silently drops admitted
@@ -277,8 +266,6 @@ const REJ_RESULT_BYTES: u8 = 1 << 4;
 const REJ_CALLBACK_SLOTS: u8 = 1 << 5;
 #[cfg(unix)]
 const REJ_CALLBACK_BYTES: u8 = 1 << 6;
-#[cfg(unix)]
-const REJ_GRANT_DRAINS: u8 = 1 << 7;
 
 #[cfg(unix)]
 static NEXT_DIRECT_OP: AtomicU64 = AtomicU64::new(1);
@@ -347,22 +334,9 @@ struct GrantRecord {
 }
 
 #[cfg(unix)]
-type SharedChannelKey = (DirectRole, ServiceId, u64, Session);
-
-#[cfg(unix)]
 struct DirectState {
     grants: HashMap<(GrantKey, u64), GrantRecord>,
-    /// Grants removed from active routing (`grants`) that are still draining
-    /// (diagnostic soft-drain or caller-departure FF drain) while retaining
-    /// full revocation identity so hard authority revocation can override them.
-    draining: HashMap<(GrantKey, u64), GrantRecord>,
-    /// Open shared direct connections indexed by `(role, service, channel_id, peer_session)`.
-    /// Kept until connection teardown (`on_connection_failed`) or control disconnect so
-    /// incremental `DirectAttach(fd = None)` still finds the live shared socketpair even
-    /// if an earlier grant's in-band `GrantDrained` overtook the control-lane `DirectAttach`
-    /// of a sibling grant on the same channel.
-    shared_channels: HashMap<SharedChannelKey, Arc<DirectConnection>>,
-    /// Provider connections whose grant slot or data socket already closed while
+    /// Provider connections whose 1:1 socket already closed on peer EOF while
     /// admitted FF tasks are still queued/executing (`active_ff > 0`), keyed by
     /// `(GrantKey, generation)`. Entries are inserted ONLY while `active_ff > 0`
     /// and reaped automatically by `FfWorkGuard::drop` when the last FF task
@@ -385,8 +359,6 @@ impl Default for DirectState {
     fn default() -> Self {
         Self {
             grants: HashMap::new(),
-            draining: HashMap::new(),
-            shared_channels: HashMap::new(),
             ff_draining_conns: HashMap::new(),
             session_authority_gate: Arc::new(AtomicBool::new(true)),
             daemon_client: None,
@@ -664,7 +636,6 @@ impl DirectManager {
                     methods: method_set.iter().copied().collect(),
                     fire_and_forget: std::collections::BTreeSet::new(),
                     active: true,
-                    draining: false,
                 }),
             );
             drop(submit);
@@ -753,7 +724,6 @@ impl DirectReplyTarget {
             Arc::new(a.into()),
             manager.rejections.clone(),
             Arc::new(AtomicBool::new(true)),
-            None,
         );
         let writer_conn = conn.clone();
         let writer_out = conn.output.clone();
@@ -766,7 +736,6 @@ impl DirectReplyTarget {
                     _ = stop.changed() => break,
                     item = queue.recv() => match item { Some(j) => j, None => break },
                 };
-                let generation = job.generation;
                 let write_res = tokio::select! {
                     biased;
                     _ = stop.changed() => break,
@@ -775,7 +744,7 @@ impl DirectReplyTarget {
                 if write_res.is_err() {
                     break;
                 }
-                writer_conn.finish_queued_write(generation);
+                writer_conn.finish_queued_write();
                 writer_conn.outstanding.fetch_sub(1, Ordering::Release);
             }
         });

@@ -1,4 +1,5 @@
 use crate::id::{DomainServiceKey, HandleId, SessionId};
+use std::collections::BTreeSet;
 
 /// Default per-shard ceiling on concurrent planned + active direct grants.
 pub const DEFAULT_MAX_DIRECT_GRANTS: usize = 4096;
@@ -29,7 +30,7 @@ pub enum DirectPeerRole {
     Provider,
 }
 
-/// Member authorized by one direct grant.
+/// One candidate member evaluated externally against `Authorizer::authorize_direct`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DirectGrantMember {
     Method { id: u16, fire_and_forget: bool },
@@ -51,39 +52,77 @@ impl DirectGrantMember {
             Self::Event { subscription, .. } => Some(subscription),
         }
     }
+}
+
+/// Authorized scope of one 1:1 direct grant (1 dedicated `socketpair`).
+///
+/// Method grants cover all authorized RR and FF methods of one `ServiceToken`.
+/// Event grants cover all authorized events of one `Subscribe` handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectGrantScope {
+    Methods {
+        methods: BTreeSet<u16>,
+        fire_and_forget: BTreeSet<u16>,
+    },
+    Events {
+        subscription: HandleId,
+        events: BTreeSet<u16>,
+    },
+}
+
+impl DirectGrantScope {
+    #[inline]
+    pub const fn is_method(&self) -> bool {
+        matches!(self, Self::Methods { .. })
+    }
 
     #[inline]
-    pub const fn is_fire_and_forget(self) -> bool {
-        matches!(
-            self,
-            Self::Method {
-                fire_and_forget: true,
-                ..
-            }
-        )
+    pub const fn subscription(&self) -> Option<HandleId> {
+        match self {
+            Self::Methods { .. } => None,
+            Self::Events { subscription, .. } => Some(*subscription),
+        }
+    }
+
+    #[inline]
+    pub fn members(&self) -> &BTreeSet<u16> {
+        match self {
+            Self::Methods { methods, .. } => methods,
+            Self::Events { events, .. } => events,
+        }
+    }
+
+    #[inline]
+    pub fn fire_and_forget(&self) -> Option<&BTreeSet<u16>> {
+        match self {
+            Self::Methods {
+                fire_and_forget, ..
+            } => Some(fire_and_forget),
+            Self::Events { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn contains_member(&self, id: u16) -> bool {
+        self.members().contains(&id)
     }
 }
 
-/// Lifecycle phase of one grant entry inside [`super::DirectGrantCoordinator`].
+/// Lifecycle phase of one 1:1 grant entry inside [`super::DirectGrantCoordinator`].
 ///
 /// ```text
-/// Planned -> Active -> Draining -> Retired (removed)
-///    \          \         |
-///     \----------\---> Revoked (removed)
+/// Planned -> Active -> Revoked (removed)
+///    \-------------------^
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectGrantPhase {
-    /// Proposed under shard lock; endpoint pair creation is in flight unlocked.
-    Planned { planned_channel: u64 },
-    /// Re-verified and committed with an authoritative shared channel ID.
-    Active { channel: u64 },
-    /// Soft-draining (`trace --include-direct`): excluded from new routing and
-    /// active grant counts, while remaining revocable by any hard revocation
-    /// until retired by caller drain completion or session teardown.
-    Draining { channel: u64 },
+    /// Proposed under shard lock; dedicated `socketpair` creation is in flight unlocked.
+    Planned,
+    /// Re-verified and committed with its dedicated `socketpair`.
+    Active,
 }
 
-/// Authoritative protocol record for one direct grant in a domain shard.
+/// Authoritative protocol record for one 1:1 direct grant in a domain shard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectGrantRecord {
     pub key: DirectGrantKey,
@@ -94,28 +133,15 @@ pub struct DirectGrantRecord {
     pub provider: SessionId,
     pub service: DomainServiceKey,
     pub minor: u32,
-    pub member: DirectGrantMember,
+    pub scope: DirectGrantScope,
     pub provider_resource: DirectResourceRef,
     pub token_resource: DirectResourceRef,
 }
 
 impl DirectGrantRecord {
     #[inline]
-    pub const fn active_channel(&self) -> Option<u64> {
-        match self.phase {
-            DirectGrantPhase::Active { channel } => Some(channel),
-            DirectGrantPhase::Planned { .. } | DirectGrantPhase::Draining { .. } => None,
-        }
-    }
-
-    #[inline]
     pub const fn is_active(&self) -> bool {
-        matches!(self.phase, DirectGrantPhase::Active { .. })
-    }
-
-    #[inline]
-    pub const fn is_draining(&self) -> bool {
-        matches!(self.phase, DirectGrantPhase::Draining { .. })
+        matches!(self.phase, DirectGrantPhase::Active)
     }
 }
 
@@ -149,16 +175,23 @@ pub struct DirectProposalInput {
     pub candidates: Vec<DirectCandidate>,
 }
 
-/// One planned grant emitted by [`super::DirectGrantCoordinator::propose_for_token`].
+/// One planned 1:1 grant emitted by [`super::DirectGrantCoordinator::propose_for_token`].
+/// Every plan allocates its own dedicated `socketpair`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectGrantPlan {
     pub key: DirectGrantKey,
     pub generation: u64,
     pub auth_gen: u64,
-    pub planned_channel: u64,
-    /// True iff this plan owns creating a new physical socketpair (`planned_channel == generation`).
-    pub needs_socket_pair: bool,
-    pub member: DirectGrantMember,
+    pub scope: DirectGrantScope,
+}
+
+/// Result of [`super::DirectGrantCoordinator::propose_for_token`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectProposalOutcome {
+    pub plans: Vec<DirectGrantPlan>,
+    /// Superseded grants revoked because the token's authorized method set or a
+    /// subscription's authorized event set changed.
+    pub revocations: Vec<DirectCoordAction>,
 }
 
 /// Re-verification snapshot collected under shard lock after unlocked socketpair creation.
@@ -173,28 +206,26 @@ pub struct DirectRecheckFacts {
     pub local_available: bool,
     pub sole_provider_valid: bool,
     pub token_valid: bool,
-    pub member_valid: bool,
+    pub scope_valid: bool,
 }
 
-/// Outcome of the unlocked endpoint pair creation step.
+/// Outcome of the unlocked dedicated `socketpair` creation step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectPairOutcome {
     Created,
-    NotNeeded,
     Failed,
 }
 
 /// Result of [`super::DirectGrantCoordinator::finish_attachment`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectFinishDecision {
-    /// Plan was revoked, superseded, failed revalidation, or lacked a socketpair.
+    /// Plan was revoked, superseded, failed revalidation, or `socketpair` creation failed.
     Aborted,
-    /// Grant committed to `Active`; deliver `DirectAttach` in exact `[first_peer, second_peer]` order.
+    /// Grant committed to `Active`; deliver `DirectAttach` with its dedicated FD
+    /// in exact `[first_role, second_role]` order.
     Deliver {
         key: DirectGrantKey,
         generation: u64,
-        channel: u64,
-        send_fds: bool,
         first_role: DirectPeerRole,
         second_role: DirectPeerRole,
     },
@@ -231,7 +262,7 @@ pub enum DirectDetachAuthError {
     NotParticipant,
 }
 
-/// Typed revocation/drain scope for [`super::DirectGrantCoordinator::revoke_scope`] (zero closures).
+/// Typed revocation scope for [`super::DirectGrantCoordinator::revoke_scope`] (zero closures).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectRevokeScope<'a> {
     All,
@@ -240,7 +271,7 @@ pub enum DirectRevokeScope<'a> {
         generation: u64,
     },
     Domain(&'a str),
-    /// Soft-drain method grants for one service ID (`trace --include-direct`), preserving events.
+    /// Revoke method grants for one service ID (`trace --include-direct`), preserving events.
     ServiceMethodsOnly {
         service_id: u16,
     },
@@ -271,18 +302,13 @@ pub enum DirectRevokeScope<'a> {
 /// Deterministic action emitted by [`super::DirectGrantCoordinator`] for execution by Runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectCoordAction {
-    /// Release held daemon FD copies when transitioning `Active -> Draining`
-    /// while preserving endpoint metadata so subsequent hard revocations still
-    /// know both peers.
-    ReleaseHeldFds { key: DirectGrantKey },
     /// Remove endpoint metadata and drop any held daemon FD copies for `key`.
     DropEndpoints { key: DirectGrantKey },
-    /// Deliver `Event::DirectDetach` to `target` (only for `Active` or `Draining` grants).
+    /// Deliver `Event::DirectDetach` to `target` (only for `Active` grants).
     NotifyDetach {
         target: SessionId,
         key: DirectGrantKey,
         generation: u64,
         code: DirectDetachCode,
-        drain: bool,
     },
 }

@@ -473,7 +473,6 @@ fn every_variant_roundtrip_and_truncation() {
         handle: 12,
     };
     let grant = DirectGrant {
-        channel: grant_key.grant_id,
         key: grant_key,
         generation: 2,
         role: DirectRole::Caller,
@@ -591,13 +590,6 @@ fn every_variant_roundtrip_and_truncation() {
             key: grant_key,
             generation: 2,
             reason: Error::new(ErrorCode::Unavailable, "revoked"),
-            drain: false,
-        },
-        Event::DirectDetach {
-            key: grant_key,
-            generation: 3,
-            reason: Error::new(ErrorCode::Cancelled, "trace --include-direct"),
-            drain: true,
         },
     ] {
         check(ServerMessage::Event(event));

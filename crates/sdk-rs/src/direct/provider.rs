@@ -93,20 +93,20 @@ impl ProviderSlotResources {
 
 pub(super) struct ProviderState {
     pub(super) core: DirectProviderCore,
-    pub(super) slot_resources: HashMap<u64, ProviderSlotResources>,
-    // Retain authority gates of peer-detached slots ONLY while admitted FF
+    pub(super) slot_resources: Option<(u64, ProviderSlotResources)>,
+    // Retain authority gate of a peer-detached 1:1 slot ONLY while admitted FF
     // work for that generation is still queued or running (`active_ff > 0`),
     // so hard authority revocation overrides in-flight FF work without leaking
     // entries when idle or after work completes.
-    pub(super) retained_authority_gates: HashMap<u64, RetainedAuthorityGate>,
+    pub(super) retained_authority_gate: Option<(u64, RetainedAuthorityGate)>,
 }
 
 impl ProviderState {
     pub(super) fn new() -> Self {
         Self {
             core: DirectProviderCore::new(),
-            slot_resources: HashMap::new(),
-            retained_authority_gates: HashMap::new(),
+            slot_resources: None,
+            retained_authority_gate: None,
         }
     }
 
@@ -122,17 +122,19 @@ impl ProviderState {
             to_proto_grant_key(key),
             method_ids.iter().copied().collect(),
         );
-        self.slot_resources.insert(
+        self.slot_resources = Some((
             generation,
             ProviderSlotResources::new(key, service, method_ids),
-        );
+        ));
     }
 
     pub(super) fn close_peer_detached(&mut self, generation: u64) -> bool {
         if !self.core.close_peer_detached(generation) {
             return false;
         }
-        if let Some(res) = self.slot_resources.get(&generation) {
+        if let Some((g, res)) = self.slot_resources.as_ref()
+            && *g == generation
+        {
             res.close_peer_detached();
         }
         true
@@ -150,7 +152,7 @@ impl ProviderState {
         let key = res.key;
         let methods: HashSet<u16> = res.methods.keys().copied().collect();
         let active_ff = Arc::clone(&res.active_ff);
-        self.retained_authority_gates.insert(
+        self.retained_authority_gate = Some((
             generation,
             RetainedAuthorityGate {
                 key,
@@ -159,10 +161,10 @@ impl ProviderState {
                 gate: res.authority_gate,
                 active_ff: res.active_ff,
             },
-        );
+        ));
         // Re-check after insert to close any concurrent race with `FfWorkGuard::drop`.
         if active_ff.load(Ordering::Acquire) == 0 {
-            self.retained_authority_gates.remove(&generation);
+            self.retained_authority_gate = None;
             None
         } else {
             Some((key, generation, active_ff))
@@ -171,74 +173,61 @@ impl ProviderState {
 
     pub(super) fn reap_finished_ff_gate(&mut self, generation: u64) -> Option<GrantKey> {
         if self
-            .retained_authority_gates
-            .get(&generation)
-            .is_some_and(|entry| entry.active_ff.load(Ordering::Acquire) == 0)
+            .retained_authority_gate
+            .as_ref()
+            .is_some_and(|(g, entry)| {
+                *g == generation && entry.active_ff.load(Ordering::Acquire) == 0
+            })
         {
-            self.retained_authority_gates
-                .remove(&generation)
-                .map(|entry| entry.key)
+            self.retained_authority_gate
+                .take()
+                .map(|(_, entry)| entry.key)
         } else {
             None
         }
     }
 
     pub(super) fn revoke_retained_generation(&mut self, generation: u64) -> Option<GrantKey> {
-        self.retained_authority_gates
-            .remove(&generation)
-            .map(|entry| {
+        if self
+            .retained_authority_gate
+            .as_ref()
+            .is_some_and(|(g, _)| *g == generation)
+        {
+            self.retained_authority_gate.take().map(|(_, entry)| {
                 entry.gate.store(false, Ordering::Release);
                 entry.key
             })
+        } else {
+            None
+        }
     }
 
     pub(super) fn revoke_retained_provider(
         &mut self,
         service: ServiceId,
         methods: Option<&[u16]>,
-    ) -> Vec<(GrantKey, u64)> {
-        let mut revoked = Vec::new();
-        self.retained_authority_gates.retain(|&generation, entry| {
-            let matches = entry.service == service
-                && methods.is_none_or(|ms| ms.iter().any(|m| entry.methods.contains(m)));
-            if matches {
-                entry.gate.store(false, Ordering::Release);
-                revoked.push((entry.key, generation));
-            }
-            !matches
-        });
-        revoked
-    }
-
-    pub(super) fn detach_slot(
-        &mut self,
-        generation: u64,
-        revoke_authority: bool,
-    ) -> (bool, Option<RetainedFfHandle>) {
-        if revoke_authority {
-            let _ = self.revoke_retained_generation(generation);
-        }
-        let retained = if let Some(res) = self.slot_resources.remove(&generation) {
-            if revoke_authority {
-                res.close_all();
-                None
-            } else {
-                self.retain_if_ff_active(generation, res)
-            }
+    ) -> Option<(GrantKey, u64)> {
+        let matches = self
+            .retained_authority_gate
+            .as_ref()
+            .is_some_and(|(_, entry)| {
+                entry.service == service
+                    && methods.is_none_or(|ms| ms.iter().any(|m| entry.methods.contains(m)))
+            });
+        if matches {
+            let (generation, entry) = self.retained_authority_gate.take()?;
+            entry.gate.store(false, Ordering::Release);
+            Some((entry.key, generation))
         } else {
             None
-        };
-        (
-            self.core.detach_slot(generation, revoke_authority),
-            retained,
-        )
+        }
     }
 
     pub(super) fn close_all_gates(&mut self) {
-        for res in self.slot_resources.values() {
+        if let Some((_, res)) = self.slot_resources.as_ref() {
             res.close_all();
         }
-        for (_, entry) in self.retained_authority_gates.drain() {
+        if let Some((_, entry)) = self.retained_authority_gate.take() {
             entry.gate.store(false, Ordering::Release);
         }
     }
@@ -246,30 +235,23 @@ impl ProviderState {
     pub(super) fn fail_all(
         &mut self,
         peer_closed: bool,
-    ) -> (Vec<(u64, GrantKey)>, Vec<RetainedFfHandle>) {
-        let keys = self
+    ) -> (Option<(u64, GrantKey)>, Option<RetainedFfHandle>) {
+        let key = self
             .core
             .fail_all(peer_closed)
-            .into_iter()
-            .map(|(g, k)| (g, from_proto_grant_key(k)))
-            .collect();
-        let mut retained = Vec::new();
-        let drained: Vec<(u64, ProviderSlotResources)> = self.slot_resources.drain().collect();
-        for (generation, res) in drained {
+            .map(|(g, k)| (g, from_proto_grant_key(k)));
+        let mut retained = None;
+        if let Some((generation, res)) = self.slot_resources.take() {
             if peer_closed {
-                if let Some(entry) = self.retain_if_ff_active(generation, res) {
-                    retained.push(entry);
-                }
+                retained = self.retain_if_ff_active(generation, res);
             } else {
                 res.close_all();
             }
         }
-        if !peer_closed {
-            for (_, entry) in self.retained_authority_gates.drain() {
-                entry.gate.store(false, Ordering::Release);
-            }
+        if !peer_closed && let Some((_, entry)) = self.retained_authority_gate.take() {
+            entry.gate.store(false, Ordering::Release);
         }
-        (keys, retained)
+        (key, retained)
     }
 }
 
@@ -311,7 +293,11 @@ impl DirectConnection {
             reject_code,
         ) = {
             let mut provider = self.provider.lock();
-            let Some(res) = provider.slot_resources.get(&generation) else {
+            let Some((_, res)) = provider
+                .slot_resources
+                .as_ref()
+                .filter(|(g, _)| *g == generation)
+            else {
                 drop(provider);
                 static PROV_SLOT_RATE: someipx_observability::RateLimiter =
                     someipx_observability::RateLimiter::data_path();
@@ -645,8 +631,9 @@ impl DirectConnection {
                     let expired = deadline.is_expired() != Some(false);
                     let method_gate_ok = provider
                         .slot_resources
-                        .get(&generation)
-                        .map(|res| {
+                        .as_ref()
+                        .filter(|(g, _)| *g == generation)
+                        .map(|(_, res)| {
                             res.methods.get(&method).is_some_and(|m| {
                                 m.generation == method_gen
                                     && Arc::ptr_eq(&m.gate, &method_gate)

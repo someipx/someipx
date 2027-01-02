@@ -281,14 +281,14 @@ pub(super) fn start_lane(
                         read_message_budgeted::<ServerMessage>(&mut control, &buffers, physical)
                             .await?;
                     match (&mut received.frame.value, control.finish()) {
-                        (ServerMessage::Event(Event::DirectAttach { endpoint, grant }), fd) => {
-                            if (grant.channel == grant.generation) != fd.is_some() {
+                        (ServerMessage::Event(Event::DirectAttach { endpoint, .. }), fd) => {
+                            let Some(fd) = fd else {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
-                                    "missing or extra SCM_RIGHTS fd for DirectAttach",
+                                    "missing SCM_RIGHTS fd for DirectAttach",
                                 ));
-                            }
-                            *endpoint = fd.map(Arc::new);
+                            };
+                            *endpoint = Some(Arc::new(fd));
                         }
                         (_, Some(_)) => {
                             return Err(std::io::Error::new(

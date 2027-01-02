@@ -1,6 +1,6 @@
-//! Online grant attachment, revocation and disconnect.
+//! Online 1:1 grant attachment, revocation, and disconnect handling.
 
-use super::detach::{DetachedItem, install_grant_on_connection, spawn_detach_retry_loop};
+use super::detach::{install_grant_on_connection, spawn_detach_retry_loop};
 use super::*;
 
 impl DirectManager {
@@ -14,13 +14,12 @@ impl DirectManager {
         let (key, generation, role) = (grant.key, grant.generation, grant.role);
         let svc = grant.service.clone();
         let peer_app = grant.peer.application.clone();
-        let received_fd = fd.is_some();
         match self.install_endpoint(app, grant, fd) {
             Ok(()) => {
                 someipx_observability::debug(
                     "sdk.direct",
                     format_args!(
-                        "event=attached app={} peer={peer_app} role={role:?} grant_id={} generation={generation} domain={} svc=0x{:04x} inst=0x{:04x} major={} new_socket={received_fd}",
+                        "event=attached app={} peer={peer_app} role={role:?} grant_id={} generation={generation} domain={} svc=0x{:04x} inst=0x{:04x} major={}",
                         app.name,
                         key.grant_id,
                         svc.domain,
@@ -29,9 +28,7 @@ impl DirectManager {
                         svc.major
                     ),
                 );
-                if received_fd {
-                    self.notify_daemon_attach_ack(key, generation);
-                }
+                self.notify_daemon_attach_ack(key, generation);
             }
             Err(e) => {
                 static ATTACH_ERR_RATE: someipx_observability::RateLimiter =
@@ -104,6 +101,9 @@ impl DirectManager {
         grant: DirectGrant,
         fd: Option<someipx_ipc::DirectEndpoint>,
     ) -> Result<(), Error> {
+        let Some(fd) = fd else {
+            return Err(DirectConnection::disconnected_err());
+        };
         let (key, generation, role) = (grant.key, grant.generation, grant.role);
         let service = app.ident(&grant.service);
         let mut state = self.state.lock();
@@ -113,77 +113,38 @@ impl DirectManager {
             DirectRole::Provider => grant.provider_resource,
         };
         let peer = grant.peer.session;
-        let channel_key = (role, service, grant.channel, peer);
-        let find_shared = |state: &DirectState| {
-            state
-                .shared_channels
-                .get(&channel_key)
-                .cloned()
-                .or_else(|| {
-                    state
-                        .grants
-                        .values()
-                        .find(|g| {
-                            g.role == role
-                                && g.service == service
-                                && g.conn.channel == Some(grant.channel)
-                                && g.conn.peer_session == peer
-                        })
-                        .map(|g| g.conn.clone())
-                })
-        };
         if !state.daemon_online
             || owner.session != session
             || state.grants.contains_key(&(key, generation))
-            || state.draining.contains_key(&(key, generation))
         {
-            // Record rejected incremental grants on the existing shared socket so
-            // an overtaking frame from the peer sees Lookup::Detached instead of
-            // tearing down healthy members with Lookup::Missing.
-            if fd.is_none()
-                && !state.grants.contains_key(&(key, generation))
-                && !state.draining.contains_key(&(key, generation))
-                && let Some(shared) = find_shared(&state)
-            {
-                shared.submit.lock().core.record_detached(generation);
-                shared.attached.notify_waiters();
-            }
             return Err(err(ErrorCode::StaleHandle, "inactive direct session"));
         }
         // The attachment may precede the UseService reply that creates the SDK token.
         let token_handle = grant.token_resource.handle;
         let methods: HashSet<_> = grant.methods.iter().copied().collect();
         let subscription = grant.subscription;
-        let mut start = None;
-        let conn = if let Some(fd) = fd {
-            let raw: std::os::unix::net::UnixStream = Arc::try_unwrap(fd)
-                .map_err(|_| err(ErrorCode::Internal, "shared endpoint"))?
-                .into();
-            // Pick the target I/O worker round-robin and register the socket
-            // with that runtime's reactor before spawning its writer/reader.
-            let io_handle = self.pools.io.handle()?;
-            let output = {
-                let _enter = io_handle.enter();
-                local_transport::Output::from_std_unix(raw)?
-            };
-            let (conn, rx) = DirectConnection::new(
-                Arc::downgrade(self),
-                state.owner_app.clone(),
-                session.boot,
-                session.id,
-                peer,
-                grant.peer.application.clone(),
-                role,
-                Arc::new(output),
-                self.rejections.clone(),
-                state.session_authority_gate.clone(),
-                Some(grant.channel),
-            );
-            start = Some((rx, io_handle));
-            conn
-        } else {
-            find_shared(&state).ok_or_else(DirectConnection::disconnected_err)?
+        let raw: std::os::unix::net::UnixStream = Arc::try_unwrap(fd)
+            .map_err(|_| err(ErrorCode::Internal, "shared endpoint"))?
+            .into();
+        // Pick the target I/O worker round-robin and register the socket
+        // with that runtime's reactor before spawning its writer/reader.
+        let io_handle = self.pools.io.handle()?;
+        let output = {
+            let _enter = io_handle.enter();
+            local_transport::Output::from_std_unix(raw)?
         };
+        let (conn, rx) = DirectConnection::new(
+            Arc::downgrade(self),
+            state.owner_app.clone(),
+            session.boot,
+            session.id,
+            peer,
+            grant.peer.application.clone(),
+            role,
+            Arc::new(output),
+            self.rejections.clone(),
+            state.session_authority_gate.clone(),
+        );
         install_grant_on_connection(
             &conn,
             app,
@@ -195,7 +156,6 @@ impl DirectManager {
             token_handle,
             &methods,
         )?;
-        state.shared_channels.insert(channel_key, conn.clone());
         state.grants.insert(
             (key, generation),
             GrantRecord {
@@ -211,9 +171,7 @@ impl DirectManager {
             self.install_caller_routes(token_handle, subscription, methods, &conn, key, generation);
         }
         drop(state);
-        if let Some((rx, io_handle)) = start
-            && let Err(e) = conn.spawn_tasks(app, rx, &io_handle)
-        {
+        if let Err(e) = conn.spawn_tasks(app, rx, &io_handle) {
             conn.fail_all("attach_failed", e.clone());
             return Err(e);
         }
@@ -225,21 +183,43 @@ impl DirectManager {
         key: GrantKey,
         generation: u64,
         reason: Error,
-        drain: bool,
     ) {
-        let hard_authority_revoke = !drain
-            && !matches!(
-                reason.code,
-                ErrorCode::StaleHandle | ErrorCode::Disconnected
-            );
+        let caller_normal_close = matches!(
+            reason.code,
+            ErrorCode::StaleHandle | ErrorCode::Disconnected
+        );
+        if caller_normal_close {
+            let provider_conn = {
+                let state = self.state.lock();
+                state
+                    .grants
+                    .get(&(key, generation))
+                    .filter(|g| g.role == DirectRole::Provider)
+                    .map(|g| g.conn.clone())
+            };
+            if let Some(conn) = provider_conn {
+                if let Some(acks) = conn.begin_caller_detach_drain(generation) {
+                    // Keep `(key, generation)` in `state.grants` while buffered FF
+                    // frames drain until FIFO EOF so any subsequent hard authority
+                    // revocation (`stop_offer`, `unregister`, `Cancelled`, or control
+                    // disconnect) finds and aborts it immediately.
+                    for ack in acks {
+                        ack.finish(Err(reason.clone()));
+                    }
+                    return;
+                }
+                self.state.lock().grants.remove(&(key, generation));
+                conn.fail_all("caller_detach_drain", reason);
+                return;
+            }
+        }
         self.detach_matching(
             |k, g, _| k == key && g == generation,
             "daemon_detach",
             reason,
             false,
-            drain,
         );
-        if hard_authority_revoke {
+        if !caller_normal_close {
             let ff_conn = self
                 .state
                 .lock()
@@ -255,23 +235,6 @@ impl DirectManager {
         }
     }
 
-    pub(super) fn register_ff_draining(
-        &self,
-        key: GrantKey,
-        generation: u64,
-        conn: Weak<DirectConnection>,
-        active_ff: Arc<AtomicUsize>,
-    ) {
-        let mut state = self.state.lock();
-        if active_ff.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        state.ff_draining_conns.insert((key, generation), conn);
-        if active_ff.load(Ordering::Acquire) == 0 {
-            state.ff_draining_conns.remove(&(key, generation));
-        }
-    }
-
     pub(super) fn unregister_ff_draining(&self, key: GrantKey, generation: u64) {
         self.state
             .lock()
@@ -280,13 +243,10 @@ impl DirectManager {
     }
 
     fn live_connections(&self) -> Vec<Arc<DirectConnection>> {
-        let state = self.state.lock();
-        let mut seen = HashSet::new();
-        state
+        self.state
+            .lock()
             .grants
             .values()
-            .chain(state.draining.values())
-            .filter(|g| seen.insert(Arc::as_ptr(&g.conn) as usize))
             .map(|g| g.conn.clone())
             .collect()
     }
@@ -298,7 +258,6 @@ impl DirectManager {
             let mut list: Vec<_> = state
                 .grants
                 .values()
-                .chain(state.draining.values())
                 .filter(|g| seen.insert(Arc::as_ptr(&g.conn) as usize))
                 .map(|g| g.conn.clone())
                 .collect();
@@ -317,11 +276,13 @@ impl DirectManager {
         };
         let mut revoked_keys = Vec::new();
         for conn in conns {
-            revoked_keys.extend(
-                conn.provider
-                    .lock()
-                    .revoke_retained_provider(service, methods),
-            );
+            if let Some(kg) = conn
+                .provider
+                .lock()
+                .revoke_retained_provider(service, methods)
+            {
+                revoked_keys.push(kg);
+            }
         }
         if !revoked_keys.is_empty() {
             let mut state = self.state.lock();
@@ -360,117 +321,14 @@ impl DirectManager {
         }
     }
 
-    fn apply_detached_item(
-        &self,
-        item: DetachedItem,
-        stage: &str,
-        caller_normal_close: bool,
-        reason: &Error,
-        client: Option<&Arc<Client>>,
-    ) {
-        let (key, generation, role, conn) = match item {
-            DetachedItem::SoftDrain {
-                key,
-                generation,
-                role,
-                conn,
-            } => {
-                if role == DirectRole::Caller {
-                    conn.begin_caller_soft_drain(key, generation, reason.clone());
-                }
-                // Provider keeps its slot in `state.draining` while draining so
-                // already-submitted RR/FF frames complete normally; once the
-                // caller finishes draining it sends in-band `GrantDrained` (or
-                // closes the socket when no sibling grants remain). Any hard
-                // revocation still finds `(key, generation)` in `state.draining`.
-                return;
-            }
-            DetachedItem::ProviderCallerDetachDrain {
-                key,
-                generation,
-                conn,
-            } => {
-                if let Some(acks) = conn.begin_caller_detach_drain(generation) {
-                    for ack in acks {
-                        ack.finish(Err(reason.clone()));
-                    }
-                    // `(key, generation)` is already atomically held in
-                    // `state.draining` with no fixed delay timer: normal FF
-                    // drain terminates deterministically on in-band FIFO
-                    // `DirectMessage::GrantDrained { generation }`, peer EOF
-                    // / transport error (`fail_all`), or a subsequent hard
-                    // authority revocation.
-                    return;
-                }
-                // Either non-FF grant or already retired by concurrent
-                // `GrantDrained` / hard revoke: remove from `state.draining`
-                // and detach preserving any active FF authority gate (a
-                // normal caller close must never revoke an active FF gate
-                // that a concurrent `GrantDrained` just retained).
-                self.state.lock().draining.remove(&(key, generation));
-                let out = conn.detach_grant_preserving_ff(generation);
-                if let Some((rk, rg, active_ff)) = out.retained_ff {
-                    self.register_ff_draining(rk, rg, Arc::downgrade(&conn), active_ff);
-                }
-                if out.is_empty {
-                    conn.fail_all("caller_detach_drain", reason.clone());
-                }
-                for (id, call) in out.calls {
-                    call.deliver.commit_error(id, reason.clone());
-                }
-                for ack in out.acks {
-                    ack.finish(Err(reason.clone()));
-                }
-                return;
-            }
-            DetachedItem::Hard {
-                key,
-                generation,
-                role,
-                conn,
-            } => (key, generation, role, conn),
-        };
-        let enqueue_drain_if_shared = stage == "local_detach" || caller_normal_close;
-        let hard_revoke_reason =
-            (stage == "daemon_detach" && !caller_normal_close).then(|| reason.clone());
-        let defer_local_close_reason =
-            (stage == "local_detach" && role == DirectRole::Caller).then(|| reason.clone());
-        let out = conn.detach_grant_with_policy(
-            generation,
-            enqueue_drain_if_shared,
-            hard_revoke_reason,
-            defer_local_close_reason,
-        );
-        if let Some(err) = out.drain_transport_err {
-            conn.fail_all("control_write_error", err);
-        } else if out.is_empty && !out.defer_close {
-            conn.fail_all(stage, reason.clone());
-        }
-        for (id, call) in out.calls {
-            call.deliver.commit_error(id, reason.clone());
-        }
-        for ack in out.acks {
-            ack.finish(Err(reason.clone()));
-        }
-        if let Some(client) = client {
-            self.notify_daemon_detach_reliable(Arc::clone(client), key, generation, reason.clone());
-        }
-    }
-
     fn detach_matching(
         &self,
         matches: impl Fn(GrantKey, u64, &GrantRecord) -> bool,
         stage: &str,
         reason: Error,
         notify_daemon: bool,
-        soft_drain: bool,
     ) {
-        let caller_normal_close = stage == "daemon_detach"
-            && matches!(
-                reason.code,
-                ErrorCode::StaleHandle | ErrorCode::Disconnected
-            );
-        let mut removed: Vec<DetachedItem> = Vec::new();
+        let mut removed: Vec<(GrantKey, u64, DirectRole, Arc<DirectConnection>)> = Vec::new();
         let mut route_keys = Vec::new();
         let mut event_route_keys = Vec::new();
         let client = {
@@ -508,112 +366,35 @@ impl DirectManager {
                             }
                         }
                     }
-                    if soft_drain {
-                        let role = grant.role;
-                        let conn = grant.conn.clone();
-                        state.draining.insert((key, generation), grant);
-                        removed.push(DetachedItem::SoftDrain {
-                            key,
-                            generation,
-                            role,
-                            conn,
-                        });
-                    } else if caller_normal_close && grant.role == DirectRole::Provider {
-                        // Move atomically into `state.draining` BEFORE releasing
-                        // `state` so a concurrent in-band `GrantDrained` or hard
-                        // revocation on another thread can never miss or race
-                        // against a post-unlock re-insertion.
-                        let conn = grant.conn.clone();
-                        state.draining.insert((key, generation), grant);
-                        removed.push(DetachedItem::ProviderCallerDetachDrain {
-                            key,
-                            generation,
-                            conn,
-                        });
-                    } else {
-                        removed.push(DetachedItem::Hard {
-                            key,
-                            generation,
-                            role: grant.role,
-                            conn: grant.conn,
-                        });
-                    }
-                }
-            }
-            if !soft_drain {
-                // Hard revocation and local detach MUST also reach grants that
-                // already entered `draining` (diagnostic soft-drain or caller
-                // detach FF drain) so hard authority revocation always wins.
-                let draining_keys: Vec<(GrantKey, u64)> = state
-                    .draining
-                    .iter()
-                    .filter(|((k, g), rec)| matches(*k, *g, rec))
-                    .map(|(&(k, g), _)| (k, g))
-                    .collect();
-                for (key, generation) in draining_keys {
-                    if caller_normal_close
-                        && state
-                            .draining
-                            .get(&(key, generation))
-                            .is_some_and(|rec| rec.role == DirectRole::Provider)
-                    {
-                        if let Some(rec) = state.draining.get(&(key, generation)) {
-                            removed.push(DetachedItem::ProviderCallerDetachDrain {
-                                key,
-                                generation,
-                                conn: rec.conn.clone(),
-                            });
-                        }
-                    } else if let Some(grant) = state.draining.remove(&(key, generation)) {
-                        removed.push(DetachedItem::Hard {
-                            key,
-                            generation,
-                            role: grant.role,
-                            conn: grant.conn,
-                        });
-                    }
+                    removed.push((key, generation, grant.role, grant.conn));
                 }
             }
             notify_daemon.then(|| state.online_client()).flatten()
         };
         self.remove_caller_routes(route_keys, event_route_keys);
-        for item in removed {
-            self.apply_detached_item(item, stage, caller_normal_close, &reason, client.as_ref());
+        for (key, generation, role, conn) in removed {
+            if stage == "local_detach" && role == DirectRole::Caller {
+                conn.begin_caller_local_close(reason.clone());
+            } else {
+                conn.fail_all(stage, reason.clone());
+            }
+            if let Some(client) = client.as_ref() {
+                self.notify_daemon_detach_reliable(
+                    Arc::clone(client),
+                    key,
+                    generation,
+                    reason.clone(),
+                );
+            }
         }
-    }
-
-    pub(super) fn on_grant_drain_completed(&self, key: GrantKey, generation: u64) {
-        let client = {
-            let mut state = self.state.lock();
-            state.draining.remove(&(key, generation));
-            state.online_client()
-        };
-        if let Some(client) = client {
-            self.notify_daemon_detach_reliable(
-                client,
-                key,
-                generation,
-                err(ErrorCode::StaleHandle, "direct grant drain completed"),
-            );
-        }
-    }
-
-    pub(super) fn remove_grant_by_generation(&self, conn: &Arc<DirectConnection>, generation: u64) {
-        let mut state = self.state.lock();
-        state
-            .grants
-            .retain(|&(_, g), rec| !(g == generation && Arc::ptr_eq(&rec.conn, conn)));
-        state
-            .draining
-            .retain(|&(_, g), rec| !(g == generation && Arc::ptr_eq(&rec.conn, conn)));
     }
 
     pub(super) fn on_connection_failed(
         &self,
         conn: &Arc<DirectConnection>,
-        caller_keys: Vec<(u64, GrantKey)>,
-        provider_keys: Vec<(u64, GrantKey)>,
-        retained_ff: Vec<RetainedFfHandle>,
+        caller_key: Option<(u64, GrantKey)>,
+        provider_key: Option<(u64, GrantKey)>,
+        retained_ff: Option<RetainedFfHandle>,
         reason: Option<Error>,
     ) {
         let mut aborts = Vec::new();
@@ -621,25 +402,18 @@ impl DirectManager {
         let mut event_route_keys = Vec::new();
         let client = {
             let mut state = self.state.lock();
-            // Register any closed-connection retained FF gates atomically in the
-            // same critical section that removes `grants` / `draining` so no
-            // concurrent hard revocation can slip between them.
-            for (key, generation, active_ff) in retained_ff {
-                if active_ff.load(Ordering::Acquire) > 0 {
-                    state
-                        .ff_draining_conns
-                        .insert((key, generation), Arc::downgrade(conn));
-                    if active_ff.load(Ordering::Acquire) == 0 {
-                        state.ff_draining_conns.remove(&(key, generation));
-                    }
+            if let Some((key, generation, active_ff)) = retained_ff
+                && active_ff.load(Ordering::Acquire) > 0
+            {
+                state
+                    .ff_draining_conns
+                    .insert((key, generation), Arc::downgrade(conn));
+                if active_ff.load(Ordering::Acquire) == 0 {
+                    state.ff_draining_conns.remove(&(key, generation));
                 }
             }
-            for (generation, key) in caller_keys.into_iter().chain(provider_keys) {
-                let removed = state
-                    .grants
-                    .remove(&(key, generation))
-                    .or_else(|| state.draining.remove(&(key, generation)));
-                if let Some(grant) = removed {
+            for (generation, key) in caller_key.into_iter().chain(provider_key) {
+                if let Some(grant) = state.grants.remove(&(key, generation)) {
                     if grant.role == DirectRole::Caller {
                         match grant.subscription {
                             None => {
@@ -657,11 +431,6 @@ impl DirectManager {
                     aborts.push((key, generation));
                 }
             }
-            // Drop any remaining entries referencing this failed connection.
-            state
-                .draining
-                .retain(|_, rec| !Arc::ptr_eq(&rec.conn, conn));
-            state.shared_channels.retain(|_, c| !Arc::ptr_eq(c, conn));
             state.online_client()
         };
         if !route_keys.is_empty() {
@@ -708,16 +477,6 @@ impl DirectManager {
                 .filter(|g| seen.insert(Arc::as_ptr(&g.conn) as usize))
                 .map(|g| g.conn.clone())
                 .collect();
-            for (_, grant) in state.draining.drain() {
-                if seen.insert(Arc::as_ptr(&grant.conn) as usize) {
-                    list.push(grant.conn);
-                }
-            }
-            for (_, conn) in state.shared_channels.drain() {
-                if seen.insert(Arc::as_ptr(&conn) as usize) {
-                    list.push(conn);
-                }
-            }
             for (_, weak) in state.ff_draining_conns.drain() {
                 if let Some(conn) = weak.upgrade()
                     && seen.insert(Arc::as_ptr(&conn) as usize)
@@ -740,7 +499,6 @@ impl DirectManager {
             "local_detach",
             reason,
             true,
-            false,
         );
     }
 
@@ -750,7 +508,6 @@ impl DirectManager {
             "local_detach",
             err(ErrorCode::StaleHandle, "direct grant released"),
             true,
-            false,
         );
     }
 
@@ -769,7 +526,6 @@ impl DirectManager {
             "local_detach",
             reason,
             true,
-            false,
         );
         self.revoke_retained_provider_across_all(service, Some(methods));
     }
@@ -781,7 +537,6 @@ impl DirectManager {
             "local_detach",
             reason,
             true,
-            false,
         );
         self.revoke_retained_provider_across_all(service, None);
     }

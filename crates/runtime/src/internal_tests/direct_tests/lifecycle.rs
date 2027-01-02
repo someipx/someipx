@@ -114,12 +114,12 @@ fn ff_and_scoped_event_without_rr_revoke_independently() {
         r.test_sole_shard()
             .direct
             .iter()
-            .all(|(_, g)| g.member.member_id() == 2)
+            .all(|(_, g)| g.scope.members().len() == 1 && g.scope.contains_member(2))
     );
 }
 
 #[test]
-fn incremental_members_share_one_socketpair_and_revoke_individually() {
+fn token_and_subscription_own_dedicated_socketpairs_and_repropose_on_member_change() {
     let r = Runtime::new(78);
     let (ptx, mut prx) = crate::runtime_channel(32);
     let (ctx, mut crx) = crate::runtime_channel(32);
@@ -177,28 +177,26 @@ fn incremental_members_share_one_socketpair_and_revoke_individually() {
     else {
         panic!("token");
     };
-    let mut p_attaches: Vec<_> = drain_events(&mut prx)
+    let p_attaches: Vec<_> = drain_events(&mut prx)
         .into_iter()
         .filter_map(|e| match e {
             Event::DirectAttach { grant, endpoint } => Some((grant, endpoint.is_some())),
             _ => None,
         })
         .collect();
-    let mut c_attaches: Vec<_> = drain_events(&mut crx)
+    let c_attaches: Vec<_> = drain_events(&mut crx)
         .into_iter()
         .filter_map(|e| match e {
             Event::DirectAttach { grant, endpoint } => Some((grant, endpoint.is_some())),
             _ => None,
         })
         .collect();
-    assert_eq!(p_attaches.len(), 2);
-    assert_eq!(c_attaches.len(), 2);
-    let shared_channel = p_attaches[0].0.channel;
-    assert_eq!(shared_channel, p_attaches[0].0.generation);
+    // Both methods of the token collapse into 1 dedicated 1:1 method socketpair.
+    assert_eq!(p_attaches.len(), 1);
+    assert_eq!(c_attaches.len(), 1);
     assert!(p_attaches[0].1 && c_attaches[0].1);
-    assert_eq!(p_attaches[1].0.channel, shared_channel);
-    assert_eq!(c_attaches[1].0.channel, shared_channel);
-    assert!(!p_attaches[1].1 && !c_attaches[1].1);
+    assert_eq!(p_attaches[0].0.methods, vec![1, 2]);
+    assert_eq!(c_attaches[0].0.methods, vec![1, 2]);
 
     let Reply::Handle { handle: sub } = r
         .execute(
@@ -223,52 +221,51 @@ fn incremental_members_share_one_socketpair_and_revoke_individually() {
         },
     )
     .unwrap();
-    for (grant, has_fd) in drain_events(&mut prx).into_iter().filter_map(|e| match e {
-        Event::DirectAttach { grant, endpoint } => Some((grant, endpoint.is_some())),
-        _ => None,
-    }) {
-        assert_eq!(grant.channel, shared_channel);
-        assert!(!has_fd, "incremental attachment must reuse shared socket");
-        p_attaches.push((grant, has_fd));
-    }
-    for (grant, has_fd) in drain_events(&mut crx).into_iter().filter_map(|e| match e {
-        Event::DirectAttach { grant, endpoint } => Some((grant, endpoint.is_some())),
-        _ => None,
-    }) {
-        assert_eq!(grant.channel, shared_channel);
-        assert!(!has_fd, "incremental attachment must reuse shared socket");
-        c_attaches.push((grant, has_fd));
-    }
-    assert_eq!(p_attaches.len(), 3);
-    assert_eq!(c_attaches.len(), 3);
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 3);
+    let p_ev: Vec<_> = drain_events(&mut prx)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::DirectAttach { grant, endpoint } => Some((grant, endpoint.is_some())),
+            _ => None,
+        })
+        .collect();
+    let c_ev: Vec<_> = drain_events(&mut crx)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::DirectAttach { grant, endpoint } => Some((grant, endpoint.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(p_ev.len(), 1);
+    assert_eq!(c_ev.len(), 1);
+    assert!(
+        p_ev[0].1 && c_ev[0].1,
+        "event subscription must own a dedicated socketpair"
+    );
+    assert_eq!(p_ev[0].0.subscription, Some(sub));
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
 
+    // Releasing required method 1 revokes the [1, 2] method grant without touching
+    // the independent event subscription grant.
     r.execute(provider.id, 5, Command::Release { handle: m1_handle })
         .unwrap();
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
-    assert!(
-        r.test_sole_shard()
-            .direct
-            .iter()
-            .all(|(_, g)| g.active_channel() == Some(shared_channel))
-    );
-    assert!(
-        r.test_sole_shard()
-            .direct
-            .iter()
-            .all(|(_, g)| g.member.member_id() != 1)
-    );
-
-    r.execute(caller.id, 3, Command::Release { handle: sub })
-        .unwrap();
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
     assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
     assert!(
         r.test_sole_shard()
             .direct
             .iter()
-            .all(|(_, g)| g.member.member_id() == 2 && g.active_channel() == Some(shared_channel))
+            .all(|(_, g)| g.scope.subscription() == Some(HandleId(sub)))
     );
 
+    // Releasing the event subscription revokes the remaining event grant.
+    r.execute(caller.id, 3, Command::Release { handle: sub })
+        .unwrap();
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 0);
+
+    // Re-registering method 1 restores local completeness and attaches a fresh [1, 2] dedicated socketpair.
     r.execute(
         provider.id,
         6,
@@ -283,8 +280,12 @@ fn incremental_members_share_one_socketpair_and_revoke_individually() {
         })
         .collect();
     assert_eq!(reattached.len(), 1);
-    assert_eq!(reattached[0].0.channel, shared_channel);
-    assert!(!reattached[0].1);
+    assert!(
+        reattached[0].1,
+        "replacement method grant must carry its own dedicated FD"
+    );
+    assert_eq!(reattached[0].0.methods, vec![1, 2]);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
 }
 
 #[test]
@@ -362,7 +363,7 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
         .test_sole_shard()
         .direct
         .iter()
-        .map(|(_, g)| g.member.member_id())
+        .flat_map(|(_, g)| g.scope.members().iter().copied())
         .collect();
     granted.sort_unstable();
     assert_eq!(granted, vec![1, 2, 0x8001]);
@@ -567,7 +568,7 @@ fn auto_direct_allows_e2e_and_excludes_field_multi_provider_and_remote_proxy() {
 fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
     let (r, _provider, mut prx, caller, _crx, _prov_handle, token) = setup_direct_runtime();
     let service = sample_service();
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
 
     // Going offline revokes active grants in that domain and blocks new proposals.
     r.set_domain_online(&service.domain, false);
@@ -577,7 +578,7 @@ fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
             .iter()
             .filter(|e| matches!(e, Event::DirectDetach { .. }))
             .count()
-            == 2
+            == 1
     );
     {
         let mut attachments = Vec::new();
@@ -636,7 +637,7 @@ fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
         let pair = plan.socket_pair();
         r.finish_direct_attachment(plan, pair);
     }
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 2);
+    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
 }
 
 #[test]

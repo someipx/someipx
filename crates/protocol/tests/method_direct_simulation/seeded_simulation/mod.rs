@@ -301,7 +301,7 @@ impl Stage4SimWorld {
                         local_available: true,
                         sole_provider_valid: true,
                         token_valid: true,
-                        member_valid: true,
+                        scope_valid: true,
                     };
                     let dec = self.direct_coord.finish_attachment(
                         key,
@@ -314,25 +314,36 @@ impl Stage4SimWorld {
                     );
                     let label = match dec {
                         DirectFinishDecision::Deliver { .. } => {
-                            if !self.direct_submit.is_closed() {
-                                self.direct_submit.install_grant(
-                                    generation,
-                                    Some(DirectCallerSlot {
-                                        key,
-                                        token_handle: HandleId(10),
-                                        methods: BTreeSet::from([1, 2]),
-                                        fire_and_forget: BTreeSet::from([2]),
-                                        active: true,
-                                        draining: false,
-                                    }),
-                                );
-                                self.direct_provider.install_slot(
-                                    generation,
-                                    key,
-                                    BTreeSet::from([1, 2]),
-                                );
-                                self.active_direct_grants.push((key, generation));
+                            if self.direct_submit.is_closed()
+                                || self.direct_submit.generation().is_some()
+                            {
+                                let (_, call_ids, ack_ids) = self.direct_submit.fail_all();
+                                for id in call_ids {
+                                    *self.submitted_direct.entry(id).or_insert(0) += 1;
+                                }
+                                for id in ack_ids {
+                                    *self.submitted_direct_acks.entry(id).or_insert(0) += 1;
+                                }
+                                self.direct_submit = DirectSubmitCore::new(16 * 1024, 128, 64);
+                                self.direct_provider = DirectProviderCore::new();
+                                self.active_direct_grants.clear();
                             }
+                            self.direct_submit.install_grant(
+                                generation,
+                                Some(DirectCallerSlot {
+                                    key,
+                                    token_handle: HandleId(10),
+                                    methods: BTreeSet::from([1, 2]),
+                                    fire_and_forget: BTreeSet::from([2]),
+                                    active: true,
+                                }),
+                            );
+                            self.direct_provider.install_slot(
+                                generation,
+                                key,
+                                BTreeSet::from([1, 2]),
+                            );
+                            self.active_direct_grants.push((key, generation));
                             "delivered"
                         }
                         DirectFinishDecision::Aborted => "aborted",

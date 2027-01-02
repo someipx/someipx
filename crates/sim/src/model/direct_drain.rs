@@ -1,85 +1,85 @@
-//! Model 4: Direct Drain (2 grant generations, real `check_queued_request_before_write`,
-//! partial-write frame vs EOF abort, real `try_complete_soft_drain`, FF gate,
-//! sibling generation preservation).
+//! Model 4: 1:1 Direct Lifecycle (dedicated 1:1 `socketpair` per grant, real
+//! `check_queued_request_before_write`, caller local close waiting for accepted
+//! FF flush before FIFO EOF, provider peer-detach FF drain vs hard authority
+//! revocation override).
 
 use super::{ModelReport, ModelViolation, TerminalKindReport, run_bfs_prefix};
 use someipx_protocol::direct::{
-    DirectCallerSlot, DirectClaimDecision, DirectGrantKey, DirectIncomingLookup,
-    DirectProviderAdmit, DirectProviderCore, DirectQueuedWriteCheck, DirectRouteDecision,
-    DirectSubmitCore,
+    DirectCallerSlot, DirectGrantKey, DirectProviderAdmit, DirectProviderCore,
+    DirectQueuedWriteCheck, DirectRouteDecision, DirectSubmitCore,
 };
 use someipx_protocol::id::HandleId;
 use someipx_protocol::time::MonoTime;
-use someipx_wire::protocol::{message_type, return_code};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum DrainStep {
-    PartialStartOrDrop,
-    PartialFinishOrAbort,
-    ZeroWorkSendOrDrop,
-    NormalSoftDrain,
-    TryEmitGrantDrained,
-    HardRevokeG1,
-    HardRevokeOverride,
-    Eof,
-    Gen2SiblingRr,
+enum LifecycleStep {
+    RrStartOrDrop,
+    RrFinishOrAbort,
+    FfSendOrDrop,
+    CallerLocalClose,
+    CompleteLocalCloseOnZeroWrites,
+    ProviderPeerDetach,
+    HardRevoke,
+    PeerEof,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PartialFramePc {
+enum RrFramePc {
     QueuedZeroBytes,
     FirstBytesWritten,
     FrameCompleted,
-    AbortedByEof,
+    AbortedByClose,
     DroppedBeforeWire,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ZeroWorkPc {
+enum FfFramePc {
     QueuedZeroBytes,
     SentOnWire,
     DroppedBeforeWire,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum DrainCtrlPc {
+enum ConnCtrlPc {
     Active,
-    SoftDrainQueued,
-    GrantDrainedEmitted,
-    HardRevoked,
-    EofClosed,
+    CallerLocalClosing,
+    ClosedPeerEof,
+    ClosedHardRevoked,
 }
 
-struct DirectDrainWorld {
+struct DirectLifecycleWorld {
     submit: DirectSubmitCore,
     provider: DirectProviderCore,
-    partial_frame: PartialFramePc,
-    zero_work: ZeroWorkPc,
-    ctrl: DrainCtrlPc,
-    gen2_rr_done: bool,
-    drain_overtook_write: bool,
-    gen2_broken: bool,
+    rr_frame: RrFramePc,
+    ff_frame: FfFramePc,
+    ctrl: ConnCtrlPc,
+    provider_peer_detached: bool,
+    provider_authority_revoked: bool,
+    closed_before_ff_flushed: bool,
+    ff_admitted_after_hard_revoke: bool,
+    rr_admitted_after_peer_detach: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct DirectDrainKey {
-    partial_frame: PartialFramePc,
-    zero_work: ZeroWorkPc,
-    ctrl: DrainCtrlPc,
-    gen2_rr_done: bool,
-    out_writes_g1: usize,
-    out_writes_g2: usize,
-    submit_empty: bool,
-    provider_empty: bool,
-    drain_overtook_write: bool,
-    gen2_broken: bool,
+struct DirectLifecycleKey {
+    rr_frame: RrFramePc,
+    ff_frame: FfFramePc,
+    ctrl: ConnCtrlPc,
+    provider_peer_detached: bool,
+    provider_authority_revoked: bool,
+    outstanding_writes: usize,
+    submit_closed: bool,
+    provider_closed: bool,
+    closed_before_ff_flushed: bool,
+    ff_admitted_after_hard_revoke: bool,
+    rr_admitted_after_peer_detach: bool,
 }
 
-impl DirectDrainWorld {
-    fn new(key1: DirectGrantKey, key2: DirectGrantKey, dl: MonoTime) -> Self {
+impl DirectLifecycleWorld {
+    fn new(key1: DirectGrantKey, dl: MonoTime) -> Self {
         let mut submit = DirectSubmitCore::new(16 * 1024, 32, 32);
-        submit.install_grant(
+        assert!(submit.install_grant(
             1,
             Some(DirectCallerSlot {
                 key: key1,
@@ -87,434 +87,376 @@ impl DirectDrainWorld {
                 methods: BTreeSet::from([1, 2]),
                 fire_and_forget: BTreeSet::from([2]),
                 active: true,
-                draining: false,
             }),
-        );
-        submit.install_grant(
-            2,
-            Some(DirectCallerSlot {
-                key: key2,
-                token_handle: HandleId(2),
-                methods: BTreeSet::from([1]),
-                fire_and_forget: BTreeSet::new(),
-                active: true,
-                draining: false,
-            }),
-        );
+        ));
         submit.admit_call(40, key1, 1, dl, false).unwrap();
-        submit.record_write_queued(1);
+        submit.record_write_queued();
         assert_eq!(
             submit.check_caller_route(1, key1, 2, false),
             DirectRouteDecision::Admit { is_ff: true }
         );
-        submit.record_write_queued(1);
+        submit.record_write_queued();
 
         let mut provider = DirectProviderCore::new();
         provider.install_slot(1, key1, BTreeSet::from([1, 2]));
-        provider.install_slot(2, key2, BTreeSet::from([1]));
 
         Self {
             submit,
             provider,
-            partial_frame: PartialFramePc::QueuedZeroBytes,
-            zero_work: ZeroWorkPc::QueuedZeroBytes,
-            ctrl: DrainCtrlPc::Active,
-            gen2_rr_done: false,
-            drain_overtook_write: false,
-            gen2_broken: false,
+            rr_frame: RrFramePc::QueuedZeroBytes,
+            ff_frame: FfFramePc::QueuedZeroBytes,
+            ctrl: ConnCtrlPc::Active,
+            provider_peer_detached: false,
+            provider_authority_revoked: false,
+            closed_before_ff_flushed: false,
+            ff_admitted_after_hard_revoke: false,
+            rr_admitted_after_peer_detach: false,
         }
     }
 
-    fn apply(&mut self, step: DrainStep, key2: DirectGrantKey, now: MonoTime, dl: MonoTime) {
+    fn apply(&mut self, step: LifecycleStep, now: MonoTime) {
         match step {
-            DrainStep::PartialStartOrDrop => {
-                // Invoke REAL `check_queued_request_before_write` at zero-byte boundary!
-                match self
-                    .submit
-                    .check_queued_request_before_write(40, 1, now, false)
-                {
-                    DirectQueuedWriteCheck::Proceed => {
-                        self.partial_frame = PartialFramePc::FirstBytesWritten;
+            LifecycleStep::RrStartOrDrop => {
+                if self.submit.is_closed() {
+                    self.rr_frame = RrFramePc::DroppedBeforeWire;
+                    if self.submit.outstanding_writes() > 0 {
+                        self.submit.record_write_finished();
                     }
-                    DirectQueuedWriteCheck::DropNotPending
-                    | DirectQueuedWriteCheck::ExpireBeforeWrite { .. } => {
-                        self.partial_frame = PartialFramePc::DroppedBeforeWire;
-                        self.submit.record_write_finished(1);
+                } else {
+                    match self
+                        .submit
+                        .check_queued_request_before_write(40, 1, now, false)
+                    {
+                        DirectQueuedWriteCheck::Proceed => {
+                            self.rr_frame = RrFramePc::FirstBytesWritten;
+                        }
+                        DirectQueuedWriteCheck::DropNotPending
+                        | DirectQueuedWriteCheck::ExpireBeforeWrite { .. } => {
+                            self.rr_frame = RrFramePc::DroppedBeforeWire;
+                            self.submit.record_write_finished();
+                        }
                     }
                 }
             }
-            DrainStep::PartialFinishOrAbort => {
-                if self.ctrl == DrainCtrlPc::EofClosed {
-                    // Connection closed mid-frame: partial write MUST abort, NEVER complete!
-                    self.partial_frame = PartialFramePc::AbortedByEof;
-                    if self.submit.outstanding_write_count(1) > 0 {
-                        self.submit.record_write_finished(1);
+            LifecycleStep::RrFinishOrAbort => {
+                if matches!(
+                    self.ctrl,
+                    ConnCtrlPc::ClosedPeerEof | ConnCtrlPc::ClosedHardRevoked
+                ) {
+                    self.rr_frame = RrFramePc::AbortedByClose;
+                    if self.submit.outstanding_writes() > 0 {
+                        self.submit.record_write_finished();
                     }
                 } else {
-                    self.partial_frame = PartialFramePc::FrameCompleted;
+                    self.rr_frame = RrFramePc::FrameCompleted;
                     self.submit.mark_call_sent(40, 1);
-                    self.submit.record_write_finished(1);
-                    // Complete op=40 reply on gen=1 if still pending (or hard-revoked mid-frame).
-                    if matches!(
-                        self.submit.claim_reply_waiter(1, 40),
-                        DirectClaimDecision::Claimed { .. }
-                    ) {
-                        let _ = self.submit.complete_claimed_reply(
-                            1,
-                            40,
-                            message_type::RESPONSE,
-                            return_code::OK,
-                            false,
-                            now,
-                        );
-                        let _ = self.submit.abort_claimed_reply(1, 40, now);
+                    self.submit.record_write_finished();
+                    if self.provider_peer_detached
+                        && matches!(
+                            self.provider
+                                .admit_request(1, 40, 1, false, Some(false), false, true),
+                            DirectProviderAdmit::Admit { .. }
+                        )
+                    {
+                        self.rr_admitted_after_peer_detach = true;
                     }
                 }
             }
-            DrainStep::ZeroWorkSendOrDrop => {
-                // A queued one-way write survives soft detach, but not
-                // hard revocation, connection failure or deadline expiry.
-                let eligible = !self.submit.is_closed()
-                    && now < dl
-                    && self.submit.lookup_incoming(1) == DirectIncomingLookup::Active;
-                self.zero_work = if eligible
-                    && matches!(
+            LifecycleStep::FfSendOrDrop => {
+                if self.submit.is_closed() {
+                    self.ff_frame = FfFramePc::DroppedBeforeWire;
+                    if self.submit.outstanding_writes() > 0 {
+                        self.submit.record_write_finished();
+                    }
+                } else {
+                    self.ff_frame = FfFramePc::SentOnWire;
+                    self.submit.record_write_finished();
+                    let admit =
                         self.provider
-                            .admit_request(1, 50, 2, true, Some(false), false, true),
-                        DirectProviderAdmit::Admit { .. }
-                    ) {
-                    ZeroWorkPc::SentOnWire
-                } else {
-                    ZeroWorkPc::DroppedBeforeWire
-                };
-                if !self.submit.is_closed() {
-                    self.submit.record_write_finished(1);
-                }
-            }
-            DrainStep::NormalSoftDrain => {
-                self.ctrl = DrainCtrlPc::SoftDrainQueued;
-                let _ = self.submit.begin_soft_drain(1);
-                self.provider.close_peer_detached(1);
-            }
-            DrainStep::TryEmitGrantDrained => {
-                // Guard is NOT pre-assumed: ask REAL `DirectSubmitCore::try_complete_soft_drain(1)`!
-                let had_writes = self.submit.outstanding_write_count(1) > 0;
-                if self.submit.try_complete_soft_drain(1).is_some() {
-                    if had_writes {
-                        self.drain_overtook_write = true;
+                            .admit_request(1, 50, 2, true, Some(false), false, true);
+                    if self.provider_authority_revoked
+                        && matches!(admit, DirectProviderAdmit::Admit { .. })
+                    {
+                        self.ff_admitted_after_hard_revoke = true;
                     }
-                    self.ctrl = DrainCtrlPc::GrantDrainedEmitted;
-                    self.provider.detach_slot(1, false);
                 }
             }
-            DrainStep::HardRevokeG1 | DrainStep::HardRevokeOverride => {
-                self.ctrl = DrainCtrlPc::HardRevoked;
-                let _ = self.submit.detach_grant(1);
-                self.provider.detach_slot(1, true);
-            }
-            DrainStep::Eof => {
-                self.ctrl = DrainCtrlPc::EofClosed;
-                let _ = self.submit.fail_all();
-                self.provider.detach_slot(1, true);
-                self.provider.detach_slot(2, true);
-                self.gen2_rr_done = true;
-            }
-            DrainStep::Gen2SiblingRr => {
-                let admit = self
-                    .provider
-                    .admit_request(2, 99, 1, false, Some(false), false, true);
-                let ok = self.submit.admit_call(99, key2, 2, dl, false).is_ok();
-                if matches!(admit, DirectProviderAdmit::Admit { .. }) && ok {
-                    self.submit.mark_call_sent(99, 2);
-                    let _ = self.submit.claim_reply_waiter(2, 99);
-                    let _ = self.submit.complete_claimed_reply(
-                        2,
-                        99,
-                        message_type::RESPONSE,
-                        return_code::OK,
-                        false,
-                        now,
-                    );
-                    let _ = self.submit.abort_claimed_reply(2, 99, now);
+            LifecycleStep::CallerLocalClose => {
+                let _calls = self.submit.deactivate_caller_slot();
+                if self.submit.outstanding_writes() == 0 {
+                    let _ = self.submit.fail_all();
+                    let _ = self.provider.fail_all(true);
+                    self.ctrl = ConnCtrlPc::ClosedPeerEof;
                 } else {
-                    self.gen2_broken = true;
+                    self.ctrl = ConnCtrlPc::CallerLocalClosing;
                 }
-                self.gen2_rr_done = true;
+            }
+            LifecycleStep::CompleteLocalCloseOnZeroWrites => {
+                if self.submit.outstanding_writes() > 0 {
+                    self.closed_before_ff_flushed = true;
+                }
+                let _ = self.submit.fail_all();
+                let _ = self.provider.fail_all(true);
+                self.ctrl = ConnCtrlPc::ClosedPeerEof;
+            }
+            LifecycleStep::ProviderPeerDetach => {
+                self.provider_peer_detached = true;
+                let _ = self.submit.drain_acks();
+                let _ = self.provider.close_peer_detached(1);
+            }
+            LifecycleStep::HardRevoke => {
+                self.provider_authority_revoked = true;
+                let _ = self.submit.fail_all();
+                let _ = self.provider.fail_all(false);
+                self.ctrl = ConnCtrlPc::ClosedHardRevoked;
+            }
+            LifecycleStep::PeerEof => {
+                let _ = self.submit.fail_all();
+                let _ = self.provider.fail_all(true);
+                self.ctrl = ConnCtrlPc::ClosedPeerEof;
             }
         }
     }
 
-    fn key(&self) -> DirectDrainKey {
-        DirectDrainKey {
-            partial_frame: self.partial_frame,
-            zero_work: self.zero_work,
-            ctrl: self.ctrl,
-            gen2_rr_done: self.gen2_rr_done,
-            out_writes_g1: self.submit.outstanding_write_count(1),
-            out_writes_g2: self.submit.outstanding_write_count(2),
-            submit_empty: self.submit.is_empty(),
-            provider_empty: self.provider.is_empty(),
-            drain_overtook_write: self.drain_overtook_write,
-            gen2_broken: self.gen2_broken,
-        }
-    }
-
-    fn enabled(&self) -> Vec<(DrainStep, String)> {
+    fn enabled(&self) -> Vec<(LifecycleStep, String)> {
         let mut out = Vec::new();
-        match self.partial_frame {
-            PartialFramePc::QueuedZeroBytes => {
-                out.push((
-                    DrainStep::PartialStartOrDrop,
-                    "partial:start_or_drop".to_owned(),
-                ));
-            }
-            PartialFramePc::FirstBytesWritten => {
-                out.push((
-                    DrainStep::PartialFinishOrAbort,
-                    "partial:finish_or_abort".to_owned(),
-                ));
-            }
-            PartialFramePc::FrameCompleted
-            | PartialFramePc::AbortedByEof
-            | PartialFramePc::DroppedBeforeWire => {}
-        }
-        if self.zero_work == ZeroWorkPc::QueuedZeroBytes
-            && self.partial_frame != PartialFramePc::FirstBytesWritten
-        {
+        if self.rr_frame == RrFramePc::QueuedZeroBytes {
+            out.push((LifecycleStep::RrStartOrDrop, "rr_start_or_drop".to_owned()));
+        } else if self.rr_frame == RrFramePc::FirstBytesWritten {
             out.push((
-                DrainStep::ZeroWorkSendOrDrop,
-                "zero_work:send_or_revoke".to_owned(),
+                LifecycleStep::RrFinishOrAbort,
+                "rr_finish_or_abort".to_owned(),
             ));
         }
-        match self.ctrl {
-            DrainCtrlPc::Active => {
-                out.push((
-                    DrainStep::NormalSoftDrain,
-                    "ctrl:normal_soft_drain".to_owned(),
-                ));
-                out.push((DrainStep::HardRevokeG1, "ctrl:hard_revoke_g1".to_owned()));
-                out.push((DrainStep::Eof, "ctrl:eof".to_owned()));
-            }
-            DrainCtrlPc::SoftDrainQueued => {
-                // Always allow probing `try_complete_soft_drain(1)` (not pre-gated by 0 writes!)
-                // while avoiding infinite self-loop once writes are finished.
-                if self.partial_frame != PartialFramePc::FirstBytesWritten {
-                    out.push((
-                        DrainStep::TryEmitGrantDrained,
-                        "ctrl:try_emit_grant_drained".to_owned(),
-                    ));
-                }
-                out.push((
-                    DrainStep::HardRevokeOverride,
-                    "ctrl:hard_overrides_soft".to_owned(),
-                ));
-                out.push((DrainStep::Eof, "ctrl:eof_during_drain".to_owned()));
-            }
-            DrainCtrlPc::GrantDrainedEmitted
-            | DrainCtrlPc::HardRevoked
-            | DrainCtrlPc::EofClosed => {}
-        }
-        if !self.gen2_rr_done
-            && self.ctrl != DrainCtrlPc::EofClosed
-            && self.partial_frame != PartialFramePc::FirstBytesWritten
+        if self.ff_frame == FfFramePc::QueuedZeroBytes
+            && !matches!(self.rr_frame, RrFramePc::FirstBytesWritten)
         {
-            out.push((DrainStep::Gen2SiblingRr, "gen2:sibling_rr".to_owned()));
+            out.push((LifecycleStep::FfSendOrDrop, "ff_send_or_drop".to_owned()));
+        }
+        if self.ctrl == ConnCtrlPc::Active {
+            out.push((
+                LifecycleStep::CallerLocalClose,
+                "caller_local_close".to_owned(),
+            ));
+            out.push((LifecycleStep::HardRevoke, "hard_revoke".to_owned()));
+            out.push((LifecycleStep::PeerEof, "peer_eof".to_owned()));
+        }
+        if self.ctrl == ConnCtrlPc::CallerLocalClosing {
+            if self.submit.outstanding_writes() == 0 {
+                out.push((
+                    LifecycleStep::CompleteLocalCloseOnZeroWrites,
+                    "complete_local_close".to_owned(),
+                ));
+            }
+            out.push((LifecycleStep::HardRevoke, "hard_revoke_override".to_owned()));
+            out.push((LifecycleStep::PeerEof, "peer_eof".to_owned()));
+        }
+        if !self.provider_peer_detached
+            && matches!(
+                self.ctrl,
+                ConnCtrlPc::Active | ConnCtrlPc::CallerLocalClosing
+            )
+        {
+            out.push((
+                LifecycleStep::ProviderPeerDetach,
+                "provider_peer_detach".to_owned(),
+            ));
         }
         out
     }
-}
 
-fn classify_direct_drain_transition(
-    before: &DirectDrainWorld,
-    step: &DrainStep,
-    after: &DirectDrainWorld,
-) -> Result<Option<&'static str>, &'static str> {
-    // Check the actual edge even if the destination was already visited.
-    if *step == DrainStep::PartialFinishOrAbort {
-        let expected = if before.ctrl == DrainCtrlPc::EofClosed {
-            PartialFramePc::AbortedByEof
-        } else {
-            PartialFramePc::FrameCompleted
-        };
-        if before.partial_frame != PartialFramePc::FirstBytesWritten
-            || after.partial_frame != expected
-        {
-            return Err("partial_frame_aborts_on_eof");
+    fn key(&self) -> DirectLifecycleKey {
+        DirectLifecycleKey {
+            rr_frame: self.rr_frame,
+            ff_frame: self.ff_frame,
+            ctrl: self.ctrl,
+            provider_peer_detached: self.provider_peer_detached,
+            provider_authority_revoked: self.provider_authority_revoked,
+            outstanding_writes: self.submit.outstanding_writes(),
+            submit_closed: self.submit.is_closed(),
+            provider_closed: self.provider.is_closed(),
+            closed_before_ff_flushed: self.closed_before_ff_flushed,
+            ff_admitted_after_hard_revoke: self.ff_admitted_after_hard_revoke,
+            rr_admitted_after_peer_detach: self.rr_admitted_after_peer_detach,
         }
-    } else if *step != DrainStep::PartialStartOrDrop && before.partial_frame != after.partial_frame
-    {
-        return Err("partial_frame_changed_without_writer");
     }
-    if *step == DrainStep::ZeroWorkSendOrDrop {
-        let allowed = matches!(
-            before.ctrl,
-            DrainCtrlPc::Active | DrainCtrlPc::SoftDrainQueued
+
+    fn is_quiescent(&self) -> bool {
+        let rr_done = matches!(
+            self.rr_frame,
+            RrFramePc::FrameCompleted | RrFramePc::AbortedByClose | RrFramePc::DroppedBeforeWire
         );
-        if (after.zero_work == ZeroWorkPc::SentOnWire) != allowed
-            || after.zero_work == ZeroWorkPc::QueuedZeroBytes
-        {
-            return Err("one_way_write_eligibility");
-        }
+        let ff_done = matches!(
+            self.ff_frame,
+            FfFramePc::SentOnWire | FfFramePc::DroppedBeforeWire
+        );
+        let ctrl_done = matches!(
+            self.ctrl,
+            ConnCtrlPc::ClosedPeerEof | ConnCtrlPc::ClosedHardRevoked
+        );
+        rr_done
+            && ff_done
+            && ctrl_done
+            && self.submit.is_closed()
+            && self.submit.is_empty()
+            && self.provider.is_closed()
+            && self.provider.is_empty()
     }
-    Ok(match step {
-        DrainStep::PartialStartOrDrop => Some(
-            if after.partial_frame == PartialFramePc::FirstBytesWritten {
-                "partial_started"
-            } else {
-                "partial_dropped_pre_wire"
-            },
-        ),
-        DrainStep::PartialFinishOrAbort => {
-            Some(if after.partial_frame == PartialFramePc::AbortedByEof {
-                "partial_aborted_by_eof"
-            } else {
-                "partial_boundary_preserved"
-            })
-        }
-        DrainStep::ZeroWorkSendOrDrop => Some(if after.zero_work == ZeroWorkPc::SentOnWire {
-            "winner_send_over_drain"
-        } else {
-            "winner_revoke_over_zero_work"
-        }),
-        DrainStep::NormalSoftDrain => Some("branch_normal_drain"),
-        DrainStep::TryEmitGrantDrained => Some(if after.ctrl == DrainCtrlPc::GrantDrainedEmitted {
-            "grant_drained_completed"
-        } else {
-            "grant_drained_waited_for_writes"
-        }),
-        DrainStep::HardRevokeG1 => Some("branch_hard_revoke"),
-        DrainStep::HardRevokeOverride => Some("hard_overrides_soft_drain"),
-        DrainStep::Eof => Some("branch_eof"),
-        DrainStep::Gen2SiblingRr => Some("sibling_gen2_served"),
-    })
 }
 
-fn check_direct_drain_state(
-    w: &DirectDrainWorld,
+fn classify_step(
+    before: &DirectLifecycleWorld,
+    step: &LifecycleStep,
+    after: &DirectLifecycleWorld,
+) -> Result<Option<&'static str>, &'static str> {
+    if after.closed_before_ff_flushed {
+        return Err("local_close_before_outstanding_writes_flushed");
+    }
+    if after.ff_admitted_after_hard_revoke {
+        return Err("ff_admitted_after_hard_authority_revoke");
+    }
+    if after.rr_admitted_after_peer_detach {
+        return Err("rr_admitted_after_peer_detach");
+    }
+    let tag = match step {
+        LifecycleStep::RrStartOrDrop => match after.rr_frame {
+            RrFramePc::FirstBytesWritten => Some("rr_started"),
+            RrFramePc::DroppedBeforeWire => Some("rr_dropped_pre_wire"),
+            _ => None,
+        },
+        LifecycleStep::RrFinishOrAbort => match after.rr_frame {
+            RrFramePc::FrameCompleted => Some("rr_completed"),
+            RrFramePc::AbortedByClose => Some("rr_aborted_by_close"),
+            _ => None,
+        },
+        LifecycleStep::FfSendOrDrop => match after.ff_frame {
+            FfFramePc::SentOnWire => Some("ff_sent_on_wire"),
+            FfFramePc::DroppedBeforeWire => Some("ff_dropped_after_close"),
+            _ => None,
+        },
+        LifecycleStep::CallerLocalClose => match after.ctrl {
+            ConnCtrlPc::CallerLocalClosing => Some("local_close_waited_for_writes"),
+            ConnCtrlPc::ClosedPeerEof => Some("local_close_immediate"),
+            _ => None,
+        },
+        LifecycleStep::CompleteLocalCloseOnZeroWrites => Some("local_close_completed"),
+        LifecycleStep::ProviderPeerDetach => Some("provider_peer_detached"),
+        LifecycleStep::HardRevoke => {
+            if before.ctrl == ConnCtrlPc::CallerLocalClosing {
+                Some("hard_overrides_local_close")
+            } else {
+                Some("branch_hard_revoke")
+            }
+        }
+        LifecycleStep::PeerEof => Some("branch_peer_eof"),
+    };
+    Ok(tag)
+}
+
+fn check_state(
+    world: &DirectLifecycleWorld,
     is_terminal: bool,
-    path: &[String],
+    schedule: &[String],
 ) -> Result<TerminalKindReport, ModelViolation> {
-    if w.drain_overtook_write {
+    if world.closed_before_ff_flushed {
         return Err(ModelViolation {
-            model: "DirectDrain",
-            property: "grant_drained_fifo_order",
-            detail: "GrantDrained overtook unfinished same-gen write".to_owned(),
-            schedule: path.to_vec(),
+            model: "DirectLifecycle",
+            property: "local_close_waits_for_accepted_writes",
+            detail: "1:1 socket closed on local_detach while accepted writes remained".to_owned(),
+            schedule: schedule.to_vec(),
         });
     }
-    if w.gen2_broken {
+    if world.ff_admitted_after_hard_revoke {
         return Err(ModelViolation {
-            model: "DirectDrain",
-            property: "sibling_generation_preserved",
-            detail: "gen=1 drain/revoke broke healthy sibling gen=2".to_owned(),
-            schedule: path.to_vec(),
+            model: "DirectLifecycle",
+            property: "hard_revoke_blocks_ff",
+            detail: "provider admitted FF after hard authority revocation".to_owned(),
+            schedule: schedule.to_vec(),
         });
     }
-    if !is_terminal {
-        return Ok(TerminalKindReport::QuiescentOk);
+    if world.rr_admitted_after_peer_detach {
+        return Err(ModelViolation {
+            model: "DirectLifecycle",
+            property: "peer_detach_blocks_rr",
+            detail: "provider admitted RR after caller peer detach".to_owned(),
+            schedule: schedule.to_vec(),
+        });
     }
-    if w.ctrl == DrainCtrlPc::EofClosed {
-        if w.submit.outstanding_write_count(1) != 0
-            || w.submit.pending_bytes() != 0
-            || !w.submit.is_empty()
-            || !w.provider.is_empty()
-        {
-            return Err(ModelViolation {
-                model: "DirectDrain",
-                property: "queue_and_gate_reclamation",
-                detail: format!(
-                    "unreclaimed EOF state: out_w1={} pending_bytes={} submit_empty={} provider_empty={}",
-                    w.submit.outstanding_write_count(1),
-                    w.submit.pending_bytes(),
-                    w.submit.is_empty(),
-                    w.provider.is_empty()
-                ),
-                schedule: path.to_vec(),
-            });
+    if is_terminal {
+        if world.is_quiescent() {
+            Ok(TerminalKindReport::QuiescentOk)
+        } else {
+            Ok(TerminalKindReport::Deadlock)
         }
     } else {
-        if w.submit.outstanding_write_count(1) != 0
-            || w.submit.pending_bytes() != 0
-            || w.submit.has_soft_draining()
-            || w.submit.lookup_incoming(1) != DirectIncomingLookup::Detached
-            || w.submit.lookup_incoming(2) != DirectIncomingLookup::Active
-        {
-            return Err(ModelViolation {
-                model: "DirectDrain",
-                property: "queue_and_gate_reclamation",
-                detail: format!(
-                    "unreclaimed gen=1 or broken gen=2 at terminal: out_w1={} pending_bytes={} soft_draining={} g1={:?} g2={:?}",
-                    w.submit.outstanding_write_count(1),
-                    w.submit.pending_bytes(),
-                    w.submit.has_soft_draining(),
-                    w.submit.lookup_incoming(1),
-                    w.submit.lookup_incoming(2)
-                ),
-                schedule: path.to_vec(),
-            });
-        }
-        if !w.gen2_rr_done {
-            return Err(ModelViolation {
-                model: "DirectDrain",
-                property: "sibling_gen2_liveness",
-                detail: "sibling gen=2 failed to complete in non-EOF terminal".to_owned(),
-                schedule: path.to_vec(),
-            });
-        }
+        Ok(TerminalKindReport::QuiescentOk)
     }
-    Ok(TerminalKindReport::QuiescentOk)
 }
 
-/// Exhaustively check shared-connection direct drain across 2 grant generations
-/// (`gen=1` draining/revoked, `gen=2` sibling), 1 partial-write RR frame (`op=40`),
-/// 1 queued one-way frame, normal drain, hard revocation and EOF.
-/// The FF owns one outstanding write and no reply waiter.
+/// Exhaustively check 1:1 dedicated-socketpair direct connection lifecycle.
 pub fn check_direct_drain_model() -> Result<ModelReport, ModelViolation> {
     let key1 = DirectGrantKey {
         issuer_boot: 1,
         grant_id: 1,
     };
-    let key2 = DirectGrantKey {
-        issuer_boot: 1,
-        grant_id: 2,
-    };
-    let now = MonoTime::from_micros(1_000);
-    let dl = MonoTime::from_micros(5_000);
+    let now = MonoTime::from_micros(100);
+    let dl = MonoTime::from_micros(10_000);
 
-    let replay = move |prefix: &[DrainStep]| -> DirectDrainWorld {
-        let mut w = DirectDrainWorld::new(key1, key2, dl);
-        for &step in prefix {
-            w.apply(step, key2, now, dl);
-        }
-        w
-    };
+    let symbol_mapping = vec![
+        (
+            "rr_start_or_drop",
+            "DirectSubmitCore::check_queued_request_before_write + non-blocking first bytes",
+        ),
+        (
+            "rr_finish_or_abort",
+            "DirectSubmitCore::mark_call_sent + record_write_finished (or close abort)",
+        ),
+        (
+            "ff_send_or_drop",
+            "one-way FF write vs closed 1:1 socket drop + DirectProviderCore::admit_request",
+        ),
+        (
+            "caller_local_close",
+            "DirectSubmitCore::deactivate_caller_slot + deferred_local_close until writes == 0",
+        ),
+        (
+            "provider_peer_detach",
+            "DirectSubmitCore::drain_acks + DirectProviderCore::close_peer_detached (FF until EOF)",
+        ),
+        (
+            "hard_revoke / peer_eof",
+            "DirectSubmitCore::fail_all + DirectProviderCore::fail_all(false/true)",
+        ),
+    ];
+
+    let progress_assumptions = vec![
+        "Queued 1:1 writes either complete on the socket or terminate on close/EOF",
+        "Caller closes its half of the 1:1 socketpair once accepted writes flush, delivering FIFO EOF",
+    ];
+    let uncovered_surfaces = vec![
+        "Kernel Unix socket buffer backpressure timing and OS wakeup latency",
+        "Multi-frame io_uring / writev coalescing (>2 queued frames)",
+    ];
 
     run_bfs_prefix(
-        "DirectDrain",
-        "2 grant generations (gen=1, gen=2) on 1 shared direct conn, 1 partial-write frame (op=40) + 1 queued FF (op=50) with write-only ownership and try_complete_soft_drain, hard revoke / EOF; max_depth=12".to_owned(),
-        vec![
-            ("partial:start_or_drop", "DirectSubmitCore::check_queued_request_before_write(40) + first-bytes write"),
-            ("partial:finish_or_abort", "Finish frame boundary on live conn OR abort cleanly on EOF"),
-            ("zero_work:send_or_revoke", "one-way deadline and grant gate + DirectProviderCore::admit_request"),
-            ("ctrl:normal_drain", "DirectSubmitCore::begin_soft_drain + DirectProviderCore::close_peer_detached"),
-            ("ctrl:try_emit_grant_drained", "DirectSubmitCore::try_complete_soft_drain(1) -> FIFO GrantDrained"),
-            ("ctrl:hard_revoke", "DirectSubmitCore::detach_grant(1) + DirectProviderCore::detach_slot(1, true)"),
-            ("ctrl:eof", "DirectSubmitCore::fail_all + DirectProviderCore::detach_slot"),
-        ],
-        vec![
-            "Non-blocking writer eventually becomes writable or encounters EOF",
-            "Single-frame serialization under connection submit lock",
-        ],
-        vec![
-            "Kernel socketpair buffer sizing and OS SCM_RIGHTS FD transfer (verified in `someipx-sdk` `batch_ff_send_eligibility` and `direct_rr.py`)",
-        ],
-        12,
-        65_536,
+        "DirectLifecycle",
+        "1 dedicated 1:1 socketpair grant (gen=1), 1 queued RR (op=40) + 1 queued FF (op=50), caller local close flush-before-EOF, provider peer-detach FF drain, hard revoke override, peer EOF; max_depth=10".to_owned(),
+        symbol_mapping,
+        progress_assumptions,
+        uncovered_surfaces,
+        10,
+        20_000,
         false,
-        replay,
-        DirectDrainWorld::key,
-        DirectDrainWorld::enabled,
-        classify_direct_drain_transition,
-        check_direct_drain_state,
+        |prefix| {
+            let mut w = DirectLifecycleWorld::new(key1, dl);
+            for &step in prefix {
+                w.apply(step, now);
+            }
+            w
+        },
+        DirectLifecycleWorld::key,
+        DirectLifecycleWorld::enabled,
+        classify_step,
+        check_state,
     )
 }

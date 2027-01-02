@@ -118,7 +118,7 @@ jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' tr
 > [!NOTE] 本机直连调用与 `--include-direct` 限时采样
 > 默认情况下，走本机直连（`socketpair`）的方法调用不经过 `someipxd` 守护进程，不会计入 `local` 统计。如果需要在不修改、不重编应用的前提下临时采样这类调用的分段耗时，可追加 `--include-direct`：
 > - `--include-direct` 会临时改变运行期直连路由，因此受 `--admin-uid`、可选 `--admin-socket` 及 `Authorizer` 校验约束，未授权调用返回 `NotOwner`，并在主连接满载时仍可通过保留槽或 `--admin-socket` 执行；
-> - 采样窗口开启时，守护进程暂停目标 `service_id` 的新方法直连签发并撤销其活跃方法直连授权（不影响事件直连），使新发起的本机调用平滑切回集中通道并进入 `local` 分段统计；
+> - 采样窗口开启时，守护进程暂停目标 `service_id` 的新方法直连签发并直接撤销其活跃方法直连授权（关闭对应 `socketpair`，在途直连调用按连接关闭正常结束，不影响事件直连），使新发起的本机调用切回集中通道并进入 `local` 分段统计；
 > - 无论窗口正常到期还是 `someipxctl` 提前断开（如 `SIGINT`/`SIGKILL`），守护进程均在窗口销毁时自动解除暂停并重新下发直连授权，使应用自动恢复 `DirectOnline`，并在内存事件记录器（`events --category direct`）中记录 `trace_pause` / `trace_resume` 事件；
 > - 若不启用 `--include-direct`，仍可通过 `someipxctl status` 查看 `direct.active_grants`，或在应用日志 `sdk.direct` / `sdk.call` 中排查直连路径。
 

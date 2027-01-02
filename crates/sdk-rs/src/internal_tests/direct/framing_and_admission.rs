@@ -413,7 +413,6 @@ fn zero_byte_queued_expired_request_is_dropped_without_writing() {
         Arc::new(a.into()),
         manager.rejections.clone(),
         Arc::new(AtomicBool::new(true)),
-        None,
     );
     let op_id = DIRECT_OP_BIT | 991;
     let (tx, res_rx) = mpsc::channel();
@@ -611,6 +610,16 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
         },
         "provider",
     );
+    let (conn2, _peer2, _app2) = make_pair_on_reactor(
+        &manager,
+        DirectRole::Caller,
+        Session {
+            boot: 1,
+            id: 2,
+            generation: 1,
+        },
+        "provider",
+    );
     manager.install_test_caller_grant(
         test_grant_key(30),
         1,
@@ -625,7 +634,7 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
         test_service(),
         vec![2],
         101,
-        conn.clone(),
+        conn2.clone(),
     );
     assert_eq!(manager.grant_count(), 2);
 
@@ -678,6 +687,7 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
     manager.on_control_disconnect(&err(ErrorCode::Disconnected, "daemon killed"));
     assert_eq!(manager.grant_count(), 0);
     assert!(conn.is_closed_for_test());
+    assert!(conn2.is_closed_for_test());
 }
 
 #[test]

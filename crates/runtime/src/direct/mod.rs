@@ -1,12 +1,13 @@
-//! Automatic local direct-IPC grant execution boundary per `DomainShard`.
+//! Automatic 1:1 local direct-IPC grant execution boundary per `DomainShard`.
 //!
-//! All direct grant eligibility, `Planned`/`Active` lifecycle, shared channel
-//! resolution, delivery order, unacked FD expiry, soft drain, and revocation
-//! decisions are owned exclusively by
-//! [`someipx_protocol::direct::DirectGrantCoordinator`]. This module only
-//! handles execution-layer concerns: external `Authorizer::authorize_direct`
-//! evaluation, unlocked Unix `socketpair` creation, IPC `DirectAttach`/`DirectDetach`
-//! delivery, and holding/dropping OS file descriptors.
+//! All direct grant eligibility (`1 ServiceToken -> 1 method socketpair`,
+//! `1 Subscribe -> 1 event socketpair`), `Planned -> Active -> Revoked`
+//! lifecycle, delivery order, unacked FD expiry, and revocation decisions are
+//! owned exclusively by [`someipx_protocol::direct::DirectGrantCoordinator`].
+//! This module only handles execution-layer concerns: external
+//! `Authorizer::authorize_direct` evaluation, unlocked Unix `socketpair`
+//! creation, IPC `DirectAttach`/`DirectDetach` delivery, and holding/dropping
+//! OS file descriptors.
 
 mod lifecycle;
 mod propose;
@@ -101,11 +102,7 @@ pub(super) fn peer_ref_and_identity(
 }
 
 impl Runtime {
-    pub fn finish_direct_attachment(
-        &self,
-        plan: DirectAttachment,
-        pair: io::Result<Option<DirectPair>>,
-    ) {
+    pub fn finish_direct_attachment(&self, plan: DirectAttachment, pair: io::Result<DirectPair>) {
         let shard_idx = plan.shard_id;
         self.shards[shard_idx]
             .lock()
@@ -160,7 +157,6 @@ impl Runtime {
                 DirectRevokeScope::All,
                 ErrorCode::Cancelled,
                 &reason,
-                false,
             )
         })
     }
@@ -181,7 +177,6 @@ pub type DirectPair = ();
 pub struct DirectAttachment {
     pub(crate) shard_id: usize,
     pub(super) auth_gen: u64,
-    pub(super) needs_socket_pair: bool,
     pub(super) provider: Arc<SessionRecord>,
     pub(super) caller: Arc<SessionRecord>,
     pub(super) grant: Box<DirectGrant>,
@@ -194,10 +189,7 @@ impl DirectAttachment {
         self.shard_id
     }
 
-    pub fn socket_pair(&self) -> io::Result<Option<DirectPair>> {
-        if !self.needs_socket_pair {
-            return Ok(None);
-        }
+    pub fn socket_pair(&self) -> io::Result<DirectPair> {
         #[cfg(unix)]
         {
             let pair = std::os::unix::net::UnixStream::pair()?;
@@ -218,7 +210,7 @@ impl DirectAttachment {
                     }
                 }
             }
-            Ok(Some(pair))
+            Ok(pair)
         }
         #[cfg(not(unix))]
         {

@@ -355,7 +355,6 @@ fn provider_write_epipe_preserves_retained_ff_authority_gate_until_hard_revoke()
         DirectGrant {
             key: test_grant_key(1),
             generation: 1,
-            channel: 1,
             role: DirectRole::Provider,
             service: svc_key,
             minor: 0,
@@ -399,7 +398,11 @@ fn provider_write_epipe_preserves_retained_ff_authority_gate_until_hard_revoke()
     // Simulate one admitted FF callback queued on the provider business pool.
     let (auth_gate, active_ff) = {
         let provider = conn.provider.lock();
-        let slot = provider.slot_resources.get(&1).unwrap();
+        let (_, slot) = provider
+            .slot_resources
+            .as_ref()
+            .filter(|(g, _)| *g == 1)
+            .unwrap();
         slot.active_ff.fetch_add(1, Ordering::AcqRel);
         (slot.authority_gate.clone(), slot.active_ff.clone())
     };

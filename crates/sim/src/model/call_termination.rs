@@ -102,7 +102,6 @@ impl CallTermWorld {
                 methods: BTreeSet::from([1]),
                 fire_and_forget: BTreeSet::new(),
                 active: true,
-                draining: false,
             }),
         ));
         assert!(
@@ -209,7 +208,7 @@ impl CallTermWorld {
                     .slot
                     .decide_terminal(TerminalKind::Disconnected, fine_now, false)
                     .is_ok();
-                let (_, calls, _) = self.direct.detach_grant(2);
+                let (_, calls, _) = self.direct.fail_all();
                 if slot_ok != !calls.is_empty() {
                     self.layer_mismatch = Some("disconnect_layer_disagreement");
                 }

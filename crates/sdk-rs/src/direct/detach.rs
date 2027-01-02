@@ -1,26 +1,6 @@
-//! Direct connection soft-drain, grant detach, and teardown/failure handling.
+//! 1:1 direct connection grant installation, detach retry loop, and teardown/failure handling.
 
 use super::*;
-
-pub(super) enum DetachedItem {
-    SoftDrain {
-        key: GrantKey,
-        generation: u64,
-        role: DirectRole,
-        conn: Arc<DirectConnection>,
-    },
-    ProviderCallerDetachDrain {
-        key: GrantKey,
-        generation: u64,
-        conn: Arc<DirectConnection>,
-    },
-    Hard {
-        key: GrantKey,
-        generation: u64,
-        role: DirectRole,
-        conn: Arc<DirectConnection>,
-    },
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_grant_on_connection(
@@ -38,61 +18,35 @@ pub(super) fn install_grant_on_connection(
     if submit.core.is_closed() || conn.closed.load(Ordering::Acquire) {
         return Err(DirectConnection::disconnected_err());
     }
-    if role == DirectRole::Caller
-        && submit.grant_drain_obligations() >= DIRECT_MAX_PENDING_GRANT_DRAINS
-    {
-        let used = submit.grant_drain_obligations() as u64;
-        submit.core.record_detached(generation);
-        drop(submit);
-        conn.attached.notify_waiters();
-        conn.rejected_flags
-            .fetch_or(REJ_GRANT_DRAINS, Ordering::Release);
-        conn.record_rejection(
-            ResourceKind::DirectSendQueue,
-            ResourceCause::ItemsExhausted,
-            "direct_grant_drain_budget",
-            used,
-            DIRECT_MAX_PENDING_GRANT_DRAINS as u64,
-            1,
-        );
-        return Err(resource_error(
-            ResourceCause::ItemsExhausted,
-            "direct grant drain queue full",
-        ));
-    }
     submit.client = Arc::downgrade(&app.client());
     let ff_methods: std::collections::BTreeSet<u16> =
         grant.fire_and_forget.iter().copied().collect();
-    submit.grants.insert(generation, Arc::new(grant));
+    submit.grant = Some(Arc::new(grant));
 
-    match role {
+    let installed = match role {
         DirectRole::Provider => {
-            submit.core.install_grant(generation, None);
-            conn.provider
-                .lock()
-                .install_slot(generation, key, service, methods);
+            let ok = submit.core.install_grant(generation, None);
+            if ok {
+                conn.provider
+                    .lock()
+                    .install_slot(generation, key, service, methods);
+            }
+            ok
         }
-        DirectRole::Caller => {
-            submit.core.install_grant(
-                generation,
-                Some(DirectCallerSlot {
-                    key: to_proto_grant_key(key),
-                    token_handle: HandleId(token_handle),
-                    methods: methods.iter().copied().collect(),
-                    fire_and_forget: ff_methods,
-                    active: true,
-                    draining: false,
-                }),
-            );
-            conn.maybe_recover_flag(
-                REJ_GRANT_DRAINS,
-                ResourceKind::DirectSendQueue,
-                ResourceCause::ItemsExhausted,
-            );
-        }
+        DirectRole::Caller => submit.core.install_grant(
+            generation,
+            Some(DirectCallerSlot {
+                key: to_proto_grant_key(key),
+                token_handle: HandleId(token_handle),
+                methods: methods.iter().copied().collect(),
+                fire_and_forget: ff_methods,
+                active: true,
+            }),
+        ),
+    };
+    if !installed {
+        return Err(DirectConnection::disconnected_err());
     }
-    drop(submit);
-    conn.attached.notify_waiters();
     Ok(())
 }
 
@@ -162,160 +116,33 @@ pub(super) fn spawn_detach_retry_loop(
 }
 
 impl DirectConnection {
-    /// Enter soft-drain for a caller grant (`trace --include-direct`): stop
-    /// accepting new method submissions while letting already-submitted RR/FF
-    /// calls finish cleanly on the existing `socketpair`.
-    pub(super) fn begin_caller_soft_drain(
-        self: &Arc<Self>,
-        key: GrantKey,
-        generation: u64,
-        reason: Error,
-    ) {
-        {
+    pub(super) fn finish_queued_write(self: &Arc<Self>) {
+        let deferred_close = {
             let mut submit = self.submit.lock();
-            if self.closed.load(Ordering::Acquire) || !submit.core.begin_soft_drain(generation) {
-                return;
-            }
-            submit
-                .soft_draining_reasons
-                .insert(generation, (key, reason));
-        }
-        self.try_complete_soft_drain(generation);
-    }
-
-    pub(super) fn finish_queued_write(self: &Arc<Self>, generation: u64) {
-        let (should_check, transport_err, deferred_close) = {
-            let mut submit = self.submit.lock();
-            submit.core.record_write_finished(generation);
-            let mut transport_err = None;
-            let mut deferred_close = None;
-            if submit.core.outstanding_write_count(generation) == 0 {
-                submit.hard_revoked_writes.remove(&generation);
-                if submit.deferred_grant_drains.remove(&generation)
-                    && let Err(e) = self.enqueue_grant_drained_locked(&mut submit, generation)
-                {
-                    transport_err = Some(e);
-                }
-                if submit.core.is_empty() && !submit.core.has_any_outstanding_writes() {
-                    deferred_close = submit.deferred_local_close.take();
-                }
-            }
-            (
-                submit.core.has_soft_draining(),
-                transport_err,
-                deferred_close,
-            )
-        };
-        if let Some(err) = transport_err {
-            self.fail_all("control_write_error", err);
-            return;
-        }
-        if let Some(reason) = deferred_close {
-            self.fail_all("local_detach", reason);
-            return;
-        }
-        if should_check {
-            self.try_complete_soft_drain(generation);
-        }
-    }
-
-    pub(super) fn try_complete_soft_drain(self: &Arc<Self>, generation: u64) {
-        let completed = {
-            let mut submit = self.submit.lock();
-            if self.closed.load(Ordering::Acquire) {
-                return;
-            }
-            let Some((submit_empty, _still_draining)) =
-                submit.core.try_complete_soft_drain(generation)
-            else {
-                return;
-            };
-            let Some((key, reason)) = submit.soft_draining_reasons.remove(&generation) else {
-                return;
-            };
-            let had_grant = submit.grants.remove(&generation).is_some();
-            // Schedule reliable in-band FIFO `GrantDrained` atomically under
-            // the same `submit` lock so `grant_drain_obligations()` never dips
-            // between removing `submit.grants` and queuing the drain frame.
-            let drain_err = if !submit_empty && self.role == DirectRole::Caller && had_grant {
-                self.enqueue_grant_drained_locked(&mut submit, generation)
-                    .err()
+            submit.core.record_write_finished();
+            if submit.core.outstanding_writes() == 0 {
+                submit.deferred_local_close.take()
             } else {
                 None
-            };
-            (key, submit_empty, reason, drain_err)
-        };
-        let (key, submit_empty, reason, drain_err) = completed;
-        if let Some(manager) = self.manager.upgrade() {
-            manager.on_grant_drain_completed(key, generation);
-        }
-        if let Some(e) = drain_err {
-            self.fail_all("control_write_error", e);
-            return;
-        }
-        let close_socket = submit_empty && self.provider.lock().core.is_empty();
-        if close_socket {
-            self.fail_all("soft_drain_complete", reason);
-        }
-    }
-
-    pub(super) fn handle_peer_grant_drained(self: &Arc<Self>, generation: u64) {
-        let out = self.detach_grant_preserving_ff(generation);
-        if let Some(manager) = self.manager.upgrade() {
-            if let Some((key, gen_id, active_ff)) = out.retained_ff {
-                manager.register_ff_draining(key, gen_id, Arc::downgrade(self), active_ff);
             }
-            manager.remove_grant_by_generation(self, generation);
-        }
-        let reason = Self::disconnected_err();
-        // Do NOT close the shared socketpair when `out.is_empty`: callers only
-        // emit in-band `GrantDrained` while retaining at least one sibling grant
-        // on this socketpair. That sibling grant's control-lane `DirectAttach`
-        // (`fd = None`) may still be in flight to this provider; tearing down
-        // the socket here would reject the incoming attach and break active
-        // caller grants. When the caller detaches its final grant it closes its
-        // half of the socketpair, terminating this connection cleanly via EOF.
-        for (id, call) in out.calls {
-            call.deliver.commit_error(id, reason.clone());
-        }
-        for ack in out.acks {
-            ack.finish(Err(reason.clone()));
+        };
+        if let Some(reason) = deferred_close {
+            self.fail_all("local_detach", reason);
         }
     }
 
-    pub(super) fn detach_grant_preserving_ff(&self, generation: u64) -> DetachedGrantOutcome {
-        self.detach_grant_inner(generation, false, false, None, None)
-    }
-
-    pub(super) fn detach_grant_with_policy(
-        &self,
-        generation: u64,
-        enqueue_drain_if_shared: bool,
-        hard_revoke_reason: Option<Error>,
-        defer_local_close_reason: Option<Error>,
-    ) -> DetachedGrantOutcome {
-        self.detach_grant_inner(
-            generation,
-            true,
-            enqueue_drain_if_shared,
-            hard_revoke_reason,
-            defer_local_close_reason,
-        )
-    }
-
-    fn detach_grant_inner(
-        &self,
-        generation: u64,
-        revoke_authority: bool,
-        enqueue_drain_if_shared: bool,
-        hard_revoke_reason: Option<Error>,
-        defer_local_close_reason: Option<Error>,
-    ) -> DetachedGrantOutcome {
-        let (submit_empty, defer_close, drain_transport_err, calls, acks) = {
+    /// Normal caller-side release (`release_service` / `unsubscribe`):
+    /// stops new submissions and fails pending RR calls immediately; if
+    /// already-accepted one-way frames are still flushing from `send_queue`,
+    /// defers closing the 1:1 socket until the writer finishes them so the
+    /// provider reads them in FIFO order before EOF.
+    pub(super) fn begin_caller_local_close(self: &Arc<Self>, reason: Error) {
+        let (calls, defer_close) = {
             let mut submit = self.submit.lock();
-            submit.soft_draining_reasons.remove(&generation);
-            let had_grant = submit.grants.remove(&generation).is_some();
-            let (submit_empty, call_ids, ack_ids) = submit.core.detach_grant(generation);
+            if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let call_ids = submit.core.deactivate_caller_slot();
             let client = submit.client.upgrade();
             let mut calls = Vec::with_capacity(call_ids.len());
             for id in call_ids {
@@ -326,65 +153,24 @@ impl DirectConnection {
                     calls.push((id, call));
                 }
             }
-            let mut acks = Vec::with_capacity(ack_ids.len());
-            for id in ack_ids {
-                if let Some(ack) = submit.pending_acks.remove(&id) {
-                    acks.push(ack);
-                }
+            let defer = submit.core.outstanding_writes() > 0;
+            if defer {
+                submit.deferred_local_close = Some(reason.clone());
             }
-            let gen_has_writes = submit.core.outstanding_write_count(generation) > 0;
-            if let Some(revoke_err) = hard_revoke_reason
-                && gen_has_writes
-            {
-                submit.hard_revoked_writes.insert(generation, revoke_err);
-            }
-            let mut defer_close = false;
-            let mut drain_transport_err = None;
-            if self.role == DirectRole::Caller {
-                if !submit_empty {
-                    // On a shared live socketpair, normal caller detach
-                    // (`local_detach` or daemon-relayed normal close) schedules
-                    // an in-band FIFO `GrantDrained` frame strictly after all
-                    // queued write jobs of `generation` finish. Hard authority
-                    // revocations are delivered to both peers by the daemon and
-                    // do not emit a redundant `GrantDrained`.
-                    if enqueue_drain_if_shared
-                        && had_grant
-                        && !submit.core.is_closed()
-                        && !self.closed.load(Ordering::Acquire)
-                    {
-                        if gen_has_writes {
-                            submit.deferred_grant_drains.insert(generation);
-                        } else if let Err(e) =
-                            self.enqueue_grant_drained_locked(&mut submit, generation)
-                        {
-                            drain_transport_err = Some(e);
-                        }
-                    }
-                } else if let Some(close_reason) = defer_local_close_reason
-                    && submit.core.has_any_outstanding_writes()
-                {
-                    submit.deferred_local_close = Some(close_reason);
-                    defer_close = true;
-                }
-            }
-            (submit_empty, defer_close, drain_transport_err, calls, acks)
+            (calls, defer)
         };
-        let (provider_empty, retained_ff) = self
-            .provider
-            .lock()
-            .detach_slot(generation, revoke_authority);
-        self.attached.notify_waiters();
-        DetachedGrantOutcome {
-            is_empty: submit_empty && provider_empty,
-            defer_close,
-            drain_transport_err,
-            calls,
-            acks,
-            retained_ff,
+        for (id, call) in calls {
+            call.deliver.commit_error(id, reason.clone());
+        }
+        if !defer_close {
+            self.fail_all("local_detach", reason);
         }
     }
 
+    /// Provider-side handling of normal caller token release (`StaleHandle` /
+    /// `Disconnected`): if this 1:1 grant authorizes FF methods, close the RR
+    /// entrance and fail pending RR ACKs while leaving the socket open so the
+    /// reader drains already-buffered FF frames until FIFO EOF.
     pub(super) fn begin_caller_detach_drain(
         &self,
         generation: u64,
@@ -394,13 +180,13 @@ impl DirectConnection {
             if submit.core.is_closed()
                 || self.closed.load(Ordering::Acquire)
                 || !submit
-                    .grants
-                    .get(&generation)
-                    .is_some_and(|g| !g.fire_and_forget.is_empty())
+                    .grant
+                    .as_ref()
+                    .is_some_and(|g| g.generation == generation && !g.fire_and_forget.is_empty())
             {
                 return None;
             }
-            let ack_ids = submit.core.drain_acks_for_generation(generation);
+            let ack_ids = submit.core.drain_acks();
             let mut acks = Vec::with_capacity(ack_ids.len());
             for id in ack_ids {
                 if let Some(ack) = submit.pending_acks.remove(&id) {
@@ -436,31 +222,34 @@ impl DirectConnection {
             }
             return;
         }
-        self.stop.send_replace(true);
-        self.output.shutdown_both();
+        // Drain pending calls/acks BEFORE shutting down the socket so any reader
+        // task waking on EOF and dropping `ClaimedWaiter` cannot race to deliver
+        // `Disconnected` ahead of this caller's explicit teardown `reason`.
         let DrainedDirectSubmit {
-            keys: caller_keys,
+            key: caller_key,
             calls,
             acks,
         } = self.submit.lock().drain_all();
-        let (provider_keys, retained_ff) = self.provider.lock().fail_all(peer_closed);
+        let (provider_key, retained_ff) = self.provider.lock().fail_all(peer_closed);
+        self.stop.send_replace(true);
+        self.output.shutdown_both();
 
         let expected_teardown = matches!(
             stage,
-            "local_detach" | "daemon_detach" | "caller_detach_drain" | "soft_drain_complete"
+            "local_detach" | "daemon_detach" | "caller_detach_drain"
         );
         if expected_teardown {
             app_log::debug(
                 "sdk.direct",
                 format_args!(
-                    "boot={} session={} app={} peer={} stage={stage} error={:?} caller_grants={} provider_grants={} pending_calls={}",
+                    "boot={} session={} app={} peer={} stage={stage} error={:?} caller_grant={} provider_grant={} pending_calls={}",
                     self.owner_boot,
                     self.owner_session,
                     self.owner_app,
                     self.peer_app,
                     reason.code,
-                    caller_keys.len(),
-                    provider_keys.len(),
+                    usize::from(caller_key.is_some()),
+                    usize::from(provider_key.is_some()),
                     calls.len()
                 ),
             );
@@ -471,15 +260,15 @@ impl DirectConnection {
                 app_log::warn(
                     "sdk.direct",
                     format_args!(
-                        "boot={} session={} app={} peer={} stage={stage} error={:?} detail={} caller_grants={} provider_grants={} pending_calls={}{}",
+                        "boot={} session={} app={} peer={} stage={stage} error={:?} detail={} caller_grant={} provider_grant={} pending_calls={}{}",
                         self.owner_boot,
                         self.owner_session,
                         self.owner_app,
                         self.peer_app,
                         reason.code,
                         reason.message,
-                        caller_keys.len(),
-                        provider_keys.len(),
+                        usize::from(caller_key.is_some()),
+                        usize::from(provider_key.is_some()),
                         calls.len(),
                         someipx_observability::Suppressed(suppressed)
                     ),
@@ -490,11 +279,10 @@ impl DirectConnection {
         if let Some(manager) = self.manager.upgrade() {
             manager.on_connection_failed(
                 self,
-                caller_keys,
-                provider_keys,
+                caller_key,
+                provider_key,
                 retained_ff,
-                (stage != "daemon_detach" && stage != "soft_drain_complete")
-                    .then_some(reason.clone()),
+                (stage != "daemon_detach").then_some(reason.clone()),
             );
         }
         for (id, call) in calls {

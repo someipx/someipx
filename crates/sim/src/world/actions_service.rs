@@ -904,7 +904,6 @@ impl IntegratedWorld {
             )?;
         } else if let Some((gen_id, direct_op)) = self.direct_ops.remove(&op_label) {
             let _ = self.ecu_a.direct_submit.cancel_call(direct_op, self.now());
-            self.finish_direct_drain(gen_id);
             self.oracle
                 .check_call_terminal(
                     self.step_index,

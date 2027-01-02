@@ -78,7 +78,6 @@ impl DomainShard {
                 DirectRevokeScope::TokenResource(token_ref),
                 grant_code,
                 message,
-                false,
             );
         }
         let now_mono = global.mono_now();
@@ -283,7 +282,6 @@ impl DomainShard {
                         DirectRevokeScope::Domain(&domain),
                         ErrorCode::Cancelled,
                         reason_str,
-                        false,
                     );
                 }
                 ServiceAction::ControlChanged => {

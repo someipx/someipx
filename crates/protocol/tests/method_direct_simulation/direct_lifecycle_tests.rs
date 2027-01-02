@@ -1,11 +1,11 @@
 use super::*;
 
 // ============================================================================
-// 6. Direct Coordinator, Budget Boundaries, Soft-Drain, Hard Revoke & Field Setter
+// 6. Direct Coordinator, Budget Boundaries, Revocation & Field Setter
 // ============================================================================
 
 #[test]
-fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_boundary() {
+fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_boundary() {
     let mut coord = DirectGrantCoordinator::new(0, 4, DEFAULT_MAX_DIRECT_GRANTS);
     let s = svc("ecu", 0x4000, 1);
     let make_input = |m_id: u16, ff: bool| DirectProposalInput {
@@ -43,13 +43,13 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
         local_available: true,
         sole_provider_valid: true,
         token_valid: true,
-        member_valid: true,
+        scope_valid: true,
     };
     let t0 = MonoTime::from_micros(1_000);
     let hold = MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS);
 
     // 1. Propose then revoke while Planned -> zero NotifyDetach emitted!
-    let p_rev = coord.propose_for_token(make_input(1, false));
+    let p_rev = coord.propose_for_token(make_input(1, false)).plans;
     assert_eq!(p_rev.len(), 1);
     let (cnt, acts) = coord.revoke_scope(
         DirectRevokeScope::Grant {
@@ -57,7 +57,6 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
             generation: p_rev[0].generation,
         },
         DirectDetachCode::Cancelled,
-        false,
     );
     assert_eq!(cnt, 1);
     assert!(
@@ -79,7 +78,7 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
     );
 
     // 2. Socketpair creation failure -> Aborted without NotifyDetach.
-    let p_fail = coord.propose_for_token(make_input(1, false));
+    let p_fail = coord.propose_for_token(make_input(1, false)).plans;
     assert_eq!(
         coord.finish_attachment(
             p_fail[0].key,
@@ -95,7 +94,7 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
     assert_eq!(coord.grant_count(), 0);
 
     // 3. Active grant + duplicate/wrong-direction ACK + 5s FD hold expiry keeps grant active!
-    let p_ok = coord.propose_for_token(make_input(1, false));
+    let p_ok = coord.propose_for_token(make_input(1, false)).plans;
     let dec = coord.finish_attachment(
         p_ok[0].key,
         p_ok[0].generation,
@@ -108,7 +107,6 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
     assert!(matches!(
         dec,
         DirectFinishDecision::Deliver {
-            send_fds: true,
             first_role: DirectPeerRole::Provider,
             second_role: DirectPeerRole::Caller,
             ..
@@ -162,104 +160,35 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
         "FD hold expiry must NOT revoke active grant"
     );
 
-    // 4. Trace soft-drain (`drain = true`) transitions Active -> Draining
-    //    (preserving grant identity for subsequent hard revocation), emits
-    //    ReleaseHeldFds + NotifyDetach { drain: true }, and can be overridden
-    //    by a subsequent hard revocation (`drain = false`) emitting
-    //    DropEndpoints + NotifyDetach { drain: false } to both peers!
-    let (drained_cnt, drain_acts) = coord.revoke_scope(
+    // 4. Trace revocation (`ServiceMethodsOnly`) directly revokes Active -> removed,
+    //    emitting DropEndpoints + NotifyDetach to both peers with no Draining phase!
+    let (revoked_cnt, revoke_acts) = coord.revoke_scope(
         DirectRevokeScope::ServiceMethodsOnly { service_id: 0x4000 },
         DirectDetachCode::Cancelled,
-        true,
     );
-    assert_eq!(drained_cnt, 1);
+    assert_eq!(revoked_cnt, 1);
     assert_eq!(coord.grant_count(), 0);
-    assert_eq!(coord.iter().filter(|(_, g)| g.is_draining()).count(), 1);
     assert!(
-        drain_acts
-            .iter()
-            .any(|a| matches!(a, DirectCoordAction::ReleaseHeldFds { .. }))
-    );
-    assert!(
-        drain_acts
-            .iter()
-            .any(|a| matches!(a, DirectCoordAction::NotifyDetach { drain: true, .. }))
-    );
-    let (hard_cnt, hard_acts) = coord.revoke_scope(
-        DirectRevokeScope::Grant {
-            key: p_ok[0].key,
-            generation: p_ok[0].generation,
-        },
-        DirectDetachCode::Cancelled,
-        false,
-    );
-    assert_eq!(hard_cnt, 1);
-    assert_eq!(coord.iter().filter(|(_, g)| g.is_draining()).count(), 0);
-    assert!(
-        hard_acts
+        revoke_acts
             .iter()
             .any(|a| matches!(a, DirectCoordAction::DropEndpoints { .. }))
     );
     assert_eq!(
-        hard_acts
+        revoke_acts
             .iter()
-            .filter(|a| matches!(a, DirectCoordAction::NotifyDetach { drain: false, .. }))
+            .filter(|a| matches!(a, DirectCoordAction::NotifyDetach { .. }))
             .count(),
         2
     );
     coord.check_invariants().unwrap();
 
-    // 5. Soft-drain clean caller completion (`StaleHandle`) retires silently
-    //    without emitting a racing hard detach to the provider.
-    let p_clean = coord.propose_for_token(make_input(1, false));
-    assert!(matches!(
-        coord.finish_attachment(
-            p_clean[0].key,
-            p_clean[0].generation,
-            1,
-            ok_recheck,
-            DirectPairOutcome::Created,
-            t0,
-            hold,
-        ),
-        DirectFinishDecision::Deliver { .. }
-    ));
-    let _ = coord.revoke_scope(
-        DirectRevokeScope::ServiceMethodsOnly { service_id: 0x4000 },
-        DirectDetachCode::Cancelled,
-        true,
-    );
-    assert_eq!(coord.iter().filter(|(_, g)| g.is_draining()).count(), 1);
-    let retire_acts = coord
-        .handle_peer_detach(
-            SessionId(2),
-            p_clean[0].key,
-            p_clean[0].generation,
-            DirectDetachCode::StaleHandle,
-        )
-        .unwrap();
-    assert_eq!(
-        retire_acts,
-        vec![DirectCoordAction::DropEndpoints {
-            key: p_clean[0].key
-        }]
-    );
-    assert_eq!(coord.iter().filter(|(_, g)| g.is_draining()).count(), 0);
-    coord.check_invariants().unwrap();
-
-    // Part B: DirectSubmitCore exact budget (-1 / == / +1), soft-drain vs new calls,
-    //         per-generation queued writes, claimed-call termination authority
-    //         (timeout, hard revoke, EOF-after-deadline), reserve-before-ACK,
-    //         premature/lost ReplyAck, DetachedGrants capacity, and
-    //         DirectProviderCore hard revoke overriding soft peer-detach drain!
+    // Part B: DirectSubmitCore exact budget (-1 / == / +1), 1:1 close vs new calls,
+    //         claimed-call termination authority (timeout, close, EOF-after-deadline),
+    //         premature ReplyAck, and DirectProviderCore hard revoke overriding peer detach!
     let mut sub = DirectSubmitCore::new(200, 100, 50);
     let gkey = DirectGrantKey {
         issuer_boot: 1,
         grant_id: 1,
-    };
-    let gkey2 = DirectGrantKey {
-        issuer_boot: 1,
-        grant_id: 2,
     };
     assert!(sub.install_grant(
         1,
@@ -269,18 +198,6 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
             methods: BTreeSet::from([1, 2]),
             fire_and_forget: BTreeSet::from([2]),
             active: true,
-            draining: false,
-        }),
-    ));
-    assert!(sub.install_grant(
-        2,
-        Some(DirectCallerSlot {
-            key: gkey2,
-            token_handle: HandleId(10),
-            methods: BTreeSet::from([3]),
-            fire_and_forget: BTreeSet::new(),
-            active: true,
-            draining: false,
         }),
     ));
     // Exact budget contrast: 100 (<=200 OK), 200 (==200 OK), 300 (>200 Err)!
@@ -300,26 +217,15 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
     assert!(sub.mark_call_sent(1, 1));
     assert!(sub.mark_call_sent(2, 1));
 
-    // Begin soft-drain: new uncommitted calls fall back to centralized; an in-progress
-    // E2E call whose counter already advanced may still drain on the open socketpair,
-    // while once the grant is detached/closed, E2E-prepared calls reject without replay.
-    assert!(sub.begin_soft_drain(1));
+    // Wrong generation rejects after E2E prepare, falls back before E2E prepare.
     assert_eq!(
-        sub.check_caller_route(1, gkey, 1, false),
+        sub.check_caller_route(999, gkey, 1, false),
         DirectRouteDecision::FallbackCentralized
-    );
-    assert_eq!(
-        sub.check_caller_route(1, gkey, 1, true),
-        DirectRouteDecision::Admit { is_ff: false }
     );
     assert_eq!(
         sub.check_caller_route(999, gkey, 1, true),
         DirectRouteDecision::RejectClosedAfterE2e
     );
-    assert_eq!(sub.try_complete_soft_drain(1), None);
-
-    // Sibling generation 2 queued write does NOT block generation 1 soft-drain once gen 1 finishes.
-    sub.record_write_queued(2);
 
     assert_eq!(
         sub.claim_reply_waiter(1, 1),
@@ -361,36 +267,29 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
         }
     );
     assert_eq!(
-        sub.try_complete_soft_drain(1),
-        None,
-        "in-flight reply guard still active"
-    );
-    assert_eq!(
         sub.abort_claimed_reply(1, 2, MonoTime::from_micros(1_000)),
         None
     );
-    assert_eq!(sub.try_complete_soft_drain(1), Some((false, false)));
-    sub.record_write_finished(2);
     assert_eq!(sub.pending_bytes(), 0);
 
     // Claimed-call termination authority:
     // (a) Timeout while claimed terminates immediately and subsequent body gets AlreadyTerminated.
     assert!(
-        sub.admit_call(10, gkey2, 2, MonoTime::from_micros(5_000), true)
+        sub.admit_call(10, gkey, 1, MonoTime::from_micros(5_000), true)
             .is_ok()
     );
-    assert!(sub.mark_call_sent(10, 2));
+    assert!(sub.mark_call_sent(10, 1));
     assert_eq!(
-        sub.claim_reply_waiter(2, 10),
-        DirectClaimDecision::Claimed { key: gkey2 }
+        sub.claim_reply_waiter(1, 10),
+        DirectClaimDecision::Claimed { key: gkey }
     );
     assert_eq!(
         sub.expire_call(10, MonoTime::from_micros(5_000)),
-        Some((2, E2eTimeoutEffect::StepNoNewDataOnce))
+        Some((1, E2eTimeoutEffect::StepNoNewDataOnce))
     );
     assert_eq!(
         sub.complete_claimed_reply(
-            2,
+            1,
             10,
             message_type::RESPONSE,
             return_code::OK,
@@ -402,41 +301,49 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
         }
     );
     assert_eq!(
-        sub.abort_claimed_reply(2, 10, MonoTime::from_micros(5_500)),
+        sub.abort_claimed_reply(1, 10, MonoTime::from_micros(5_500)),
         None
     );
 
     // (b) Mid-body EOF after deadline normalizes to Timeout (stepping E2E once).
     assert!(
-        sub.admit_call(11, gkey2, 2, MonoTime::from_micros(6_000), true)
+        sub.admit_call(11, gkey, 1, MonoTime::from_micros(6_000), true)
             .is_ok()
     );
-    assert!(sub.mark_call_sent(11, 2));
+    assert!(sub.mark_call_sent(11, 1));
     assert_eq!(
-        sub.claim_reply_waiter(2, 11),
-        DirectClaimDecision::Claimed { key: gkey2 }
+        sub.claim_reply_waiter(1, 11),
+        DirectClaimDecision::Claimed { key: gkey }
     );
     assert_eq!(
-        sub.abort_claimed_reply(2, 11, MonoTime::from_micros(6_100)),
+        sub.abort_claimed_reply(1, 11, MonoTime::from_micros(6_100)),
         Some((TerminalKind::Timeout, E2eTimeoutEffect::StepNoNewDataOnce))
     );
 
-    // (c) Hard revocation while claimed terminates immediately and subsequent body gets StaleHandle.
+    // (c) Premature ReplyAck before mark_ack_sent -> PrematureAck, bytes released to 0.
+    assert!(sub.admit_ack(50, 1).is_ok());
+    assert_eq!(
+        sub.on_reply_ack(1, 50, DirectAckStatus::Accepted),
+        DirectReplyAckDecision::PrematureAck
+    );
+    assert_eq!(sub.pending_bytes(), 0);
+
+    // (d) Hard revocation (`fail_all`) while claimed terminates immediately and subsequent body gets StaleHandle.
     assert!(
-        sub.admit_call(12, gkey2, 2, MonoTime::from_micros(9_000), false)
+        sub.admit_call(12, gkey, 1, MonoTime::from_micros(9_000), false)
             .is_ok()
     );
-    assert!(sub.mark_call_sent(12, 2));
+    assert!(sub.mark_call_sent(12, 1));
     assert_eq!(
-        sub.claim_reply_waiter(2, 12),
-        DirectClaimDecision::Claimed { key: gkey2 }
+        sub.claim_reply_waiter(1, 12),
+        DirectClaimDecision::Claimed { key: gkey }
     );
-    let (empty_after_detach, detached_calls, _) = sub.detach_grant(2);
-    assert!(empty_after_detach);
+    let (drained_key, detached_calls, _) = sub.fail_all();
+    assert_eq!(drained_key, Some((1, gkey)));
     assert_eq!(detached_calls, vec![12]);
     assert_eq!(
         sub.complete_claimed_reply(
-            2,
+            1,
             12,
             message_type::RESPONSE,
             return_code::OK,
@@ -448,20 +355,12 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
         }
     );
     assert_eq!(
-        sub.abort_claimed_reply(2, 12, MonoTime::from_micros(6_200)),
+        sub.abort_claimed_reply(1, 12, MonoTime::from_micros(6_200)),
         None
     );
     assert_eq!(sub.pending_bytes(), 0);
 
-    // Premature ReplyAck before mark_ack_sent -> PrematureAck, bytes released to 0.
-    assert!(sub.admit_ack(50, 9).is_ok());
-    assert_eq!(
-        sub.on_reply_ack(9, 50, DirectAckStatus::Accepted),
-        DirectReplyAckDecision::PrematureAck
-    );
-    assert_eq!(sub.pending_bytes(), 0);
-
-    // Provider soft peer-detach vs hard authority revoke overriding soft drain.
+    // Provider peer-detach vs hard authority revoke overriding FF drain.
     let mut prov = DirectProviderCore::new();
     prov.install_slot(1, gkey, BTreeSet::from([1, 2]));
     assert!(prov.close_peer_detached(1));
@@ -474,20 +373,11 @@ fn direct_coordinator_lifecycle_budget_boundaries_soft_drain_and_field_setter_bo
         DirectProviderFinalAdmit::Execute
     );
     // Hard authority revoke immediately blocks even queued FF execution!
-    prov.detach_slot(1, true);
+    let _ = prov.fail_all(false);
     assert_eq!(
         prov.final_admit(1, gkey, 10, 2, true, false, false, true),
         DirectProviderFinalAdmit::DropSilent
     );
-
-    // DetachedGrants bounded capacity (4096).
-    let mut dg = DetachedGrants::default();
-    for g in 1..=(DETACHED_GRANTS_CAPACITY as u64 + 10) {
-        dg.record(g);
-    }
-    assert_eq!(dg.len(), DETACHED_GRANTS_CAPACITY);
-    assert!(dg.maybe_evicted(1));
-    assert!(!dg.maybe_evicted(DETACHED_GRANTS_CAPACITY as u64 + 10));
 
     // Part C: Stage 3 Field Setter commit boundary (delayed success, unregister, temp offer loss, old session).
     let mut reg = ServiceRegistry::new(16);

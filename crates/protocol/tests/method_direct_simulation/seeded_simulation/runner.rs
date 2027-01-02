@@ -134,7 +134,7 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                 // Direct grant propose / ack / revoke / direct call submit.
                 if world.active_direct_grants.is_empty() || rng.bool_pct(35) {
                     let m = 1 + (rng.range(2) as u16);
-                    let plans = world.direct_coord.propose_for_token(DirectProposalInput {
+                    let outcome = world.direct_coord.propose_for_token(DirectProposalInput {
                         issuer_boot: 1,
                         auth_gen: world.auth_gen,
                         platform_supports_direct: true,
@@ -159,15 +159,11 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                             policy_allowed: true,
                         }],
                     });
-                    for plan in plans {
-                        let outcome = if plan.needs_socket_pair {
-                            if rng.bool_pct(15) {
-                                DirectPairOutcome::Failed
-                            } else {
-                                DirectPairOutcome::Created
-                            }
+                    for plan in outcome.plans {
+                        let pair_outcome = if rng.bool_pct(15) {
+                            DirectPairOutcome::Failed
                         } else {
-                            DirectPairOutcome::NotNeeded
+                            DirectPairOutcome::Created
                         };
                         let at = world
                             .clock
@@ -179,7 +175,7 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                                 key: plan.key,
                                 generation: plan.generation,
                                 auth_gen: plan.auth_gen,
-                                outcome,
+                                outcome: pair_outcome,
                             },
                         );
                     }
@@ -262,16 +258,15 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                             generation: grant_gen,
                         },
                         DirectDetachCode::Cancelled,
-                        false,
                     );
-                    let (_, call_ids, ack_ids) = world.direct_submit.detach_grant(grant_gen);
+                    let (_, call_ids, ack_ids) = world.direct_submit.fail_all();
                     for id in call_ids {
                         *world.submitted_direct.entry(id).or_insert(0) += 1;
                     }
                     for id in ack_ids {
                         *world.submitted_direct_acks.entry(id).or_insert(0) += 1;
                     }
-                    world.direct_provider.detach_slot(grant_gen, true);
+                    let _ = world.direct_provider.fail_all(false);
                     replay.push(
                         step,
                         world.clock.now(),
@@ -365,11 +360,9 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
     let _ = world
         .outbound
         .expire_pending(FineMonoTime::from_mono_time(world.clock.now()), &[]);
-    let _ = world.direct_coord.revoke_scope(
-        DirectRevokeScope::All,
-        DirectDetachCode::Disconnected,
-        false,
-    );
+    let _ = world
+        .direct_coord
+        .revoke_scope(DirectRevokeScope::All, DirectDetachCode::Disconnected);
     let (_, remaining_direct_calls, remaining_direct_acks) = world.direct_submit.fail_all();
     for id in remaining_direct_calls {
         *world.submitted_direct.entry(id).or_insert(0) += 1;
@@ -438,15 +431,6 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
         "leaked direct grants",
     );
     replay.assert_or_report(
-        world
-            .direct_coord
-            .iter()
-            .filter(|(_, g)| g.is_draining())
-            .count()
-            == 0,
-        "leaked draining direct grants",
-    );
-    replay.assert_or_report(
         world.direct_coord.unacked_fd_count() == 0,
         "leaked unacked FDs",
     );
@@ -458,11 +442,8 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
         world.direct_submit.is_empty(),
         "leaked direct submit slots, pending calls, or pending acks",
     );
-    let (rem_keys, rem_calls, rem_acks) = world.direct_submit.fail_all();
-    replay.assert_or_report(
-        rem_keys.is_empty(),
-        "leaked direct grant keys after fail_all",
-    );
+    let (rem_key, rem_calls, rem_acks) = world.direct_submit.fail_all();
+    replay.assert_or_report(rem_key.is_none(), "leaked direct grant key after fail_all");
     replay.assert_or_report(
         rem_calls.is_empty(),
         format!("leaked direct calls after fail_all: {rem_calls:?}"),
@@ -551,7 +532,6 @@ fn direct_submit_fail_all_drains_both_calls_and_acks_independently() {
             methods: BTreeSet::from([1]),
             fire_and_forget: BTreeSet::new(),
             active: true,
-            draining: false,
         }),
     ));
     assert!(
@@ -560,28 +540,28 @@ fn direct_submit_fail_all_drains_both_calls_and_acks_independently() {
     );
     assert!(sub.admit_ack(20, 1).is_ok());
     assert!(!sub.is_empty());
-    let (keys, calls, acks) = sub.fail_all();
-    assert_eq!(keys, vec![(1, key)]);
+    let (drained_key, calls, acks) = sub.fail_all();
+    assert_eq!(drained_key, Some((1, key)));
     assert_eq!(calls, vec![10]);
     assert_eq!(acks, vec![20]);
     assert!(sub.is_empty());
     assert_eq!(sub.pending_bytes(), 0);
-    let (rem_keys, rem_calls, rem_acks) = sub.fail_all();
-    assert!(rem_keys.is_empty() && rem_calls.is_empty() && rem_acks.is_empty());
+    let (rem_key, rem_calls, rem_acks) = sub.fail_all();
+    assert!(rem_key.is_none() && rem_calls.is_empty() && rem_acks.is_empty());
 
     // Case 2: Only pending ACKs non-empty (provider-side grant) -> fail_all drains ACKs cleanly.
     let mut sub_ack = DirectSubmitCore::new(4096, 128, 64);
     assert!(sub_ack.install_grant(2, None));
     assert!(sub_ack.admit_ack(30, 2).is_ok());
     assert!(!sub_ack.is_empty());
-    let (keys, calls, acks) = sub_ack.fail_all();
-    assert!(keys.is_empty());
+    let (drained_key, calls, acks) = sub_ack.fail_all();
+    assert!(drained_key.is_none());
     assert!(calls.is_empty());
     assert_eq!(acks, vec![30]);
     assert!(sub_ack.is_empty());
     assert_eq!(sub_ack.pending_bytes(), 0);
-    let (rem_keys, rem_calls, rem_acks) = sub_ack.fail_all();
-    assert!(rem_keys.is_empty() && rem_calls.is_empty() && rem_acks.is_empty());
+    let (rem_key, rem_calls, rem_acks) = sub_ack.fail_all();
+    assert!(rem_key.is_none() && rem_calls.is_empty() && rem_acks.is_empty());
 
     // Case 3: Only pending calls non-empty -> fail_all drains calls cleanly.
     let mut sub_call = DirectSubmitCore::new(4096, 128, 64);
@@ -593,7 +573,6 @@ fn direct_submit_fail_all_drains_both_calls_and_acks_independently() {
             methods: BTreeSet::from([1]),
             fire_and_forget: BTreeSet::new(),
             active: true,
-            draining: false,
         }),
     ));
     assert!(
@@ -602,12 +581,12 @@ fn direct_submit_fail_all_drains_both_calls_and_acks_independently() {
             .is_ok()
     );
     assert!(!sub_call.is_empty());
-    let (keys, calls, acks) = sub_call.fail_all();
-    assert_eq!(keys, vec![(3, key)]);
+    let (drained_key, calls, acks) = sub_call.fail_all();
+    assert_eq!(drained_key, Some((3, key)));
     assert_eq!(calls, vec![40]);
     assert!(acks.is_empty());
     assert!(sub_call.is_empty());
     assert_eq!(sub_call.pending_bytes(), 0);
-    let (rem_keys, rem_calls, rem_acks) = sub_call.fail_all();
-    assert!(rem_keys.is_empty() && rem_calls.is_empty() && rem_acks.is_empty());
+    let (rem_key, rem_calls, rem_acks) = sub_call.fail_all();
+    assert!(rem_key.is_none() && rem_calls.is_empty() && rem_acks.is_empty());
 }

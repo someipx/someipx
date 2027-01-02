@@ -615,7 +615,7 @@ impl IntegratedWorld {
             ),
             (
                 "ecu_a.direct_writes",
-                usize::from(self.ecu_a.direct_submit.has_any_outstanding_writes()),
+                self.ecu_a.direct_submit.outstanding_writes(),
             ),
             ("wire.in_flight_bytes", self.in_flight_bytes),
         ];

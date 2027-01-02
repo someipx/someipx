@@ -4,7 +4,7 @@ use super::super::*;
 use super::*;
 
 #[test]
-fn batch_ff_send_eligibility_enforces_expiry_mixed_deadlines_partial_write_and_cross_gen_revoke() {
+fn batch_ff_send_eligibility_enforces_expiry_mixed_deadlines_partial_write_and_token_release() {
     use crate::engine::test_support::Peer;
     use crate::engine::{Reply, ServerMessage};
     use crate::{Application, Config};
@@ -87,14 +87,12 @@ transport='tcp'
         AllExpired,
         MixedWithTokenRelease,
         PartialAndWouldBlockRetry,
-        SameAndCrossGenHardRevoke,
     }
 
     for case in [
         BatchCase::AllExpired,
         BatchCase::MixedWithTokenRelease,
         BatchCase::PartialAndWouldBlockRetry,
-        BatchCase::SameAndCrossGenHardRevoke,
     ] {
         let (caller_app, caller_srv) = spawn_app("caller", 1);
         let (prov_app, prov_srv) = spawn_app("prov", 2);
@@ -110,8 +108,6 @@ transport='tcp'
 
         let ff2_hits = Arc::new(AtomicUsize::new(0));
         let ff2_hits_c = ff2_hits.clone();
-        let ff3_hits = Arc::new(AtomicUsize::new(0));
-        let ff3_hits_c = ff3_hits.clone();
         {
             let mut book = prov_app.inner.book.lock();
             book.open_local_offer(svc);
@@ -121,15 +117,6 @@ transport='tcp'
                     11,
                     Arc::new(move |_req, _resp| {
                         ff2_hits_c.fetch_add(1, Ordering::AcqRel);
-                    }),
-                ),
-            );
-            book.requests.insert(
-                (svc, 3),
-                (
-                    12,
-                    Arc::new(move |_req, _resp| {
-                        ff3_hits_c.fetch_add(1, Ordering::AcqRel);
                     }),
                 ),
             );
@@ -160,7 +147,6 @@ transport='tcp'
             DirectGrant {
                 key: test_grant_key(generation),
                 generation,
-                channel: 1,
                 role,
                 service: svc_key.clone(),
                 minor: 0,
@@ -190,38 +176,6 @@ transport='tcp'
             }
         };
 
-        // Persistent sibling Event grant (gen 1) on shared socketpair.
-        caller_app.inner.direct.attach(
-            &caller_app.inner,
-            make_grant(1, DirectRole::Caller, vec![0x8001], vec![], Some(500), 42),
-            Some(Arc::new(caller_fd.into())),
-        );
-        prov_app.inner.direct.attach(
-            &prov_app.inner,
-            make_grant(1, DirectRole::Provider, vec![0x8001], vec![], Some(500), 42),
-            Some(Arc::new(prov_fd.into())),
-        );
-        let caller_conn = caller_app
-            .inner
-            .direct
-            .state
-            .lock()
-            .grants
-            .get(&(test_grant_key(1), 1))
-            .unwrap()
-            .conn
-            .clone();
-        let prov_conn = prov_app
-            .inner
-            .direct
-            .state
-            .lock()
-            .grants
-            .get(&(test_grant_key(1), 1))
-            .unwrap()
-            .conn
-            .clone();
-
         use super::super::super::{ServiceToken, Token};
         let make_token = |local_id: u64, handle: u64| {
             let tok = ServiceToken(Arc::new(Token {
@@ -249,28 +203,33 @@ transport='tcp'
         prov_app.inner.direct.attach(
             &prov_app.inner,
             make_grant(2, DirectRole::Provider, vec![2], vec![2], None, 43),
-            None,
+            Some(Arc::new(prov_fd.into())),
         );
         caller_app.inner.direct.attach(
             &caller_app.inner,
             make_grant(2, DirectRole::Caller, vec![2], vec![2], None, 43),
-            None,
+            Some(Arc::new(caller_fd.into())),
         );
-
-        let tok3 = (case == BatchCase::SameAndCrossGenHardRevoke).then(|| {
-            let tok = make_token(79, 44);
-            prov_app.inner.direct.attach(
-                &prov_app.inner,
-                make_grant(3, DirectRole::Provider, vec![3], vec![3], None, 44),
-                None,
-            );
-            caller_app.inner.direct.attach(
-                &caller_app.inner,
-                make_grant(3, DirectRole::Caller, vec![3], vec![3], None, 44),
-                None,
-            );
-            tok
-        });
+        let caller_conn = caller_app
+            .inner
+            .direct
+            .state
+            .lock()
+            .grants
+            .get(&(test_grant_key(2), 2))
+            .unwrap()
+            .conn
+            .clone();
+        let prov_conn = prov_app
+            .inner
+            .direct
+            .state
+            .lock()
+            .grants
+            .get(&(test_grant_key(2), 2))
+            .unwrap()
+            .conn
+            .clone();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let submit_ff = |tok: &ServiceToken, method: u16, len: usize, ttl: Duration, ctx: u64| {
@@ -308,9 +267,14 @@ transport='tcp'
                     Err(e)
                         if matches!(
                             e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::UnexpectedEof
                         ) =>
                     {
+                        if e.kind() == io::ErrorKind::UnexpectedEof {
+                            let _ = to.shutdown(std::net::Shutdown::Write);
+                        }
                         break;
                     }
                     Err(e) => panic!("unexpected read error: {e}"),
@@ -387,7 +351,7 @@ transport='tcp'
             }
             BatchCase::MixedWithTokenRelease => {
                 // Head 1 MiB + [Expired, Valid, Expired] + normal token release while queued:
-                // only head and valid mid frame hit the wire, followed strictly by GrantDrained(2).
+                // only head and valid mid frame hit the wire, followed strictly by FIFO EOF.
                 submit_ff(&tok2, 2, 1024 * 1024 + 5000 - 44, Duration::from_secs(5), 0);
                 wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_millis(60), 1);
@@ -400,7 +364,6 @@ transport='tcp'
                         key: test_grant_key(2),
                         generation: 2,
                         reason: err(ErrorCode::StaleHandle, "released").to_ipc(),
-                        drain: false,
                     },
                 );
                 std::thread::sleep(Duration::from_millis(160));
@@ -410,10 +373,7 @@ transport='tcp'
                     Duration::from_secs(2),
                     Duration::from_millis(80),
                 );
-                assert_eq!(
-                    frames,
-                    vec![(3, 2, 1024 * 1024 + 5000), (3, 2, 44 + 18), (7, 2, 24)]
-                );
+                assert_eq!(frames, vec![(3, 2, 1024 * 1024 + 5000), (3, 2, 44 + 18)]);
                 let mut outcomes: Vec<_> = (0..4)
                     .map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap())
                     .collect();
@@ -428,14 +388,14 @@ transport='tcp'
                 );
                 assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
                 let end = Instant::now() + Duration::from_secs(1);
-                while (ff2_hits.load(Ordering::Acquire) < 2
-                    || prov_conn.provider.lock().slot_resources.len() != 1)
+                while (ff2_hits.load(Ordering::Acquire) < 2 || !prov_conn.is_closed_for_test())
                     && Instant::now() < end
                 {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 assert_eq!(ff2_hits.load(Ordering::Acquire), 2);
-                assert_eq!(prov_conn.provider.lock().slot_resources.len(), 1);
+                assert!(prov_conn.is_closed_for_test());
+                assert!(caller_conn.is_closed_for_test());
             }
             BatchCase::PartialAndWouldBlockRetry => {
                 // Small 4 KiB socket buffers force partial writes + WouldBlock inside batch:
@@ -490,84 +450,26 @@ transport='tcp'
                 }
                 assert_eq!(ff2_hits.load(Ordering::Acquire), 3);
             }
-            BatchCase::SameAndCrossGenHardRevoke => {
-                // Head 1 MiB on gen 2 occupies writer; queue [gen 2, gen 3, gen 2] behind it,
-                // then hard-revoke ONLY gen 2 before draining: zero-byte gen 2 frames fail with
-                // Cancelled and emit 0 bytes while sibling gen 3 in the same batch sends & executes.
-                let tok3 = tok3.as_ref().unwrap();
-                submit_ff(&tok2, 2, 1024 * 1024 + 5000 - 44, Duration::from_secs(5), 0);
-                wait_head_started(&from_caller);
-                submit_ff(&tok2, 2, 17, Duration::from_secs(5), 1);
-                submit_ff(tok3, 3, 25, Duration::from_secs(5), 2);
-                submit_ff(&tok2, 2, 19, Duration::from_secs(5), 3);
-                caller_app.inner.dispatch(
-                    &caller_app.inner.client().inner,
-                    Event::DirectDetach {
-                        key: test_grant_key(2),
-                        generation: 2,
-                        reason: err(ErrorCode::Cancelled, "policy denied").to_ipc(),
-                        drain: false,
-                    },
-                );
-                prov_app.inner.dispatch(
-                    &prov_app.inner.client().inner,
-                    Event::DirectDetach {
-                        key: test_grant_key(2),
-                        generation: 2,
-                        reason: err(ErrorCode::Cancelled, "policy denied").to_ipc(),
-                        drain: false,
-                    },
-                );
-                let frames = read_all_frames(
-                    &mut from_caller,
-                    &mut to_provider,
-                    Duration::from_secs(2),
-                    Duration::from_millis(80),
-                );
-                assert_eq!(frames, vec![(3, 2, 1024 * 1024 + 5000), (3, 3, 44 + 25)]);
-                let mut outcomes: Vec<_> = (0..4)
-                    .map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap())
-                    .collect();
-                outcomes.sort_by_key(|(c, _)| *c);
-                assert!(matches!(outcomes[0].1, RequestOutcome::Sent));
-                assert!(
-                    matches!(outcomes[1].1, RequestOutcome::Failed(ref e) if e.code == ErrorCode::Cancelled)
-                );
-                assert!(matches!(outcomes[2].1, RequestOutcome::Sent));
-                assert!(
-                    matches!(outcomes[3].1, RequestOutcome::Failed(ref e) if e.code == ErrorCode::Cancelled)
-                );
-                assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
-                let end = Instant::now() + Duration::from_secs(1);
-                while ff3_hits.load(Ordering::Acquire) < 1 && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                assert_eq!(ff3_hits.load(Ordering::Acquire), 1);
-                assert_eq!(ff2_hits.load(Ordering::Acquire), 0);
-            }
         }
 
-        // Verify complete resource reclamation and sibling health after every case.
+        // Verify complete resource reclamation after every case.
+        let expect_closed = case == BatchCase::MixedWithTokenRelease;
         let end = Instant::now() + Duration::from_secs(2);
         loop {
-            let sub = caller_conn.submit.lock();
-            let w2 = sub.core.outstanding_write_count(2);
-            let w3 = sub.core.outstanding_write_count(3);
-            let hr = sub.hard_revoked_writes.len();
-            drop(sub);
-            if w2 == 0
-                && w3 == 0
-                && hr == 0
+            let w = caller_conn.submit.lock().core.outstanding_writes();
+            if w == 0
                 && caller_conn.send_budget.available_permits() == DIRECT_LANE_BYTES
-                && !caller_conn.is_closed_for_test()
-                && !prov_conn.is_closed_for_test()
+                && caller_conn.is_closed_for_test() == expect_closed
+                && prov_conn.is_closed_for_test() == expect_closed
             {
                 break;
             }
             assert!(
                 Instant::now() < end,
-                "case={case:?}: w2={w2} w3={w3} hr={hr} budget={}",
-                caller_conn.send_budget.available_permits()
+                "case={case:?}: w={w} budget={} caller_closed={} prov_closed={}",
+                caller_conn.send_budget.available_permits(),
+                caller_conn.is_closed_for_test(),
+                prov_conn.is_closed_for_test()
             );
             std::thread::sleep(Duration::from_millis(2));
         }

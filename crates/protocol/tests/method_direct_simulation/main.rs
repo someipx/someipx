@@ -2,8 +2,7 @@
 //! - [`someipx_protocol::call`] (`CentralizedCallTable`, `SessionCallAdmission`, `SdkWaitTable`,
 //!   `CallSlotState`, `validate_reply_header`, `SeenWindow`)
 //! - [`someipx_protocol::outbound`] (`OutboundAssociationCore`, `ClientIdLedger`)
-//! - [`someipx_protocol::direct`] (`DirectGrantCoordinator`, `DirectSubmitCore`, `DirectProviderCore`,
-//!   `DetachedGrants`)
+//! - [`someipx_protocol::direct`] (`DirectGrantCoordinator`, `DirectSubmitCore`, `DirectProviderCore`)
 //! - Stage 3/4 Field Setter commit boundary ([`someipx_protocol::service::ServiceRegistry`])
 //!
 //! Zero OS sockets, zero Tokio, zero sleeps, zero wall-clock reads, and zero OS randomness.
@@ -21,13 +20,13 @@ use someipx_protocol::call::{
     SessionCallAdmission, TerminalKind, validate_reply_header,
 };
 use someipx_protocol::direct::{
-    DEFAULT_MAX_DIRECT_GRANTS, DETACHED_GRANTS_CAPACITY, DIRECT_ATTACH_FD_HOLD_MICROS,
-    DetachedGrants, DirectAckRelease, DirectAckStatus, DirectCallerSlot, DirectCandidate,
-    DirectClaimDecision, DirectClaimedReplyDecision, DirectCoordAction, DirectDetachCode,
-    DirectExpiredFd, DirectFinishDecision, DirectGrantCoordinator, DirectGrantKey,
-    DirectGrantMember, DirectPairOutcome, DirectPeerRole, DirectProposalInput, DirectProviderAdmit,
-    DirectProviderCore, DirectProviderFinalAdmit, DirectRecheckFacts, DirectReplyAckDecision,
-    DirectResourceRef, DirectRevokeScope, DirectRouteDecision, DirectSubmitCore,
+    DEFAULT_MAX_DIRECT_GRANTS, DIRECT_ATTACH_FD_HOLD_MICROS, DirectAckRelease, DirectAckStatus,
+    DirectCallerSlot, DirectCandidate, DirectClaimDecision, DirectClaimedReplyDecision,
+    DirectCoordAction, DirectDetachCode, DirectExpiredFd, DirectFinishDecision,
+    DirectGrantCoordinator, DirectGrantKey, DirectGrantMember, DirectPairOutcome, DirectPeerRole,
+    DirectProposalInput, DirectProviderAdmit, DirectProviderCore, DirectProviderFinalAdmit,
+    DirectRecheckFacts, DirectReplyAckDecision, DirectResourceRef, DirectRevokeScope,
+    DirectRouteDecision, DirectSubmitCore,
 };
 use someipx_protocol::field::{ProviderFieldKey, ProviderFieldTracker};
 use someipx_protocol::id::{DomainServiceKey, HandleId, ServiceKey, SessionId};

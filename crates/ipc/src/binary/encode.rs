@@ -467,13 +467,11 @@ pub(super) fn encode_event(v: &Event, e: &mut Encoder) {
             key,
             generation,
             reason,
-            drain,
         } => {
             e.u8(&13);
             e.grant_key(key);
             e.u64(generation);
             e.error(reason);
-            e.bool(drain);
         }
     }
 }

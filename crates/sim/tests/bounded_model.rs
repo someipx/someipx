@@ -151,29 +151,29 @@ fn bounded_model_shared_subscription_exhaustive() {
 #[test]
 fn bounded_model_direct_drain_exhaustive() {
     let report = check_direct_drain_model()
-        .expect("DirectDrain model must preserve frame boundaries, drain order, and sibling gen");
+        .expect("DirectLifecycle model must preserve 1:1 close ordering, RR/FF gates, and cleanup");
     println!("{}", report.format_summary());
     assert_eq!(
         report.truncations, 0,
         "core small scope must have 0 truncations"
     );
     assert_eq!(report.deadlocks, 0);
-    assert!(report.states_visited > 50);
+    assert!(report.states_visited > 30);
     assert!(report.terminal_quiescent > 0);
     for branch in [
-        "partial_started",
-        "partial_boundary_preserved",
-        "partial_aborted_by_eof",
-        "partial_dropped_pre_wire",
-        "winner_send_over_drain",
-        "winner_revoke_over_zero_work",
-        "branch_normal_drain",
+        "rr_started",
+        "rr_completed",
+        "rr_aborted_by_close",
+        "rr_dropped_pre_wire",
+        "ff_sent_on_wire",
+        "ff_dropped_after_close",
+        "local_close_waited_for_writes",
+        "local_close_immediate",
+        "local_close_completed",
+        "provider_peer_detached",
+        "hard_overrides_local_close",
         "branch_hard_revoke",
-        "branch_eof",
-        "grant_drained_completed",
-        "grant_drained_waited_for_writes",
-        "hard_overrides_soft_drain",
-        "sibling_gen2_served",
+        "branch_peer_eof",
     ] {
         assert!(
             report.branch_hits.get(branch).copied().unwrap_or(0) > 0,
