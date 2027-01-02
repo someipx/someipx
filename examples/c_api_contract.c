@@ -18,20 +18,29 @@ _Static_assert(sizeof(sx_event_route)==4,"sx_event_route ABI requires 32-bit enu
 _Static_assert(sizeof(sx_unavailable_reason)==4,"sx_unavailable_reason ABI requires 32-bit enums");
 _Static_assert(sizeof(((sx_app_result*)0)->error)==sizeof(sx_result),"single result space");
 static atomic_int bad,ff_received,events,field_events,blocking_started,blocking_release;
-static atomic_int block_biz_now,biz_blocked_started,biz_blocked_release,publish_after_close_ran;
+static atomic_int block_biz_now,biz_blocked_started,biz_blocked_release,staged_ready,publish_done_ran,publish_after_close_ran;
+static const uint8_t *staged_buf;
+static size_t staged_len;
 static void pause_ms(void){struct timespec t={0,1000000};nanosleep(&t,NULL);}
 static void check(int ok,const char *why){if(!ok){fprintf(stderr,"C API contract failure: %s\n",why);exit(3);}}
 static void await_value(atomic_int *p,int value){for(int i=0;i<3000&&atomic_load(p)<value;i++)pause_ms();check(atomic_load(p)>=value,"callback reached expected count");}
 static sx_app *client;
 static void noop_result(void *u,const sx_app_result *r){(void)u;(void)r;}
-static void publish_after_close(void *u,sx_result r){(void)r;atomic_fetch_add((atomic_int*)u,1);}
+static void publish_completed(void *u,sx_result r){(void)r;atomic_fetch_add((atomic_int*)u,1);}
 static void block_biz_wait(void){
  atomic_fetch_add(&biz_blocked_started,1);
  for(int i=0;i<5000&&!atomic_load(&biz_blocked_release);i++)pause_ms();
  if(!atomic_load(&biz_blocked_release))atomic_store(&bad,1);
 }
 static void block_biz_request(void *u,const sx_app_request *r,sx_response *response){
- (void)u;block_biz_wait();
+ (void)u;
+ if(r->method==1&&staged_buf){
+  if(sx_response_set(response,SX_RESPONSE,SX_RETURN_OK,staged_buf,staged_len)!=SX_OK)atomic_store(&bad,1);
+  atomic_store(&staged_ready,1);
+  block_biz_wait();
+  return;
+ }
+ block_biz_wait();
  if(r->method!=4){uint8_t value=1;sx_response_set(response,SX_RESPONSE,SX_RETURN_OK,&value,1);}
 }
 static void block_biz_event(void *u,const sx_event_notification *e){
@@ -251,7 +260,8 @@ int main(int argc,char **argv){
  connected=99;check(sx_app_is_connected(client,&connected)==SX_OK&&connected==0,"timed-out deinit object remains queryable");
  check(sx_app_event_path(client,grant,32769,&ev_path)==SX_OK&&ev_path.route==SX_ROUTE_UNAVAILABLE&&ev_path.reason==SX_UNAVAILABLE_APP_CLOSED,"closed app reports app_closed in event_path");
  atomic_store(&blocking_release,1);check(sx_app_deinit(client)==SX_OK,"deinit retry drains callback");
- /* Per-app staging budget isolation + deinit when publish completion finishes after pools close. */
+ /* Per-app staging budget isolation, non-blocking async publication while business workers block,
+  * and deinit retry draining blocked business callbacks without leaking pending guards. */
  sx_app *second_client=NULL;
  check(sx_app_connect((const uint8_t*)argv[1],strlen(argv[1]),(const uint8_t*)"c-contract-second",17,(const uint8_t*)config,len,&second_client)==SX_OK,"connect second consumer");
  free(config);
@@ -259,6 +269,9 @@ int main(int argc,char **argv){
  check(sx_app_resolve_service(second_client,query,1000,&second_grant)==SX_OK,"second consumer grant");
  check(sx_app_resolve_service(provider,query,1000,&self_grant)==SX_OK,"provider self grant");
  check(probe_subscribe(provider,self_grant,32769,block_biz_event,NULL,1000)==SX_OK,"provider self subscribe");
+ size_t five_mib=5u*1024u*1024u;
+ uint8_t *big_buf=calloc(1,five_mib);check(big_buf!=NULL,"allocate 5 MiB test buffer");
+ staged_buf=big_buf;staged_len=five_mib;
  check(sx_app_register_request_handler(provider,service,1,block_biz_request,NULL)==SX_OK,"register blocking method 1");
  check(sx_app_register_request_handler(provider,service,4,block_biz_request,NULL)==SX_OK,"register blocking method 4");
  atomic_store(&block_biz_now,1);
@@ -269,22 +282,25 @@ int main(int argc,char **argv){
  check(sx_app_post(second_client,second_grant,4,&trigger,1,2000,NULL,NULL,&id)==SX_OK,"block biz worker 2");
  check(sx_app_call(second_client,second_grant,3,&trigger,1,2000,noop_result,NULL,&id)==SX_OK,"block biz worker 3");
  check(sx_app_publish_event(provider,service,32769,&trigger,1,NULL,NULL)==SX_OK,"block biz worker 4");
+ await_value(&staged_ready,1);
  await_value(&biz_blocked_started,biz_workers);
- size_t five_mib=5u*1024u*1024u;
- uint8_t *big_buf=calloc(1,five_mib);check(big_buf!=NULL,"allocate 5 MiB test buffer");
- check(sx_app_publish_field(provider,service,field,big_buf,five_mib,publish_after_close,&publish_after_close_ran)==SX_OK,
-       "provider queues 5 MiB field publish behind blocked business workers");
+ /* Method 1 handler holds 5 MiB in provider's 8 MiB C input staging budget while blocked. */
  check(sx_app_publish_field(provider,service,field,big_buf,five_mib,NULL,NULL)==SX_RESOURCE_EXHAUSTED,
-       "provider second 5 MiB publish exhausts provider staging budget");
+       "provider 5 MiB field publish exhausts provider staging budget");
  check(sx_app_post(second_client,second_grant,4,big_buf,five_mib,2000,NULL,NULL,&id)==SX_OK,
        "second app staging budget is independent of provider");
- free(big_buf);
- /* First deinit closes SDK callback pools while business workers still block the queued publish. */
+ /* Publications execute on pools.io and complete on pools.results even while business workers block. */
+ check(sx_app_publish_event(provider,service,32769,&trigger,1,publish_completed,&publish_done_ran)==SX_OK,
+       "provider small publish completes while business workers block");
+ await_value(&publish_done_ran,1);
+ /* First deinit closes SDK pools/session while business workers still block. */
  check(sx_app_deinit(provider)==SX_TIMEOUT,"provider deinit times out while business callbacks block");
+ check(sx_app_publish_event(provider,service,32769,&trigger,1,publish_completed,&publish_after_close_ran)!=SX_OK,
+       "publish after deinit close is rejected without retaining pending guard");
  atomic_store(&biz_blocked_release,1);
- /* Queued publish now completes after pools closed; RAII pending guard must prevent deinit hang. */
- check(sx_app_deinit(provider)==SX_OK,"provider deinit succeeds after unrun publish completion is dropped");
- check(atomic_load(&publish_after_close_ran)==0,"dropped publish completion is not invoked after deinit");
+ check(sx_app_deinit(provider)==SX_OK,"provider deinit succeeds after blocked business callbacks release");
+ free(big_buf);
+ check(atomic_load(&publish_after_close_ran)==0,"rejected publish completion is not invoked after deinit");
  check(sx_app_deinit(second_client)==SX_OK,"close second consumer");
  check(!atomic_load(&bad),"typed callback contracts");puts("C unified API enums/minor/wildcards/Any/per-call/RR/FF/multi-watch/optional-completion/deinit retry/token safety/staging isolation passed");return 0;
 }
