@@ -545,6 +545,7 @@ fn queued_field_update_rejects_reoffer_and_reregistration() {
         for _ in 0..workers {
             rx.recv_timeout(WAIT).unwrap();
         }
+        let pub_hold = p.hold_publications_for_test();
         let (tx, done) = mpsc::channel();
         p.publish_field(s, field, vec![99].into())
             .map(|publication| publication.on_complete(move |r| tx.send(r).unwrap()))
@@ -561,6 +562,7 @@ fn queued_field_update_rejects_reoffer_and_reregistration() {
         let (tx, result) = mpsc::channel();
         c.register_method_result_handler(&token, 2, move |r| tx.send(r).unwrap())
             .unwrap();
+        drop(pub_hold);
         gate.release();
         assert_eq!(
             done.recv_timeout(WAIT).unwrap().unwrap_err().code,

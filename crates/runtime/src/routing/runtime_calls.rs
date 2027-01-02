@@ -253,7 +253,17 @@ impl Runtime {
                 let now = self.global.now();
                 let mono = self.global.mono_from_instant(now);
                 let local = LocalDeadline::from_timeout(dur);
-                let unix_ms = local.map_or(0, |d| d.advisory_unix_ms_unchecked());
+                let unix_ms = local.map_or_else(
+                    || {
+                        (std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            .min(u64::MAX as u128) as u64)
+                            .saturating_add(timeout)
+                    },
+                    |d| d.advisory_unix_ms_unchecked(),
+                );
                 (
                     now.checked_add(dur),
                     Some(mono.saturating_add(MonoDuration::saturating_from_millis(timeout))),

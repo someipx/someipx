@@ -491,7 +491,7 @@ impl DirectConnection {
                 );
                 drop(submit);
                 if let Err(error) = result {
-                    if error.code == ErrorCode::Transport {
+                    if matches!(error.code, ErrorCode::Transport | ErrorCode::Disconnected) {
                         self.fail_all("provider_error_reply", error)
                     } else {
                         static PROV_SEND_RATE: someipx_observability::RateLimiter =

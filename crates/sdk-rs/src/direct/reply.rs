@@ -285,7 +285,7 @@ impl DirectReplyTarget {
         drop(submit);
         match res {
             Ok(_) => Ok(()),
-            Err(e) if e.code == ErrorCode::Transport => {
+            Err(e) if matches!(e.code, ErrorCode::Transport | ErrorCode::Disconnected) => {
                 self.conn.fail_all("reply_write_error", e.clone());
                 Err(e)
             }

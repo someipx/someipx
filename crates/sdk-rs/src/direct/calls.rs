@@ -219,6 +219,20 @@ impl PendingDirectCall {
     }
 }
 
+pub(super) struct RequestSubmitError {
+    pub(super) error: Error,
+    pub(super) payload: Payload,
+    pub(super) deliver: DirectDeliver,
+}
+
+impl std::fmt::Debug for RequestSubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestSubmitError")
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 impl DirectConnection {
     /// Submit one caller RR request on the O(1) direct fast path.
     #[allow(clippy::too_many_arguments)]
@@ -234,7 +248,7 @@ impl DirectConnection {
         check_expired: bool,
         e2e_check: Option<DirectE2eCheck>,
         deliver: DirectDeliver,
-    ) -> Result<u64, Error> {
+    ) -> Result<u64, Box<RequestSubmitError>> {
         if let Err((used, limit, requested)) = submit.can_admit(DIRECT_PENDING_REQUEST_WEIGHT) {
             self.rejected_flags
                 .fetch_or(REJ_PENDING_BYTES, Ordering::Release);
@@ -246,24 +260,38 @@ impl DirectConnection {
                 limit as u64,
                 requested as u64,
             );
-            return Err(resource_error(
-                ResourceCause::BytesExhausted,
-                "direct pending record byte budget exhausted",
-            ));
+            return Err(Box::new(RequestSubmitError {
+                error: resource_error(
+                    ResourceCause::BytesExhausted,
+                    "direct pending record byte budget exhausted",
+                ),
+                payload,
+                deliver,
+            }));
         }
-        let op_id = next_direct_op_id().map_err(|used| {
-            self.record_rejection(
-                ResourceKind::DirectOperationId,
-                ResourceCause::IdSpaceExhausted,
-                "submit_operation_id",
-                used,
-                DIRECT_OP_BIT - 1,
-                1,
-            );
-            resource_error(ResourceCause::IdSpaceExhausted, "direct operation ID space")
-        })?;
+        let op_id = match next_direct_op_id() {
+            Ok(op_id) => op_id,
+            Err(used) => {
+                self.record_rejection(
+                    ResourceKind::DirectOperationId,
+                    ResourceCause::IdSpaceExhausted,
+                    "submit_operation_id",
+                    used,
+                    DIRECT_OP_BIT - 1,
+                    1,
+                );
+                return Err(Box::new(RequestSubmitError {
+                    error: resource_error(
+                        ResourceCause::IdSpaceExhausted,
+                        "direct operation ID space",
+                    ),
+                    payload,
+                    deliver,
+                }));
+            }
+        };
         let mut head_buf = [0u8; 64];
-        let head_len = encode_direct_request_head(
+        let head_len = match encode_direct_request_head(
             op_id,
             method,
             0,
@@ -271,8 +299,16 @@ impl DirectConnection {
             wire_prefix,
             payload.len(),
             &mut head_buf,
-        )
-        .map_err(io_error)?;
+        ) {
+            Ok(len) => len,
+            Err(e) => {
+                return Err(Box::new(RequestSubmitError {
+                    error: io_error(e),
+                    payload,
+                    deliver,
+                }));
+            }
+        };
         let head = DirectHead(head_buf, head_len);
         submit
             .insert_call(
@@ -284,24 +320,20 @@ impl DirectConnection {
                     deliver,
                 },
             )
-            .map_err(|_| {
-                resource_error(
-                    ResourceCause::BytesExhausted,
-                    "direct pending record byte budget exhausted",
-                )
-            })?;
-        let send_res = self.send_with_submit_locked(
+            .expect("direct pending record capacity checked under submit lock");
+        let send_res = self.send_with_submit_locked_inner(
             &mut submit,
             head,
             payload,
             QueuedOp::Request(op_id),
+            None,
             Some(local_deadline),
             check_expired,
             "submit_request",
         );
         match send_res {
-            Ok(completed_sync) => {
-                if completed_sync {
+            Ok(disposition) => {
+                if matches!(disposition, SendDisposition::CompletedSync(_)) {
                     submit.core.mark_call_sent(op_id);
                 }
                 if let Some(client) = submit.client.upgrade() {
@@ -315,13 +347,20 @@ impl DirectConnection {
                 );
                 Ok(op_id)
             }
-            Err(error) => {
-                let _ = submit.remove_call(op_id);
+            Err(send_err) => {
+                let SendError { error, payload, .. } = *send_err;
+                let removed = submit
+                    .remove_call(op_id)
+                    .expect("just inserted pending direct call");
                 drop(submit);
-                if error.code == ErrorCode::Transport {
+                if matches!(error.code, ErrorCode::Transport | ErrorCode::Disconnected) {
                     self.fail_all("request_write_error", error.clone());
                 }
-                Err(error)
+                Err(Box::new(RequestSubmitError {
+                    error,
+                    payload,
+                    deliver: removed.deliver,
+                }))
             }
         }
     }
@@ -367,15 +406,17 @@ impl DirectConnection {
         deadline: LocalDeadline,
         check_expired: bool,
     ) -> Result<u64, Error> {
-        let (id, _) = self.send_one_way_with_committer(
-            submit,
-            member,
-            wire_prefix,
-            payload,
-            deadline,
-            check_expired,
-            None,
-        )?;
+        let (id, _) = self
+            .send_one_way_with_committer(
+                submit,
+                member,
+                wire_prefix,
+                payload,
+                deadline,
+                check_expired,
+                None,
+            )
+            .map_err(|e| e.error)?;
         Ok(id)
     }
 
@@ -395,36 +436,11 @@ impl DirectConnection {
             u64,
             MethodCompletion,
         )>,
-    ) -> Result<(u64, Option<DirectSentCommitter>), Error> {
-        if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
-            return Err(Self::disconnected_err());
-        }
-        let id = next_direct_op_id().map_err(|used| {
-            self.record_rejection(
-                ResourceKind::DirectOperationId,
-                ResourceCause::IdSpaceExhausted,
-                "send_one_way_operation_id",
-                used,
-                DIRECT_OP_BIT - 1,
-                1,
-            );
-            resource_error(ResourceCause::IdSpaceExhausted, "direct operation ID space")
-        })?;
-        let mut head = [0; 64];
-        let len = encode_direct_request_head(
-            id,
-            member,
-            FLAG_ONE_WAY,
-            deadline,
-            wire_prefix,
-            payload.len(),
-            &mut head,
-        )
-        .map_err(io_error)?;
-        let committer =
+    ) -> Result<(u64, Option<DirectSentCommitter>), Box<SendError>> {
+        let mut committer =
             committer_parts.map(|(pool, reservation, accepted_work, context, completion)| {
                 DirectSentCommitter {
-                    op_id: id,
+                    op_id: 0,
                     pool,
                     reservation,
                     accepted_work,
@@ -432,6 +448,56 @@ impl DirectConnection {
                     completion,
                 }
             });
+        if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
+            return Err(Box::new(SendError {
+                error: Self::disconnected_err(),
+                payload,
+                one_way_committer: committer,
+            }));
+        }
+        let id = match next_direct_op_id() {
+            Ok(id) => id,
+            Err(used) => {
+                self.record_rejection(
+                    ResourceKind::DirectOperationId,
+                    ResourceCause::IdSpaceExhausted,
+                    "send_one_way_operation_id",
+                    used,
+                    DIRECT_OP_BIT - 1,
+                    1,
+                );
+                return Err(Box::new(SendError {
+                    error: resource_error(
+                        ResourceCause::IdSpaceExhausted,
+                        "direct operation ID space",
+                    ),
+                    payload,
+                    one_way_committer: committer,
+                }));
+            }
+        };
+        if let Some(c) = &mut committer {
+            c.op_id = id;
+        }
+        let mut head = [0; 64];
+        let len = match encode_direct_request_head(
+            id,
+            member,
+            FLAG_ONE_WAY,
+            deadline,
+            wire_prefix,
+            payload.len(),
+            &mut head,
+        ) {
+            Ok(len) => len,
+            Err(e) => {
+                return Err(Box::new(SendError {
+                    error: io_error(e),
+                    payload,
+                    one_way_committer: committer,
+                }));
+            }
+        };
         let result = self.send_with_submit_locked_inner(
             &mut submit,
             DirectHead(head, len),
@@ -443,11 +509,18 @@ impl DirectConnection {
             "send_one_way",
         );
         drop(submit);
-        let disposition = result.inspect_err(|e| {
-            if e.code == ErrorCode::Transport {
-                self.fail_all("one_way_write", e.clone())
+        let disposition = match result {
+            Ok(disposition) => disposition,
+            Err(send_err) => {
+                if matches!(
+                    send_err.error.code,
+                    ErrorCode::Transport | ErrorCode::Disconnected
+                ) {
+                    self.fail_all("one_way_write", send_err.error.clone());
+                }
+                return Err(send_err);
             }
-        })?;
+        };
         let sync_committer = match disposition {
             SendDisposition::CompletedSync(c) => c,
             SendDisposition::Queued => None,
@@ -613,48 +686,75 @@ impl DirectManager {
         };
         let accepted_work = callbacks.acquire();
         if is_ff {
-            let (id, sync_committer) = route
-                .conn
-                .send_one_way_with_committer(
-                    submit,
-                    method,
-                    wire_prefix,
-                    protected_payload,
-                    local_deadline,
-                    false,
-                    Some((pool, reservation, accepted_work, context, completion)),
-                )
-                .map_err(DirectMiss::Err)?;
-            drop(tx_guard);
-            if let Some(committer) = sync_committer {
-                committer.commit_sent();
-            }
-            return Ok(id);
-        }
-        let e2e_check = reply_check.map(|check| Box::new((inner.clone(), service, check)));
-        let res = route
-            .conn
-            .submit_request(
+            let res = route.conn.send_one_way_with_committer(
                 submit,
-                route.key,
                 method,
                 wire_prefix,
                 protected_payload,
-                deadline,
                 local_deadline,
                 false,
-                e2e_check,
-                DirectDeliver::Result(DirectResultCommitter {
-                    pool,
-                    reservation,
-                    accepted_work,
-                    context,
-                    completion,
-                }),
-            )
-            .map_err(DirectMiss::Err);
+                Some((pool, reservation, accepted_work, context, completion)),
+            );
+            drop(tx_guard);
+            return match res {
+                Ok((id, sync_committer)) => {
+                    if let Some(committer) = sync_committer {
+                        committer.commit_sent();
+                    }
+                    Ok(id)
+                }
+                Err(send_err) => {
+                    if send_err.error.code == ErrorCode::Disconnected {
+                        if !has_e2e && let Some(committer) = send_err.one_way_committer {
+                            return Err(DirectMiss::NoRoute(
+                                send_err.payload,
+                                committer.completion,
+                            ));
+                        }
+                        return Err(DirectMiss::Err(err(
+                            ErrorCode::Unavailable,
+                            "direct route closed before send",
+                        )));
+                    }
+                    Err(DirectMiss::Err(send_err.error))
+                }
+            };
+        }
+        let e2e_check = reply_check.map(|check| Box::new((inner.clone(), service, check)));
+        let res = route.conn.submit_request(
+            submit,
+            route.key,
+            method,
+            wire_prefix,
+            protected_payload,
+            deadline,
+            local_deadline,
+            false,
+            e2e_check,
+            DirectDeliver::Result(DirectResultCommitter {
+                pool,
+                reservation,
+                accepted_work,
+                context,
+                completion,
+            }),
+        );
         drop(tx_guard);
-        res
+        match res {
+            Ok(id) => Ok(id),
+            Err(req_err) => {
+                if req_err.error.code == ErrorCode::Disconnected {
+                    if !has_e2e && let DirectDeliver::Result(committer) = req_err.deliver {
+                        return Err(DirectMiss::NoRoute(req_err.payload, committer.completion));
+                    }
+                    return Err(DirectMiss::Err(err(
+                        ErrorCode::Unavailable,
+                        "direct route closed before send",
+                    )));
+                }
+                Err(DirectMiss::Err(req_err.error))
+            }
+        }
     }
 
     pub(in crate::engine::application) fn cancel(&self, request_id: u64) -> Result<(), Error> {
@@ -749,11 +849,11 @@ impl DirectManager {
             ) {
                 Ok(_) => delivered.push(handle),
                 // A departing or revoked direct subscriber may close its peer
-                // socket (`EPIPE`/`ECONNRESET` -> `ErrorCode::Transport`, which
+                // socket (`EPIPE`/`ECONNRESET` -> `ErrorCode::Disconnected`, which
                 // `send_one_way` already detached via `fail_all`) before the
-                // EOF watcher or daemon `DirectDetach` marks the grant
-                // `Disconnected`. Leave `handle` out of `delivered` so remaining
-                // subscribers (including centralized fallback) still receive the
+                // EOF watcher or daemon `DirectDetach` marks the grant closed.
+                // Leave `handle` out of `delivered` so remaining subscribers
+                // (including centralized fallback) still receive the
                 // publication without failing the provider's `publish_event`.
                 Err(e)
                     if matches!(

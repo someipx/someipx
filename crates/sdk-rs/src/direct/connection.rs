@@ -35,6 +35,12 @@ pub(super) enum SendDisposition {
     Queued,
 }
 
+pub(super) struct SendError {
+    pub(super) error: Error,
+    pub(super) payload: Payload,
+    pub(super) one_way_committer: Option<DirectSentCommitter>,
+}
+
 pub(super) enum QueuedOp {
     None,
     OneWay(Box<PendingOneWaySend>),
@@ -226,6 +232,23 @@ impl DirectConnection {
         )
     }
 
+    /// Map peer-closed Unix socketpair errors (`UnexpectedEof`, `BrokenPipe`,
+    /// `ConnectionReset`, `NotConnected`) to `ErrorCode::Disconnected`; retain
+    /// `ErrorCode::Transport` for unexpected local I/O failures.
+    pub(super) fn io_disconnect_or_transport(e: &io::Error) -> Error {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::NotConnected
+        ) {
+            Self::disconnected_err()
+        } else {
+            Error::new(ErrorCode::Transport, e.to_string())
+        }
+    }
+
     pub(in crate::engine) fn expire_call(self: &Arc<Self>, op_id: u64) {
         let expired = {
             let mut submit = self.submit.lock();
@@ -273,6 +296,7 @@ impl DirectConnection {
             stage,
         )
         .map(|d| matches!(d, SendDisposition::CompletedSync(_)))
+        .map_err(|e| e.error)
     }
 
     fn compute_frame_weight(
@@ -379,14 +403,19 @@ impl DirectConnection {
         } else {
             &parts[..]
         };
-        match self.output.try_write_vectored(active) {
-            Ok(0) => Err(err(
-                ErrorCode::Transport,
-                "direct socket write returned zero",
-            )),
-            Ok(n) => Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
-            Err(e) => Err(Error::new(ErrorCode::Transport, e.to_string())),
+        loop {
+            match self.output.try_write_vectored(active) {
+                Ok(0) => {
+                    return Err(err(
+                        ErrorCode::Transport,
+                        "direct socket write returned zero",
+                    ));
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                Err(e) => return Err(Self::io_disconnect_or_transport(&e)),
+            }
         }
     }
 
@@ -401,11 +430,24 @@ impl DirectConnection {
         deadline: Option<LocalDeadline>,
         check_expired: bool,
         stage: &'static str,
-    ) -> Result<SendDisposition, Error> {
+    ) -> Result<SendDisposition, Box<SendError>> {
         if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
-            return Err(Self::disconnected_err());
+            return Err(Box::new(SendError {
+                error: Self::disconnected_err(),
+                payload,
+                one_way_committer,
+            }));
         }
-        let weight = self.compute_frame_weight(&head, &payload, stage)?;
+        let weight = match self.compute_frame_weight(&head, &payload, stage) {
+            Ok(weight) => weight,
+            Err(error) => {
+                return Err(Box::new(SendError {
+                    error,
+                    payload,
+                    one_way_committer,
+                }));
+            }
+        };
         // When `deadline` was computed prior to acquiring `submit`, verify it
         // once more immediately before writing; freshly-computed deadlines under
         // the lock skip the redundant clock syscall.
@@ -413,10 +455,14 @@ impl DirectConnection {
             && let Some(deadline) = deadline
             && deadline.is_expired() != Some(false)
         {
-            return Err(err(
-                ErrorCode::Timeout,
-                "application request deadline elapsed before send",
-            ));
+            return Err(Box::new(SendError {
+                error: err(
+                    ErrorCode::Timeout,
+                    "application request deadline elapsed before send",
+                ),
+                payload,
+                one_way_committer,
+            }));
         }
         // Fast idle path: write straight to the socket before touching the
         // send semaphore or mpsc channel; only reserve on WouldBlock/partial write.
@@ -424,7 +470,16 @@ impl DirectConnection {
             && self.send_budget.available_permits() >= weight
             && !self.send_queue.is_closed()
         {
-            let n = self.try_write_idle_frame(&head, &payload)?;
+            let n = match self.try_write_idle_frame(&head, &payload) {
+                Ok(n) => n,
+                Err(error) => {
+                    return Err(Box::new(SendError {
+                        error,
+                        payload,
+                        one_way_committer,
+                    }));
+                }
+            };
             if n == weight {
                 self.maybe_recover_flag(
                     REJ_LANE_BYTES,
@@ -445,22 +500,42 @@ impl DirectConnection {
         let permit = match self.acquire_send_budget(weight, stage) {
             Ok(permit) => permit,
             Err(_) if written > 0 => {
-                return Err(err(
-                    ErrorCode::Transport,
-                    "direct partial write could not reserve send budget",
-                ));
+                return Err(Box::new(SendError {
+                    error: err(
+                        ErrorCode::Transport,
+                        "direct partial write could not reserve send budget",
+                    ),
+                    payload,
+                    one_way_committer,
+                }));
             }
-            Err(e) => return Err(e),
+            Err(error) => {
+                return Err(Box::new(SendError {
+                    error,
+                    payload,
+                    one_way_committer,
+                }));
+            }
         };
         let tx_slot = match self.reserve_send_slot(stage) {
             Ok(slot) => slot,
             Err(_) if written > 0 => {
-                return Err(err(
-                    ErrorCode::Transport,
-                    "direct partial write could not reserve send queue",
-                ));
+                return Err(Box::new(SendError {
+                    error: err(
+                        ErrorCode::Transport,
+                        "direct partial write could not reserve send queue",
+                    ),
+                    payload,
+                    one_way_committer,
+                }));
             }
-            Err(e) => return Err(e),
+            Err(error) => {
+                return Err(Box::new(SendError {
+                    error,
+                    payload,
+                    one_way_committer,
+                }));
+            }
         };
         let queued_op = match one_way_committer {
             Some(c) => QueuedOp::OneWay(Box::new(PendingOneWaySend::new(c))),
@@ -538,7 +613,7 @@ impl DirectConnection {
         drop(submit);
         match res {
             Ok(completed_sync) => Ok(completed_sync),
-            Err(e) if e.code == ErrorCode::Transport => {
+            Err(e) if matches!(e.code, ErrorCode::Transport | ErrorCode::Disconnected) => {
                 self.fail_all("control_write_error", e.clone());
                 Err(e)
             }

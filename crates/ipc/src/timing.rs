@@ -5,17 +5,19 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-static UNIX_OFFSET_MS: OnceLock<i128> = OnceLock::new();
+static UNIX_OFFSET_NS: OnceLock<i128> = OnceLock::new();
 
-fn unix_offset_ms() -> i128 {
-    *UNIX_OFFSET_MS.get_or_init(|| {
-        let unix_ms = SystemTime::now()
+fn unix_offset_ns() -> i128 {
+    *UNIX_OFFSET_NS.get_or_init(|| {
+        let mono_before =
+            LocalDeadline::now_ns(LocalDeadline::current_clock()).unwrap_or(0) as i128;
+        let unix_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis() as i128;
-        let mono_ms =
-            LocalDeadline::now_ns(LocalDeadline::current_clock()).unwrap_or(0) as i128 / 1_000_000;
-        unix_ms - mono_ms
+            .as_nanos() as i128;
+        let mono_after = LocalDeadline::now_ns(LocalDeadline::current_clock()).unwrap_or(0) as i128;
+        let mono_mid = mono_before + (mono_after - mono_before) / 2;
+        unix_ns - mono_mid
     })
 }
 
@@ -157,17 +159,15 @@ impl LocalDeadline {
     }
 
     /// Advisory Unix epoch milliseconds derived from this verified monotonic
-    /// deadline using a cached process-wide epoch offset (zero syscalls on hot path).
+    /// deadline using a cached process-wide nanosecond epoch offset (zero syscalls on hot path).
     #[inline]
     pub fn advisory_unix_ms_unchecked(&self) -> u64 {
-        let deadline_ms = (self.deadline_ns.saturating_add(999_999) / 1_000_000) as i128;
-        deadline_ms
-            .saturating_add(unix_offset_ms())
-            .clamp(0, u64::MAX as i128) as u64
+        let unix_ns = (self.deadline_ns as i128).saturating_add(unix_offset_ns());
+        (unix_ns.max(0) / 1_000_000).min(u64::MAX as i128) as u64
     }
 
     /// Advisory Unix epoch milliseconds matching the remaining monotonic budget.
-    /// Returns `0` when expired or unverifiable; rounds sub-millisecond remainder up.
+    /// Returns `0` when expired or unverifiable.
     pub fn to_advisory_unix_ms(&self) -> u64 {
         if self.is_expired() != Some(false) {
             return 0;
@@ -262,7 +262,12 @@ mod tests {
         let rem = live.remaining().unwrap();
         assert!(rem > Duration::ZERO && rem <= Duration::from_millis(250));
         assert_eq!(live.is_expired(), Some(false));
-        assert!(live.to_advisory_unix_ms() > 0);
+        let advisory = live.to_advisory_unix_ms();
+        let now_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(advisory > now_unix_ms && advisory - now_unix_ms <= 250);
         assert!(live.to_instant().unwrap() >= Instant::now());
     }
 

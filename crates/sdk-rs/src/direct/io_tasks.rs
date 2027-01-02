@@ -64,10 +64,7 @@ impl DirectConnection {
                     res = drain_direct_frame(&conn, &writer_output, frame) => res,
                 };
                 if let Err(e) = write_res {
-                    conn.fail_all(
-                        "writer_error",
-                        Error::new(ErrorCode::Transport, e.to_string()),
-                    );
+                    conn.fail_all("writer_error", Self::io_disconnect_or_transport(&e));
                     break;
                 }
                 conn.finish_queued_write();
@@ -98,7 +95,7 @@ impl DirectConnection {
             };
             let reason = match eof_res {
                 Ok(()) => Self::disconnected_err(),
-                Err(e) => Error::new(ErrorCode::Transport, e.to_string()),
+                Err(e) => Self::io_disconnect_or_transport(&e),
             };
             conn.fail_all("read_error", reason);
         });
@@ -195,12 +192,7 @@ impl DirectConnection {
                 let frame = match received {
                     Ok(frame) => frame,
                     Err(e) => {
-                        let reason = if e.kind() == io::ErrorKind::UnexpectedEof {
-                            Self::disconnected_err()
-                        } else {
-                            Error::new(ErrorCode::Transport, e.to_string())
-                        };
-                        conn.fail_all("read_error", reason);
+                        conn.fail_all("read_error", Self::io_disconnect_or_transport(&e));
                         break;
                     }
                 };

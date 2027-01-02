@@ -295,7 +295,7 @@ fn direct_request_expired_before_write_sends_zero_bytes() {
         None,
         deliver,
     );
-    assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
+    assert_eq!(result.unwrap_err().error.code, ErrorCode::Timeout);
     assert_eq!(conn.submit.lock().pending_deliveries.len(), 0);
     assert_eq!(conn.submit.lock().core.pending_bytes(), 0);
 
@@ -487,6 +487,48 @@ fn closed_route_returns_unsent_work_and_removes_route_before_reentry() {
         Ok(n) => assert_eq!(n, 0),
         Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
     }
+
+    // Peer-closed socketpair before reader EOF/DirectDetach: a 0-byte idle write
+    // hits EPIPE/ECONNRESET, detaches the dead connection, fails previously
+    // in-flight calls with Disconnected (not raw Transport), and returns NoRoute
+    // so non-E2E callers transparently fall back to the centralized lane.
+    let (epipe_conn, epipe_peer, _epipe_app) = make_pair_on_reactor(
+        &manager,
+        DirectRole::Caller,
+        Session { id: 2, ..session },
+        "provider",
+    );
+    manager.install_test_caller_grant(key, test_service(), vec![1], 100, epipe_conn.clone());
+    let (inflight_tx, inflight_rx) = mpsc::channel();
+    {
+        let mut submit = epipe_conn.submit.lock();
+        submit
+            .insert_call(
+                DIRECT_OP_BIT | 123,
+                PendingDirectCall {
+                    key,
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    deliver: DirectDeliver::TestHook(Box::new(move |_, result| {
+                        inflight_tx.send(result).unwrap();
+                    })),
+                    e2e_check: None,
+                },
+            )
+            .unwrap();
+        submit.core.mark_call_sent(DIRECT_OP_BIT | 123);
+    }
+    drop(epipe_peer);
+    assert!(matches!(attempt(), Err(DirectMiss::NoRoute(p, _)) if p.as_slice() == b"unsent"));
+    assert!(epipe_conn.closed.load(Ordering::Acquire));
+    assert!(!manager.route_status(100, 1));
+    assert_eq!(
+        inflight_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        ErrorCode::Disconnected
+    );
 }
 
 #[test]
