@@ -361,7 +361,7 @@ impl SendLane {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn send(&self, job: Queued, try_direct: bool) -> Result<(), Error> {
         self.reserve_write()?.send(job, try_direct)
     }

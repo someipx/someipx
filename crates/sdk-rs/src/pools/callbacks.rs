@@ -63,7 +63,7 @@ impl AtomicBudget {
         self.try_acquire(amount as usize).map_err(|_| ())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::engine) fn add_permits(&self, extra: usize) {
         self.available.fetch_add(extra, Ordering::AcqRel);
     }

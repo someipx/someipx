@@ -124,6 +124,30 @@ async fn issue(
     .await;
     result.unwrap_or(Err(None))
 }
+fn ordinary_e2e_methods(interface: &someipx_config::ServiceContract) -> Vec<u16> {
+    interface
+        .methods
+        .iter()
+        .filter(|m| {
+            m.e2e
+                .as_ref()
+                .is_some_and(|c| !c.protection.profile.method())
+        })
+        .map(|m| m.id)
+        .chain(
+            interface
+                .fields
+                .iter()
+                .filter(|f| {
+                    f.e2e
+                        .as_ref()
+                        .is_some_and(|c| !c.protection.profile.method())
+                })
+                .flat_map(|f| [f.getter, f.setter].into_iter().flatten()),
+        )
+        .collect()
+}
+
 fn local_error(error: std::io::Error) -> Error {
     Error::new(
         match error.kind() {
@@ -288,17 +312,7 @@ async fn service_worker(
     let sequence = Rc::new(Cell::new(next));
     let last_ready = Rc::new(Cell::new(None::<bool>));
     let mut routed = route.borrow().clone();
-    let mut ordinary_methods: Vec<u16> = routed
-        .interface
-        .methods
-        .iter()
-        .filter(|m| {
-            m.e2e
-                .as_ref()
-                .is_some_and(|c| !c.protection.profile.method())
-        })
-        .map(|m| m.id)
-        .collect();
+    let mut ordinary_methods = ordinary_e2e_methods(&routed.interface);
     let mut transport = crate::outbound::Outbound::new(
         ctx.clone(),
         routed.clone(),
@@ -329,17 +343,7 @@ async fn service_worker(
                 calls.abort_all();
                 while calls.join_next().await.is_some() {}
                 routed = route.borrow().clone();
-                ordinary_methods = routed
-                    .interface
-                    .methods
-                    .iter()
-                    .filter(|m| {
-                        m.e2e
-                            .as_ref()
-                            .is_some_and(|c| !c.protection.profile.method())
-                    })
-                    .map(|m| m.id)
-                    .collect();
+                ordinary_methods = ordinary_e2e_methods(&routed.interface);
                 last_ready.set(None);
                 transport = crate::outbound::Outbound::new(ctx.clone(), routed.clone(), domain, binding.security.clone());
             },

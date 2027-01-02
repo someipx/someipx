@@ -253,7 +253,7 @@ impl FieldRegistry {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn detach_handle(
         &mut self,
         service: ServiceId,
@@ -468,7 +468,7 @@ impl RetiredSubscriptions {
         self.order.clear();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn is_empty(&self) -> bool {
         self.set.is_empty()
     }
@@ -1108,7 +1108,7 @@ impl Application {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn hold_publications_for_test(&self) -> tokio::sync::oneshot::Sender<()> {
         self.inner
             .publications
