@@ -312,20 +312,28 @@ mod calls;
 #[cfg(unix)]
 mod connection;
 #[cfg(unix)]
+mod detach;
+#[cfg(unix)]
+mod io_tasks;
+#[cfg(unix)]
 mod lifecycle;
 #[cfg(unix)]
 mod provider;
-
 #[cfg(unix)]
-pub(super) use calls::DirectReplyTarget;
+mod reply;
+
 #[cfg(unix)]
 use calls::*;
 #[cfg(unix)]
 pub(in crate::engine) use connection::DirectConnection;
 #[cfg(unix)]
 use connection::*;
+#[cfg(all(test, unix))]
+use io_tasks::drain_direct_frame;
 #[cfg(unix)]
 use provider::*;
+#[cfg(unix)]
+pub(super) use reply::DirectReplyTarget;
 
 #[cfg(unix)]
 struct GrantRecord {
@@ -801,5 +809,5 @@ impl DirectConnection {
 }
 
 #[cfg(all(test, unix))]
-#[path = "../internal_tests/direct.rs"]
+#[path = "../internal_tests/direct/mod.rs"]
 mod direct_tests;

@@ -14,6 +14,7 @@ pub mod limits;
 mod metrics;
 mod owner;
 pub use owner::ShardDriver;
+mod policy;
 mod registry;
 pub mod request_trace;
 mod routing;
@@ -27,6 +28,11 @@ pub use channel::{
 pub use client_id::{ClientIdLease, ClientIdPool, client_id_quarantine};
 pub use global::{RuntimeConfig, SessionHandle};
 pub use metrics::FastBuildHasher;
+pub use policy::{
+    AuthorizationContext, Authorizer, DaemonThreadRole, DaemonThreadStartHook,
+    DaemonThreadStartInfo, DirectGrantContext, DirectGrantInfo, DirectMember, RuntimeTraceWindow,
+    invoke_thread_start_hook, set_thread_start_hook,
+};
 pub use service_state::{NetworkPublication, PublicationValidity};
 pub use snapshot::{QuotaInspection, RuntimeInspection, ShardInspection, SnapshotData};
 
@@ -34,14 +40,13 @@ pub use snapshot::{QuotaInspection, RuntimeInspection, ShardInspection, Snapshot
 use channel::*;
 use global::{AppRole, GlobalState, SessionRecord};
 use limits::*;
-use parking_lot::Mutex;
 #[cfg(test)]
 pub(crate) use routing::{CallSite, PendingCallResources};
 #[cfg(test)]
 pub(crate) use service_state::PublicationQueue;
-use shard::{DomainShard, ShardSlot};
+use shard::ShardSlot;
 use someipx_ipc::*;
-use someipx_protocol::id::{RemoteInterestPeriod, SessionId};
+use someipx_protocol::id::RemoteInterestPeriod;
 #[cfg(test)]
 use someipx_wire::protocol::{message_type, return_code};
 #[cfg(test)]
@@ -51,140 +56,8 @@ use std::{
     time::Duration,
 };
 
-/// Role of a daemon-managed background thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DaemonThreadRole {
-    Reactor,
-    Configuration,
-}
-
-/// Metadata passed to the daemon thread-start hook when a worker thread starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DaemonThreadStartInfo<'a> {
-    pub role: DaemonThreadRole,
-    pub index: usize,
-    pub name: &'a str,
-}
-
-/// Optional callback invoked once on each newly spawned daemon worker thread.
-pub type DaemonThreadStartHook = Arc<dyn Fn(DaemonThreadStartInfo<'_>) + Send + Sync + 'static>;
-
-static DAEMON_THREAD_START_HOOK: Mutex<Option<DaemonThreadStartHook>> = Mutex::new(None);
-
-/// Install or clear the optional daemon thread-start hook.
-pub fn set_thread_start_hook(hook: Option<DaemonThreadStartHook>) {
-    *DAEMON_THREAD_START_HOOK.lock() = hook;
-}
-
-/// Invoke the installed daemon thread-start hook, isolating panics from worker startup.
-pub fn invoke_thread_start_hook(role: DaemonThreadRole, index: usize, name: &str) {
-    let hook = DAEMON_THREAD_START_HOOK.lock().clone();
-    if let Some(hook) = hook
-        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            hook(DaemonThreadStartInfo { role, index, name });
-        }))
-        .is_err()
-    {
-        log::warn!(
-            target: "runtime.lifecycle",
-            "reason=thread_start_hook_panic role={role:?} index={index}"
-        );
-    }
-}
-
-/// Trusted operation details supplied by the daemon, never by an IPC payload.
-pub struct AuthorizationContext<'a> {
-    pub application: &'a str,
-    pub session: Session,
-    pub operation_id: u64,
-    /// Kernel-verified local IPC peer identity, when available.
-    pub peer_identity: Option<&'a someipx_ipc::local_auth::PeerIdentity>,
-    /// The exact context delivered to the method handler.
-    pub request: &'a RequestContext,
-}
-
-/// Member eligible for local direct (`socketpair`) bypass authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirectMember {
-    Method { id: u16, fire_and_forget: bool },
-    Event { id: u16, subscription: u64 },
-}
-
-/// Trusted peer and member context supplied when deciding whether to issue a
-/// local direct (`socketpair`) grant.
-pub struct DirectGrantContext<'a> {
-    pub caller_application: &'a str,
-    pub caller_session: Session,
-    pub caller_identity: &'a someipx_ipc::local_auth::PeerIdentity,
-    pub provider_application: &'a str,
-    pub provider_session: Session,
-    pub provider_identity: &'a someipx_ipc::local_auth::PeerIdentity,
-    pub service: &'a ServiceKey,
-    pub minor: u32,
-    pub member: DirectMember,
-}
-
-/// Snapshot of an active direct grant passed to revocation predicates.
-pub struct DirectGrantInfo<'a> {
-    pub key: GrantKey,
-    pub generation: u64,
-    pub caller_session: Session,
-    pub caller_application: &'a str,
-    pub caller_identity: Option<&'a someipx_ipc::local_auth::PeerIdentity>,
-    pub provider_session: Session,
-    pub provider_application: &'a str,
-    pub provider_identity: Option<&'a someipx_ipc::local_auth::PeerIdentity>,
-    pub service: &'a ServiceKey,
-    pub methods: &'a [u16],
-    pub subscription: Option<u64>,
-}
-
-/// Synchronous embedding authorization policy.
-pub trait Authorizer: Send + Sync {
-    fn authorize(&self, command: &Command, context: &AuthorizationContext<'_>)
-    -> Result<(), Error>;
-
-    /// Authorize issuing a local direct (`socketpair`) grant for one member.
-    /// Defaults to fail-closed so traffic remains on the centralized path.
-    fn authorize_direct(&self, _context: &DirectGrantContext<'_>) -> Result<(), Error> {
-        Err(Error::new(
-            ErrorCode::NotOwner,
-            "direct channel denied by default authorizer policy",
-        ))
-    }
-}
-
 /// Domain-sharded SOME/IP runtime state machine. All public entry points take
 /// `&self` and synchronize exclusively on fine-grained shard or leaf locks.
-/// RAII handle for an active request latency trace window. When `include_direct`
-/// is enabled, finishing or dropping this window automatically lifts the direct
-/// method pause for the target service and re-proposes direct channels.
-pub struct RuntimeTraceWindow {
-    window: Option<request_trace::TraceWindow>,
-    direct_pause: Option<(Arc<Runtime>, u16, u16)>,
-}
-
-impl RuntimeTraceWindow {
-    pub fn finish(mut self) -> serde_json::Value {
-        if let Some((runtime, service_id, method)) = self.direct_pause.take() {
-            runtime.resume_direct_after_trace(service_id, method);
-        }
-        self.window
-            .take()
-            .expect("trace window finished once")
-            .finish()
-    }
-}
-
-impl Drop for RuntimeTraceWindow {
-    fn drop(&mut self) {
-        if let Some((runtime, service_id, method)) = self.direct_pause.take() {
-            runtime.resume_direct_after_trace(service_id, method);
-        }
-        let _ = self.window.take();
-    }
-}
-
 pub struct Runtime {
     pub(crate) global: Arc<GlobalState>,
     pub(crate) shards: Box<[ShardSlot]>,
@@ -331,7 +204,7 @@ impl Runtime {
         Ok(trace)
     }
 
-    fn resume_direct_after_trace(&self, service_id: u16, method: u16) {
+    pub(crate) fn resume_direct_after_trace(&self, service_id: u16, method: u16) {
         if self
             .global
             .direct_trace_paused_service
@@ -841,90 +714,6 @@ impl Runtime {
     }
 }
 
-impl DomainShard {
-    pub(crate) fn cleanup_disconnected_session(
-        &mut self,
-        global: &GlobalState,
-        disconnected: &SessionRecord,
-        reason: TerminationReason,
-    ) {
-        let app = disconnected.id();
-        let shard_idx = self.shard_index();
-        self.handle_direct_disconnect(global, app, reason);
-
-        let active_remote = self.active_remote_call_services(global.mono_now());
-        let live_contracts = self.live_contract_services(global);
-        let mut actions = Vec::new();
-        let outcome = self.registry.disconnect_session(
-            SessionId(app),
-            &active_remote,
-            &live_contracts,
-            &mut actions,
-        );
-        self.apply_service_actions(global, actions);
-        let finalized: Vec<_> = outcome
-            .removed_handles
-            .into_iter()
-            .map(|(h, kind)| {
-                let owner = self
-                    .handle_meta
-                    .get(&h.raw())
-                    .map_or(SessionId(app), |m| SessionId(m.owner.id()));
-                (h, owner, kind, "session_ended")
-            })
-            .collect();
-        self.finalize_removed_handles(global, finalized);
-
-        let now_mono = global.mono_now();
-        let terminated = self.calls.drain_scope(
-            someipx_protocol::call::CentralizedCleanupScope::SessionDisconnect(SessionId(app)),
-            someipx_protocol::call::TerminalKind::Disconnected,
-            now_mono,
-        );
-        for term in terminated {
-            if let Some(mut res) = self.release_call_resources(global, &term.record, true) {
-                if term.record.caller == SessionId(app) {
-                    if res.site.progress.last_confirmed == "handler_queue"
-                        && res.handler.wrote_ipc(res.site.trace_id)
-                    {
-                        res.site.progress.last_confirmed = "handler_ipc_write_complete";
-                    }
-                    global.record_failure_on_shard(
-                        shard_idx,
-                        "abandoned_calls",
-                        serde_json::json!({
-                            "app": app,
-                            "operation": term.record.operation,
-                            "stage": "lifecycle",
-                            "reason": "caller_disconnected",
-                            "call": res.site,
-                        }),
-                    );
-                    continue;
-                }
-                if term.record.handler == SessionId(app)
-                    && res.site.progress.last_confirmed == "handler_queue"
-                    && disconnected.wrote_ipc(res.site.trace_id)
-                {
-                    res.site.progress.last_confirmed = "handler_ipc_write_complete";
-                }
-                self.finish_call(
-                    global,
-                    &term.record,
-                    &res,
-                    Err(GlobalState::err(
-                        ErrorCode::Disconnected,
-                        "handler disconnected; execution may have occurred",
-                    )),
-                    "lifecycle",
-                );
-            }
-        }
-        self.refresh_service_interests(global);
-        self.notify_control();
-    }
-}
-
 #[cfg(test)]
 impl Runtime {
     pub(crate) fn test_sole_shard(&self) -> shard::ShardGuard<'_> {
@@ -1015,11 +804,11 @@ impl Runtime {
 }
 
 #[cfg(test)]
-#[path = "internal_tests/runtime_lib_tests.rs"]
+#[path = "internal_tests/runtime_lib_tests/mod.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "internal_tests/runtime_payload_budget_tests.rs"]
+#[path = "internal_tests/runtime_payload_budget_tests/mod.rs"]
 mod payload_budget_tests;
 
 #[cfg(test)]
@@ -1027,5 +816,5 @@ mod payload_budget_tests;
 mod rejected_frame_tests;
 
 #[cfg(test)]
-#[path = "internal_tests/multi_shard_tests.rs"]
+#[path = "internal_tests/multi_shard_tests/mod.rs"]
 mod multi_shard_tests;

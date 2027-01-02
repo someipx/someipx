@@ -273,4 +273,90 @@ impl DomainShard {
         }
         self.cached_authorizer.clone()
     }
+
+    pub(crate) fn cleanup_disconnected_session(
+        &mut self,
+        global: &GlobalState,
+        disconnected: &SessionRecord,
+        reason: someipx_ipc::TerminationReason,
+    ) {
+        let app = disconnected.id();
+        let shard_idx = self.shard_index();
+        self.handle_direct_disconnect(global, app, reason);
+
+        let active_remote = self.active_remote_call_services(global.mono_now());
+        let live_contracts = self.live_contract_services(global);
+        let mut actions = Vec::new();
+        let outcome = self.registry.disconnect_session(
+            someipx_protocol::id::SessionId(app),
+            &active_remote,
+            &live_contracts,
+            &mut actions,
+        );
+        self.apply_service_actions(global, actions);
+        let finalized: Vec<_> = outcome
+            .removed_handles
+            .into_iter()
+            .map(|(h, kind)| {
+                let owner = self
+                    .handle_meta
+                    .get(&h.raw())
+                    .map_or(someipx_protocol::id::SessionId(app), |m| {
+                        someipx_protocol::id::SessionId(m.owner.id())
+                    });
+                (h, owner, kind, "session_ended")
+            })
+            .collect();
+        self.finalize_removed_handles(global, finalized);
+
+        let now_mono = global.mono_now();
+        let terminated = self.calls.drain_scope(
+            someipx_protocol::call::CentralizedCleanupScope::SessionDisconnect(
+                someipx_protocol::id::SessionId(app),
+            ),
+            someipx_protocol::call::TerminalKind::Disconnected,
+            now_mono,
+        );
+        for term in terminated {
+            if let Some(mut res) = self.release_call_resources(global, &term.record, true) {
+                if term.record.caller == someipx_protocol::id::SessionId(app) {
+                    if res.site.progress.last_confirmed == "handler_queue"
+                        && res.handler.wrote_ipc(res.site.trace_id)
+                    {
+                        res.site.progress.last_confirmed = "handler_ipc_write_complete";
+                    }
+                    global.record_failure_on_shard(
+                        shard_idx,
+                        "abandoned_calls",
+                        serde_json::json!({
+                            "app": app,
+                            "operation": term.record.operation,
+                            "stage": "lifecycle",
+                            "reason": "caller_disconnected",
+                            "call": res.site,
+                        }),
+                    );
+                    continue;
+                }
+                if term.record.handler == someipx_protocol::id::SessionId(app)
+                    && res.site.progress.last_confirmed == "handler_queue"
+                    && disconnected.wrote_ipc(res.site.trace_id)
+                {
+                    res.site.progress.last_confirmed = "handler_ipc_write_complete";
+                }
+                self.finish_call(
+                    global,
+                    &term.record,
+                    &res,
+                    Err(GlobalState::err(
+                        someipx_ipc::ErrorCode::Disconnected,
+                        "handler disconnected; execution may have occurred",
+                    )),
+                    "lifecycle",
+                );
+            }
+        }
+        self.refresh_service_interests(global);
+        self.notify_control();
+    }
 }

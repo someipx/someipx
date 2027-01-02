@@ -174,6 +174,95 @@ impl Application {
         }
         Ok(())
     }
+    async fn acquire_resolved_token(
+        &self,
+        found: ServiceId,
+        end: tokio::time::Instant,
+    ) -> Result<Option<ServiceToken>, Error> {
+        let interface_id = self
+            .inner
+            .interfaces
+            .iter()
+            .find_map(|(id, _)| {
+                (id.service_id == found.service_id
+                    && id.instance_id == found.instance_id
+                    && id.major == found.major)
+                    .then_some(*id)
+            })
+            .ok_or_else(|| err(ErrorCode::NotOwner, "service not declared by application"))?;
+        let (_, interface) = self.interface(interface_id)?;
+        let client = self.inner.client();
+        let operation = client.submit(Command::AcquireService {
+            service: key(found, interface),
+            minor: found.minor,
+        })?;
+        let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+        let reply = match resource_result(
+            operation,
+            client.clone(),
+            remaining.min(self.inner.control_timeout),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(e) if e.code == ErrorCode::Unavailable => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Reply::Handle { handle } = reply else {
+            return Err(err(ErrorCode::InvalidMessage, "expected service grant"));
+        };
+        let local_id = next_token_local_id();
+        let granted = ServiceToken(Arc::new(Token {
+            callbacks: Arc::new(CallbackTracker::default()),
+            watched: false,
+            owner: self.inner.identity,
+            local_id,
+            session: client.session(),
+            handle,
+            service: found,
+            interface: interface_id,
+            alive: AtomicBool::new(true),
+            daemon_released: AtomicBool::new(false),
+        }));
+        let mut book = self.inner.book.lock();
+        if self.inner.closed.load(Ordering::Acquire) || self.inner.control_offline() {
+            cleanup_handle(&client, handle);
+            return Err(err(ErrorCode::Disconnected, "application connection ended"));
+        }
+        book.tokens.insert(local_id, granted.clone());
+        Ok(Some(granted))
+    }
+
+    fn log_resolve_failure(&self, query: &ServiceMatch, timeout: Duration, e: &Error) {
+        let mut msg = format!(
+            "action=resolve svc=0x{:04x} major={}",
+            query.service_id, query.major
+        );
+        match query.instance {
+            Instance::Exact(inst) => {
+                let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" inst=0x{inst:04x}"));
+            }
+            Instance::Any => msg.push_str(" inst=any"),
+        }
+        match query.minor {
+            MinorMatch::Exact(minor) => {
+                let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" minor={minor}"));
+            }
+            MinorMatch::AtLeast(minor) => {
+                let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" minor>={minor}"));
+            }
+            MinorMatch::Any => msg.push_str(" minor=any"),
+        }
+        self.inner.client().inner.warn(
+            "sdk.discovery",
+            format_args!(
+                "{msg} timeout_ms={} error={:?}",
+                timeout.as_millis(),
+                e.code
+            ),
+        );
+    }
+
     pub async fn resolve_service(
         &self,
         query: ServiceMatch,
@@ -187,10 +276,7 @@ impl Application {
             &query,
             ObserverMode::Probe(Arc::new(move |notice| {
                 tx.send_modify(|(states, failure)| match &notice {
-                    DiscoveryNotice::Available(service) => {
-                        states.insert(*service, notice.clone());
-                    }
-                    DiscoveryNotice::Unavailable(service) => {
+                    DiscoveryNotice::Available(service) | DiscoveryNotice::Unavailable(service) => {
                         states.insert(*service, notice.clone());
                     }
                     DiscoveryNotice::Failed(error) => {
@@ -215,93 +301,14 @@ impl Application {
                         .into_values()
                         .find(|notice| matches!(notice, DiscoveryNotice::Available(_)))
                         .or_else(|| failure.map(DiscoveryNotice::Failed));
-                    let Some(notice) = notice else {
-                        tokio::time::timeout_at(end, rx.changed())
-                            .await
-                            .map_err(|_| {
-                                err(ErrorCode::Timeout, "service discovery deadline elapsed")
-                            })?
-                            .map_err(|_| err(ErrorCode::Disconnected, "discovery stopped"))?;
-                        continue;
-                    };
                     match notice {
-                        DiscoveryNotice::Available(found) => {
-                            let interface_id = app
-                                .inner
-                                .interfaces
-                                .iter()
-                                .find_map(|(id, _)| {
-                                    (id.service_id == found.service_id
-                                        && id.instance_id == found.instance_id
-                                        && id.major == found.major)
-                                        .then_some(*id)
-                                })
-                                .ok_or_else(|| {
-                                    err(ErrorCode::NotOwner, "service not declared by application")
-                                })?;
-                            let (_, interface) = app.interface(interface_id)?;
-                            let client = app.inner.client();
-                            let operation = client.submit(Command::AcquireService {
-                                service: key(found, interface),
-                                minor: found.minor,
-                            })?;
-                            let remaining =
-                                end.saturating_duration_since(tokio::time::Instant::now());
-                            let reply = match resource_result(
-                                operation,
-                                client.clone(),
-                                remaining.min(app.inner.control_timeout),
-                            )
-                            .await
-                            {
-                                Ok(reply) => reply,
-                                Err(e) if e.code == ErrorCode::Unavailable => {
-                                    tokio::time::timeout_at(end, rx.changed())
-                                        .await
-                                        .map_err(|_| {
-                                            err(
-                                                ErrorCode::Timeout,
-                                                "service discovery deadline elapsed",
-                                            )
-                                        })?
-                                        .map_err(|_| {
-                                            err(ErrorCode::Disconnected, "discovery stopped")
-                                        })?;
-                                    continue;
-                                }
-                                Err(e) => return Err(e),
-                            };
-                            if let Reply::Handle { handle } = reply {
-                                let local_id = next_token_local_id();
-                                let granted = ServiceToken(Arc::new(Token {
-                                    callbacks: Arc::new(CallbackTracker::default()),
-                                    watched: false,
-                                    owner: app.inner.identity,
-                                    local_id,
-                                    session: client.session(),
-                                    handle,
-                                    service: found,
-                                    interface: interface_id,
-                                    alive: AtomicBool::new(true),
-                                    daemon_released: AtomicBool::new(false),
-                                }));
-                                let mut book = app.inner.book.lock();
-                                if app.inner.closed.load(Ordering::Acquire)
-                                    || app.inner.control_offline()
-                                {
-                                    cleanup_handle(&client, handle);
-                                    return Err(err(
-                                        ErrorCode::Disconnected,
-                                        "application connection ended",
-                                    ));
-                                }
-                                book.tokens.insert(local_id, granted.clone());
+                        Some(DiscoveryNotice::Available(found)) => {
+                            if let Some(granted) = app.acquire_resolved_token(found, end).await? {
                                 return Ok(granted);
                             }
-                            return Err(err(ErrorCode::InvalidMessage, "expected service grant"));
                         }
-                        DiscoveryNotice::Failed(e) => return Err(e),
-                        DiscoveryNotice::Unavailable(_) => {}
+                        Some(DiscoveryNotice::Failed(e)) => return Err(e),
+                        Some(DiscoveryNotice::Unavailable(_)) | None => {}
                     }
                     tokio::time::timeout_at(end, rx.changed())
                         .await
@@ -318,36 +325,7 @@ impl Application {
             .await
             .map_err(|_| err(ErrorCode::Disconnected, "discovery task stopped"))?;
         drop(guard);
-        result.inspect_err(|e| {
-            let mut msg = format!(
-                "action=resolve svc=0x{:04x} major={}",
-                query.service_id, query.major
-            );
-            match query.instance {
-                Instance::Exact(inst) => {
-                    let _ =
-                        std::fmt::Write::write_fmt(&mut msg, format_args!(" inst=0x{inst:04x}"));
-                }
-                Instance::Any => msg.push_str(" inst=any"),
-            }
-            match query.minor {
-                MinorMatch::Exact(minor) => {
-                    let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" minor={minor}"));
-                }
-                MinorMatch::AtLeast(minor) => {
-                    let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" minor>={minor}"));
-                }
-                MinorMatch::Any => msg.push_str(" minor=any"),
-            }
-            self.inner.client().inner.warn(
-                "sdk.discovery",
-                format_args!(
-                    "{msg} timeout_ms={} error={:?}",
-                    timeout.as_millis(),
-                    e.code
-                ),
-            );
-        })
+        result.inspect_err(|e| self.log_resolve_failure(&query, timeout, e))
     }
     pub fn resolve_service_blocking(
         &self,
@@ -397,6 +375,70 @@ impl Inner {
             discovery.lanes.remove(&service);
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn complete_watched_acquire(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        id: u64,
+        service: ServiceId,
+        lane_serial: u64,
+        revision: u64,
+        found: ServiceId,
+        result: Result<Reply, Error>,
+    ) {
+        let mut discovery = self.discovery.lock();
+        let still_available = discovery.lanes.get(&service).is_some_and(|lane| {
+            lane.serial == lane_serial
+                && matches!(lane.current, Some(DiscoveryNotice::Available(s)) if s.minor == found.minor)
+        });
+        let current = discovery.observers.get_mut(&id).filter(|o| {
+            o.revisions.get(&service) == Some(&revision)
+                && o.active.load(Ordering::Acquire)
+                && still_available
+                && !self.closed.load(Ordering::Acquire)
+                && !self.control_offline()
+        });
+        let Some(observer) = current else {
+            if let Ok(Reply::Handle { handle }) = result {
+                cleanup_handle(client, handle);
+            }
+            return;
+        };
+        let ObserverMode::Watched(handler) = &observer.mode else {
+            if let Ok(Reply::Handle { handle }) = result {
+                cleanup_handle(client, handle);
+            }
+            return;
+        };
+        let notice = match result {
+            Ok(Reply::Handle { handle }) => {
+                let local_id = next_token_local_id();
+                let token = ServiceToken(Arc::new(Token {
+                    callbacks: Arc::new(CallbackTracker::default()),
+                    watched: true,
+                    owner: self.identity,
+                    local_id,
+                    session: client.session(),
+                    handle,
+                    service: found,
+                    interface: service,
+                    alive: AtomicBool::new(true),
+                    daemon_released: AtomicBool::new(false),
+                }));
+                self.book.lock().tokens.insert(local_id, token.clone());
+                observer.tokens.insert(service, token.clone());
+                ServiceAvailability::Available(token)
+            }
+            Err(e) if e.code == ErrorCode::Unavailable => ServiceAvailability::Unavailable(found),
+            Err(e) => ServiceAvailability::Failed(e),
+            _ => ServiceAvailability::Failed(err(
+                ErrorCode::InvalidMessage,
+                "expected service grant",
+            )),
+        };
+        self.deliver_availability(handler.clone(), observer.active.clone(), notice);
+    }
+
     fn discovery_notice(
         self: &Arc<Self>,
         discovery: &mut Discovery,
@@ -482,68 +524,14 @@ impl Inner {
                             }
                             return;
                         };
-                        let mut discovery = inner.discovery.lock();
-                        let still_available = discovery.lanes.get(&service).is_some_and(|lane| {
-                            lane.serial == lane_serial
-                                && matches!(lane.current, Some(DiscoveryNotice::Available(s)) if s.minor == found.minor)
-                        });
-                        let current = discovery.observers.get_mut(&id).filter(|o| {
-                            o.revisions.get(&service) == Some(&revision)
-                                && o.active.load(Ordering::Acquire)
-                                && still_available
-                                && !inner.closed.load(Ordering::Acquire)
-                                && !inner.control_offline()
-                        });
-                        let Some(observer) = current else {
-                            if let Ok(Reply::Handle { handle }) = result {
-                                cleanup_handle(&client, handle);
-                            }
-                            return;
-                        };
-                        let ObserverMode::Watched(handler) = &observer.mode else {
-                            if let Ok(Reply::Handle { handle }) = result {
-                                cleanup_handle(&client, handle);
-                            }
-                            return;
-                        };
-                        let notice = match result {
-                            Ok(Reply::Handle { handle }) => {
-                                let local_id = next_token_local_id();
-                                let token = ServiceToken(Arc::new(Token {
-                                    callbacks: Arc::new(CallbackTracker::default()),
-                                    watched: true,
-                                    owner: inner.identity,
-                                    local_id,
-                                    session: client.session(),
-                                    handle,
-                                    service: found,
-                                    interface: service,
-                                    alive: AtomicBool::new(true),
-                                    daemon_released: AtomicBool::new(false),
-
-
-                                }));
-                                inner
-                                    .book
-                                    .lock()
-                                    .tokens
-                                    .insert(local_id, token.clone());
-                                observer.tokens.insert(service, token.clone());
-                                ServiceAvailability::Available(token)
-                            }
-                            Err(e) if e.code == ErrorCode::Unavailable => {
-                                ServiceAvailability::Unavailable(found)
-                            }
-                            Err(e) => ServiceAvailability::Failed(e),
-                            _ => ServiceAvailability::Failed(err(
-                                ErrorCode::InvalidMessage,
-                                "expected service grant",
-                            )),
-                        };
-                        inner.deliver_availability(
-                            handler.clone(),
-                            observer.active.clone(),
-                            notice,
+                        inner.complete_watched_acquire(
+                            &client,
+                            id,
+                            service,
+                            lane_serial,
+                            revision,
+                            found,
+                            result,
                         );
                     });
                 }

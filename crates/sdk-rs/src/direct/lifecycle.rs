@@ -1,5 +1,6 @@
 //! Online grant attachment, revocation and disconnect.
 
+use super::detach::{DetachedItem, install_grant_on_connection, spawn_detach_retry_loop};
 use super::*;
 
 impl DirectManager {
@@ -53,6 +54,45 @@ impl DirectManager {
                     );
                 }
                 self.notify_daemon_detach(key, generation, e);
+            }
+        }
+    }
+
+    fn install_caller_routes(
+        &self,
+        token_handle: u64,
+        subscription: Option<u64>,
+        methods: HashSet<u16>,
+        conn: &Arc<DirectConnection>,
+        key: GrantKey,
+        generation: u64,
+    ) {
+        match subscription {
+            None => {
+                let mut routes = self.routes.write();
+                for method in methods {
+                    routes.insert(
+                        (token_handle, method),
+                        CallerRoute {
+                            conn: conn.clone(),
+                            key,
+                            generation,
+                        },
+                    );
+                }
+            }
+            Some(sub_handle) => {
+                let mut event_routes = self.event_routes.write();
+                for event in methods {
+                    event_routes.insert(
+                        (token_handle, sub_handle, event),
+                        CallerRoute {
+                            conn: conn.clone(),
+                            key,
+                            generation,
+                        },
+                    );
+                }
             }
         }
     }
@@ -137,65 +177,17 @@ impl DirectManager {
         } else {
             find_shared(&state).ok_or_else(DirectConnection::disconnected_err)?
         };
-        let mut submit = conn.submit.lock();
-        if submit.core.is_closed() || conn.closed.load(Ordering::Acquire) {
-            return Err(DirectConnection::disconnected_err());
-        }
-        if role == DirectRole::Caller
-            && submit.grant_drain_obligations() >= DIRECT_MAX_PENDING_GRANT_DRAINS
-        {
-            let used = submit.grant_drain_obligations() as u64;
-            submit.core.record_detached(generation);
-            drop(submit);
-            conn.attached.notify_waiters();
-            conn.rejected_flags
-                .fetch_or(REJ_GRANT_DRAINS, Ordering::Release);
-            conn.record_rejection(
-                ResourceKind::DirectSendQueue,
-                ResourceCause::ItemsExhausted,
-                "direct_grant_drain_budget",
-                used,
-                DIRECT_MAX_PENDING_GRANT_DRAINS as u64,
-                1,
-            );
-            return Err(resource_error(
-                ResourceCause::ItemsExhausted,
-                "direct grant drain queue full",
-            ));
-        }
-        submit.client = Arc::downgrade(&app.client());
-        let ff_methods: std::collections::BTreeSet<u16> =
-            grant.fire_and_forget.iter().copied().collect();
-        submit.grants.insert(generation, Arc::new(grant));
-
-        match role {
-            DirectRole::Provider => {
-                submit.core.install_grant(generation, None);
-                conn.provider
-                    .lock()
-                    .install_slot(generation, key, service, &methods);
-            }
-            DirectRole::Caller => {
-                submit.core.install_grant(
-                    generation,
-                    Some(DirectCallerSlot {
-                        key: to_proto_grant_key(key),
-                        token_handle: HandleId(token_handle),
-                        methods: methods.iter().copied().collect(),
-                        fire_and_forget: ff_methods,
-                        active: true,
-                        draining: false,
-                    }),
-                );
-                conn.maybe_recover_flag(
-                    REJ_GRANT_DRAINS,
-                    ResourceKind::DirectSendQueue,
-                    ResourceCause::ItemsExhausted,
-                );
-            }
-        }
-        drop(submit);
-        conn.attached.notify_waiters();
+        install_grant_on_connection(
+            &conn,
+            app,
+            grant,
+            role,
+            key,
+            generation,
+            service,
+            token_handle,
+            &methods,
+        )?;
         state.grants.insert(
             (key, generation),
             GrantRecord {
@@ -208,34 +200,7 @@ impl DirectManager {
             },
         );
         if role == DirectRole::Caller {
-            match subscription {
-                None => {
-                    let mut routes = self.routes.write();
-                    for method in methods {
-                        routes.insert(
-                            (token_handle, method),
-                            CallerRoute {
-                                conn: conn.clone(),
-                                key,
-                                generation,
-                            },
-                        );
-                    }
-                }
-                Some(sub_handle) => {
-                    let mut event_routes = self.event_routes.write();
-                    for event in methods {
-                        event_routes.insert(
-                            (token_handle, sub_handle, event),
-                            CallerRoute {
-                                conn: conn.clone(),
-                                key,
-                                generation,
-                            },
-                        );
-                    }
-                }
-            }
+            self.install_caller_routes(token_handle, subscription, methods, &conn, key, generation);
         }
         drop(state);
         if let Some((rx, io_handle)) = start
@@ -358,6 +323,132 @@ impl DirectManager {
         }
     }
 
+    fn remove_caller_routes(
+        &self,
+        route_keys: Vec<(u64, u16, u64, Arc<DirectConnection>)>,
+        event_route_keys: Vec<(u64, u64, u16, u64, Arc<DirectConnection>)>,
+    ) {
+        if !route_keys.is_empty() {
+            let mut routes = self.routes.write();
+            for (handle, method, generation, conn) in route_keys {
+                if routes
+                    .get(&(handle, method))
+                    .is_some_and(|r| r.generation == generation && Arc::ptr_eq(&r.conn, &conn))
+                {
+                    routes.remove(&(handle, method));
+                }
+            }
+        }
+        if !event_route_keys.is_empty() {
+            let mut event_routes = self.event_routes.write();
+            for (handle, sub_handle, event, generation, conn) in event_route_keys {
+                if event_routes
+                    .get(&(handle, sub_handle, event))
+                    .is_some_and(|r| r.generation == generation && Arc::ptr_eq(&r.conn, &conn))
+                {
+                    event_routes.remove(&(handle, sub_handle, event));
+                }
+            }
+        }
+    }
+
+    fn apply_detached_item(
+        &self,
+        item: DetachedItem,
+        stage: &str,
+        caller_normal_close: bool,
+        reason: &Error,
+        client: Option<&Arc<Client>>,
+    ) {
+        let (key, generation, role, conn) = match item {
+            DetachedItem::SoftDrain {
+                key,
+                generation,
+                role,
+                conn,
+            } => {
+                if role == DirectRole::Caller {
+                    conn.begin_caller_soft_drain(key, generation, reason.clone());
+                }
+                // Provider keeps its slot in `state.draining` while draining so
+                // already-submitted RR/FF frames complete normally; once the
+                // caller finishes draining it sends in-band `GrantDrained` (or
+                // closes the socket when no sibling grants remain). Any hard
+                // revocation still finds `(key, generation)` in `state.draining`.
+                return;
+            }
+            DetachedItem::ProviderCallerDetachDrain {
+                key,
+                generation,
+                conn,
+            } => {
+                if let Some(acks) = conn.begin_caller_detach_drain(generation) {
+                    for ack in acks {
+                        ack.finish(Err(reason.clone()));
+                    }
+                    // `(key, generation)` is already atomically held in
+                    // `state.draining` with no fixed delay timer: normal FF
+                    // drain terminates deterministically on in-band FIFO
+                    // `DirectMessage::GrantDrained { generation }`, peer EOF
+                    // / transport error (`fail_all`), or a subsequent hard
+                    // authority revocation.
+                    return;
+                }
+                // Either non-FF grant or already retired by concurrent
+                // `GrantDrained` / hard revoke: remove from `state.draining`
+                // and detach preserving any active FF authority gate (a
+                // normal caller close must never revoke an active FF gate
+                // that a concurrent `GrantDrained` just retained).
+                self.state.lock().draining.remove(&(key, generation));
+                let out = conn.detach_grant_preserving_ff(generation);
+                if let Some((rk, rg, active_ff)) = out.retained_ff {
+                    self.register_ff_draining(rk, rg, Arc::downgrade(&conn), active_ff);
+                }
+                if out.is_empty {
+                    conn.fail_all("caller_detach_drain", reason.clone());
+                }
+                for (id, call) in out.calls {
+                    call.deliver.commit_error(id, reason.clone());
+                }
+                for ack in out.acks {
+                    ack.finish(Err(reason.clone()));
+                }
+                return;
+            }
+            DetachedItem::Hard {
+                key,
+                generation,
+                role,
+                conn,
+            } => (key, generation, role, conn),
+        };
+        let enqueue_drain_if_shared = stage == "local_detach" || caller_normal_close;
+        let hard_revoke_reason =
+            (stage == "daemon_detach" && !caller_normal_close).then(|| reason.clone());
+        let defer_local_close_reason =
+            (stage == "local_detach" && role == DirectRole::Caller).then(|| reason.clone());
+        let out = conn.detach_grant_with_policy(
+            generation,
+            enqueue_drain_if_shared,
+            hard_revoke_reason,
+            defer_local_close_reason,
+        );
+        if let Some(err) = out.drain_transport_err {
+            conn.fail_all("control_write_error", err);
+        } else if out.is_empty && !out.defer_close {
+            conn.fail_all(stage, reason.clone());
+        }
+        for (id, call) in out.calls {
+            call.deliver.commit_error(id, reason.clone());
+        }
+        for ack in out.acks {
+            ack.finish(Err(reason.clone()));
+        }
+        if let Some(client) = client {
+            self.notify_daemon_detach_reliable(Arc::clone(client), key, generation, reason.clone());
+        }
+    }
+
     fn detach_matching(
         &self,
         matches: impl Fn(GrantKey, u64, &GrantRecord) -> bool,
@@ -366,25 +457,6 @@ impl DirectManager {
         notify_daemon: bool,
         soft_drain: bool,
     ) {
-        enum DetachedItem {
-            SoftDrain {
-                key: GrantKey,
-                generation: u64,
-                role: DirectRole,
-                conn: Arc<DirectConnection>,
-            },
-            ProviderCallerDetachDrain {
-                key: GrantKey,
-                generation: u64,
-                conn: Arc<DirectConnection>,
-            },
-            Hard {
-                key: GrantKey,
-                generation: u64,
-                role: DirectRole,
-                conn: Arc<DirectConnection>,
-            },
-        }
         let caller_normal_close = stage == "daemon_detach"
             && matches!(
                 reason.code,
@@ -496,121 +568,9 @@ impl DirectManager {
             }
             notify_daemon.then(|| state.online_client()).flatten()
         };
-        if !route_keys.is_empty() {
-            let mut routes = self.routes.write();
-            for (handle, method, generation, conn) in route_keys {
-                if routes
-                    .get(&(handle, method))
-                    .is_some_and(|r| r.generation == generation && Arc::ptr_eq(&r.conn, &conn))
-                {
-                    routes.remove(&(handle, method));
-                }
-            }
-        }
-        if !event_route_keys.is_empty() {
-            let mut event_routes = self.event_routes.write();
-            for (handle, sub_handle, event, generation, conn) in event_route_keys {
-                if event_routes
-                    .get(&(handle, sub_handle, event))
-                    .is_some_and(|r| r.generation == generation && Arc::ptr_eq(&r.conn, &conn))
-                {
-                    event_routes.remove(&(handle, sub_handle, event));
-                }
-            }
-        }
+        self.remove_caller_routes(route_keys, event_route_keys);
         for item in removed {
-            let (key, generation, role, conn) = match item {
-                DetachedItem::SoftDrain {
-                    key,
-                    generation,
-                    role,
-                    conn,
-                } => {
-                    if role == DirectRole::Caller {
-                        conn.begin_caller_soft_drain(key, generation, reason.clone());
-                    }
-                    // Provider keeps its slot in `state.draining` while draining so
-                    // already-submitted RR/FF frames complete normally; once the
-                    // caller finishes draining it sends in-band `GrantDrained` (or
-                    // closes the socket when no sibling grants remain). Any hard
-                    // revocation still finds `(key, generation)` in `state.draining`.
-                    continue;
-                }
-                DetachedItem::ProviderCallerDetachDrain {
-                    key,
-                    generation,
-                    conn,
-                } => {
-                    if let Some(acks) = conn.begin_caller_detach_drain(generation) {
-                        for ack in acks {
-                            ack.finish(Err(reason.clone()));
-                        }
-                        // `(key, generation)` is already atomically held in
-                        // `state.draining` with no fixed delay timer: normal FF
-                        // drain terminates deterministically on in-band FIFO
-                        // `DirectMessage::GrantDrained { generation }`, peer EOF
-                        // / transport error (`fail_all`), or a subsequent hard
-                        // authority revocation.
-                        continue;
-                    }
-                    // Either non-FF grant or already retired by concurrent
-                    // `GrantDrained` / hard revoke: remove from `state.draining`
-                    // and detach preserving any active FF authority gate (a
-                    // normal caller close must never revoke an active FF gate
-                    // that a concurrent `GrantDrained` just retained).
-                    self.state.lock().draining.remove(&(key, generation));
-                    let out = conn.detach_grant_preserving_ff(generation);
-                    if let Some((rk, rg, active_ff)) = out.retained_ff {
-                        self.register_ff_draining(rk, rg, Arc::downgrade(&conn), active_ff);
-                    }
-                    if out.is_empty {
-                        conn.fail_all("caller_detach_drain", reason.clone());
-                    }
-                    for (id, call) in out.calls {
-                        call.deliver.commit_error(id, reason.clone());
-                    }
-                    for ack in out.acks {
-                        ack.finish(Err(reason.clone()));
-                    }
-                    continue;
-                }
-                DetachedItem::Hard {
-                    key,
-                    generation,
-                    role,
-                    conn,
-                } => (key, generation, role, conn),
-            };
-            let enqueue_drain_if_shared = stage == "local_detach" || caller_normal_close;
-            let hard_revoke_reason =
-                (stage == "daemon_detach" && !caller_normal_close).then(|| reason.clone());
-            let defer_local_close_reason =
-                (stage == "local_detach" && role == DirectRole::Caller).then(|| reason.clone());
-            let out = conn.detach_grant_with_policy(
-                generation,
-                enqueue_drain_if_shared,
-                hard_revoke_reason,
-                defer_local_close_reason,
-            );
-            if let Some(err) = out.drain_transport_err {
-                conn.fail_all("control_write_error", err);
-            } else if out.is_empty && !out.defer_close {
-                conn.fail_all(stage, reason.clone());
-            }
-            for (id, call) in out.calls {
-                call.deliver.commit_error(id, reason.clone());
-            }
-            for ack in out.acks {
-                ack.finish(Err(reason.clone()));
-            }
-            if let Some(client) = &client {
-                self.notify_daemon_detach_reliable(
-                    Arc::clone(client),
-                    key,
-                    generation,
-                    reason.clone(),
-                );
-            }
+            self.apply_detached_item(item, stage, caller_normal_close, &reason, client.as_ref());
         }
     }
 
@@ -841,71 +801,11 @@ impl DirectManager {
                 match outcome {
                     DetachEnqueueOutcome::Enqueued { spawn_task: true } => {
                         if let Ok(io) = self.pools.io.handle() {
-                            let retries = Arc::clone(&self.detach_retries);
-                            let notify = Arc::clone(&self.detach_retry_notify);
-                            io.spawn(async move {
-                                let mut backoff = Duration::from_millis(5);
-                                let mut skip_wait = false;
-                                loop {
-                                    if !skip_wait {
-                                        let notified = notify.notified();
-                                        tokio::select! {
-                                            biased;
-                                            _ = notified => {}
-                                            _ = tokio::time::sleep(backoff) => {}
-                                        }
-                                    }
-                                    skip_wait = false;
-                                    let Some((batch_gen, batch)) = retries.lock().take_batch()
-                                    else {
-                                        break;
-                                    };
-                                    let mut attempted_keys = Vec::with_capacity(batch.len());
-                                    let mut any_requeued = false;
-                                    let mut requeue = Vec::new();
-                                    for ((k, gen_id), (cli, err_reason)) in batch {
-                                        attempted_keys.push((k, gen_id));
-                                        let retry_cmd = Command::DirectDetach {
-                                            key: k,
-                                            generation: gen_id,
-                                            reason: err_reason.to_ipc(),
-                                        };
-                                        match cli.submit(retry_cmd) {
-                                            Ok(_) => {}
-                                            Err(err)
-                                                if err.code == ErrorCode::ResourceExhausted =>
-                                            {
-                                                any_requeued = true;
-                                                requeue.push(((k, gen_id), (cli, err_reason)));
-                                            }
-                                            Err(_) => {}
-                                        }
-                                    }
-                                    match retries.lock().finish_batch(
-                                        batch_gen,
-                                        &attempted_keys,
-                                        requeue,
-                                    ) {
-                                        DetachBatchFinish::Idle => break,
-                                        DetachBatchFinish::Continue {
-                                            reset_backoff: true,
-                                        } => {
-                                            backoff = Duration::from_millis(5);
-                                            skip_wait = true;
-                                        }
-                                        DetachBatchFinish::Continue {
-                                            reset_backoff: false,
-                                        } => {
-                                            if any_requeued {
-                                                backoff =
-                                                    (backoff * 2).min(Duration::from_millis(100));
-                                            } else {
-                                                backoff = Duration::from_millis(5);
-                                            }
-                                        }
-                                    }
-                                }
-                            });
+                            spawn_detach_retry_loop(
+                                Arc::clone(&self.detach_retries),
+                                Arc::clone(&self.detach_retry_notify),
+                                &io,
+                            );
                         } else {
                             let mut guard = self.detach_retries.lock();
                             guard.clear_for_session_change();

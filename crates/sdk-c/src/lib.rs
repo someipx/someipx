@@ -10,6 +10,8 @@ unsafe fn input<'a>(pointer: *const u8, len: usize) -> Result<&'a str, ()> {
 mod abi;
 
 #[cfg(unix)]
+mod app_support;
+#[cfg(unix)]
 mod application;
 #[cfg(not(unix))]
 #[path = "application_unsupported.rs"]

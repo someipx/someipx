@@ -51,17 +51,17 @@ AUTOSAR 规范中的每一条强制或建议要求均有唯一编号：
 | --- | --- | --- | --- |
 | 报文头、消息类型与返回码 | FO §4.1.2–§4.1.3 | `crates/wire/src/lib.rs`、`crates/wire/src/protocol.rs` | 覆盖 16 字节报文头、协议/接口版本、`RESPONSE`/`ERROR` 与返回码组合校验及内部保留码拦截；返回码接收模式默认采用互操作配置（见[已知偏差](#已知偏差)） |
 | 数据类型与序列化 | FO §4.1.4–§4.1.5 | `crates/wire/src/codec.rs`、`crates/codegen/src/` | 覆盖整数位域承载（00300）、网络序长度与标签（00759）、普通与带标签联合体长度（00126、00229）、动态数组与 TLV 跳字段（00114、00205、00217）、TLV 长度宽度继承（00241–00244）及报文偏移对齐（00569、00611）；超长动态数组严格拒绝（见[已知偏差](#已知偏差)） |
-| UDP 承载与多消息处理 | FO §4.2.1–§4.2.1.1 | `crates/transport/src/datagram.rs`、`crates/wire/src/lib.rs` | 覆盖单数据报多 SOME/IP 报文解析、报文级错误处理及同数据报后续合法消息继续处理 |
-| TCP 承载与流解码 | FO §4.2.1.2 | `crates/wire/src/lib.rs`、`crates/platform/src/lib.rs`、`crates/daemon/src/async_gateway.rs`、`crates/daemon/src/outbound.rs` | 覆盖基于 Length 的 TCP 字节流成帧与跨包重组、同流错误恢复、客户端连接复用及断连重连恢复 |
-| TP 分片与重组 | FO §4.2.1.4 | `crates/wire/src/tp.rs`、`crates/daemon/src/outbound.rs`、`crates/daemon/src/async_gateway.rs` | 覆盖分片对齐、头标志位清除与长度重算、Session 替换及可选域/服务/成员级片间间隔 `tp_separation_time_us`（`PRS_SOMEIP_00731`）；容忍有界乱序分片（见[已知偏差](#已知偏差)） |
-| Method 调用与延迟响应 | FO §4.2.2–§4.2.3 | `crates/protocol/src/call.rs`、`crates/protocol/src/outbound.rs`、`crates/daemon/src/execution.rs`、`crates/daemon/src/outbound.rs` | 区分 RR 与 FF 语义，支持异步延迟回复、Session ID 回绕纪元轮转（`PRS_SOMEIP_00521`）、迟到响应隔离与过载保护 |
-| Event、Notification 与 Field | FO §4.2.4–§4.2.5 | `crates/protocol/src/subscription.rs`、`crates/protocol/src/field.rs`、`crates/protocol/src/service.rs`、`crates/daemon/src/event_bridge.rs` | 覆盖共享订阅合并、事件组成员约束、协作提供中断保护与 Field 初始值补发同步 |
-| 报文错误与异常输入 | FO §4.2.6、§6.2 | `crates/wire/src/lib.rs`、`crates/daemon/src/async_gateway.rs` | 覆盖非法 Getter 载荷拦截、服务未就绪返回 `E_NOT_READY` 及畸形帧与越界长度拒绝 |
-| SD 报文、Entry 与 Options 格式 | SD §5.1.2.2–§5.1.2.4 | `crates/wire/src/sd.rs`、`crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/options.rs`、`crates/transport/src/discovery.rs` | 覆盖 SD 报文头、Flags、Entry/Option 数组边界及 IPv4/IPv6 Endpoint/Multicast 选项格式；按 Discardable 规则忽略 Load Balancing Option（见[已知偏差](#已知偏差)） |
-| SD Offer、Find 与 Subscribe 条目 | SD §5.1.2.5 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/timing.rs`、`crates/transport/src/discovery.rs` | 覆盖 Offer/StopOffer、Find、Subscribe/StopSubscribe 及 ACK/NACK 条目语义、Initial Wait、Repetition、Main Phase 与静默主阶段时序 |
-| SD 消息处理与 ACK/NACK | SD §5.1.4.6 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/options.rs`、`crates/transport/src/discovery.rs`、`crates/daemon/src/discovery.rs` | 覆盖对端重启检测、条目与选项引用校验及 ACK/NACK 应答；单域超对端接纳上限时对新对端保护性静默，且 `Find` 的 `Unicast Flag = 0` 默认采用互操作回复策略（见[已知偏差](#已知偏差)） |
-| SD 订阅、初值与 TTL 生命周期 | SD §5.1.6 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/subscription.rs`、`crates/transport/src/discovery.rs`、`crates/daemon/src/event_bridge.rs` | 覆盖订阅 TTL 续订与过期、预确认样本隔离、连续退订重订回复顺序及初值发送义务；超对端接纳上限时受容量边界约束（见[已知偏差](#已知偏差)） |
-| E2E 保护（12 种 Profile 与状态机） | E2E §6.7–§6.20 | `crates/wire/src/e2e/`、`crates/sdk-rs/src/e2e.rs` | 覆盖 8 种普通 Profile（P04/P05/P06/P07/P08/P11/P22/P44）与 4 种方法 Profile（P04m/P07m/P08m/P44m）、SOME/IP 保护范围映射及连续接收状态机（见[第 4 节](#4-e2e-保护范围)） |
+| UDP 承载与多消息处理 | FO §4.2.1–§4.2.1.1 | `crates/transport/src/datagram/mod.rs`、`crates/wire/src/lib.rs` | 覆盖单数据报多 SOME/IP 报文解析、报文级错误处理及同数据报后续合法消息继续处理 |
+| TCP 承载与流解码 | FO §4.2.1.2 | `crates/wire/src/lib.rs`、`crates/platform/src/lib.rs`、`crates/daemon/src/async_gateway/mod.rs`、`crates/daemon/src/outbound/mod.rs` | 覆盖基于 Length 的 TCP 字节流成帧与跨包重组、同流错误恢复、客户端连接复用及断连重连恢复 |
+| TP 分片与重组 | FO §4.2.1.4 | `crates/wire/src/tp.rs`、`crates/daemon/src/outbound/mod.rs`、`crates/daemon/src/async_gateway/mod.rs` | 覆盖分片对齐、头标志位清除与长度重算、Session 替换及可选域/服务/成员级片间间隔 `tp_separation_time_us`（`PRS_SOMEIP_00731`）；容忍有界乱序分片（见[已知偏差](#已知偏差)） |
+| Method 调用与延迟响应 | FO §4.2.2–§4.2.3 | `crates/protocol/src/call/mod.rs`、`crates/protocol/src/outbound.rs`、`crates/daemon/src/execution.rs`、`crates/daemon/src/outbound/mod.rs` | 区分 RR 与 FF 语义，支持异步延迟回复、Session ID 回绕纪元轮转（`PRS_SOMEIP_00521`）、迟到响应隔离与过载保护 |
+| Event、Notification 与 Field | FO §4.2.4–§4.2.5 | `crates/protocol/src/subscription/mod.rs`、`crates/protocol/src/field.rs`、`crates/protocol/src/service/mod.rs`、`crates/daemon/src/event_bridge/mod.rs` | 覆盖共享订阅合并、事件组成员约束、协作提供中断保护与 Field 初始值补发同步 |
+| 报文错误与异常输入 | FO §4.2.6、§6.2 | `crates/wire/src/lib.rs`、`crates/daemon/src/async_gateway/mod.rs` | 覆盖非法 Getter 载荷拦截、服务未就绪返回 `E_NOT_READY` 及畸形帧与越界长度拒绝 |
+| SD 报文、Entry 与 Options 格式 | SD §5.1.2.2–§5.1.2.4 | `crates/wire/src/sd.rs`、`crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/options.rs`、`crates/transport/src/discovery/mod.rs` | 覆盖 SD 报文头、Flags、Entry/Option 数组边界及 IPv4/IPv6 Endpoint/Multicast 选项格式；按 Discardable 规则忽略 Load Balancing Option（见[已知偏差](#已知偏差)） |
+| SD Offer、Find 与 Subscribe 条目 | SD §5.1.2.5 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/timing.rs`、`crates/transport/src/discovery/mod.rs` | 覆盖 Offer/StopOffer、Find、Subscribe/StopSubscribe 及 ACK/NACK 条目语义、Initial Wait、Repetition、Main Phase 与静默主阶段时序 |
+| SD 消息处理与 ACK/NACK | SD §5.1.4.6 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/options.rs`、`crates/transport/src/discovery/mod.rs`、`crates/daemon/src/discovery/mod.rs` | 覆盖对端重启检测、条目与选项引用校验及 ACK/NACK 应答；单域超对端接纳上限时对新对端保护性静默，且 `Find` 的 `Unicast Flag = 0` 默认采用互操作回复策略（见[已知偏差](#已知偏差)） |
+| SD 订阅、初值与 TTL 生命周期 | SD §5.1.6 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/subscription/mod.rs`、`crates/transport/src/discovery/mod.rs`、`crates/daemon/src/event_bridge/mod.rs` | 覆盖订阅 TTL 续订与过期、预确认样本隔离、连续退订重订回复顺序及初值发送义务；超对端接纳上限时受容量边界约束（见[已知偏差](#已知偏差)） |
+| E2E 保护（12 种 Profile 与状态机） | E2E §6.7–§6.20 | `crates/wire/src/e2e/`、`crates/sdk-rs/src/e2e/mod.rs` | 覆盖 8 种普通 Profile（P04/P05/P06/P07/P08/P11/P22/P44）与 4 种方法 Profile（P04m/P07m/P08m/P44m）、SOME/IP 保护范围映射及连续接收状态机（见[第 4 节](#4-e2e-保护范围)） |
 
 ---
 

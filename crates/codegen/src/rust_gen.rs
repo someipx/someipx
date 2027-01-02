@@ -2,8 +2,8 @@
 //! Generated code depends only on `someipx_wire::codec` (zero `someipx-sdk` dependency).
 
 use crate::schema::{
-    EnumDef, FieldDef, FieldType, Primitive, Schema, StringConfig, StructDef, TypeDef, UnionDef,
-    tlv_wire_info,
+    BitRange, EnumDef, FieldDef, FieldType, Primitive, Schema, StringConfig, StructDef, TypeDef,
+    UnionDef, tlv_wire_info,
 };
 use someipx_wire::codec::{ByteOrder, LengthWidth, StringEncoding};
 use std::fmt::Write;
@@ -274,37 +274,7 @@ fn emit_struct(out: &mut String, def: &StructDef) {
     writeln!(out, "        writer.write_framed({len_w}, {excluded}, |writer| self.encode_body(writer))\n    }}\n}}").unwrap();
     writeln!(out, "impl {name} {{\n    fn encode_body(&self, writer: &mut CodecWriter) -> Result<(), CodecError> {{").unwrap();
     if let Some((carrier, ranges)) = &def.packed {
-        let ct = carrier.rust_name();
-        writeln!(out, "            let mut bits = 0{ct};").unwrap();
-        for (field, range) in def.fields.iter().zip(ranges) {
-            let FieldType::Primitive(p) = field.ty else {
-                unreachable!()
-            };
-            let (name, mask, shift) = (&field.name, range.mask(), range.offset);
-            if p != Primitive::Bool && usize::from(range.width) < p.byte_width() * 8 {
-                writeln!(out, "            if self.{name} > {mask} {{ return Err(CodecError::BoundsExceeded); }}").unwrap();
-            }
-            let val = if p == *carrier {
-                format!("self.{name}")
-            } else {
-                if shift == 0 {
-                    format!("self.{name} as {ct}")
-                } else {
-                    format!("(self.{name} as {ct})")
-                }
-            };
-            if shift == 0 {
-                writeln!(out, "            bits |= {val};").unwrap();
-            } else {
-                writeln!(out, "            bits |= {val} << {shift};").unwrap();
-            }
-        }
-        writeln!(
-            out,
-            "            {}",
-            primitive_write_stmt(*carrier, "bits", byte_order_expr(def.byte_order))
-        )
-        .unwrap();
+        emit_packed_struct_encode(out, def, *carrier, ranges);
     } else if def.is_tlv {
         for f in &def.fields {
             emit_tlv_field_encode(out, f, def.length_width);
@@ -335,33 +305,7 @@ fn emit_struct(out: &mut String, def: &StructDef) {
     .unwrap();
     writeln!(out, "impl {name} {{\n    fn decode_body(reader: &mut CodecReader<'_>) -> Result<Self, CodecError> {{").unwrap();
     if let Some((carrier, ranges)) = &def.packed {
-        writeln!(
-            out,
-            "            let bits = {}?;",
-            primitive_read_expr(*carrier, byte_order_expr(def.byte_order))
-        )
-        .unwrap();
-        writeln!(out, "            Ok(Self {{").unwrap();
-        for (field, range) in def.fields.iter().zip(ranges) {
-            let FieldType::Primitive(p) = field.ty else {
-                unreachable!()
-            };
-            let mut expr = if range.offset == 0 {
-                "bits".to_string()
-            } else {
-                format!("(bits >> {})", range.offset)
-            };
-            if usize::from(range.width + range.offset) < carrier.byte_width() * 8 {
-                expr = format!("({expr} & {})", range.mask());
-            }
-            if p == Primitive::Bool {
-                expr += " != 0";
-            } else if p != *carrier {
-                expr += &format!(" as {}", p.rust_name());
-            }
-            writeln!(out, "                {}: {expr},", field.name).unwrap();
-        }
-        writeln!(out, "            }})").unwrap();
+        emit_packed_struct_decode(out, def, *carrier, ranges);
     } else if def.is_tlv {
         emit_tlv_struct_decode(out, def);
     } else {
@@ -385,6 +329,82 @@ fn emit_struct(out: &mut String, def: &StructDef) {
     }
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}\n").unwrap();
+}
+
+fn emit_packed_struct_encode(
+    out: &mut String,
+    def: &StructDef,
+    carrier: Primitive,
+    ranges: &[BitRange],
+) {
+    let ct = carrier.rust_name();
+    writeln!(out, "            let mut bits = 0{ct};").unwrap();
+    for (field, range) in def.fields.iter().zip(ranges) {
+        let FieldType::Primitive(p) = field.ty else {
+            unreachable!()
+        };
+        let (name, mask, shift) = (&field.name, range.mask(), range.offset);
+        if p != Primitive::Bool && usize::from(range.width) < p.byte_width() * 8 {
+            writeln!(
+                out,
+                "            if self.{name} > {mask} {{ return Err(CodecError::BoundsExceeded); }}"
+            )
+            .unwrap();
+        }
+        let val = if p == carrier {
+            format!("self.{name}")
+        } else if shift == 0 {
+            format!("self.{name} as {ct}")
+        } else {
+            format!("(self.{name} as {ct})")
+        };
+        if shift == 0 {
+            writeln!(out, "            bits |= {val};").unwrap();
+        } else {
+            writeln!(out, "            bits |= {val} << {shift};").unwrap();
+        }
+    }
+    writeln!(
+        out,
+        "            {}",
+        primitive_write_stmt(carrier, "bits", byte_order_expr(def.byte_order))
+    )
+    .unwrap();
+}
+
+fn emit_packed_struct_decode(
+    out: &mut String,
+    def: &StructDef,
+    carrier: Primitive,
+    ranges: &[BitRange],
+) {
+    writeln!(
+        out,
+        "            let bits = {}?;",
+        primitive_read_expr(carrier, byte_order_expr(def.byte_order))
+    )
+    .unwrap();
+    writeln!(out, "            Ok(Self {{").unwrap();
+    for (field, range) in def.fields.iter().zip(ranges) {
+        let FieldType::Primitive(p) = field.ty else {
+            unreachable!()
+        };
+        let mut expr = if range.offset == 0 {
+            "bits".to_string()
+        } else {
+            format!("(bits >> {})", range.offset)
+        };
+        if usize::from(range.width + range.offset) < carrier.byte_width() * 8 {
+            expr = format!("({expr} & {})", range.mask());
+        }
+        if p == Primitive::Bool {
+            expr += " != 0";
+        } else if p != carrier {
+            expr += &format!(" as {}", p.rust_name());
+        }
+        writeln!(out, "                {}: {expr},", field.name).unwrap();
+    }
+    writeln!(out, "            }})").unwrap();
 }
 
 fn tlv_wire_type_for_field(f: &FieldDef, width: LengthWidth) -> (String, LengthWidth) {
@@ -527,127 +547,7 @@ fn emit_tlv_struct_decode(out: &mut String, def: &StructDef) {
     writeln!(out, "                let tag = reader.read_tlv_tag()?;").unwrap();
     writeln!(out, "                match tag.data_id {{").unwrap();
     for f in &def.fields {
-        let data_id = f.tlv_data_id.unwrap();
-        let (expected_wt, len_width) = tlv_wire_type_for_field(f, def.length_width);
-        writeln!(out, "                    {data_id} => {{").unwrap();
-        writeln!(
-            out,
-            "                        if opt_{}.is_some() {{ return Err(CodecError::DuplicateTlvTag({data_id})); }}",
-            f.name
-        )
-        .unwrap();
-        if len_width == LengthWidth::Zero {
-            writeln!(
-            out,
-            "                        if tag.wire_type != {expected_wt} {{ return Err(CodecError::InvalidTlvTag); }}"
-        )
-        .unwrap();
-            emit_decode_expr(out, "val", &f.ty, f.byte_order, "                        ");
-            writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
-        } else {
-            let lw_expr = format!("tag.wire_type.length_width({configured})?");
-            match &f.ty {
-                FieldType::String(cfg) if cfg.fixed_bytes.is_none() => {
-                    writeln!(
-                        out,
-                        "                        let val = reader.read_scoped({lw_expr}, |reader| reader.read_string_body(reader.remaining(), {}, {}, {}))?;",
-                        string_encoding_expr(cfg.encoding),
-                        cfg.null_terminated,
-                        cfg.bom
-                    )
-                    .unwrap();
-                    if !cfg.null_terminated {
-                        let err = if cfg.encoding == StringEncoding::Utf8 {
-                            "InvalidUtf8"
-                        } else {
-                            "InvalidUtf16"
-                        };
-                        writeln!(
-                            out,
-                            "                        if val.as_bytes().contains(&0) {{ return Err(CodecError::{err}); }}"
-                        )
-                        .unwrap();
-                    }
-                    writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
-                }
-                FieldType::Vec {
-                    elem,
-                    min_elements,
-                    max_elements,
-                    ..
-                } => {
-                    writeln!(
-                        out,
-                        "                        let val = reader.read_scoped({lw_expr}, |reader| {{"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "                            let mut items = Vec::new();"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "                            while !reader.is_empty() {{"
-                    )
-                    .unwrap();
-                    if let Some(max) = max_elements {
-                        writeln!(out, "                                if items.len() >= {max} {{ return Err(CodecError::BoundsExceeded); }}").unwrap();
-                    }
-                    writeln!(
-                        out,
-                        "                                let before = reader.remaining();"
-                    )
-                    .unwrap();
-                    emit_decode_expr(
-                        out,
-                        "item",
-                        elem,
-                        f.byte_order,
-                        "                                ",
-                    );
-                    writeln!(out, "                                if before == reader.remaining() {{ return Err(CodecError::InvalidConfiguration); }}").unwrap();
-                    writeln!(out, "                                items.push(item);").unwrap();
-                    writeln!(out, "                            }}").unwrap();
-                    emit_vec_encode_bounds(
-                        out,
-                        "items",
-                        *min_elements,
-                        None,
-                        "                            ",
-                    );
-                    writeln!(out, "                            Ok(items)").unwrap();
-                    writeln!(out, "                        }})?;").unwrap();
-                    writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
-                }
-                FieldType::Named { name, .. } => {
-                    writeln!(
-                        out,
-                        "                        let val = reader.read_framed({lw_expr}, 0, {name}::decode_body)?;"
-                    )
-                    .unwrap();
-                    writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
-                }
-                _ => {
-                    writeln!(
-                        out,
-                        "                        let val = reader.read_scoped({lw_expr}, |reader| {{"
-                    )
-                    .unwrap();
-                    emit_decode_expr(
-                        out,
-                        "inner",
-                        &f.ty,
-                        f.byte_order,
-                        "                            ",
-                    );
-                    writeln!(out, "                            Ok(inner)").unwrap();
-                    writeln!(out, "                        }})?;").unwrap();
-                    writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
-                }
-            }
-        }
-        writeln!(out, "                    }}").unwrap();
+        emit_tlv_field_decode_arm(out, f, def.length_width, configured);
     }
     writeln!(
         out,
@@ -671,6 +571,135 @@ fn emit_tlv_struct_decode(out: &mut String, def: &StructDef) {
         }
     }
     writeln!(out, "            }})").unwrap();
+}
+
+fn emit_tlv_field_decode_arm(
+    out: &mut String,
+    f: &FieldDef,
+    root_width: LengthWidth,
+    configured: &str,
+) {
+    let data_id = f.tlv_data_id.unwrap();
+    let (expected_wt, len_width) = tlv_wire_type_for_field(f, root_width);
+    writeln!(out, "                    {data_id} => {{").unwrap();
+    writeln!(
+        out,
+        "                        if opt_{}.is_some() {{ return Err(CodecError::DuplicateTlvTag({data_id})); }}",
+        f.name
+    )
+    .unwrap();
+    if len_width == LengthWidth::Zero {
+        writeln!(
+            out,
+            "                        if tag.wire_type != {expected_wt} {{ return Err(CodecError::InvalidTlvTag); }}"
+        )
+        .unwrap();
+        emit_decode_expr(out, "val", &f.ty, f.byte_order, "                        ");
+        writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
+    } else {
+        let lw_expr = format!("tag.wire_type.length_width({configured})?");
+        match &f.ty {
+            FieldType::String(cfg) if cfg.fixed_bytes.is_none() => {
+                writeln!(
+                    out,
+                    "                        let val = reader.read_scoped({lw_expr}, |reader| reader.read_string_body(reader.remaining(), {}, {}, {}))?;",
+                    string_encoding_expr(cfg.encoding),
+                    cfg.null_terminated,
+                    cfg.bom
+                )
+                .unwrap();
+                if !cfg.null_terminated {
+                    let err = if cfg.encoding == StringEncoding::Utf8 {
+                        "InvalidUtf8"
+                    } else {
+                        "InvalidUtf16"
+                    };
+                    writeln!(
+                        out,
+                        "                        if val.as_bytes().contains(&0) {{ return Err(CodecError::{err}); }}"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
+            }
+            FieldType::Vec {
+                elem,
+                min_elements,
+                max_elements,
+                ..
+            } => {
+                writeln!(
+                    out,
+                    "                        let val = reader.read_scoped({lw_expr}, |reader| {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "                            let mut items = Vec::new();"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "                            while !reader.is_empty() {{"
+                )
+                .unwrap();
+                if let Some(max) = max_elements {
+                    writeln!(out, "                                if items.len() >= {max} {{ return Err(CodecError::BoundsExceeded); }}").unwrap();
+                }
+                writeln!(
+                    out,
+                    "                                let before = reader.remaining();"
+                )
+                .unwrap();
+                emit_decode_expr(
+                    out,
+                    "item",
+                    elem,
+                    f.byte_order,
+                    "                                ",
+                );
+                writeln!(out, "                                if before == reader.remaining() {{ return Err(CodecError::InvalidConfiguration); }}").unwrap();
+                writeln!(out, "                                items.push(item);").unwrap();
+                writeln!(out, "                            }}").unwrap();
+                emit_vec_encode_bounds(
+                    out,
+                    "items",
+                    *min_elements,
+                    None,
+                    "                            ",
+                );
+                writeln!(out, "                            Ok(items)").unwrap();
+                writeln!(out, "                        }})?;").unwrap();
+                writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
+            }
+            FieldType::Named { name, .. } => {
+                writeln!(
+                    out,
+                    "                        let val = reader.read_framed({lw_expr}, 0, {name}::decode_body)?;"
+                )
+                .unwrap();
+                writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
+            }
+            _ => {
+                writeln!(
+                    out,
+                    "                        let val = reader.read_scoped({lw_expr}, |reader| {{"
+                )
+                .unwrap();
+                emit_decode_expr(
+                    out,
+                    "inner",
+                    &f.ty,
+                    f.byte_order,
+                    "                            ",
+                );
+                writeln!(out, "                            Ok(inner)").unwrap();
+                writeln!(out, "                        }})?;").unwrap();
+                writeln!(out, "                        opt_{} = Some(val);", f.name).unwrap();
+            }
+        }
+    }
+    writeln!(out, "                    }}").unwrap();
 }
 
 fn emit_vec_encode_bounds(

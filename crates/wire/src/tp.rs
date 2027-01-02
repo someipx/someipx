@@ -620,6 +620,118 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
             })
         }
     }
+    fn retain_unsegmented(
+        &self,
+        header: Message,
+        payload: PayloadInput<'_>,
+    ) -> Result<Message, Error> {
+        let retained = match payload {
+            PayloadInput::Owned(bytes) => self
+                .budget
+                .retain(bytes, 0)
+                .map_err(|_| Error::ResourceExhausted)?,
+            PayloadInput::Borrowed(slice) => {
+                if slice.is_empty() {
+                    Bytes::new()
+                } else {
+                    let reservation = self
+                        .budget
+                        .try_reserve(slice.len())
+                        .map_err(|_| Error::ResourceExhausted)?;
+                    reservation.attach_vec(slice.to_vec())
+                }
+            }
+        };
+        Ok(Message {
+            payload: retained,
+            ..header
+        })
+    }
+
+    fn append_to_assembly(
+        assembly: &mut Assembly,
+        payload: PayloadInput<'_>,
+        bounds: (usize, usize, bool),
+        now: u64,
+    ) -> Result<(), Error> {
+        let (start, end, more) = bounds;
+        if let Some(last) = assembly.last_end
+            && (end > last || (!more && last != end))
+        {
+            return Err(Error::InvalidSegment);
+        }
+        if !more && assembly.end > end {
+            return Err(Error::InvalidSegment);
+        }
+        if assembly.in_order && start == assembly.contiguous_end {
+            let data = &payload.as_slice()[4..];
+            assembly
+                .reserve_contiguous(end, more)
+                .map_err(|_| Error::ResourceExhausted)?;
+            assembly.in_order_buf.extend_from_slice(data);
+            assembly.contiguous_end = end;
+            assembly.end = end;
+            assembly.time = now;
+            if !more {
+                assembly.last_end = Some(end);
+            }
+            return Ok(());
+        }
+        let data_len = payload.as_slice().len() - 4;
+        let charge = data_len
+            .checked_add(ASSEMBLY_OVERHEAD)
+            .ok_or(Error::ResourceExhausted)?;
+        // Release unused contiguous space before admitting a gap or overlap.
+        assembly.spill_in_order();
+        assembly
+            .reservation
+            .try_grow(charge)
+            .map_err(|_| Error::ResourceExhausted)?;
+        // PRS_SOMEIP_00752: keep arrival order; completion overwrites older bytes.
+        // PRS_SOMEIP_00753: optional cancellation on changed bytes is not selected.
+        assembly.data.push((start, payload.into_payload_bytes()));
+        assembly.merge_covered(start, end);
+        assembly.end = assembly.end.max(end);
+        assembly.time = now;
+        if !more {
+            assembly.last_end = Some(end);
+        }
+        Ok(())
+    }
+
+    fn finalize_assembly(
+        &mut self,
+        mut assembly: Assembly,
+        return_code: u8,
+    ) -> Result<Message, Error> {
+        // PRS_SOMEIP_00745, PRS_SOMEIP_00746: completing arrival's code,
+        // adapted message type with no TP header in the delivered payload.
+        assembly.message.message_type &= !message_type::TP_FLAG;
+        assembly.message.return_code = return_code;
+        if assembly.in_order {
+            self.last_in_order_len = assembly.end;
+            assembly.in_order_buf.shrink_to_fit();
+            assembly
+                .reservation
+                .shrink_to(assembly.in_order_buf.capacity());
+            assembly.message.payload = assembly.reservation.attach_vec(assembly.in_order_buf);
+        } else {
+            let mut payload = Vec::new();
+            if payload.try_reserve_exact(assembly.end).is_err() {
+                return Err(Error::ResourceExhausted);
+            }
+            payload.resize(assembly.end, 0);
+            for (start, bytes) in assembly.data {
+                payload[start..start + bytes.len()].copy_from_slice(&bytes);
+            }
+            // Complete coverage of `0..assembly.end` guarantees the retained fragments
+            // already reserved at least `assembly.end` bytes plus bookkeeping overhead.
+            assembly.reservation.shrink_to(assembly.end);
+            assembly.message.payload = assembly.reservation.attach_vec(payload);
+        }
+        Ok(assembly.message)
+    }
+
     fn accept_payload(
         &mut self,
         peer: P,
@@ -629,32 +741,12 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
     ) -> Result<Option<Message>, Error> {
         self.expire(now);
         if header.message_type & message_type::TP_FLAG == 0 {
-            let retained = match payload {
-                PayloadInput::Owned(bytes) => self
-                    .budget
-                    .retain(bytes, 0)
-                    .map_err(|_| Error::ResourceExhausted)?,
-                PayloadInput::Borrowed(slice) => {
-                    if slice.is_empty() {
-                        Bytes::new()
-                    } else {
-                        let reservation = self
-                            .budget
-                            .try_reserve(slice.len())
-                            .map_err(|_| Error::ResourceExhausted)?;
-                        reservation.attach_vec(slice.to_vec())
-                    }
-                }
-            };
-            return Ok(Some(Message {
-                payload: retained,
-                ..header
-            }));
+            return self.retain_unsegmented(header, payload).map(Some);
         }
         let key = Key::new(peer, &header);
         // PRS_SOMEIP_00754: an obvious TP error cancels this buffer, including
         // truncated headers and misaligned nonfinal segments.
-        let (start, end, more) = match segment_bounds(
+        let bounds = match segment_bounds(
             payload.as_slice(),
             header.session_id,
             self.budget.capacity(),
@@ -693,7 +785,7 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                         &self.budget,
                         header,
                         payload,
-                        (start, end, more),
+                        bounds,
                         now,
                         self.last_in_order_len,
                     ) {
@@ -712,59 +804,15 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                         None
                     }
                 } else {
-                    let a = occupied.get_mut();
-                    if let Some(last) = a.last_end
-                        && (end > last || (!more && last != end))
+                    if let Err(error) =
+                        Self::append_to_assembly(occupied.get_mut(), payload, bounds, now)
                     {
                         occupied.remove();
                         self.clear_expiry_if_empty();
-                        return Err(Error::InvalidSegment);
-                    }
-                    if !more && a.end > end {
-                        occupied.remove();
-                        self.clear_expiry_if_empty();
-                        return Err(Error::InvalidSegment);
-                    }
-                    if a.in_order && start == a.contiguous_end {
-                        let data = &payload.as_slice()[4..];
-                        if a.reserve_contiguous(end, more).is_err() {
-                            occupied.remove();
-                            self.clear_expiry_if_empty();
-                            return Err(Error::ResourceExhausted);
-                        }
-                        a.in_order_buf.extend_from_slice(data);
-                        a.contiguous_end = end;
-                        a.end = end;
-                        a.time = now;
-                        if !more {
-                            a.last_end = Some(end);
-                        }
-                    } else {
-                        let data_len = payload.as_slice().len() - 4;
-                        let Some(charge) = data_len.checked_add(ASSEMBLY_OVERHEAD) else {
-                            occupied.remove();
-                            self.clear_expiry_if_empty();
-                            return Err(Error::ResourceExhausted);
-                        };
-                        // Release unused contiguous space before admitting a gap or overlap.
-                        a.spill_in_order();
-                        if a.reservation.try_grow(charge).is_err() {
-                            occupied.remove();
-                            self.clear_expiry_if_empty();
-                            return Err(Error::ResourceExhausted);
-                        }
-                        // PRS_SOMEIP_00752: keep arrival order; completion overwrites older bytes.
-                        // PRS_SOMEIP_00753: optional cancellation on changed bytes is not selected.
-                        a.data.push((start, payload.into_payload_bytes()));
-                        a.merge_covered(start, end);
-                        a.end = a.end.max(end);
-                        a.time = now;
-                        if !more {
-                            a.last_end = Some(end);
-                        }
+                        return Err(error);
                     }
                     // PRS_SOMEIP_00744: all bytes must be covered before application delivery.
-                    if a.is_complete() {
+                    if occupied.get().is_complete() {
                         let done = occupied.remove();
                         self.clear_expiry_if_empty();
                         Some(done)
@@ -782,7 +830,7 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                     &self.budget,
                     header,
                     payload,
-                    (start, end, more),
+                    bounds,
                     now,
                     self.last_in_order_len,
                 )?;
@@ -795,33 +843,9 @@ impl<P: Copy + Eq + std::hash::Hash> Reassembler<P> {
                 }
             }
         };
-        if let Some(mut a) = completed {
-            // PRS_SOMEIP_00745, PRS_SOMEIP_00746: completing arrival's code,
-            // adapted message type with no TP header in the delivered payload.
-            a.message.message_type &= !message_type::TP_FLAG;
-            a.message.return_code = return_code;
-            if a.in_order {
-                self.last_in_order_len = a.end;
-                a.in_order_buf.shrink_to_fit();
-                a.reservation.shrink_to(a.in_order_buf.capacity());
-                a.message.payload = a.reservation.attach_vec(a.in_order_buf);
-            } else {
-                let mut payload = Vec::new();
-                if payload.try_reserve_exact(a.end).is_err() {
-                    return Err(Error::ResourceExhausted);
-                }
-                payload.resize(a.end, 0);
-                for (start, bytes) in a.data {
-                    payload[start..start + bytes.len()].copy_from_slice(&bytes);
-                }
-                // Complete coverage of `0..a.end` guarantees the retained fragments
-                // already reserved at least `a.end` bytes plus bookkeeping overhead.
-                a.reservation.shrink_to(a.end);
-                a.message.payload = a.reservation.attach_vec(payload);
-            }
-            return Ok(Some(a.message));
-        }
-        Ok(None)
+        completed
+            .map(|assembly| self.finalize_assembly(assembly, return_code))
+            .transpose()
     }
 }
 enum PayloadInput<'a> {

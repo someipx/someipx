@@ -3,7 +3,7 @@
 //!
 //! Reuses the exact same bounded scenario interpreter (`SimScenario::from_fuzz_bytes`)
 //! and step-by-step independent oracle (`IntegratedWorld::run_to_completion`) as
-//! `crates/sim/tests/integrated_simulation.rs`. Every fuzzer input bootstraps an
+//! `crates/sim/tests/integrated_simulation/main.rs`. Every fuzzer input bootstraps an
 //! active multi-ECU world (cooperative providers, overlapping subscriptions,
 //! UDP/TCP/TP/local-direct channels) and asserts all protocol and post-quiescence
 //! resource invariants. Any failing input can be converted directly into a

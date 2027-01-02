@@ -41,7 +41,7 @@ sh scripts/test.sh
 ### 2.1 协议与核心运行时单元测试
 - **`crates/wire`**：SOME/IP 与 SD 编解码、标准类型序列化、E2E 12 种 Profile 标准测试向量与损坏恢复、TP 分片与乱序重组。
 - **`crates/ipc` & `crates/config`**：控制/数据双通道隔离、多槽大帧复用与字节上限、严格 TOML 合并冲突拒绝与端口预留。
-- **`crates/protocol`、`crates/sim`、`crates/transport`、`crates/runtime` & `crates/daemon`**：不依赖操作系统的 SOME/IP-SD 协议内核一致性测试（`crates/protocol/src/sd/conformance_tests.rs`）与真实套接字驱动/故障注入测试（`crates/transport/src/internal_tests/discovery_driver_tests.rs`）、按域状态分片（`multi_shard_tests`）、虚拟单调时钟有状态状态机不变量仿真（基于 `crates/sim`：`crates/runtime/tests/stateful_simulation.rs` 覆盖 4 分片 `Runtime` 协同提供、直连授权/撤销、跨分片调用与 `ShardedQuota` 精确字节守恒；`crates/protocol/tests/sd_stateful_simulation.rs` 覆盖 SOME/IP-SD 三阶段时序、`Session ID` `1..=65535 -> 1` 回绕与重启恢复、发送受阻/失败/重复完成及 1024 逻辑对端容量上限保护）、嵌入式 `DaemonBuilder` 生命周期与 `Authorizer` 权限收紧测试（`crates/daemon/src/internal_tests/lifecycle_closure_tests.rs`）、会话清理、迟到响应隔离与请求唯一结果。
+- **`crates/protocol`、`crates/sim`、`crates/transport`、`crates/runtime` & `crates/daemon`**：不依赖操作系统的 SOME/IP-SD 协议内核一致性测试（`crates/protocol/src/internal_tests/sd_conformance/mod.rs`）与真实套接字驱动/故障注入测试（`crates/transport/src/internal_tests/discovery_driver_tests/mod.rs`）、按域状态分片（`multi_shard_tests`）、虚拟单调时钟有状态状态机不变量仿真（基于 `crates/sim`：`crates/runtime/tests/stateful_simulation/main.rs` 覆盖 4 分片 `Runtime` 协同提供、直连授权/撤销、跨分片调用与 `ShardedQuota` 精确字节守恒；`crates/protocol/tests/sd_stateful_simulation/main.rs` 覆盖 SOME/IP-SD 三阶段时序、`Session ID` `1..=65535 -> 1` 回绕与重启恢复、发送受阻/失败/重复完成及 1024 逻辑对端容量上限保护）、嵌入式 `DaemonBuilder` 生命周期与 `Authorizer` 权限收紧测试（`crates/daemon/src/internal_tests/lifecycle_closure_tests/mod.rs`）、会话清理、迟到响应隔离与请求唯一结果。
 - **`crates/sdk-rs` & `crates/sdk-c`**：异步/阻塞 API、对称的方法与已订阅事件路径查询（`method_path` / `event_path`、`sx_app_method_path` / `sx_app_event_path`、`ServiceToken::event_path`）、C99 ABI 40 个导出符号与头文件一致性、回调通道隔离及退出清理。
 
 在本机执行以下测试，检查 TP 容量计费与已连接 UDP 的就绪条件。
@@ -207,7 +207,7 @@ done
 ### 2.4 标准数据类型与 E2E 跨语言验证
 <a id="标准数据类型的跨语言验证"></a>
 
-- `cargo test --locked -p someipx-wire -p someipx-codegen`：验证 `.sidl` / `profiles.toml` / `override.toml` 代码生成（Rust、C99 与 `--cpp-header` 零依赖 C++17 RAII）、黄金参考向量与 12 种 E2E Profile 标准测试向量与损坏恢复，并运行 `crates/codegen/tests/differential_fuzz.rs` 三语言（Rust 2024、C11 ASAN+UBSAN、C++17 `-fno-exceptions -fno-rtti` ASAN+UBSAN + 堆分配泄漏计数）有效与畸形字节流差分属性测试（可通过 `SOMEIPX_CODEGEN_DIFF_SEEDS=30 SOMEIPX_CODEGEN_DIFF_CASES=24` 扩展压力规模）。
+- `cargo test --locked -p someipx-wire -p someipx-codegen`：验证 `.sidl` / `profiles.toml` / `override.toml` 代码生成（Rust、C99 与 `--cpp-header` 零依赖 C++17 RAII）、黄金参考向量与 12 种 E2E Profile 标准测试向量与损坏恢复，并运行 `crates/codegen/tests/differential_fuzz/main.rs` 三语言（Rust 2024、C11 ASAN+UBSAN、C++17 `-fno-exceptions -fno-rtti` ASAN+UBSAN + 堆分配泄漏计数）有效与畸形字节流差分属性测试（可通过 `SOMEIPX_CODEGEN_DIFF_SEEDS=30 SOMEIPX_CODEGEN_DIFF_CASES=24` 扩展压力规模）。
 - `python3 tests/integration/e2e.py` 与 `python3 tests/integration/ipv6_secure_e2e_interop.py`：双守护进程跨 UDP 与本节点 E2E 端到端校验，以及独立 Python/OpenSSL 对端跨 IPv6 `[::1]` TLS/DTLS + E2E（`P04`/`P04m`/`P07m`）与 Rust/C99 应用双向互通校验。
 - `python3 tests/tc8/ets/run_ets.py`：Rust 与 C99 跨语言标准类型与 E2E ETS 逐项校验（见 [TC8 测试文档](tc8.md#在本机运行-516-ets)）。
 
