@@ -7,7 +7,7 @@ English | [简体中文](../../user/cli.md)
 Use `someipxctl config check` to validate configuration offline before deployment; once the daemon is running, use `status` to inspect runtime state, `events` to dump recent in-memory protocol events, and `trace` to sample per-stage request latency.
 
 > [!NOTE] Scope
-> `someipxctl status`, `events`, and `trace` are read-only queries. `security reload`, `domain pause/resume`, and `log level/reset` modify live daemon state and are checked against `--admin-uid` and the optional `--admin-socket`, never sharing the read-only diagnostic path. `--admin-socket` is fixed at `0600` for `root` or same-UID system management processes; to allow another non-root process (such as upper-layer state management or key management) to run these commands, reuse `--socket` (with `--socket-mode` / `--socket-group`) and allow its UID via `--admin-uid`. Start, stop, and restart `someipxd` via your execution manager (such as AUTOSAR AP `ara::exec`), OS process manager (such as `systemd`), or `SIGINT` / `SIGTERM`.
+> `someipxctl status`, `events`, and `trace` (without `--include-direct`) are read-only queries. `security reload`, `domain pause/resume`, `log level/rate-limit/reset`, and `trace --include-direct` modify live daemon state and are checked against `--admin-uid` and the optional `--admin-socket`, never sharing the read-only diagnostic path. `--admin-socket` is fixed at `0600` for `root` or same-UID system management processes; to allow another non-root process (such as upper-layer state management or key management) to run these commands, reuse `--socket` (with `--socket-mode` / `--socket-group`) and allow its UID via `--admin-uid`. Start, stop, and restart `someipxd` via your execution manager (such as AUTOSAR AP `ara::exec`), OS process manager (such as `systemd`), or `SIGINT` / `SIGTERM`.
 
 Run the commands below from the SDK package root; the binary is under `bin/` and does not need to be on `PATH`.
 
@@ -19,7 +19,7 @@ Run the commands below from the SDK package root; the binary is under `bin/` and
 someipxctl config check FILE...
 someipxctl [--socket PATH] [status]
 someipxctl [--socket PATH] events [--domain DOMAIN] [--category CAT] [--limit 1..1024]
-someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
+someipxctl [--socket PATH] trace SERVICE METHOD SECONDS [--include-direct]
 someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
 someipxctl [--socket PATH] domain resume DOMAIN
@@ -33,10 +33,10 @@ someipxctl --help
 | --- | --- | --- |
 | `config check FILE...` | Merge and validate 1–64 deployment config files and print formatted JSON | Offline (no daemon connection); omits private key paths and URIs |
 | `status` (optional) | Fetch the daemon's current runtime snapshot as JSON | Writes to stdout; read-only |
-| `events [--domain D] [--category C] [--limit N]` | Dump recent structured protocol events from the daemon's in-memory flight recorder (JSON) | Read-only; 1,024-event bounded ring buffer, zero payload/key retention; `category` accepts `domain`/`sd`/`subscription`/`direct`/`tp`/`security`/`session` |
-| `trace <SERVICE> <METHOD> <SECONDS>` | Run timed latency sampling for a specific service and method | Window 1–60 seconds; prints summary JSON on completion |
+| `events [--domain D] [--category C] [--limit N]` | Dump recent structured protocol events from the daemon's in-memory flight recorder (JSON) | Read-only; defaults to `--limit 64`, 1,024-event bounded ring buffer, zero payload/key retention; `category` accepts `domain`/`sd`/`subscription`/`direct`/`tp`/`security`/`session` |
+| `trace <SERVICE> <METHOD> <SECONDS> [--include-direct]` | Run timed latency sampling for a specific service and method | Window 1–60 seconds; prints summary JSON on completion; read-only by default, checked against `--admin-uid` / `--admin-socket` when `--include-direct` is set |
 | `security reload` | Atomically reload configured certificates, keys, and CRLs | Protected by `--admin-uid` / `--admin-socket`; on success, bumps context generation and resets existing secure connections to rebuild; on failure, rolls back leaving existing contexts and in-flight connections untouched |
-| `domain pause <DOMAIN>` | Pause SD and business traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Checked against `--admin-uid` / `--admin-socket`; leaves sibling domains and NIC state unchanged |
+| `domain pause <DOMAIN>` | Pause SD and service traffic for one domain (flushing `StopOffer`/`StopSubscribe`) | Checked against `--admin-uid` / `--admin-socket`; leaves sibling domains and NIC state unchanged |
 | `domain resume <DOMAIN>` | Resume a previously paused domain to re-discover, re-offer, and re-subscribe | Checked against `--admin-uid` / `--admin-socket`; stays offline if the physical interface is down |
 | `log level <SPEC> [--filter TARGET=LEVEL ...] [--duration SECONDS]` | Update daemon log level and target prefix filters live without restart | Checked against `--admin-uid` / `--admin-socket`; optional `--duration` (1–3600 s) auto-reverts to startup filters |
 | `log rate-limit <SPEC> [--duration SECONDS]` | Update high-frequency fault log token-bucket rate limits live (e.g., `off`, `default`, `20/500ms`, `protocol=30/250ms,data=10/1s`) | Checked against `--admin-uid` / `--admin-socket`; optional `--duration` (1–3600 s) auto-reverts to startup limits |
@@ -56,14 +56,14 @@ bin/someipxctl config check examples/sdk-example.toml
 ```
 
 In the JSON output:
-- `services` shows local service eventgroups, business ports, and effective merged `offer_timing`;
+- `services` shows local service eventgroups, service ports, and effective merged `offer_timing`;
 - `remote_services` shows remote dependencies: `static_direct` lists peer addresses and ports, while dynamic discovery (`wait_for_offer`) shows `ports: null` until an Offer arrives (`configured_ports` is only a template hint, not an active destination);
 - Each domain's `discovery` shows local SD port, multicast target, and Find/subscription timing, emitting `warnings` if asymmetric test ports are used;
-- Each domain's `socket_buffers` shows requested business socket buffer sizes (`null` means OS-managed; actual kernel-adopted values are not queried here).
+- Each domain's `socket_buffers` shows requested application transport socket buffer sizes (`null` means OS-managed; actual kernel-adopted values are not queried here).
 - Each domain's `tcp_keepalive`, `multicast_ttl`, and `tp_separation_time_us` show the validated dead-peer detection, multicast hop limit, and TP segment pacing settings.
 - Each domain's and service's `qos` shows the effective merged `dscp` and `so_priority` settings (`discovery`, `udp`, `tcp`).
 
-This command checks TOML syntax, cross-file references, and conflicts only. It does not open sockets, inspect host interfaces, or load TLS certificates; port reservation and certificate loading happen when the daemon loads the configuration.
+This command checks TOML syntax, cross-file references, and conflicts only. It does not open sockets, inspect local network interfaces, or load TLS certificates; port reservation and certificate loading happen when the daemon loads the configuration.
 
 ## Common Usage
 
@@ -96,7 +96,7 @@ bin/someipxctl status | jq '.Ok.Snapshot.value.diagnostics.domains'
 Profile high latency or bottlenecks without editing application code or enabling debug logs:
 
 ```sh
-# Sample service 0x6a61, method 1 for 10 seconds (read-only observer; leaves direct channels untouched)
+# Sample service 0x6a61, method 1 for 10 seconds (read-only by default; leaves direct channels untouched)
 bin/someipxctl --socket /tmp/someipxd.sock trace 0x6a61 1 10 > trace.json
 
 # Temporarily pause local method direct transport for service 0x6a61 so local calls are captured in `local` stage stats
@@ -115,13 +115,13 @@ jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' tr
 - `incomplete`: Requests still in flight or missing stages when the window closed.
 - `dropped`: Requests omitted after hitting the 4,096-sample limit for that category.
 
-Top-level statistics cover inbound network requests; `local` separately reports same-host calls **forwarded through the daemon's centralized data lane** to a local SDK provider. Both categories have independent sample limits. Local timing starts when the daemon begins handling the request and ends when the reply enters the caller's IPC queue (excluding caller callback execution), so it is not full application-to-application RTT.
+Top-level statistics cover inbound network requests; `local` separately reports same-node calls **forwarded through the daemon's centralized data lane** to a local SDK provider. Both categories have independent sample limits. Local timing starts when the daemon begins handling the request and ends when the reply enters the caller's IPC queue (excluding caller callback execution), so it is not full application-to-application RTT.
 
 > [!NOTE] Local Direct Calls and `--include-direct` Bounded Sampling
-> By default, same-host calls running over local direct transport (`socketpair`) bypass `someipxd` and do not appear in `local` stats. To profile those calls without modifying or rebuilding applications, pass `--include-direct`:
+> By default, same-node calls running over local direct transport (`socketpair`) bypass `someipxd` and do not appear in `local` stats. To profile those calls without modifying or rebuilding applications, pass `--include-direct`:
 > - Because `--include-direct` temporarily alters active direct routing, it requires administrative authorization (`--admin-uid`, optional `--admin-socket`, and `Authorizer`), rejects unauthorized callers with `NotOwner`, and remains available through reserved slots or `--admin-socket` when regular IPC slots are full;
-> - On window start, the daemon pauses new method direct grants for the target `service_id` and revokes active method direct grants via `DirectDetach` (leaving event direct subscriptions intact), routing new local method calls through the centralized path into `local` stage metrics;
-> - Whether the window expires normally or `someipxctl` disconnects early (`SIGINT`/`SIGKILL`), RAII teardown immediately lifts the pause, re-proposes direct channels back to `DirectOnline`, and records `trace_pause` / `trace_resume` in the in-memory flight recorder (`events --category direct`);
+> - On window start, the daemon pauses new method direct grants for the target `service_id` and revokes active method direct grants (leaving event direct subscriptions intact), routing new local method calls through the centralized path into `local` stage metrics;
+> - Whether the window expires normally or `someipxctl` disconnects early (`SIGINT`/`SIGKILL`), when the sampling window ends the daemon immediately lifts the pause, re-proposes direct channels back to `DirectOnline`, and records `trace_pause` / `trace_resume` in the in-memory flight recorder (`events --category direct`);
 > - Without `--include-direct`, check `direct.active_grants` in `someipxctl status` or inspect `sdk.direct` / `sdk.call` application logs.
 
 - `stages_us`: P50, P95, and P99 latencies per stage in microseconds across complete requests.
@@ -145,8 +145,8 @@ flowchart LR
 | --- | --- | --- |
 | `receive_to_ipc` | Complete network frame received (including TP reassembly) → daemon ready to write IPC | Deserialization, large TP reassembly, or IPC queue pressure |
 | `ipc_to_sdk` | Daemon IPC write → SDK IPC frame decoded | Inter-process scheduling latency or CPU contention |
-| `sdk_to_callback` | SDK decoded request → business callback starts | Busy SDK business callback lane |
-| `callback_to_submit` | Business callback starts → response submitted (including deferred replies) | **Most common bottleneck**: slow application logic, blocking file I/O, or peripheral waits |
+| `sdk_to_callback` | SDK decoded request → application callback starts | Busy SDK application callback lane |
+| `callback_to_submit` | Application callback starts → response submitted (including deferred replies) | **Most common bottleneck**: slow application logic, blocking file I/O, or peripheral waits |
 | `submit_to_write` | Reply submitted → SDK starts IPC write | Result encoding and local send queueing |
 | `write_to_daemon` | SDK IPC write → daemon matches pending call | Local IPC write scheduling |
 | `daemon_to_writer` | Daemon matches reply → handed to network writer task | Daemon routing dispatch |

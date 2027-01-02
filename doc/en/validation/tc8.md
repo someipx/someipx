@@ -33,8 +33,8 @@ python3 tests/tc8/server/tester.py run --config /tmp/tc8-parameters.json \
   --case SOMEIPSRV_FORMAT_01 --output /tmp/tc8-format-01-results.json
 ```
 
-### 1.2 Testing someipx Across Two Hosts
-The [runner script](../../../tests/tc8/server/run_someipx.py) launches `someipxd` and the `tc8_server` example locally and deploys the standalone Python tester on the peer host over SSH (SOME/IP packets traverse real NICs; SSH is used only for control and result collection):
+### 1.2 Testing someipx Across Two Nodes
+The [runner script](../../../tests/tc8/server/run_someipx.py) launches `someipxd` and the `tc8_server` example locally and deploys the standalone Python tester on the peer node over SSH (SOME/IP packets traverse real NICs; SSH is used only for control and result collection):
 
 ```sh
 cargo build --locked -p someipx-daemon --bins
@@ -63,7 +63,7 @@ The `assessment` section in `parameters.json` declares the DUT's baseline and re
 
 - `protocol_baseline`: `R4.1.3` or `R24-11`.
 - `find_response_mode`: `unicast` or `half_cycle_multicast` (someipx default).
-- `find_without_unicast_flag` & `someip_receive_return_code`: default to `multicast_reply` and `low_6_bits`, making all 93 Server cases applicable. Passing `--find-without-unicast-flag ignore --someip-receive-return-code full_byte` to `run_someipx.py` tests strict R24-11 mode (see [Configuration Reference](../user/configuration.md#domain-protocol-interoperability-options) and [Standards Conformance](../standards.md#default-domain-protocol-interoperability)), marking `SD_BEHAVIOR_04` and `RPC_07` as `NOT_APPLICABLE` (91 applicable cases).
+- `find_without_unicast_flag` & `someip_receive_return_code`: default to `multicast_reply` and `low_6_bits`, making all 93 Server cases applicable. Passing `--find-without-unicast-flag ignore --someip-receive-return-code full_byte` to `run_someipx.py` tests strict R24-11 mode (see [Configuration Reference](../user/configuration.md#domain-protocol-interoperability-options) and [Standards Conformance](../standards.md#default-domain-protocol-interoperability)), marking `SD_BEHAVIOR_04` and `SOMEIPSRV_RPC_07` as `NOT_APPLICABLE` (91 applicable cases).
 
 ### 1.4 External DUT Control Hook
 When `control.command` is configured, the tester writes JSON on stdin for each start/stop step (`command`: `"start"`/`"stop"`, `service_id`, `instances`, `transport`, `shared_port_with_service_id`, etc.). Exit code `0` signals success; non-zero with stderr explains failure. On failure or interrupt, the tester automatically runs cleanup stop steps.
@@ -85,8 +85,8 @@ Against AUTOSAR R24-11 and the TC8 text, 7 cases with specification ambiguities 
 - **SD_MESSAGE_11 & BASIC_03**: Per `PRS_SOMEIPSD_00846`, checks Field initial values on the client port from Subscribe rather than the provider port from Offer.
 - **SD_BEHAVIOR_01**: Fixes the misprinted µs/ms unit, keeping strict open bounds `2 * REP-BASE-INTV ± ToleranceTime`.
 - **SD_BEHAVIOR_03**: Applicable only when `PRS_SOMEIPSD_00423` half-cycle multicast is declared; waits until Offer age enters `[half_cycle, cycle)` before sending Find and re-anchors on intervening Offers.
-- **RPC_07 & SD_BEHAVIOR_04**: Applicability follows declared return-code and `U=0` Find policies.
-- **RPC_13**: Waits for both services to finish Initial Wait and send startup Offers before sending Find, asserting combined multi-service packing only when a single message carries both services.
+- **SOMEIPSRV_RPC_07 & SD_BEHAVIOR_04**: Applicability follows declared return-code and `U=0` Find policies.
+- **SOMEIPSRV_RPC_13**: Waits for both services to finish Initial Wait and send startup Offers before sending Find, asserting combined multi-service packing only when a single message carries both services.
 
 ---
 
@@ -106,7 +106,7 @@ cargo build --offline --locked -p someipx-sdk --example tc8_ets
 python3 tests/tc8/ets/run_ets.py --case SOMEIP_ETS_034 --case SOMEIP_ETS_149
 ```
 
-`ETS_034` and `ETS_149` use general Profile P04 at offset 64 bits. The independent Python peer extracts bytes 8–15 from actual wire frames and computes CRC-32/AUTOSAR over header fields, E2E length, counter, Data ID, and payload. `ETS_034` calls UDP method 11 checking echo, repeat, delta-counter jump, bad CRC, bad Data ID, header-field mismatch rejection, and normal recovery; `ETS_149` waits for Eventgroup 2 ACK, triggers event `0x8004` via method 6, and validates the notification with its actual Session ID. For real CP/AP peer status see [Implementation Progress](../progress.md).
+`ETS_034` and `ETS_149` use general Profile P04 at offset 64 bits. The independent Python peer extracts bytes 8–15 from actual wire frames and computes CRC-32/AUTOSAR over header fields, E2E length, counter, Data ID, and payload. `ETS_034` calls UDP method 11 checking echo, repeat, delta-counter jump, bad CRC, bad Data ID, header-field mismatch rejection, and normal recovery; `ETS_149` waits for Eventgroup 2 ACK, triggers event `0x8004` via method 6, and validates the notification with its actual Session ID. These cases verify wire-byte parity between local Rust/C99 providers and an independent peer; for real CP/AP peer status see [Implementation Progress](../progress.md).
 
 - **Port & multi-IP prerequisites**: `ETS_041`/`ETS_050` require local UDP port `30492` free; `ETS_120` and `ETS_162` require a second local IPv4 address via `SOMEIPX_ETS_ALTERNATE_IP=<alt-ip>` (skipped if unset).
 - **Reports**: Written to a new directory under `target/validation/` (or `--output-dir`), with `summary.json` and per-case hex traces and verdicts:
@@ -130,6 +130,7 @@ All 65,537 unicast Offers are verified one-by-one: `1..=0xFFFF` with `Reboot = 1
 ## 3. Current Validation Status and Limits
 <a id="tc8-validation-status"></a>
 
-- **§5.1.5 Server (93 cases)**: All 93 corrected checks pass cross-VM under default receive policy; 91 applicable cases pass under strict R24-11 mode (`SD_BEHAVIOR_04` and `RPC_07` marked `NOT_APPLICABLE`).
-- **§5.1.6 ETS (137 cases)**: With an alternate local IPv4 configured, both Rust and C99 execute all 137 cases: 115 `PASS` (including `ETS_152`), 11 `PASS_WITH_CORRECTION`, 11 `DIFFERS_FROM_TC8`, zero skips or failures.
-- **Scope**: Validated on local and virtual NICs; real ECU and CP/AP E2E peer validation remain pending.
+- **§5.1.6 ETS local default subset (135 cases, `v0.4.0`)**: `scripts/test.sh` skips `ETS_120` and `ETS_162` when `SOMEIPX_ETS_ALTERNATE_IP` is unset and executes the remaining 135 cases across both Rust and C99 providers; verified on macOS ARM64 on `v0.4.0`.
+- **§5.1.6 ETS full catalog (137 cases, prior release; `v0.4.0` re-validation pending)**: With an alternate local IPv4 configured, both Rust and C99 providers executed all 137 cases: 115 `PASS` (including `ETS_152`), 11 `PASS_WITH_CORRECTION`, 11 `DIFFERS_FROM_TC8`, zero skips or failures.
+- **§5.1.5 Server (93 cases, prior release; `v0.4.0` re-validation pending)**: All 93 corrected checks passed cross-VM under the default receive policy; 91 applicable cases passed under strict R24-11 mode (`SD_BEHAVIOR_04` and `SOMEIPSRV_RPC_07` marked `NOT_APPLICABLE`).
+- **Scope**: Validated on local and virtual NICs; target automotive ECU Server/ETS qualification and commercial CP/AP E2E peer interoperability remain pending.

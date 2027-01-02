@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | **初次接触，体验端到端通信** | [快速开始](quickstart.md) | 在本地启动 daemon、提供者与消费者，观察自动发现与方法调用 |
 | **理解车载通信模型** | [核心概念](concepts.md) | 了解守护进程架构、服务/实例、RR 与 FF、Field 缓存与就绪机制 |
-| **编写应用程序** | [应用 API 参考](api.md) | 提供可编译的 Rust/C 消费端示例，说明应用 API 与回调约定 |
+| **编写应用程序** | [应用 API 参考](api.md) | 提供可编译的 Rust/C/C++17 示例，说明应用 API 与回调约定 |
 | **编写部署与网络拓扑配置** | [配置参考指南](configuration.md) | 本节点与跨 ECU 配置模板，以及完整的 TOML 字段说明 |
 | **启动守护进程与排查故障** | [运行与故障排查](runtime.md) | 启动参数、本机直连、容量上限、常见症状排查与日志调用追踪方法 |
 | **使用命令行工具采样诊断** | [someipxctl 命令行](cli.md) | 状态快照提取与基于 `trace` 命令的分段耗时微秒级采样分析 |
@@ -38,10 +38,10 @@
 - `bin/` 提供本平台预编译的 `someipxd`、`someipxctl`、`someipx-gen` 和 ETS 测试程序。
 - `include/someipx.h` 是 C99 接口，`include/someipx.hpp` 是零外部依赖的 C++17 RAII 头文件封装（兼容 `-fno-exceptions`）；`lib/` 包含 C 动态库和静态库。
 - `rust/` 是 Rust SDK 与代码生成器的工作区，包含 `Cargo.toml`、`Cargo.lock`、`crates/`、`vendor/` 和 `.cargo/config.toml`。
-- `examples/` 提供配置、C 示例及 `.sidl` 类型定义；`tests/` 提供随包的 TC8 和互操作测试源文件。
-- `doc/user/` 是使用手册；`doc/design.md` 与 `doc/standards.md` 说明系统架构与 AUTOSAR 规范遵循情况。
+- `examples/` 提供配置、C/C++17 示例及 `.sidl` 类型定义；`tests/` 提供随包的 TC8 和互操作测试源文件。
+- `doc/user/`（中文）与 `doc/en/user/`（英文）是用户手册；`doc/design.md`、`doc/standards.md`（英文版位于 `doc/en/design.md`、`doc/en/standards.md`）说明系统架构与 AUTOSAR 规范遵循情况。
 
-正式包面向 Linux x86-64、Linux ARM64 和 macOS ARM64。请按操作系统和 CPU 架构选择对应的包。使用系统 OpenSSL 构建时，目标机须提供守护进程实际链接的 libssl 和 libcrypto 版本。macOS 可用 `otool -L bin/someipxd` 查看，Linux 可用 `readelf -d bin/someipxd` 查看。使用 `vendored-openssl` 构建时，OpenSSL 随守护进程静态链接。Linux GNU 包仍需兼容的 glibc。编译 Rust 示例需要 Rust 工具链，编译 C 示例需要 C 编译器；依赖源码随包提供，Rust 示例构建不需要下载 crate。
+正式包面向 Linux x86-64、Linux ARM64 和 macOS ARM64。请按操作系统和 CPU 架构选择对应的包。使用系统 OpenSSL 构建时，目标系统须提供守护进程实际链接的 libssl 和 libcrypto 版本。macOS 可用 `otool -L bin/someipxd` 查看，Linux 可用 `readelf -d bin/someipxd` 查看。使用 `vendored-openssl` 构建时，OpenSSL 随守护进程静态链接。Linux GNU 包仍需兼容的 glibc。编译 Rust 示例需要 Rust 工具链，编译 C/C++17 示例需要 C/C++ 编译器；依赖源码随包提供，Rust 示例构建不需要下载 crate。
 
 <!-- repository-only:start -->
 ### 从源码为另一台设备打包
@@ -53,7 +53,7 @@ rustup target add aarch64-unknown-linux-gnu
 sh scripts/package.sh --zigbuild --vendored-openssl --target aarch64-unknown-linux-gnu.2.31
 ```
 
-`rustup` 使用不带版本后缀的目标名；传给打包脚本的 `.2.31` 指定链接时使用的 glibc 基线，不是设备的内核版本。面向 x86_64 Linux 时，将两条命令中的架构都改为 `x86_64`。首次构建需要下载锁定的 crate，并需要 Perl 和 make 从源码编译 OpenSSL。打包带 glibc 后缀的目标时，脚本用 readelf 或 objdump 检查每个程序和动态库的实际符号版本。要与目标机的系统 OpenSSL 链接，应提供目标架构的开发库并去掉 `--vendored-openssl`，不要指向开发机的库。
+`rustup` 使用不带版本后缀的目标名；传给打包脚本的 `.2.31` 指定链接时使用的 glibc 基线，不是设备的内核版本。面向 x86_64 Linux 时，将两条命令中的架构都改为 `x86_64`。首次构建需要下载锁定的 crate，并需要 Perl 和 make 从源码编译 OpenSSL。打包带 glibc 后缀的目标时，脚本用 readelf 或 objdump 检查每个程序和动态库的实际符号版本。要与目标系统的系统 OpenSSL 链接，应提供目标架构的开发库并去掉 `--vendored-openssl`，不要指向开发机的库。
 
 如果只需要编译程序和 C 库，无需生成交付包：
 
@@ -66,12 +66,14 @@ macOS 仅支持 Apple 芯片。使用 Apple SDK 和 `aarch64-apple-darwin` 目�
 
 构建 Windows GNU 产物时，先运行 `rustup target add x86_64-pc-windows-gnu`，再用同一条打包命令将目标换为 `x86_64-pc-windows-gnu`。
 
+构建 QNX 产物时不使用上述 Zig 打包命令，需使用厂商提供的 QNX SDP（软件开发平台）、匹配的工具链和目标系统库。
+
 脚本最后打印交付目录、压缩包和校验文件的位置。把压缩包复制到对应的目标系统解压。Linux 和 macOS 可按[快速开始](quickstart.md)运行；交叉打包在开发机上只检查交付内容和 SDK 离线编译。
 <!-- repository-only:end -->
 
-Windows GNU 的 C 库文件为 `someipx_sdk_c.dll`、供 GNU 链接器使用的导入库 `libsomeipx_sdk_c.dll.a` 和静态库 `libsomeipx_sdk_c.a`。使用 DLL 的应用需要在运行时找到它，例如将 DLL 放在应用的 EXE 旁边。Windows 命名管道尚未实现，守护进程只报告本地 IPC 不可用。下面的通信步骤适用于 Linux 和 macOS。
+Windows GNU 的 C 库文件为 `someipx_sdk_c.dll`、供 GNU 链接器使用的导入库 `libsomeipx_sdk_c.dll.a` 和静态库 `libsomeipx_sdk_c.a`。使用 DLL 的应用需要在运行时找到它，例如将 DLL 放在应用的 EXE 旁边。Windows 平台不支持本地守护进程 IPC，守护进程会报告本地 IPC 不可用；以下运行步骤适用于 Linux 和 macOS。
 
-QNX 属于 Tier 3：需要厂商提供的 QNX SDP（软件开发平台）、匹配的工具链和目标系统库，不使用这里的 Zig 打包命令。
+QNX 目标需结合厂商提供的 QNX SDP 从完整源码仓库构建。
 
 ### 编译和运行包内 Rust 示例
 
@@ -121,13 +123,13 @@ cc -std=c99 -pthread -I"$SDK_DIR/include" my_app.c \
   -o /tmp/my-app
 ```
 
-源文件可采用 [C 完整示例](api.md#c-完整示例)。包内部分 C 验证程序使用 C11 原子操作，编译那些程序时应改用 `-std=c11`。动态库为 macOS 的 `libsomeipx_sdk_c.dylib` 或 Linux 的 `libsomeipx_sdk_c.so`；静态链接时直接指定 `lib/libsomeipx_sdk_c.a`，还需按目标系统补充它依赖的系统库。
+源文件可采用 [C 完整示例](api.md#c-完整示例)。动态库为 macOS 的 `libsomeipx_sdk_c.dylib` 或 Linux 的 `libsomeipx_sdk_c.so`；静态链接时直接指定 `lib/libsomeipx_sdk_c.a`，还需按目标系统补充它依赖的系统库。
 
-在 C++17 工程中可直接包含 `include/someipx.hpp`（仅封装 C99 ABI，无需额外运行库，完整支持 `-fno-exceptions` 车规编译选项），也可同时包含由 `bin/someipx-gen --cpp-header` 生成的零外部依赖 C++17 RAII 数据类型编解码头文件（如 `examples/idl/generated/vehicle.hpp`，额外兼容 `-fno-rtti`，完整示例见 `examples/cpp_typed_codec_probe.cpp`）：
+在 C++17 工程中可直接包含 `include/someipx.hpp`（仅封装 C99 ABI，无需额外运行库，完整支持 `-fno-exceptions` 车规编译选项），也可同时包含由 `bin/someipx-gen --cpp-header` 生成的零外部依赖 C++17 RAII 数据类型编解码头文件（如 `examples/idl/generated/vehicle.hpp`，额外兼容 `-fno-rtti`，完整示例见 `examples/cpp_typed_codec.cpp`）：
 
 ```sh
 SDK_DIR="$(pwd)"
-c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_application_probe.cpp \
+c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_application.cpp \
   -L"$SDK_DIR/lib" -lsomeipx_sdk_c -Wl,-rpath,"$SDK_DIR/lib" \
   -o /tmp/cpp-app
 ```

@@ -4,9 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 someipx is a high-performance automotive Ethernet SOME/IP communication protocol stack and SDK implemented in Rust. It consists of a resident communication daemon (`someipxd`, also embeddable as a Rust library) and application libraries for Rust, C99, and header-only C++17 RAII.
 
-Applications connect to the daemon over lightweight local IPC. The daemon centrally manages host network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on application logic rather than raw socket handling or wire encoding.
-
-The current release is `v0.4.0`. This release separates the OS-independent protocol state machines into `someipx-protocol`, pins each domain shard to its own reactor thread, and enforces end-to-end resource budgets. Earlier Linux physical dual-host, vSomeIP interoperability, and TC8 Server results were measured on prior releases and have not yet been re-run on `v0.4.0`. Windows daemon local IPC, QNX, hardware HSMs, and target automotive ECU qualification remain outside the verified release scope.
+Applications connect to the daemon over lightweight local IPC. The daemon centrally manages node network sockets, the SOME/IP Service Discovery (SOME/IP-SD) state machine, connection multiplexing, SOME/IP-TP segmentation and reassembly, and TLS/DTLS secure channels. Application code stays focused on application logic rather than raw socket handling or wire encoding.
 
 ---
 
@@ -14,7 +12,7 @@ The current release is `v0.4.0`. This release separates the OS-independent proto
 
 - **First time trying someipx?** Follow the [Quick Start Guide](doc/en/user/quickstart.md) to run the daemon, consumer, and provider locally in minutes and observe service discovery and method calls.
 - **Integrating the SDK into an existing project?** See [Build & Installation](doc/en/user/README.md#build-and-installation).
-- **Writing application code?** Read the [Application API Reference (Rust & C)](doc/en/user/api.md) or [generate Rust, C99, and C++17 codecs from a single `.sidl` schema](doc/en/user/api.md#generating-rust-c99-and-cpp17-codecs-from-one-sidl-schema).
+- **Writing application code?** Read the [Application API Reference (Rust, C, and C++)](doc/en/user/api.md) or [generate Rust, C99, and C++17 codecs from a single `.sidl` schema](doc/en/user/api.md#generating-rust-c99-and-cpp17-codecs-from-one-sidl-schema).
 - **Configuring domains, endpoints, and security?** See the [Configuration Reference](doc/en/user/configuration.md) and validate effective settings offline with [`someipxctl config check`](doc/en/user/cli.md#offline-configuration-validation-before-deployment).
 - **Local direct transport for methods and events?** See [Local Direct Transport for Methods and Events](doc/en/user/runtime.md#local-direct-transport-for-methods-and-events).
 - **Troubleshooting failures or timeouts?** See [Symptom-Based Troubleshooting](doc/en/user/runtime.md#troubleshooting-by-symptom) and the [CLI Diagnostics Reference](doc/en/user/cli.md).
@@ -29,13 +27,13 @@ The current release is `v0.4.0`. This release separates the OS-independent proto
   - **Methods**: Request-Response (RR) and Fire-and-Forget (FF) calls with timeouts, cancellation, and late-reply isolation.
   - **Fields**: Any combination of Getter, Setter, and Notifier with server-side current-value caching and initial-value synchronization for new subscribers.
 - **Typed Serialization & Code Generation**: `someipx-gen` ([codegen source](crates/codegen/)) reads language-neutral `.sidl` schemas and shared `profiles.toml` wire rules to generate standalone Rust, C99, and zero-dependency header-only C++17 RAII (`--cpp-header`, `-std=c++17 -fno-exceptions -fno-rtti` safe) data-type codecs for cross-language messaging.
-- **End-to-End Protection (E2E)**: Configurable per method, event, or field ([E2E configuration](doc/en/user/configuration.md#enabling-end-to-end-protection-for-members)). Both Rust and C99 applications receive the business payload, per-frame check status, and optional continuous reception state-machine status.
+- **End-to-End Protection (E2E)**: Configurable per method, event, or field ([E2E configuration](doc/en/user/configuration.md#enabling-end-to-end-protection-for-members)). Both Rust and C99 applications receive the application payload, per-frame check status, and optional continuous reception state-machine status.
 - **High-Performance Transport Stack**:
   - UDP and TCP over unicast and multicast with configurable domain-level TCP keepalive / Linux `TCP_USER_TIMEOUT`, multicast hop limit (`multicast_ttl`), and Ethernet QoS (DSCP + Linux `SO_PRIORITY`);
   - **Transparent SOME/IP-TP Segmentation**: Automatic UDP fragmentation, optional inter-segment pacing (`tp_separation_time_us`, `PRS_SOMEIP_00731`), and out-of-order reassembly for large payloads, hiding network MTU details from applications.
 - **Automotive Network Security**: TLS over TCP and DTLS over UDP with mandatory certificate/identity/CRL verification, RFC 6347 stateless DTLS Cookie exchange (`DTLSv1_listen`) against spoofed UDP floods, OpenSSL 3 `OSSL_STORE` / PKCS#11 URI key loading, online certificate reload (`SIGHUP` / `someipxctl security reload`), and fail-closed handshakes ([security profiles](doc/en/user/configuration.md#4-security-profiles-security_profiles)).
 - **Multi-Application Collaborative Services**: Multiple independent local processes can cooperatively implement different methods and fields of the same service instance, presented externally as a single service provider.
-- **Runtime Diagnostics & Logging**: Read-only runtime state snapshots, zero-disk-I/O in-memory protocol flight recorder (`someipxctl events`), native `NOTIFY_SOCKET` (`sd_notify` `READY=1`/`STOPPING=1` and `CoreHealth`-coupled `WATCHDOG=1`) reporting, rotating structured logs, and microsecond-level stage latency sampling (`someipxctl trace`, with optional authorized `--include-direct`).
+- **Runtime Diagnostics & Logging**: Read-only runtime state snapshots, zero-disk-I/O in-memory protocol flight recorder (`someipxctl events`), native `NOTIFY_SOCKET` (`sd_notify` `READY=1`/`STOPPING=1` and runtime-health-coupled `WATCHDOG=1`) reporting, rotating structured logs, and microsecond-level stage latency sampling (`someipxctl trace`, with optional authorized `--include-direct`).
 
 ---
 

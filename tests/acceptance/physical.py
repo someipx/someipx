@@ -40,7 +40,7 @@ def c_case(run, nodes):
     for n in nodes:
         script = '''set -eu
 cd "$1"
-cc -std=c99 -pedantic -Wall -Wextra -Werror -O2 -pthread -I"$3" -Iexamples examples/c_typed_codec_probe.c examples/idl/generated/vehicle.c -L"$4" -lsomeipx_sdk_c -Wl,-rpath,"$PWD/$4" -o "$2"
+cc -std=c99 -pedantic -Wall -Wextra -Werror -O2 -pthread -I"$3" -Iexamples examples/c_typed_codec.c examples/idl/generated/vehicle.c -L"$4" -lsomeipx_sdk_c -Wl,-rpath,"$PWD/$4" -o "$2"
 case "$(uname -s)" in
   Darwin) otool -L "$2" ;;
   Linux) ldd "$2" ;;

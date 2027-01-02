@@ -22,7 +22,7 @@ namespace {
 
 void require(bool cond, const char* msg) {
   if (!cond) {
-    std::fprintf(stderr, "FAIL cpp_typed_codec_probe: %s\n", msg);
+    std::fprintf(stderr, "FAIL cpp_typed_codec: %s\n", msg);
     std::exit(3);
   }
 }

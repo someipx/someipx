@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 /* Typed C application demonstrating SOME/IP serialization -> someipx send -> receive -> deserialization. */
 #include "someipx.h"
-#include "c_probe_helpers.h"
+#include "c_example_helpers.h"
 #include "idl/generated/vehicle.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -24,7 +24,7 @@ static void pause_ms(long ms) {
 
 static void check(int ok, const char *what) {
     if (!ok) {
-        fprintf(stderr, "c_typed_codec_probe failure: %s\n", what);
+        fprintf(stderr, "c_typed_codec failure: %s\n", what);
         exit(3);
     }
 }

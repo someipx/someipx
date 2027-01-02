@@ -57,7 +57,7 @@ rust/target/debug/examples/application_provider /tmp/someipxd.sock /tmp/someipx-
 
 消费者收到服务可用通知后，订阅 Field，并调用方法 1、4、3、2。终端会显示 `submitted request`、`request ... response`、`sent (FF)`、`subscription: State(Active)` 和 `field value:` 等消息。回显请求的字节是 `hello`；Setter 写入 42，Getter 读取当前 Field 值。提供者还会每秒把 Field 更新为 7，因此通知值可能在 42 与 7 之间变化，输出顺序也取决于并发处理顺序。
 
-在终端三按 `Ctrl-C` 停止提供者，消费者会再次显示服务不可用。重新执行提供者命令后，消费者会取得新的服务令牌并重新订阅、发起调用；这是示例在每次服务可用通知中的业务逻辑，不是 SDK 重放旧调用。
+在终端三按 `Ctrl-C` 停止提供者，消费者会再次显示服务不可用。重新执行提供者命令后，消费者会取得新的服务令牌并重新订阅、发起调用；这是示例在每次服务可用通知中的应用逻辑，不是 SDK 重放旧调用。
 
 ## 5. 查看状态并停止
 
@@ -69,4 +69,4 @@ bin/someipxctl --socket /tmp/someipxd.sock status
 
 快照位于 JSON 的 `Ok.Snapshot.value`，包含 `core_ready`、`applications`、`resources`、`pending_calls` 和 `diagnostics`。结束时先在消费者终端按回车，再停止提供者，最后在 daemon 终端按 `Ctrl-C`。
 
-daemon 与应用会自动记录日志，位置和文件名规则见[运行与故障排查](runtime.md#日志与故障信息)。下一步可阅读[核心概念](concepts.md)、[应用 API](api.md)或[配置参考](configuration.md)。
+daemon 与应用默认将结构化单行日志输出到标准错误（`stderr`），日志格式、运行期动态调级与可选本地轮转文件配置见[运行与故障排查](runtime.md#日志与故障信息)。下一步可阅读[核心概念](concepts.md)、[应用 API](api.md)或[配置参考](configuration.md)。

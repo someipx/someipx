@@ -17,7 +17,7 @@ someipx 是一套面向车载环境的高性能 SOME/IP 通信协议栈与 SDK�
 
 1. **守护进程是网络协议状态的唯一管理者**：应用进程不直接操作网络套接字、不直接参与 SOME/IP-SD 的定时状态机，也不在本地缓存网络连接状态。所有协议报文的收发、重组、路由与多路复用均由守护进程统一负责。
 2. **资源由持有者管理**：守护进程管理控制会话、注册和集中通信。应用 SDK 管理本机直连、相应的在途调用及缓冲区。控制连接和直连分别处理断开事件。
-3. **分别表示各项通信状态**：“服务发现可用”、“底层传输就绪”、“订阅已收到确认”、“业务数据已送达”以及“调用已完成”是互相独立的通信状态，系统通过明确的事件分别表示，不用一个笼统的连接状态代替。
+3. **分别表示各项通信状态**：“服务发现可用”、“底层传输就绪”、“订阅已收到确认”、“应用数据已送达”以及“调用已完成”是互相独立的通信状态，系统通过明确的事件分别表示，不用一个笼统的连接状态代替。
 4. **恢复时区分进程与连接**：网络恢复沿用仍有效的应用意图。守护进程重启后，应用重新建立控制会话并注册方法。历史调用和未确认的回复不会自动重发。
 5. **协议核心逻辑与操作系统边界分离**：协议编解码（`crates/wire`）与确定性协议状态机（`crates/protocol`）均为纯 Rust 实现，不依赖任何操作系统 API、套接字、全局时钟或异步运行时，可在真实守护进程、离线虚拟时钟仿真与有状态模糊测试中共用同一份状态机实现。
 6. **所有队列与缓冲区均设固定容量上限**：网络帧缓冲、IPC 队列、回调调度通道、重组缓冲区与日志队列都有明确的容量上限。过载时直接拒绝新数据（如返回 `ResourceExhausted` 或发送丢失告警），防止内存无限增长（即背压保护）。
@@ -29,10 +29,10 @@ someipx 是一套面向车载环境的高性能 SOME/IP 通信协议栈与 SDK�
 ### 2.1 进程与组件划分
 
 - **`someipxd` 守护进程**：系统后台核心（同时通过 `someipx_daemon::DaemonBuilder` 支持库模式嵌入宿主进程，并原生支持 Unix `NOTIFY_SOCKET` `sd_notify` 就绪通知），负责配置加载校验、本地 IPC 服务端、SOME/IP-SD 服务发现、网络套接字复用、TP 传输分片重组、TLS/DTLS 安全通道维护以及运行指标统计。
-- **`someipxctl` 命令行工具**：离线校验配置、获取守护进程的运行状态快照、导出零磁盘 I/O 内存协议事件回放（`events`）、在不改动应用代码的情况下对指定方法调用做微秒级分段耗时采样（`trace`），并在通过进程 UID 校验后重载证书、热调日志级别或按域暂停/恢复通信。
+- **`someipxctl` 命令行工具**：离线校验配置、获取守护进程的运行状态快照、导出零磁盘 I/O 内存协议事件回放（`events`）、在不改动应用代码的情况下对指定方法调用做微秒级分段耗时采样（`trace`），并在通过进程 UID 校验后重载证书、运行期动态调整日志级别或按域暂停/恢复通信。
 - **Rust SDK（`someipx-sdk`）**：面向 Rust 应用开发者的异步与阻塞 API，以 `Application` 为核心统一封装底层的 IPC 通信、本机直连、E2E 保护与内部调度。
-- **C / C++ SDK（`someipx-sdk-c`）**：面向 C/C++ 开发者的 C99 标准类型化头文件（`include/someipx.h`）、零依赖 C++17 RAII 头文件封装（`include/someipx.hpp`，兼容 `-fno-exceptions`）与动态库/静态库，只传递原始字节流，不解析业务数据结构。
-- **代码生成器（`someipx-gen`）**：根据 `.sidl` 接口定义与序列化规范表，分别为 Rust 与 C99 生成类型化编解码代码。
+- **C / C++ SDK（`someipx-sdk-c`）**：面向 C/C++ 开发者的 C99 标准类型化头文件（`include/someipx.h`）、零依赖 C++17 RAII 头文件封装（`include/someipx.hpp`，兼容 `-fno-exceptions`）与动态库/静态库，只传递原始字节流，不解析应用数据结构。
+- **代码生成器（`someipx-gen`）**：根据 `.sidl` 接口定义与序列化规范表，分别为 Rust、C99 与零依赖 C++17 RAII（`.hpp`，兼容 `-fno-exceptions -fno-rtti`）生成类型化编解码代码。
 
 下图从运行视角展示进程边界与通信路径：应用进程之间符合条件时直接通过 `socketpair` 收发，不经守护进程转发；其余控制请求、字段和远端通信统一经由 `someipxd` 守护进程处理。
 
@@ -46,7 +46,7 @@ someipx 是一套面向车载环境的高性能 SOME/IP 通信协议栈与 SDK�
 
 | crate 路径 | 核心职责与边界 |
 | --- | --- |
-| `crates/wire` | 纯 Rust 实现的 SOME/IP 与 SOME/IP-SD 报文编解码、基础类型编解码、TP 重组逻辑与字节上限记账，不依赖操作系统 |
+| `crates/wire` | 纯 Rust 实现的 SOME/IP 与 SOME/IP-SD 报文编解码、基础类型编解码、TP 重组逻辑、E2E 保护原语（`crates/wire/src/e2e/`）与字节上限记账，不依赖操作系统 |
 | `crates/protocol` | 纯 Rust 协议核心状态机（仅依赖 `someipx-wire`）：微秒/纳秒单调时间、协议身份，以及 SOME/IP-SD、服务与令牌、共享订阅、提供端 Field、方法调用、出站关联和本机直连状态机，供守护进程、SDK、离线仿真与模糊测试共用 |
 | `crates/sim` | 仅供测试与模糊测试使用的离线仿真框架（虚拟时钟、多节点世界与有界并发模型），不进入产品 crate 的常规依赖 |
 | `crates/codegen` | `.sidl` 数据定义与 `profiles.toml` 规则解析，生成 Rust、C99 与 C++17 RAII 类型编解码器 |
@@ -66,7 +66,7 @@ someipx 是一套面向车载环境的高性能 SOME/IP 通信协议栈与 SDK�
 
 ### 3.1 控制会话与直连的生命周期
 
-守护进程用启动标识、会话编号和递增的连接编号区分每次接入。服务访问令牌（`ServiceToken`）表达应用对服务的使用权。在 Unix 上，只有一个本机提供者负责服务且双方都是本机应用时，普通请求响应、单向方法和事件（含启用端到端保护的成员）会自动建立直连。字段、协作服务、远端服务、建连首包窗口和非 Unix 平台继续走守护进程的集中数据通道。
+守护进程用启动标识、会话编号和递增的连接编号区分每次接入。服务访问令牌（`ServiceToken`）表达应用对服务的使用权。在 Unix 上，只有一个本机提供者负责服务且双方都是本机应用时，普通请求响应、单向方法和事件（含启用端到端保护的成员）会自动建立直连。字段、协作服务、远端服务、建连首包窗口和非 Unix 平台走守护进程的集中数据通道。
 
 守护进程校验控制与数据通道的对端内核身份（`uid`、`gid`、`pid` 与 `instance_token`）、服务完整性及方法归属。启动时使用操作系统密码学安全随机源（CSPRNG）生成非零 `boot` 标识，防止重启后产生可预测的会话标识。直连授权只在当前控制会话内有效；当安装了 `Authorizer` 策略时，默认拒绝所有本机直连授权（fail-closed），仅在策略通过 `authorize_direct` 并核验双方内核 `PeerIdentity` 后下发 Unix 流套接字对，且更换策略会立即撤销已签发的直连授权。
 
@@ -80,7 +80,7 @@ someipxd 按网络域、服务、实例、主版本和方法编号管理处理�
 
 发布方把已经直接发给本机订阅者的订阅句柄随事件交给守护进程，守护进程跳过这些句柄，只向其他本机订阅者和网络再发一次。直接发送路径不等待逐条确认。没有直连授权时仍按集中路径发布。字段通知始终沿用集中处理。
 
-授权可能先于服务令牌的创建结果到达 SDK。调用端通过 `DirectSubmitCore` 决定是否直连：尚未提交且未推进 E2E 状态时遇到关闭或排空可安全回退集中路径；一旦提交或已推进 E2E 状态，连接失效直接失败且不重放。回复帧头到达时将等待记录切入 `Claimed` 态，在释放提交锁后完成 E2E 校验与结果字节预留，期间超时、取消、强制撤权和断连仍能立即终止该调用；只有最终提交确认调用仍有效时才步进一次 E2E 状态机并交付结果。共享通道上的授权排空或主动释放令牌时，写任务会在同代次已排队 FF 帧全部写出后，在帧边界按序发送 24 字节的 `DirectMessage::GrantDrained` 帧（不与业务数据争用发送队列或字节额度），使提供端准确回收槽位且无需固定等待定时器；向守护进程上报 `DirectDetach` 若遇临时过载，由每会话单一有界重试任务重试并在断连时清空。提供端通过 `DirectProviderCore` 执行请求去重、取消窗口、对端普通排空与强制撤权校验；即使底层连接已关闭，若仍有已接收的排队 FF 任务在执行，强制撤权、方法注销、服务撤回或控制断连仍能定位对应授权代次并拦截未执行的任务。停止提供、撤权或失联时，SDK 关闭对应入口并向未完成调用交付失败结果。
+授权可能先于服务令牌的创建结果到达 SDK。调用端通过 `DirectSubmitCore` 决定是否直连：尚未提交且未推进 E2E 状态时遇到关闭或排空可安全回退集中路径；一旦提交或已推进 E2E 状态，连接失效直接失败且不重放。回复帧头到达时将等待记录切入 `Claimed` 态，在释放提交锁后完成 E2E 校验与结果字节预留，期间超时、取消、强制撤权和断连仍能立即终止该调用；只有最终提交确认调用仍有效时才步进一次 E2E 状态机并交付结果。共享通道上的授权排空或主动释放令牌时，写任务会在同代次已排队 FF 帧全部写出后，在帧边界按序发送 24 字节的 `DirectMessage::GrantDrained` 帧（不与应用数据争用发送队列或字节额度），使提供端准确回收槽位且无需固定等待定时器；向守护进程上报 `DirectDetach` 若遇临时过载，由每会话单一有界重试任务重试并在断连时清空。提供端通过 `DirectProviderCore` 执行请求去重、取消窗口、对端普通排空与强制撤权校验；即使底层连接已关闭，若仍有已接收的排队 FF 任务在执行，强制撤权、方法注销、服务撤回或控制断连仍能定位对应授权代次并拦截未执行的任务。停止提供、撤权或失联时，SDK 关闭对应入口并向未完成调用交付失败结果。
 
 守护进程通过 `DirectDetach` 通知仍然在线的对端。SDK 发现直连断开后，也通过控制通道通知守护进程收回授权。显式延迟回复只有在调用方预留结果容量并提交结果后才确认成功，自动回复无需额外确认。
 
@@ -95,7 +95,7 @@ someipxd 按网络域、服务、实例、主版本和方法编号管理处理�
 | 主动释放、撤销或正常停止 | 关闭本端入口并结束等待。对端通过控制通知或套接字关闭感知撤销 |
 | 守护进程恢复 | 创建新控制会话，重新核验身份和权限。旧调用不重放 |
 
-SDK 重连后按本地保留的注册记录恢复普通方法、Field（随 `RegisterField` 一并恢复本地缓存的最新值，不把 Field Setter 重复注册为普通方法）和仍在提供的服务。提供端 SDK 通过 `someipx_protocol::field::ProviderFieldTracker` 为每个本地注册的 Field 分配单调本地注册代次（`FieldRegistrationId`）和提交序号（`FieldSeq`），并维护对应的最新已确认业务值缓存（覆盖初始值、`publish_field` 更新以及 Setter 成功提交的结果），使新守护进程的 Field 缓存和订阅者在重连后同步恢复；重连时原注册代次保持不变并重新绑定新的守护进程句柄，重连前旧句柄对应的迟到确认会被拒绝，旧调用也不重放。只有会话有效且本地注册未发生变化时，才保存新句柄。调用方需要重新获取令牌。
+SDK 重连后按本地保留的注册记录恢复普通方法、Field（随 `RegisterField` 一并恢复本地缓存的最新值，不把 Field Setter 重复注册为普通方法）和仍在提供的服务。提供端 SDK 通过 `someipx_protocol::field::ProviderFieldTracker` 为每个本地注册的 Field 分配单调本地注册代次（`FieldRegistrationId`）和提交序号（`FieldSeq`），并维护对应的最新已确认应用值缓存（覆盖初始值、`publish_field` 更新以及 Setter 成功提交的结果），使新守护进程的 Field 缓存和订阅者在重连后同步恢复；重连时原注册代次保持不变并重新绑定新的守护进程句柄，重连前旧句柄对应的迟到确认会被拒绝，旧调用也不重放。只有会话有效且本地注册未发生变化时，才保存新句柄。调用方需要重新获取令牌。
 
 ---
 
@@ -120,7 +120,7 @@ SDK 重连后按本地保留的注册记录恢复普通方法、Field（随 `Reg
 
 ### 5.2 整体就绪（All-or-Nothing）与服务状态机
 
-域内服务的注册状态、本地协作完整性、可用性与服务令牌均由 [ServiceRegistry](../crates/protocol/src/service.rs) 维护，对外网络 Offer 资格由 [NetworkOfferTracker](../crates/protocol/src/offer.rs) 单独判定，报文的定时发送由 `SdMachine` 负责。`DomainShard` 仅保存会话引用、Field 载荷、配额凭证和发布通知通道，不再维护重复的协议索引。
+域内服务的注册状态、本地协作完整性、可用性与服务令牌均由 [ServiceRegistry](../crates/protocol/src/service.rs) 维护，对外网络 Offer 资格由 [NetworkOfferTracker](../crates/protocol/src/offer.rs) 单独判定，报文的定时发送由 `SdMachine` 负责。`DomainShard` 仅保存会话引用、Field 载荷、配额凭证和发布通知通道，不重复维护协议索引。
 
 - **独立生命周期隔离**：状态机分别维护注册句柄（`HandleId`）、单提供者提供周期（`ProvidePeriod`）、本地协作完整周期（`LocalOfferPeriod`）、服务令牌代次（`ServiceIncarnation`）、远端使用周期（`RemoteInterestPeriod`）、服务订阅周期（`SubscriptionPeriod`）与共享事件组需求周期（`EventgroupDemandPeriod`），避免无关变更互相干扰。
 - **本地完整性与网络就绪分离**：应用调用 `offer_service()` 允许先于能力注册；同一域、服务、实例、主版本下每个 Method、Event、Field 仅允许单一处理者，并发注册冲突失败不影响已有状态。只有活跃本地提供者能补齐本地协作服务；当全部必需 Method 已注册且全部必需 Field 已有初值时，服务进入 `LocalOfferPeriod`。网络端点暂时失效或域暂停只影响 `NetworkOfferTracker` 的对外广播，不中断本地提供周期；无关成员退出或已初始化 Field 的正常值更新不会触发多余的网络撤回。网络域临时离线时保留在用服务的 `ServiceIncarnation`，恢复在线后若最后一个提供者撤回，再推进新的代次。
@@ -143,7 +143,7 @@ SOME/IP-SD 的协议状态与定时决策位于不依赖操作系统的 `SdMachi
 - **传输驱动**：`DiscoveryDriver`（`crates/transport/src/discovery.rs`）负责套接字 I/O、可读写等待、延迟抽样、错误映射、限频日志和关闭排空。守护进程同步完整配置与就绪快照，并在入站请求准入和出站写入前排空待接受的 TCP 连接。
 - **混合传输通知撤销**：事件桥接通过 `ProviderSubscriptionDeps` 将事件与 Field 初值绑定到订阅注册与写通道；任一存活标志撤销时，排队任务立即失效并唤醒挂起写入，共享目标上的其他有效参与者不受影响。已接纳的 TP 分片保持提交，取消进行中的 DTLS 写入时结束对应会话。
 - **连接所有权与接管上限**：`GatewayRegistry`（`crates/daemon/src/async_gateway.rs`）按 `(peer, transport)` 跟踪存活写入任务。新连接接管服务后，同对端和传输下的旧写入任务会将该服务键记入 `superseded`，即使新连接随后退出，迟到刷新也不能恢复被接管的服务（同一写入任务的其他服务不受影响）。当历史键数超过 4,096 或域名总字节超过 128 KiB 时，旧写入任务主动退出并释放历史集合。
-- **关闭 SD 时的零绑定路径**：未配置 SD 的静态网络域不创建 `DiscoveryDriver` 也不绑定 SD 套接字（保留端口为 `0` 的 `static_control` 诊断项），静态订阅与事件发布完全由事件桥和业务端点承担。
+- **关闭 SD 时的零绑定路径**：未配置 SD 的静态网络域不创建 `DiscoveryDriver` 也不绑定 SD 套接字（保留端口为 `0` 的 `static_control` 诊断项），静态订阅与事件发布完全由事件桥和数据端点承担。
 
 ---
 
@@ -154,7 +154,7 @@ SOME/IP-SD 的协议状态与定时决策位于不依赖操作系统的 `SdMachi
 - **事件组映射与混合传输保持**：目标 Eventgroup 仅根据应用显式选择的 Event ID 推导，不因同组其他成员同时属于别组而扩大订阅范围。混合传输 Eventgroup 在最后一个本地消费者离开前保留所需的全部传输端点和安全关联。
 - **多应用共享订阅与连续事件组需求周期**：多个本地应用共享同一物理网络订阅，收到网络通知后在守护进程内分发给活跃订阅者。`ServiceRegistry` 按服务维护紧凑的每事件组需求表（`group_demands`），优先依据 `ConfigStore` 同步的有效事件组映射（无配置覆盖时回退到会话声明）：需求从 0 增至非零时开启新的 `EventgroupDemandPeriod`，降至 0 时结束。需求持续非零期间在同组内增删事件或消费者（如 `A → A+C → C`）不会切断周期，也不会发送多余的 `StopSubscribe`；一旦出现零需求空窗后重订（`A → 空 → A`），周期立即递增。若有效配置晚到、替换或移除，系统同步收缩失效事件组并对新增组做注册预算检查：共享索引成本归属事件组生命周期而非首个订阅者，预算不足时受影响句柄记为 `Rejected` 并排除出订阅意图和通知分发，待容量释放后可恢复。
 - **预确认样本隔离与重订保护**：`SdMachine` 为每次消费端订阅维护单调 `SdSubscriptionGeneration` 和每次尝试递增的 `SdSubscriptionAttempt`，只有新 `Subscribe` 实际发出且仍在有效等待 ACK 时才允许接收预确认样本（NACK、无效 ACK、TTL 过期、对端丢失、新 Offer 取代或已转 `Active` 后立即关闭）。事件桥接等待旧 `StopSubscribe` 发送完成后才发起新 `Subscribe`（发送受限时经有界 `pending_unsubscribes` 重试）。`ConsumerGroupLedger` 将每条待确认样本绑定到接收时的存活消费者集合与对应尝试编号，一旦尝试被取代或接收者清空即立刻丢弃并释放载荷，防止旧周期或退订空窗的样本污染同组其他消费者，同时允许新订阅发出后 ACK 之前的合法初值送达。
-- **确认地址与事件接收地址隔离**：SD Endpoint Option 允许客户端指定订阅确认（ACK/NACK）的接收端点，但提供端不会盲目向任意指定地址转发业务事件。提供端会依据报文实际来源 IP 与本域允许的备用订阅地址列表校验所有目标端点；使用服务端固定组播分发时，忽略客户端请求的组播地址。
+- **确认地址与事件接收地址隔离**：SD Endpoint Option 允许客户端指定订阅确认（ACK/NACK）的接收端点，但提供端不会盲目向任意指定地址转发应用事件。提供端会依据报文实际来源 IP 与本域允许的备用订阅地址列表校验所有目标端点；使用服务端固定组播分发时，忽略客户端请求的组播地址。
 - **对端重启与重建恢复**：识别到对端重启时，守护进程先清除该服务的旧接收端点与 Field 初值缓存，再接纳新的 Offer；需要继续订阅的服务会等待新端点就绪后再发出携带有效接收端口的 Subscribe 报文。
 - **ACK 校验、初值义务与容量恢复**：动态订阅必须收到网络对端合法的 ACK 报文后才转为 `Active`。`ConsumerGroupLedger` 统一限制每个服务与传输接收器最多缓存 32 条待确认样本，以及 2 MiB 静态缓存（每项另计 128 B）或 8 MiB 动态 Field 恢复缓存；超限时只拒绝受影响消费者并在新样本到达后自动恢复，不影响无关订阅。提供端通过 `ProviderInitialTracker` 仅重试失败的动态 Field 初值通知并在退订或撤回时立即清理，对静态订阅按 `PublicationOrigin` 去重；本地协作服务恢复就绪时也会向当前订阅者补发一次最新 Field 初值。
 - **连续订阅恢复的回复顺序**：收到包含 StopSubscribe 的单播消息时，先尝试发送已经排队的回复，再处理其中的退订。这样连续的退订与重新订阅不会仅因批量收包而把原本能正常发出的 ACK 变成 NACK；写入受阻时仍会校验注册编号，防止旧确认或旧初值误挂到新订阅上。
@@ -167,8 +167,8 @@ SOME/IP-SD 的协议状态与定时决策位于不依赖操作系统的 `SdMachi
 方法调用分为请求-响应（Request-Response / RR）和单向调用（Fire-and-Forget / FF）。集中转发、远端出站、SDK 集中等待与本机直连共用 [crates/protocol/src/call.rs](../crates/protocol/src/call.rs) 和 [crates/protocol/src/outbound.rs](../crates/protocol/src/outbound.rs) 中的纯协议状态机，将路由准入、发送进度、终态判定、结果交付与提供端执行分别由各自模块维护：
 
 - **单一结果与截止边界**：四条调用路径共用 `CallSlotState` 确保一次调用只产生一个最终结果，并统一按 `now >= deadline` 判超时（禁止迟到响应覆盖超时）。守护进程分片内由 `CentralizedCallTable`（含取消索引与到期最小堆）和 `SessionCallAdmission`（4,096 序号滑窗与早到取消表）管理集中调用；SDK 侧由 `SdkWaitTable` 管理集中等待和直连超时；直连调用由 `DirectSubmitCore` 按 `(generation, operation_id)` 管理，在回复帧头解码后将等待记录转为 `Claimed` 态，在锁外执行 E2E 校验与结果容量预留，期间超时、取消、强制撤权与断连均保持终止优先权，只有最终提交确认仍有效时才单次步进 E2E 状态机并交付结果（显式延迟回复在提交成功后才回发 `Accepted` 确认）。直连单帧与批量发送均在首字节写出前统一校验截止时间与同代撤权，过期或被撤权的零字节 FF 直接返回失败且不发包，已部分写出的帧补齐帧边界以保护共享通道上的其他授权，提供端排空完全以 `GrantDrained`、EOF 或强制撤权收尾。控制连接断开时结束所有未完成的直连调用。
-- **远端出站时序、纪元轮转与 Client ID 隔离**：`OutboundAssociationCore` 以纳秒级单调时间 `FineMonoTime` 校验 `written_at <= received_at`，阻止同微秒内早到响应误完成调用，并隔离未发完或来自旧 TCP/UDP 连接的迟到响应。Session ID 回绕（`65535 -> 1`）或 Ordinary Profile E2E 流数达到 4,096 上限时触发传输纪元轮转并隔离退役 UDP 套接字；`ClientIdLedger` 对释放的 UDP/DTLS Client ID 执行单调时钟冷却（TCP/TLS 立即回收）。
-- **远端代理与 FF 语义**：本地 FF 在准入后直接完成；远端代理 FF 在底层发送完成时结束，不等待业务回复。远端代理 RR 响应直接交付守护进程调用表，无需额外代理确认。
+- **远端出站时序、纪元轮转与 Client ID 隔离**：`OutboundAssociationCore` 以纳秒级单调时间 `FineMonoTime` 校验 `written_at <= received_at`，阻止同微秒内早到响应误完成调用，并隔离未发完或来自旧 TCP/UDP 连接的迟到响应。Session ID 回绕（`65535 -> 1`）或普通 Profile E2E 流数达到 4,096 上限时触发传输纪元轮转并隔离退役 UDP 套接字；`ClientIdLedger` 对释放的 UDP/DTLS Client ID 执行单调时钟冷却（TCP/TLS 立即回收）。
+- **远端代理与 FF 语义**：本地 FF 在准入后直接完成；远端代理 FF 在底层发送完成时结束，不等待应用回复。远端代理 RR 响应直接交付守护进程调用表，无需额外代理确认。
 - **统一回复头校验与 E2E 超时步进**：集中路径、SDK 集中接收与直连回复共用 `validate_reply_header` 执行 `PRS_SOMEIP_00191` / `PRS_SOMEIP_00901..00903` 校验，区分普通响应（`RESPONSE`）与扩展错误（`ERROR`，禁止携带 `E_OK`），并统一拒收内部错误码 `E_TIMEOUT` 与 `E_NOT_REACHABLE`。启用 E2E 时，超时通过 `StepNoNewDataOnce` 确保本地状态机仅步进一次 `NoNewData`，取消、断连与迟到响应绝不二次步进。
 
 ---
@@ -178,7 +178,7 @@ SOME/IP-SD 的协议状态与定时决策位于不依赖操作系统的 `SdMachi
 Field 结合了状态存储与事件通知，集中侧的提交资格与发布原点由 `ServiceRegistry` 判定，提供端 SDK 侧的注册代次与恢复缓存由 `ProviderFieldTracker`（[crates/protocol/src/field.rs](../crates/protocol/src/field.rs)）维护，载荷存储与 E2E 保护在运行态和 SDK 执行：
 
 - **Getter**：未启用 E2E 的 Field 由守护进程直接从当前注册对应的集中缓存回复，不唤醒应用线程；启用 E2E 的 Field Getter 路由到提供端 SDK，由 SDK 校验请求并保护本地最新已确认缓存值后回复。
-- **Setter 与两类失效区分**：Setter 按注册句柄串行占用单一在途槽位；超时、取消、业务拒绝、长度非法或资源不足时保留原值。`complete_field_setter` 明确区分两类情况：若该 Field 注册本身已注销或重注册，迟到完成返回 `DoNotCommit` 且不修改新注册；若仅因其他协作成员暂时退出导致本地完整 Offer 中断、而该 Field 注册仍有效，则返回 `CommitSilent` 保存新值且暂不广播，待完整 Offer 恢复后再向订阅者补发一次最新初值。
+- **Setter 与两类失效区分**：Setter 按注册句柄串行占用单一在途槽位；超时、取消、应用拒绝、长度非法或资源不足时保留原值。`complete_field_setter` 明确区分两类情况：若该 Field 注册本身已注销或重注册，迟到完成返回 `DoNotCommit` 且不修改新注册；若仅因其他协作成员暂时退出导致本地完整 Offer 中断、而该 Field 注册仍有效，则返回 `CommitSilent` 保存新值且暂不广播，待完整 Offer 恢复后再向订阅者补发一次最新初值。
 - **提供端恢复缓存与跨重启隔离**：`ProviderFieldTracker` 为每次本地 `register_field` 分配单调 `FieldRegistrationId`，并在每次控制连接附着、断开和重连时递增 `SessionBindingId`。每次 `publish_field`、排队 `publish_event` 和 Setter 提交均绑定具体控制连接与 `SessionBindingId`：断连期间禁止提交，即使重启后的守护进程分配了相同的数字句柄，旧会话排队中的发布和迟到确认也会因绑定代次失配被拒绝，不会污染新会话或新消费者，同时保留已确认的本地值跨重连恢复。
 - **Notifier**：每次发布捕获 `(registration_handle, ProvidePeriod, LocalOfferPeriod)` 构成的 `PublicationOrigin`，防止停止提供或 Offer 周期切换后旧发布跨周期发送。E2E 保护由提供端 SDK 对每次发布计算一次，各目标共享同一受保护载荷。
 
@@ -187,7 +187,7 @@ Field 结合了状态存储与事件通知，集中侧的提交资格与发布�
 ## 9. 传输机制与自动分片（SOME/IP-TP）
 
 - **自动 TP 分片与重组**：
-  - 基于 UDP/DTLS 的通信在协议栈内部自动支持 SOME/IP-TP。当应用提交的业务载荷不超过 1400 字节时（DTLS 按安全加密开销相应收紧），直接作为单数据报发送；超出直接承载边界时，底层自动按每片 1392 字节分段（非末段按 16 字节对齐）。
+  - 基于 UDP/DTLS 的通信在协议栈内部自动支持 SOME/IP-TP。当应用提交的载荷不超过 1400 字节时（DTLS 按安全加密开销相应收紧），直接作为单数据报发送；超出直接承载边界时，底层自动按每片 1392 字节分段（非末段按 16 字节对齐）。
   - 重组器只交付收齐的载荷。顺序重组在分配前按缓冲区完整容量加 128 字节管理开销预留额度。若按上一条消息长度预分配或按倍数扩容时额度不足，则按当前已收数据所需的最小容量重试。后续分片优先复用已计费空间。转入乱序存储或交付完整载荷前，先收缩缓冲区，再释放对应额度。乱序存储按实际保留的数据量和每片 128 字节管理开销计费，偏移量不影响计费。交付后，载荷额度随最后一个引用或切片释放。
   - 重组器记录最早的超时时刻，在到期前收到普通报文或分片时不必扫描全部重组表。按协议约定（`PRS_SOMEIP_00742` 与 `PRS_SOMEIP_00750`），同一来源、客户端与方法在同一时刻只保留当前正在重组的 Session ID；若前一份消息尚未收齐就收到新的 Session ID，旧数据会被丢弃，并记入 `network.tp` 日志与 `tp_session_superseded` 指标。TP 重组表与运行时指标表使用的快速哈希构建器（`FastBuildHasher`）在实例化时从系统随机源取独立 64 位种子并执行 Murmur3 `fmix64` 终结混淆，避免攻击者利用固定种子构造哈希碰撞（HashDoS）。应用始终提交和接收完整数据，无需关心网络 MTU。
   - 发送端支持在网络域、服务（`[[services]]` / `[[remote_services]]`）以及 UDP/DTLS 成员（`methods` / `events`）上逐级配置 `tp_separation_time_us`（`0..=1_000_000` 微秒，生效优先级 `member > service > domain`，纯 TCP/TLS 服务或成员显式设置时拒绝，对应 `PRS_SOMEIP_00731`）：片间节流作为用户态按报文分片执行的发送策略而非内核套接字属性，因此共享同一 UDP/DTLS 物理端口或客户端关联的不同服务/成员允许拥有各自独立的间隔值；为 `0` 时维持全速发送并在 Linux 上使用 `sendmmsg` 批量提交，大于 `0` 时在相邻分片间将当前慢速报文挂起等待（截止时间与取消状态感知），期间同一逻辑流（服务端按 `(target, service_id, method_id)`、客户端按 `(service_id, method_id)`）的后续报文按 FIFO 串行排队（遵守 `PRS_SOMEIP_00742` / `00750` 防止同五元组 TP Session 分片交错覆盖或同事件大小包乱序），而不同服务、成员或目标端点的 `0 µs` 全速报文仍立即发送、互不阻塞。
@@ -195,14 +195,14 @@ Field 结合了状态存储与事件通知，集中侧的提交资格与发布�
   - 已连接的 UDP 接收任务跨批次累计数据报数量。短读后下一次读取仍可能立即成功，因此每次读取都受剩余额度限制；本轮含 TP 时保持在 `recvmmsg` 批量接收路径。累计处理 16 个数据报（本轮含 TP 时为 24 个）后主动让出执行机会，使同一工作线程上的 IPC 写任务有机会排空会话队列。
   - 同一工作线程有多条出站 UDP 关联时，可按轮询将接收与 TP 重组分发到其他工作线程。只有接收线程监听套接字可读事件。域工作线程在连接截止时间内收到套接字注册成功的确认后，才将关联标记为就绪。任务无法分发时，域工作线程在本地注册套接字并负责收发。注册失败、确认通道关闭或等待超时均使本次连接建立失败。关联关闭或守护进程停止时，接收任务退出。
 - **明文 UDP/TCP 空闲直接发送与批量收发**：
-  - 此前分流出站 UDP 关联为了避免在域工作线程重复注册可读事件（`EPOLLIN`），不持有域本地的 `tokio::net::UdpSocket`，导致空闲小包直接发送和 Linux `sendmmsg` 分片批量发送仅在本地接收关联生效。现在本地接收与分流接收两种出站 UDP 关联共用同一套发送句柄（本地持 `Rc<tokio::net::UdpSocket>`，分流持未注册可读事件的非阻塞 `Rc<std::net::UdpSocket>`），发送路径与接收线程归属解耦：
+  - 本地接收与分流接收两种出站 UDP 关联共用同一套非阻塞发送句柄（本地接收关联持 `Rc<tokio::net::UdpSocket>`，分流接收关联持未注册可读事件 `EPOLLIN` 的非阻塞 `Rc<std::net::UdpSocket>`），发送路径与接收线程归属解耦，两类关联均支持空闲小包直接发送和 Linux `sendmmsg` 分片批量发送：
     - **小包直接发送条件**：发送任务空闲、发送队列为空、且载荷不超过 1400 字节并在单包预算内时，两种关联均直接执行非阻塞发送。等待连接建立完成后、非阻塞直接发送前以及套接字等待可写（`writable().await`）返回后实际发送前都会重新检查请求截止时间，已过期的 RR/FF 请求不会发出并直接返回超时（单个请求超时不关闭共享物理关联）；正常发送前记录单调时间戳，避免其他工作线程更早收到对端响应而误判为提前响应。若返回 `WouldBlock`，转入既有有界发送队列；分流关联仅在首次 `WouldBlock` 时按需向域工作线程注册仅关注可写事件（`Interest::WRITABLE`）的 `AsyncFd`，始终不注册可读监听。发送队列已有积压或存在片间节流任务时，新报文一律按序入队，不插队。
     - **Linux TP 批量发送条件**：`someipx_transport::datagram::try_send_segments` 通过统一的非阻塞描述符抽象同时支持 `tokio::net::UdpSocket` 与 `std::net::UdpSocket`，共用一份 `sendmmsg(2)` 实现。当 `tp_separation_time_us == 0` 且待发 TP 报文包含多个分片时，两种关联均按每批最多 24 片批量提交，在 24 片边界主动让出执行机会；遇到部分成功时按实际发送片数推进偏移，遇到 `WouldBlock` 时回退到单片可写等待后再继续批量发送，不重复发送已提交分片。
     - **纪元轮转与释放**：分流关联的临时源端口在 Session ID 回绕轮转时同样通过该句柄保留隔离窗口，且不引入事件循环监听；关联事件循环将最早的旧端口隔离到期时间纳入既有定时器计算，即使关联此后完全空闲、无新请求或通知，旧套接字也会在隔离期满后按时释放；连接关闭或故障重建时释放写句柄、按需注册的可写描述符并关闭事件通道，使对端工作线程上的接收任务退出。
   - 明文 TCP 请求和响应在发送队列空闲时同样优先使用 `Rc<TcpStream>` 执行非阻塞多段直接写出，部分写出时仅将剩余尾片按序入队。UDP 接收端在 Linux 上通过 `recvmmsg` 单次最多批量读取 16 个数据报，对单报文数据报直接从接收缓冲解析头部、不额外拷贝；服务端在 Linux 上发送 UDP TP 分段（`tp_separation_time_us == 0` 时）及发往多个目标的单包 UDP 通知时同样通过 `sendmmsg` 批量提交。
-- **UDP 诊断**：业务套接字接入时回读缓冲区并按平台记账规则判定是否受限。Linux 在生成连接快照时读取 `SO_MEMINFO` 的 `SK_MEMINFO_DROPS`，前后核对 `SO_COOKIE`，避免描述符复用导致误报。诊断不持有套接字，不依赖丢包后再次收包。
-- **业务套接字缓冲区、TCP 死链检测、组播跳数与以太网 QoS**：守护进程在绑定 UDP/DTLS 业务套接字时应用域的缓冲区设置，避免短时 TP 突发完全依赖系统默认的小队列；DTLS 握手沿用该套接字的设置。TCP/TLS 在监听或主动连接之前设置缓冲区，供 TCP 握手协商接收窗口。macOS 可能在 TCP 握手期间改变缓冲区大小，因此建立连接后、交换业务数据或开始 TLS 握手前，会再次应用显式配置。配置预留失败不会修改已发布的套接字。内核套接字缓冲与协议层的共享字节上限分别管理。域级 `tcp_keepalive` 对服务端 `accept` 连接与客户端连接统一应用保活探测（`idle_secs`、`interval_secs`、`probes`）以及可选的 Linux `TCP_USER_TIMEOUT`（`user_timeout_ms`，非 Linux 明确返回 `Unsupported`）；域级 `multicast_ttl`（`1..=255`）统一作用于 SD 与 UDP/DTLS 套接字的 IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS`。域级与服务级 `qos` 通过 `dscp`（IPv4 `IP_TOS` / IPv6 `IPV6_TCLASS` 的 `dscp << 2`）与 Linux `SO_PRIORITY` 标记控制面与业务套接字；共享端口必须具有一致的有效 QoS，出站客户端按有效 QoS 隔离底层连接。
-- **Ordinary Profile E2E 会话回绕轮转（`PRS_SOMEIP_00521`）**：非 E2E 调用与由 SDK 自主递增 `session_id` 的 Ordinary Profile E2E 调用在 `65535 -> 1` 回绕时均触发传输纪元轮转（UDP 切换源端口，TCP 轮转连接），隔离在途旧响应并避免不同周期的消息标识碰撞。
+- **UDP 诊断**：数据套接字接入时回读缓冲区并按平台记账规则判定是否受限。Linux 在生成连接快照时读取 `SO_MEMINFO` 的 `SK_MEMINFO_DROPS`，前后核对 `SO_COOKIE`，避免描述符复用导致误报。诊断不持有套接字，不依赖丢包后再次收包。
+- **数据套接字缓冲区、TCP 死链检测、组播跳数与以太网 QoS**：守护进程在绑定 UDP/DTLS 数据套接字时应用域的缓冲区设置，避免短时 TP 突发完全依赖系统默认的小队列；DTLS 握手沿用该套接字的设置。TCP/TLS 在监听或主动连接之前设置缓冲区，供 TCP 握手协商接收窗口。macOS 可能在 TCP 握手期间改变缓冲区大小，因此建立连接后、交换应用数据或开始 TLS 握手前，会再次应用显式配置。配置预留失败不会修改已发布的套接字。内核套接字缓冲与协议层的共享字节上限分别管理。域级 `tcp_keepalive` 对服务端 `accept` 连接与客户端连接统一应用保活探测（`idle_secs`、`interval_secs`、`probes`）以及可选的 Linux `TCP_USER_TIMEOUT`（`user_timeout_ms`，非 Linux 明确返回 `Unsupported`）；域级 `multicast_ttl`（`1..=255`）统一作用于 SD 与 UDP/DTLS 套接字的 IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS`。域级与服务级 `qos` 通过 `dscp`（IPv4 `IP_TOS` / IPv6 `IPV6_TCLASS` 的 `dscp << 2`）与 Linux `SO_PRIORITY` 标记控制面与数据套接字；共享端口必须具有一致的有效 QoS，出站客户端按有效 QoS 隔离底层连接。
+- **普通 Profile E2E 会话回绕轮转（`PRS_SOMEIP_00521`）**：非 E2E 调用与由 SDK 自主递增 `session_id` 的普通 Profile E2E 调用在 `65535 -> 1` 回绕时均触发传输纪元轮转（UDP 切换源端口，TCP 轮转连接），隔离在途旧响应并避免不同周期的消息标识碰撞。
 - **TLS/DTLS 双向认证、无状态 DTLS Cookie、Provider/URI 私钥与在线轮换**：配置生效前预先加载并校验全部证书、私钥与吊销列表，TLS 与 DTLS 统一执行域名或 IP 主体校验，并共用同一份显式弱算法排除列表（禁用空加密、匿名认证、MD5、DES/3DES、RC4、IDEA、SEED、DSS、SRP 与 PSK）。DTLS 监听端启用 RFC 6347 无状态 Cookie 交换（`SSL_OP_COOKIE_EXCHANGE` + `DTLSv1_listen`）：使用 32 字节密码学安全随机密钥按 60 秒单调时间窗轮换（保留上一窗口宽限期），以 `HMAC-SHA256` 结合对端地址与端口生成并用常量时间比对校验 Cookie，每次事件循环唤醒最多处理 16 个验证包，仅在客户端完成 `HelloVerifyRequest` 往返后才分配 `Session` 与会话名额，防止伪造源地址的 UDP 洪泛耗尽服务端状态。开启 `require_client_auth` 后须配套服务端身份，服务端强制校验客户端证书、信任链、有效期、CRL 及可选 `allowed_client_names`（主机名/IP SAN）。身份私钥支持常规 PEM 文件或通过 OpenSSL 3 原生 `OSSL_STORE` URI（`private_key_uri`）及可选 Provider（`openssl_providers`、`openssl_property_query`）以严格非交互方式（`UI_null`）加载，不自造平行密码抽象层；`file:` URI 同样按 `O_NONBLOCK` 校验普通文件并执行 4 MiB 限制。每个安全上下文持有独立 `context_generation`；通过 `SIGHUP`（异步信号安全 self-pipe，保存恢复 `errno` 并以 single-flight 方式异步派发避免阻塞主 `accept` 循环）或控制命令 `ReloadSecurity` 触发重载时，新材料全部校验通过才原子切换并递增 `context_generation`（现有安全连接随之重置并按新上下文重建），任一文件损坏或加载失败则完整保留旧上下文与在途连接。
 - **TCP 流式解码**：TCP/TLS 传输采用基于 Length 字段的流式帧解码器，本身支持跨包与合并帧重组，不使用 TP 机制。每条 TCP/TLS 连接复用 16 KiB 读取缓冲区。解码器按帧长预留字节，跨多次读取组装大帧。DTLS 保留 64 KiB 缓冲区，避免截断数据报。
 
@@ -216,21 +216,21 @@ Field 结合了状态存储与事件通知，集中侧的提交资格与发布�
 
 ![someipx 线程模型与回调调度隔离](diagrams/thread-model.drawio.svg)
 
-在应用端 SDK 内部（`crates/sdk-rs/src/pools.rs`），连接时默认创建 3 个线程池（共 5–7 个线程），首次订阅事件时再按需创建订阅回调池（2 个线程，合计 7–9 个线程），并按逻辑通道分别维护独立的条数上限、字节上限与串行队列，避免关键通知与高频业务回调互相阻塞：
+在应用端 SDK 内部（`crates/sdk-rs/src/pools.rs`），连接时默认创建 3 个线程池（共 5–7 个线程），首次订阅事件时再按需创建订阅回调池（2 个线程，合计 7–9 个线程），并按逻辑通道分别维护独立的条数上限、字节上限与串行队列，避免关键通知与高频应用回调互相阻塞：
 - **I/O 线程池（`io`，默认 1 线程，可配置 1～16 线程）**：运行独立的 Tokio 单线程事件循环，驱动 IPC、本机直连与定时器；配置多个 I/O 工作线程时，控制通道、数据通道和各条本机直连按轮询分配到不同事件循环，且每个套接字都在负责轮询它的事件循环上注册；
-- **业务回调池（`biz`，默认 2–4 线程，按 CPU 核数在 2 至 4 之间取值）**：负责派发方法请求处理、Field Setter 与事件通知；
-- **控制回调池（`ctl`，默认 2 线程）**：由**服务发现**（服务可用、不可用及发现失败）、**调用结果**（显式注册或随调用提交的回调）和**诊断告警**（通信中断与数据丢失）三个逻辑通道共享，各自保持独立容量上限，确保发现和告警通知不被业务或订阅回调阻塞；
-- **订阅回调池（`sub`，默认 2 线程，首次订阅时创建）**：负责执行订阅状态变更回调，与服务发现、结果和业务回调分开。首次订阅通过本地参数校验后一次创建并保留至应用关闭；创建失败会回收已建线程并返回错误，后续订阅可以重试。
+- **应用回调池（`biz`，默认 2–4 线程，按 CPU 核数在 2 至 4 之间取值）**：负责派发方法请求处理、Field Setter 与事件通知；
+- **控制回调池（`ctl`，默认 2 线程）**：由**服务发现**（服务可用、不可用及发现失败）、**调用结果**（显式注册或随调用提交的回调）和**诊断告警**（通信中断与数据丢失）三个逻辑通道共享，各自保持独立容量上限，确保发现和告警通知不被应用或订阅回调阻塞；
+- **订阅回调池（`sub`，默认 2 线程，首次订阅时创建）**：负责执行订阅状态变更回调，与服务发现、结果和应用回调分开。首次订阅通过本地参数校验后一次创建并保留至应用关闭；创建失败会回收已建线程并返回错误，后续订阅可以重试。
 
-上述四类线程数均可通过 `[sdk]` 表（`io_workers`、`control_workers`、`business_workers`、`subscription_workers`，范围 `1..=16`）或 `Config::with_worker_counts` 缩减至轻量档位（最小各 1 线程）。Rust SDK、C SDK 与 `someipxd` 均支持注册线程启动回调钩子（`on_thread_start`），在每个工作线程启动时触发一次并传入角色、序号与线程名，便于上层设置调度策略或 CPU 亲和性。`sdk-rs`、`sdk-c` 与 `runtime` 生产代码统一使用 `parking_lot` 锁，避免标准库互斥锁中毒导致的级联恐慌。
+上述四类线程数均可通过 `[sdk]` 表（`io_workers`、`control_workers`、`business_workers`、`subscription_workers`，范围 `1..=16`）或 `Config::with_worker_counts` 缩减至轻量档位（最小各 1 线程）。Rust SDK、C SDK 与 `someipxd` 均支持注册线程启动回调钩子（`on_thread_start`），在每个工作线程启动时触发一次并传入角色、序号与线程名，便于上层设置调度策略或 CPU 亲和性。`sdk-rs`、`sdk-c` 与 `runtime` 非测试代码统一使用 `parking_lot` 锁，避免标准库互斥锁中毒导致的级联恐慌。
 
 套接字收包统一由 I/O 线程池的事件循环任务完成，解码并完成准入检查后将回调任务投入对应的回调线程池，不在 I/O 线程上执行用户代码。各回调池中的空闲工作线程通过条件变量等待派发；有新任务到达时，优先唤醒最近空闲的线程直接领取执行，全部工作线程忙碌时再进入就绪队列排队，同一处理函数的回调仍按原顺序串行执行。显式结果回调仍由控制回调池中的结果通道执行，同一注册回调按原顺序执行。Rust 的 `call().await` 和 `post().await` 不注册用户回调，SDK 直接通知等待结果的任务，无须经过回调池。尚未被任务取走的结果仍占用预留的数量和字节容量，任务取走或丢弃结果后释放。释放服务令牌并等待回调结束时，不要求应用再次轮询这些任务。
 
-SDK 在同一控制会话中用一个计时任务管理集中和直连请求。直连的截止时间记录只持有连接的弱引用。计时任务先释放会话锁，再从对应连接取走超时调用。只有取走请求的一方能交付结果。新请求比当前计时器更早到期时才需要提前唤醒计时任务。集中调用超时后 SDK 向守护进程请求取消，直连调用在本端结束等待并通过原连接通知对端。启用端到端保护时，SDK 在超时（无论是本地到期还是守护进程提前返回超时）时直接向本地状态机输入 `NoNewData` 并返回 `Timeout` 及对应 `e2e` 状态，不再等待守护进程返回检查状态。此时迟到的业务响应不能改变超时结果。
+SDK 在同一控制会话中用一个计时任务管理集中和直连请求。直连的截止时间记录只持有连接的弱引用。计时任务先释放会话锁，再从对应连接取走超时调用。只有取走请求的一方能交付结果。新请求比当前计时器更早到期时才需要提前唤醒计时任务。集中调用超时后 SDK 向守护进程请求取消，直连调用在本端结束等待并通过原连接通知对端。启用端到端保护时，SDK 在超时（无论是本地到期还是守护进程提前返回超时）时直接向本地状态机输入 `NoNewData` 并返回 `Timeout` 及对应 `e2e` 状态，不再等待守护进程返回检查状态。此时迟到的应用响应不能改变超时结果。
 
 ### 10.1 本地通信与高频事件调度
 
-SDK 在投递前为每次发布预留结果容量。只有需要排队的发布才会占用业务队列的位置和字节容量。事件已注册、同一应用没有排队的发布且能立即获得管理锁时，提交线程核对服务提供编号（每次重新提供时递增），直接向本机订阅者发送。守护进程根据已直接送达的订阅句柄排除这些目标，只发送剩余通知。需要注册事件、等待管理操作或等待集中发布确认时，业务线程按提交顺序处理排队的事件和 Field 更新，并在执行前重新核对服务提供编号。这样服务停止后即使立即重新提供，先前排队的事件也不会发给新订阅者。
+SDK 在投递前为每次发布预留结果容量。只有需要排队的发布才会占用应用队列的位置和字节容量。事件已注册、同一应用没有排队的发布且能立即获得管理锁时，提交线程核对服务提供编号（每次重新提供时递增），直接向本机订阅者发送。守护进程根据已直接送达的订阅句柄排除这些目标，只发送剩余通知。需要注册事件、等待管理操作或等待集中发布确认时，应用回调线程按提交顺序处理排队的事件和 Field 更新，并在执行前重新核对服务提供编号。这样服务停止后即使立即重新提供，先前排队的事件也不会发给新订阅者。
 
 关闭任务负责在清理会话后通知工作线程退出。调用方等待超时或放弃等待不影响这个通知。回调入队与线程池关闭共用一把锁。关闭后拒绝新任务，已接收的同一回调仍按顺序执行。工作线程每连续执行 16 个任务就把下一项放回就绪队列，让其他回调有机会执行。关闭时清空空闲线程列表，避免把剩余任务分给已退出的线程。
 
@@ -262,30 +262,30 @@ Field 更新先在所属会话共享预算中预留新值长度加 128 B，再�
 
 ## 12. 运行诊断与日志
 
-- **诊断连接独立名额、控制通道隔离与本机直连限时采样**：常规应用程序的控制与数据连接在会话容量内受控管理；面向只读快照与限时追踪的诊断工具使用单独保留的接入名额，防止诊断操作挤占业务资源，同时在系统满会话时仍可执行状态检查。会修改运行状态的控制命令（`ReloadSecurity`、`PauseDomain`、`ResumeDomain`、`SetLogFilter`，以及开启本机直连采样的 `TraceRequests { include_direct: true }`）与只读查询通道严格分离：拒绝在已接入应用会话中执行，校验调用方内核 UID（`--admin-uid`，默认仅守护进程自身有效 UID）、可选专用控制套接字（`--admin-socket`，固定 `0600`）以及 `Authorizer::authorize` 策略；在应用会话满载进入 `serve_reserved` 保留槽时仍按完整 `AdminPolicy` 受理这些控制命令，避免满载时证书重载、按域启停、动态日志调级或本机直连追踪被静默断开。执行 `someipxctl trace ... --include-direct` 时，运行时先登记目标服务进入直连暂停采样状态（阻止期间签发新的方法直连授权，并在 `finish_direct_attachment` 重持分片锁时再次核验），并通过平滑排空撤权（`Event::DirectDetach { drain: true }`）仅摘除目标服务的活跃方法直连路由，使新的本机方法调用切回集中通道并进入 `local` 分段统计，同时保留已提交的在途直连 RR/FF 调用在原 `socketpair` 上正常完成收发而不注入 `Cancelled` 错误（事件直连保持不变）；该窗口由 RAII 守卫（`RuntimeTraceWindow`）托管，无论正常到期还是 `someipxctl` 提前断开连接（如 `SIGINT`/`SIGKILL`），销毁时均先通过 `compare_exchange` 解除本窗口持有的暂停标志并重新触发 `maybe_propose_direct_for_service` 与排空建连计划，再释放单观察者追踪锁，使应用自动恢复 `DirectOnline`，并在 Flight Recorder 中记录 `trace_pause` 与 `trace_resume` 事件。按域暂停时立即撤销该域直连授权、停发业务并等待 SD 工作线程发出 `StopOffer` 与 `StopSubscribe` 后再确认，不影响其他域及物理网卡状态；恢复在线后重新对本机就绪服务发起 `maybe_propose_direct_for_service` 并排空直连建连计划。保留诊断连接最多并发 2 个在途快照，已接入应用会话使用独立的快照并发上限（最多 16 个在途快照），避免慢应用阻塞状态查询；状态快照先读取全局会话表，再按 `0..W` 顺序逐个读取并释放单分片锁（不跨分片同时持锁），实时只读汇总各分片锁争用统计（`diagnostics.runtime_lock` 顶层汇总与 `shards` 分片明细）和原子连接指标，并在释放全部状态锁后组装 JSON。
-- **统一可插拔日志管线与运行时调级**：`crates/observability` 为守护进程与 Rust/C SDK 提供同一套日志前端，在产生事件的当前线程记录系统壁钟时间、节点共享单调计时（Linux `CLOCK_BOOTTIME` / macOS 与 QNX `CLOCK_MONOTONIC` 的 `mono_ms`）、进程号与线程号，并在格式化前执行原子级级别/模块前缀短路、脱敏与 2048 字节裁剪。默认输出到 `stderr`（应用侧零后台线程、零本地文件；守护进程侧经有界异步队列输出，防止阻塞 `stderr` 管道拖慢工作线程）；显式在统一配置文件 `[logging]`（或应用 `[sdk.logging]`）中指定 `file`，或调用 `set_log_file` / `sx_set_log_file` 时启用带缓冲批量写入的有界轮转文件；注册外部日志回调（Rust `set_log_handler` / `use_rust_log_facade`、C `sx_set_log_handler`）后直接将脱敏记录交给宿主日志框架（如 `ara::log`、DLT、`slog2` 或上位机日志窗口）。守护进程支持通过 `someipxctl log level` / `log reset` 在运行期免重启调整级别与模块过滤（可附带到期自动恢复的限时覆盖）。跨进程排查时，可通过守护进程启动编号、会话、操作编号与追踪编号串起同一次调用的日志，即使业务回调线程阻塞，也可从超时检查日志准确识别被卡住的业务线程号。
-- **内存协议事件记录器（Flight Recorder）**：`crates/runtime/src/flight_recorder.rs` 维护固定 1024 条容量的零磁盘 I/O 环形缓冲区，仅记录结构化元数据（递增序号、`wall_unix_ms` / `mono_ms` 双时间戳、类别、动作、域与协议 ID 及截断摘要，绝不留存业务载荷或私钥），实时记录域在线/暂停迁移、服务可用性变化、SD 对端重启、订阅状态跃迁、直连授权/撤销、TP 重组失败及 TLS/DTLS 证书重载与握手告警，通过只读 IPC 命令 `FlightEvents`（`someipxctl events`）按域、类别与条数导出，便于实车无盘环境下的故障回放。
-- **嵌入式守护进程宿主与 `sd_notify` 就绪/看门狗监管**：`crates/daemon/src/server.rs` 导出 `DaemonBuilder`、`DaemonHandle`、`DaemonReadyInfo` 与原生 Unix 数据报 `sd_notify`（支持文件路径与 Linux/Android `@abstract` 命名空间），在配置加载、端点绑定和 IPC 监听完成后向宿主回调及 `NOTIFY_SOCKET` 发送 `READY=1`，在优雅关闭开始时发送 `STOPPING=1`；启用 `notify_systemd` 且存在有效 `WATCHDOG_USEC`（同时 `WATCHDOG_PID` 未设置或等于当前进程号），或宿主通过 `DaemonBuilder::watchdog_interval` 显式启用时，守护进程以 `max(WATCHDOG_USEC / 2, 10 ms)` 周期检查 `!stopping && CoreHealth::ready()`，仅当全部已注册核心任务处于 `Running` 且所有定时 Reactor 活性时间戳未超过 `HEALTH_STALE_AFTER` 时才发送 `WATCHDOG=1`，任一核心任务失败或 Reactor 活性超时即刻停止喂狗（绝不独立盲喂）；同时 `DaemonHandle::core_ready()` 供库模式宿主直接轮询核心就绪状态。`someipxd` 命令行入口仅作为 `DaemonBuilder` 的薄包装层。
-- **统一协议日志格式与可配置无锁令牌桶限流**：全仓日志统一使用显式 `target` 命名空间与扁平 `key=value` 文本格式（不输出 Rust `Debug` 结构体或嵌套 JSON），所有 SOME/IP 协议标识统一按十六进制零填充输出（`svc=0x....`、`inst=0x....`、`method=0x....`、`event=0x....`、`eg=0x....`、`cli=0x....`、`ses=0x....`、`rc=0x..`）。低频关键状态迁移（SD 对端重启、路由切换、订阅状态变化、E2E 状态机跃迁）直接记录；高频异常路径统一经 `crates/observability` 提供的可配置无锁连续令牌桶（`RateLimiter` / `KeyedRateLimiter`）按两档预设限流——控制/协议档默认 `20/500ms`（20 条突发、稳态 2 条/秒），数据面热路径档默认 `10/1000ms`（10 条突发、稳态 1 条/秒），风暴期间通过 `suppressed=N` 报告抑制计数，并支持通过 `[logging].rate_limit` / `[sdk.logging].rate_limit`、`SOMEIPX_LOG_RATE_LIMIT`、`someipxctl log rate-limit` 及 Rust/C SDK 接口运行期热调整或关闭。
+- **诊断连接独立名额、控制通道隔离与本机直连限时采样**：常规应用程序的控制与数据连接在会话容量内受控管理；面向只读快照与限时追踪的诊断工具使用单独保留的接入名额，防止诊断操作挤占应用资源，同时在系统满会话时仍可执行状态检查。会修改运行状态的控制命令（`ReloadSecurity`、`PauseDomain`、`ResumeDomain`、`SetLogFilter`，以及开启本机直连采样的 `TraceRequests { include_direct: true }`）与只读查询通道严格分离：拒绝在已接入应用会话中执行，校验调用方内核 UID（`--admin-uid`，默认仅守护进程自身有效 UID）、可选专用控制套接字（`--admin-socket`，固定 `0600`）以及 `Authorizer::authorize` 策略；在应用会话满载进入 `serve_reserved` 保留槽时仍按完整 `AdminPolicy` 受理这些控制命令，避免满载时证书重载、按域启停、动态日志调级或本机直连追踪被静默断开。执行 `someipxctl trace ... --include-direct` 时，运行时先登记目标服务进入直连暂停采样状态（阻止期间签发新的方法直连授权，并在 `finish_direct_attachment` 重持分片锁时再次核验），并通过平滑排空撤权（`Event::DirectDetach { drain: true }`）仅摘除目标服务的活跃方法直连路由，使新的本机方法调用切回集中通道并进入 `local` 分段统计，同时保留已提交的在途直连 RR/FF 调用在原 `socketpair` 上正常完成收发而不注入 `Cancelled` 错误（事件直连保持不变）；该窗口由 RAII 守卫（`RuntimeTraceWindow`）托管，无论正常到期还是 `someipxctl` 提前断开连接（如 `SIGINT`/`SIGKILL`），销毁时均先通过 `compare_exchange` 解除本窗口持有的暂停标志并重新触发 `maybe_propose_direct_for_service` 与排空建连计划，再释放单观察者追踪锁，使应用自动恢复 `DirectOnline`，并在 Flight Recorder 中记录 `trace_pause` 与 `trace_resume` 事件。按域暂停时立即撤销该域直连授权、停发服务流量并等待 SD 工作线程发出 `StopOffer` 与 `StopSubscribe` 后再确认，不影响其他域及物理网卡状态；恢复在线后重新对本机就绪服务发起 `maybe_propose_direct_for_service` 并排空直连建连计划。保留诊断连接最多并发 2 个在途快照，已接入应用会话使用独立的快照并发上限（最多 16 个在途快照），避免慢应用阻塞状态查询；状态快照先读取全局会话表，再按 `0..W` 顺序逐个读取并释放单分片锁（不跨分片同时持锁），实时只读汇总各分片锁争用统计（`diagnostics.runtime_lock` 顶层汇总与 `shards` 分片明细）和原子连接指标，并在释放全部状态锁后组装 JSON。
+- **统一可插拔日志管线与运行时调级**：`crates/observability` 为守护进程与 Rust/C SDK 提供同一套日志前端，在产生事件的当前线程记录系统壁钟时间、节点共享单调计时（Linux `CLOCK_BOOTTIME` / macOS 与 QNX `CLOCK_MONOTONIC` 的 `mono_ms`）、进程号与线程号，并在格式化前执行原子级级别/模块前缀短路、脱敏与 2048 字节裁剪。默认输出到 `stderr`（应用侧零后台线程、零本地文件；守护进程侧经有界异步队列输出，防止阻塞 `stderr` 管道拖慢工作线程）；显式在统一配置文件 `[logging]`（或应用 `[sdk.logging]`）中指定 `file`，或调用 `set_log_file` / `sx_set_log_file` 时启用带缓冲批量写入的有界轮转文件；注册外部日志回调（Rust `set_log_handler` / `use_rust_log_facade`、C `sx_set_log_handler`）后直接将脱敏记录交给宿主日志框架（如 `ara::log`、DLT、`slog2` 或上位机诊断日志窗口）。守护进程支持通过 `someipxctl log level` / `log reset` 在运行期免重启调整级别与模块过滤（可附带到期自动恢复的限时覆盖）。跨进程排查时，可通过守护进程启动编号、会话、操作编号与追踪编号串起同一次调用的日志，即使应用回调线程阻塞，也可从超时检查日志准确识别被阻塞的应用回调线程号。
+- **内存协议事件记录器（Flight Recorder）**：`crates/runtime/src/flight_recorder.rs` 维护固定 1024 条容量的零磁盘 I/O 环形缓冲区，仅记录结构化元数据（递增序号、`wall_unix_ms` / `mono_ms` 双时间戳、类别、动作、域与协议 ID 及截断摘要，绝不留存应用载荷或私钥），实时记录域在线/暂停迁移、服务可用性变化、SD 对端重启、订阅状态跃迁、直连授权/撤销、TP 重组失败及 TLS/DTLS 证书重载与握手告警，通过只读 IPC 命令 `FlightEvents`（`someipxctl events`）按域、类别与条数导出，便于实车无盘环境下的故障回放。
+- **嵌入式守护进程宿主与 `sd_notify` 就绪/看门狗监管**：`crates/daemon/src/server.rs` 导出 `DaemonBuilder`、`DaemonHandle`、`DaemonReadyInfo` 与原生 Unix 数据报 `sd_notify`（支持文件路径与 Linux/Android `@abstract` 命名空间），在配置加载、端点绑定和 IPC 监听完成后向宿主回调及 `NOTIFY_SOCKET` 发送 `READY=1`，在优雅关闭开始时发送 `STOPPING=1`；启用 `notify_systemd` 且存在有效 `WATCHDOG_USEC`（同时 `WATCHDOG_PID` 未设置或等于当前进程号），或宿主通过 `DaemonBuilder::watchdog_interval` 显式启用时，守护进程以 `max(WATCHDOG_USEC / 2, 10 ms)` 周期检查 `!stopping && CoreHealth::ready()`，仅当全部已注册核心任务处于 `Running` 且所有定时 Reactor 活性时间戳未超过 `HEALTH_STALE_AFTER` 时才发送 `WATCHDOG=1`，任一核心任务失败或 Reactor 活性超时即刻停止续报看门狗（绝不通过独立定时器无条件续报）；同时 `DaemonHandle::core_ready()` 供库模式宿主直接轮询核心就绪状态。`someipxd` 命令行入口仅作为 `DaemonBuilder` 的薄包装层。
+- **统一协议日志格式与可配置无锁令牌桶限流**：全仓日志统一使用显式 `target` 命名空间与扁平 `key=value` 文本格式（不输出 Rust `Debug` 结构体或嵌套 JSON），所有 SOME/IP 协议标识统一按十六进制零填充输出（`svc=0x....`、`inst=0x....`、`method=0x....`、`event=0x....`、`eg=0x....`、`cli=0x....`、`ses=0x....`、`rc=0x..`）。低频关键状态迁移（SD 对端重启、路由切换、订阅状态变化、E2E 状态机跃迁）直接记录；高频异常路径统一经 `crates/observability` 提供的可配置无锁连续令牌桶（`RateLimiter` / `KeyedRateLimiter`）按两档预设限流——控制/协议档默认 `20/500ms`（20 条突发、稳态 2 条/秒），数据面热路径档默认 `10/1000ms`（10 条突发、稳态 1 条/秒），风暴期间通过 `suppressed=N` 报告抑制计数，并支持通过 `[logging].rate_limit` / `[sdk.logging].rate_limit`、`SOMEIPX_LOG_RATE_LIMIT`、`someipxctl log rate-limit` 及 Rust/C SDK 接口运行期动态调整或关闭。
 
 ---
 
-## 13. 类型化业务载荷与代码生成
+## 13. 类型化应用载荷与代码生成
 
-守护进程与 `someipx` SDK 始终只传输原始字节流，不解析业务数据结构，也不在运行时引入序列化配置参数。类型化序列化完全在代码生成阶段由 `someipx-gen` 静态生成，分三层分开：
+守护进程与 `someipx` SDK 始终只传输原始字节流，不解析应用数据结构，也不在运行时引入序列化配置参数。类型化序列化完全在代码生成阶段由 `someipx-gen` 静态生成，分三层分开：
 
 1. **纯数据结构定义（`.sidl`）**：使用语言中立的紧凑接口语法定义枚举、结构体和联合体，与具体服务标识和底层编码规则无关，同一份 `.sidl` 可被多个服务复用。基础类型覆盖 `bool`、`uint8`～`uint64`、`int8`～`int64`、`float32`、`float64`、`string`（支持定长 `string<N>`）、`bytes`、定长数组 `T[N]` 与变长数组 `T[]`。结构体字段不写编号时按顺序紧凑排列；全部写出 12 位字段编号（如 `1:`，可配合 `optional`）时自动按 TLV 方式编解码。
 2. **项目级序列化规范表（`profiles.toml`）**：集中描述通用线缆格式参数，包括对齐字节数、字节序、字符串编码与长度前缀宽度、结构体/数组/联合体的长度与选择值宽度。多个服务共用同一份 `.sidl` 但采用不同规范时，在生成阶段分别指定 `--profile` 即可（同一 C 进程内可通过 `--c-prefix` 区分符号）；极少数位域或上下界例外通过 `--override` 补充。
-3. **代码生成与内存所有权**：`someipx-gen` 将 `.sidl`、选定 Profile 与可选例外覆盖合并校验后（包括位域范围、TLV 根长度继承及无长度前缀联合体的等长约束），分别生成仅依赖 `someipx_wire::codec` 的 Rust 代码与只依赖标准 C99 库的 `.h`/`.c` 文件。C 解码器将动态成员所有权交给输出结构体，并在任一嵌套字段解码失败时自动回收已分配部分，编解码两侧均在操作前检查边界与元素上限。
+3. **代码生成与内存所有权**：`someipx-gen` 将 `.sidl`、选定 Profile 与可选例外覆盖合并校验后（包括位域范围、TLV 根长度继承及无长度前缀联合体的等长约束），分别生成仅依赖 `someipx_wire::codec` 的 Rust 代码、只依赖标准 C99 库的 `.h`/`.c` 文件，以及零依赖的纯头文件 C++17 RAII 封装（`.hpp`，兼容 `-fno-exceptions -fno-rtti`）。C 解码器将动态成员所有权交给输出结构体，并在任一嵌套字段解码失败时自动回收已分配部分；C++17 RAII 封装自动管理动态成员生命周期；编解码两侧均在操作前检查边界与元素上限。
 
 ### 13.1 应用侧 SDK 负责端到端保护
 
-全部 12 种 E2E Profile（4 种方法专用 Profile：`p04m`、`p07m`、`p08m`、`p44m`；8 种普通 Profile：`p04`、`p05`、`p06`、`p07`、`p08`、`p11`、`p22`、`p44`）以及序号检查和连续接收状态机都在应用侧 SDK（`crates/sdk-rs/src/e2e.rs`）内执行，C99 SDK 自动继承。`someipxd` 只负责配置校验和跨应用 `source_id` 冲突检查，转发时不解析保护头、不计算 CRC、不保存序号或状态机状态。
+全部 12 种 E2E Profile（4 种方法专用 Profile：`p04m`、`p07m`、`p08m`、`p44m`；8 种普通 Profile：`p04`、`p05`、`p06`、`p07`、`p08`、`p11`、`p22`、`p44`）的保护原语、CRC 计算与接收状态机实现在 `crates/wire/src/e2e/`，并在应用侧 SDK（`crates/sdk-rs/src/e2e.rs`）内集成执行，C / C++ SDK 自动继承。`someipxd` 只负责配置校验和跨应用 `source_id` 冲突检查，转发时不解析保护头、不计算 CRC、不保存序号或状态机状态。
 
-IPC 帧和本地直连 `socketpair` 帧携带真实的受保护载荷。普通 Profile 额外附带 8 字节 `wire_prefix`（SOME/IP 报文头第 8 至第 15 字节：Client ID、Session ID、Protocol Version、Interface Version、Message Type、Return Code）；未启用 E2E 或使用方法专用 Profile 时不携带 `wire_prefix`，没有额外字节开销。守护进程转发普通 Profile 远端请求时原样保留 `client_id` 与 `session_id`，并在接收响应时在 `receive_return_code` 归一化之前截取原始 `wire_prefix`，使客户端 SDK 能检测原始返回码篡改。同机单提供方的方法、单向请求和事件（含 E2E）均走本地直连 `socketpair` 通道，完成真实的端到端 CRC、序号与状态机校验。
+IPC 帧和本地直连 `socketpair` 帧携带真实的受保护载荷。普通 Profile 额外附带 8 字节 `wire_prefix`（SOME/IP 报文头第 8 至第 15 字节：Client ID、Session ID、Protocol Version、Interface Version、Message Type、Return Code）；未启用 E2E 或使用方法专用 Profile 时不携带 `wire_prefix`，没有额外字节开销。守护进程转发普通 Profile 远端请求时原样保留 `client_id` 与 `session_id`，并在接收响应时在 `receive_return_code` 归一化之前截取原始 `wire_prefix`，使客户端 SDK 能检测原始返回码篡改。本节点单提供方的方法、单向请求和事件（含 E2E）均走本地直连 `socketpair` 通道，完成真实的端到端 CRC、序号与状态机校验。
 
 应用连接时，守护进程为每个会话分配独立非零 `local_client_id`（用于纯本地普通 Profile 调用）；仅在应用声明了使用普通 Profile 的远端方法或 Field Getter/Setter 时，才按域从共享 `ClientId` 池分配独立 `client_id`，未启用远端普通 Profile 的应用不额外消耗 `ClientId` 池。TCP/TLS 流式传输的 `client_id` 在连接或会话释放后立即归还；UDP/DTLS 数据报传输的 `client_id` 释放后进入按单调时钟计时的冷却等待期（至少 120 秒，并覆盖该连接或会话上最近一次在途请求超时时间与余量），期满后才重新放回可用池，防止旧请求的迟到响应与新连接冲突。多个本地应用调用同一远端普通 Profile 方法时各自拥有独立的 `client_id`、`session_id` 和发送计数器。
 
-通知发布或 Field 更新由提供端 SDK 用 `client_id = 0` 和单调非零 `session_id` 保护一次；守护进程原样转发给所有本地与远端订阅者（UDP 向多个订阅者发送时复用同一份分片缓冲，不重算 CRC），缓存的 Field 初值也按受保护字节与 `wire_prefix` 原样补发给新订阅者。提供端 SDK 统一保存已注册 Field 的纯业务最新值缓存（同时用于重连恢复）：启用 E2E 的 Field Getter 由守护进程路由到提供端 SDK，由 SDK 校验请求并保护缓存值回复；Setter 只有在请求通过校验、业务返回成功且回复长度合法时，才更新本地业务缓存、回复保护后的 Setter 响应并发送新的受保护 Notifier。
+通知发布或 Field 更新由提供端 SDK 用 `client_id = 0` 和单调非零 `session_id` 保护一次；守护进程原样转发给所有本地与远端订阅者（UDP 向多个订阅者发送时复用同一份分片缓冲，不重算 CRC），缓存的 Field 初值也按受保护字节与 `wire_prefix` 原样补发给新订阅者。提供端 SDK 统一保存已注册 Field 的纯应用最新值缓存（同时用于重连恢复）：启用 E2E 的 Field Getter 由守护进程路由到提供端 SDK，由 SDK 校验请求并保护缓存值回复；Setter 只有在请求通过校验、应用返回成功且回复长度合法时，才更新本地应用缓存、回复保护后的 Setter 响应并发送新的受保护 Notifier。
 
-每个应用进程独立维护接收窗口与可选状态机，不再受守护进程全局跨应用表上限限制。方法 Profile 的损坏请求只有在来源标识与此前在同一传输来源验证过的记录匹配时才更新该来源窗口。调用超时时，SDK 直接向本地状态机输入 `NoNewData` 并同步返回 `Timeout` 和 `e2e` 状态，无需二次等待守护进程；取消调用不更新状态机并忽略迟到响应。保护范围和线上布局见[标准遵循](standards.md#4-e2e-保护范围)。
+每个应用进程独立维护接收窗口与可选状态机，不共享守护进程跨应用状态表。方法 Profile 的损坏请求只有在来源标识与此前在同一传输来源验证过的记录匹配时才更新该来源窗口。调用超时时，SDK 直接向本地状态机输入 `NoNewData` 并同步返回 `Timeout` 和 `e2e` 状态，无需二次等待守护进程；取消调用不更新状态机并忽略迟到响应。保护范围和线上布局见[标准遵循](standards.md#4-e2e-保护范围)。

@@ -2,14 +2,14 @@
 
 [English](../en/validation/interop.md) | 简体中文
 
-本文档说明如何搭建独立的 vSomeIP 3.8.0 对端，执行双向功能互操作与强制崩溃恢复验证，并汇总当前已覆盖范围与限制。运行器通过真实网络接口让双方轮流提供服务，检查服务发现、方法调用、事件、Field、组播、TP 分片、故障重启及资源清理。
+本文档说明如何搭建独立的 vSomeIP 3.8.0 对端，执行双向功能互操作与强制终止（`SIGKILL`）恢复验证，并汇总当前已覆盖范围与限制。运行器通过真实网络接口让双方轮流提供服务，检查服务发现、方法调用、事件、Field、组播、TP 分片、故障重启及资源清理。
 
 ---
 
 ## 1. 构建对端与网络准备
 
 ### 1.1 构建 vSomeIP 3.8.0 对端
-对端主机（示例为 `<peer-host>`）需要 Git、curl、tar、CMake、支持 C++20 的编译器和 Python 3。在仓库根目录执行：
+对端节点（示例为 `<peer-host>`）需要 Git、curl、tar、CMake、支持 C++20 的编译器和 Python 3。在仓库根目录执行：
 
 ```sh
 ssh <peer-host> 'mkdir -p /path/to/someipx-interop'
@@ -29,7 +29,7 @@ python3 tests/interop/counter_peer.py \
 ```
 
 ### 1.2 准备 SD 组播路由与宿主机环境
-两端通过真实网卡直连互通（默认配置以 `192.168.64.1`/`bridge100` 与 `192.168.64.2`/`enp0s1` 为例），运行器不修改防火墙、路由，也不走 SSH 转发。
+两端通过真实网络接口直连互通（运行器默认参数 `192.168.64.1`/`bridge100` 与 `192.168.64.2`/`enp0s1` 对应 macOS 宿主机与 Linux 虚拟机桥接环境；使用物理网卡时通过命令行参数覆盖），运行器不修改防火墙、路由，也不走 SSH 转发。
 
 - **vSomeIP 的 Linux 组播路由**：vSomeIP 3.8.0 在 Linux 上要求存在覆盖 SD 组播地址的显式路由（someipx 自身不依赖显式组播路由，仅保留默认路由即可完成收发）：
   ```sh
@@ -55,10 +55,10 @@ python3 tests/interop/run_vsomeip.py \
   --output target/vsomeip-interop
 ```
 
-更换主机地址或网卡时，显式传入 `--ssh`、`--remote-root`、`--local-ip`、`--remote-ip` 与 `--local-interface`。输出目录须为新目录，内含双方配置、日志、网卡抓包（`wire.pcap`）以及总结报告 `results.json`；任一失败会生成 `failure.json` 并返回非零退出码。
+更换节点地址或网卡时，显式传入 `--ssh`、`--remote-root`、`--local-ip`、`--remote-ip` 与 `--local-interface`。输出目录须为新目录，内含双方配置、日志、网卡抓包（`wire.pcap`）以及总结报告 `results.json`；任一失败会生成 `failure.json` 并返回非零退出码。
 
 ### 验证内容
-两个方向均执行一致的业务与抓包检查（服务 ID `0x6a61`，UDP 30571、TCP 30572、SD `239.255.43.78:30490`、组播事件 `239.255.43.79:30573`）：
+两个方向均执行一致的功能与抓包检查（服务 ID `0x6a61`，UDP 30571、TCP 30572、SD `239.255.43.78:30490`、组播事件 `239.255.43.79:30573`）：
 - 动态 SD Find/Offer 发现与版本匹配（someipx 不配置静态远端路由）；
 - UDP 与 TCP 分别执行 0、64、1400、1401、65536 字节的请求响应并逐字节校验；
 - UDP 单向调用（FF）与接收计数核对；
@@ -69,9 +69,9 @@ python3 tests/interop/run_vsomeip.py \
 
 ---
 
-## 3. 运行崩溃重启与持续通信验证
+## 3. 运行强制终止（SIGKILL）重启与持续通信验证
 
-使用 release 构建运行强制崩溃注入与持续收发验证（默认每个方向持续 1 小时，含启动前 3 轮与结束后 1 轮快速崩溃恢复）：
+使用 Release 构建运行强制终止（`SIGKILL`）注入与持续收发验证（默认每个方向持续 1 小时，含启动前 3 轮与结束后 1 轮快速恢复）：
 
 ```sh
 cargo build --release --locked -p someipx-daemon -p someipx-sdk --bins --example network_acceptance
@@ -87,5 +87,5 @@ python3 tests/interop/lifecycle.py \
 ## 4. 当前覆盖范围与已知限制
 <a id="vsomeip-互操作"></a>
 
-- **已验证范围**：在应用上述两项 vSomeIP 3.8.0 补丁及保证邻居 ARP 队列充足的虚拟网卡条件下，双向功能互操作（含抓包检查）及双向各 1 小时、共 42 次强制崩溃重启持续测试均已通过；someipx 在无显式 Linux 组播路由（仅保留默认路由）下也已完成双向组播 SD 与 TP 事件验证。物理双机与 vSomeIP 3.8.0 的性能对比见[性能验证](performance.md#linux-双机与-vsomeip-对比)。
-- **未覆盖范围**：IPv6 互操作、与第三方协议栈之间的 TLS/DTLS 加密互通、多日持续运行内存趋势，以及真实车载 ECU 硬件链路互操作验证尚未完成。
+- **已验证范围（早期版本实测，`v0.4.0` 复测待执行）**：在 macOS 宿主机与 Linux 虚拟机虚拟网卡环境（应用上述两项 vSomeIP 3.8.0 补丁并调大 macOS 邻居 ARP 等待队列）下，双向功能互操作（含抓包检查）及双向各 1 小时、共 42 次强制终止（`SIGKILL`）重启持续测试均已通过；someipx 在 Linux 无显式组播路由（仅保留默认路由）下也已完成双向组播 SD 与 TP 事件验证。物理双节点与 vSomeIP 3.8.0 的性能对比见[性能验证](performance.md#linux-双节点与-vsomeip-对比)。
+- **未覆盖范围**：`v0.4.0` 复测、IPv6 互操作、与第三方协议栈之间的 TLS/DTLS 加密互通、多日持续运行内存趋势，以及真实车载 ECU 硬件链路互操作验证尚未完成。

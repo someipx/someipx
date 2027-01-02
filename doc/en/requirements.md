@@ -10,7 +10,7 @@ someipx is a SOME/IP communication SDK for application developers and system int
 
 The product delivers as a reusable SDK supporting multi-application collaboration, independent configuration, explicit communication states and errors, standards-based recovery, bounded resource consumption, and actionable diagnostics.
 
-Requirement IDs (`PR-xxx`) provide stable references across design, implementation, and progress tracking and do not imply priority or build order.
+Requirement IDs (`PR-xxx`) provide stable references across design, implementation, and progress tracking and do not imply priority or build order. Target timing bounds for network interface unavailability are noted in Section 5.
 
 ### 1.1 Users and Key Scenarios
 
@@ -18,7 +18,7 @@ Requirement IDs (`PR-xxx`) provide stable references across design, implementati
 | --- | --- |
 | Service Provider App | Offer or withdraw services, publish events, handle Methods and Fields |
 | Service Consumer App | Discover services, receive events, issue calls, and inspect outcomes |
-| System Integrator | Compose configs, assign endpoints, deploy and qualify on target hosts |
+| System Integrator | Compose configs, assign endpoints, deploy and qualify on target nodes |
 | Tester & Diagnostician | Inspect state, diagnose faults, reproduce failures, and verify recovery |
 | External SOME/IP Peer | Exchange standard SOME/IP traffic over agreed service contracts |
 
@@ -26,13 +26,13 @@ Key scenarios include multiple independent applications running concurrently, mu
 
 ### 1.2 External Protocol Target
 
-Network behavior shall conform to AUTOSAR Foundation R24-11 [SOME/IP](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_SOMEIPProtocol.pdf) and [SOME/IP-SD](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_SOMEIPServiceDiscoveryProtocol.pdf) for applicable roles, transports, and capabilities. For TC8 interoperability, domains default to replying via multicast to valid Finds with Unicast Flag `0` and interpreting non-SD return codes using the low 6 bits; each domain may explicitly switch to strict R24-11 mode (`ignore` and `full_byte`) without relaxing any other wire checks.
+Network behavior shall conform to AUTOSAR Foundation R24-11 [SOME/IP](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_SOMEIPProtocol.pdf) and [SOME/IP-SD](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_SOMEIPServiceDiscoveryProtocol.pdf) for applicable roles, transports, and capabilities. For TC8 interoperability, domains default to replying via multicast to valid Finds with Unicast Flag `0` and interpreting non-SD return codes using the low 6 bits; each domain may explicitly switch to strict R24-11 mode (ignoring such Finds and interpreting full-byte return codes) without relaxing any other wire checks.
 
-### 1.3 Phased Goals
+### 1.3 Capability Scope and Phases
 
-- **Phase 1**: Byte-stream payload SOME/IP communication covering SD, Events, Methods, Fields, TCP/UDP, multicast, TP segmentation/reassembly, configuration, and lifecycle management (macOS acceptance baseline; full cross-platform qualification in Phase 2).
-- **Phase 2**: Full SOME/IP standard data types and serialization/deserialization, OPEN Alliance TC8 SOME/IP conformance testing, and `PR-001` multi-platform target qualification.
-- **Security & Extensibility**: TLS/DTLS secure transport plus extension hooks for external IAM authentication and authorization.
+- **Phase 1**: Byte-stream application payload SOME/IP communication covering SD, Events, Methods, Fields, TCP/UDP, multicast, TP segmentation/reassembly, configuration, and lifecycle management; applications define payload semantics while someipx delivers payload bytes faithfully.
+- **Phase 2**: Full SOME/IP standard data types and serialization/deserialization, OPEN Alliance TC8 v3.0 SOME/IP conformance testing, and `PR-001` multi-platform target support and deployment qualification.
+- **Security & Extensibility**: TLS and DTLS secure transport plus extension hooks for external IAM authentication and authorization.
 
 ### 1.4 Application-Observable States
 
@@ -46,15 +46,15 @@ The product reports these states distinctly and lets applications correlate stat
 
 ### 1.5 Product Positioning and Scope Boundaries
 
-someipx is a **pure SOME/IP communication protocol stack and foundational SDK**. In production automotive software architectures it can be used standalone or embedded as the SOME/IP communication binding beneath an upper-layer framework (such as `ara::com` in an AUTOSAR Adaptive Platform); it is **not** a full AUTOSAR AP framework.
+someipx is a **pure SOME/IP communication protocol stack and foundational SDK**. In series-production automotive ECU software architectures it can be used standalone or embedded as the SOME/IP communication binding beneath an upper-layer framework (such as `ara::com` in an AUTOSAR Adaptive Platform); it is **not** a full AUTOSAR AP framework.
 
 Accordingly, product responsibilities are bounded as follows:
 
-- **In scope for someipx**: standard SOME/IP and SOME/IP-SD protocol behavior, transport multiplexing and transparent SOME/IP-TP segmentation/reassembly, transport security (TLS/DTLS), application-side E2E protection (covering Ordinary Profiles that depend on SOME/IP header fields as well as Method Profiles), local IPC and direct same-host transport, strict deployment configuration, socket QoS markings, and thin integration hooks required by an enclosing platform (such as pluggable authorization, logging, thread initialization, and domain-level communication control).
+- **In scope for someipx**: standard SOME/IP and SOME/IP-SD protocol behavior, transport multiplexing and transparent SOME/IP-TP segmentation/reassembly, transport security (TLS/DTLS), application-side E2E protection (covering Ordinary Profiles that depend on SOME/IP header fields as well as Method Profiles), local IPC and local direct transport, strict deployment configuration, socket QoS markings, a stable C99 ABI with a thin zero-dependency C++17 RAII header wrapper, lightweight standard-type wire-codec generation (`someipx-gen` for Rust, C99, and C++17 headers), and thin integration hooks required by an enclosing platform (such as pluggable authorization, logging, thread initialization, and domain-level communication control).
 - **Explicitly out of scope for someipx (owned by the enclosing platform or sibling components)**:
   - **ARXML parsing and toolchain conversion**: vehicle communication-matrix ARXML ingestion and artifact generation belong to the upper platform toolchain, which emits someipx deployment configs; `someipx-gen` remains a lightweight wire-codec generator rather than a full ARXML/IDL ecosystem.
-  - **Upper-layer language stubs (such as C++14/17 `ara::com` Proxy/Skeleton)**: generated and owned by the upper communication framework; someipx provides the underlying byte-stream SDK and stable C99 ABI.
-  - **Same-host high-bandwidth shared-memory (SHM) zero-copy data planes**: camera frames, point clouds, and similar high-throughput local zero-copy streams belong to a dedicated IPC/SHM binding in the upper framework rather than the SOME/IP stack.
+  - **Upper-layer framework language stubs (such as C++14/17 `ara::com` Proxy/Skeleton codegen)**: generated and owned by the upper communication framework; someipx provides the underlying byte-stream SDK, stable C99 ABI, thin zero-dependency C++17 RAII header over the C99 ABI, and lightweight standard-type wire codecs rather than `ara::com` Proxy/Skeleton codegen.
+  - **Same-node high-bandwidth shared-memory (SHM) zero-copy data planes**: camera frames, point clouds, and similar high-throughput local zero-copy streams belong to a dedicated IPC/SHM binding in the upper framework rather than the SOME/IP stack.
   - **Vehicle Network Management (AUTOSAR NM) state machines, IAM Policy Decision Points (PDPs), Platform Health Management (PHM), and process-wide OS policies**: owned by the enclosing platform's functional clusters; someipx exposes thin hooks where needed, does not embed parallel platform state machines, and does not unilaterally apply process-global policies such as `mlockall` inside the application SDK.
 
 ## 2. Functional Requirements
@@ -63,7 +63,7 @@ Accordingly, product responsibilities are bounded as follows:
 
 #### PR-001 Phase 2 Target Platform Support
 
-**Requirement**: Phase 2 shall support Linux, QNX, macOS on Apple silicon, and Windows, including resource-constrained `aarch64` embedded OS targets with consistent core communication behavior.
+**Requirement**: Support Linux, QNX, Android Automotive (`target_os = "android"`), macOS on Apple silicon, and Windows, including resource-constrained `aarch64` embedded OS targets with consistent core communication behavior.
 
 **Acceptance**: Complete installation, application attach, service communication, network up/down, and shutdown tests on each target OS and `aarch64` embedded target, recording CPU, memory, and resource usage.
 
@@ -75,23 +75,23 @@ Accordingly, product responsibilities are bounded as follows:
 
 #### PR-003 SDK Delivery and User Documentation
 
-**Requirement**: Deliver a runnable daemon, integrable API libraries, installation/configuration/API guides, runnable examples, and error references enabling developers to build standalone SOME/IP apps.
+**Requirement**: Deliver a runnable daemon, Rust and C99 API libraries, a thin zero-dependency C++17 RAII header over the C99 ABI, build-system integration descriptors, installation/configuration/API guides, runnable examples, and error references enabling developers to build standalone SOME/IP applications.
 
-**Acceptance**: Deploy and start the daemon from documentation, build and run standalone apps exercising Services, Events, Methods, and Fields across normal and key error paths.
+**Acceptance**: Deploy and start the daemon from documentation, build and run standalone Rust, C99, and C++17 applications exercising Services, Events, Methods, and Fields across normal and key error paths.
 
 ### 2.2 Configuration and Deployment
 
 #### PR-004 Independent Configuration Composition
 
-**Requirement**: Support composing multiple independent config files so new apps/services integrate by adding their own files. Both provider and consumer declarations specify domain, service ID, instance ID, and version; consumer declarations reject provider-only offer timing/sending policies. Merging and conflict rules must be deterministic.
+**Requirement**: Support composing multiple independent config files so new applications and services integrate by adding their own files. Both provider and consumer declarations specify domain, service ID, instance ID, and version; consumer declarations reject provider-only offer timing and sending policies. Merging and conflict rules must be deterministic.
 
 **Acceptance**: Reordering input files yields identical results; adding conflict-free configs preserves existing effective configs; conflicts identify both conflicting sources.
 
 #### PR-005 Configuration Validation
 
-**Requirement**: Validate service IDs, instances, versions, eventgroups, transports, endpoints, and timing constraints before activation. All UDP/DTLS members enable TP internally without user-facing payload/MTU/TP toggles. Derive service eventgroups from events and Field notifiers when omitted; allow Field declarations by member IDs alone. Errors identify conflicting object, location, and cause.
+**Requirement**: Validate service IDs, instances, versions, eventgroups, transports, endpoints, and timing constraints before activation. All UDP/DTLS members enable TP internally without user-facing payload-limit, MTU, TP-toggle, or security-overhead fields. Derive service eventgroups from events and Field notifiers when omitted; allow Field declarations by member IDs alone. Errors identify conflicting object, location, and cause.
 
-**Acceptance**: Reject missing fields, out-of-range IDs, empty groups, invalid references, duplicates, port conflicts, invalid timers, and removed payload/MTU/TP fields cleanly without activating failed configs. Enforce identical ID ranges across config and runtime APIs (Methods `1..=32766`, Events `32769..=65534`; reject reserved `0`, `32767`, `32768`, `65535`).
+**Acceptance**: Reject missing fields, out-of-range IDs, empty groups, invalid references, duplicates, port conflicts, invalid timers, and unsupported payload-limit, MTU, TP-toggle, and security-overhead fields cleanly without activating failed configs. Enforce identical ID ranges across config and runtime APIs (application Methods `1..=32766`, Events `32769..=65534`; reject reserved `0`, `32767`, `32768`, `65535`).
 
 #### PR-006 Effective Configuration Query
 
@@ -101,23 +101,23 @@ Accordingly, product responsibilities are bounded as follows:
 
 #### PR-007 Runtime Application Attachment and Configuration
 
-**Requirement**: Allow applications to connect dynamically after daemon startup with their own configs; validate compatibility against active config, rejecting conflicts clearly while keeping existing apps running.
+**Requirement**: Allow applications to connect dynamically after daemon startup with their own configs; validate compatibility against active config, rejecting conflicts clearly while keeping existing applications running.
 
-**Acceptance**: Start daemon, attach multiple apps sequentially, verify conflict-free attaches succeed and conflicting attaches fail with actionable errors without disrupting active services.
+**Acceptance**: Start daemon, attach multiple applications sequentially, verify conflict-free attaches succeed and conflicting attaches fail with actionable errors without disrupting active services.
 
 ### 2.3 Multi-Application Collaboration and Lifecycles
 
 #### PR-008 Multi-Application Collaboration Within SDK
 
-**Requirement**: Multiple local applications shall cooperatively publish members of the same service instance, appearing on the network as a single provider whose availability tracks active participating apps.
+**Requirement**: Multiple local applications shall cooperatively publish members of the same service instance, appearing on the network as a single provider whose availability tracks active participating applications.
 
-**Acceptance**: Two local apps cooperatively provide one instance; verify single external Offer, continuity while required capabilities remain, withdrawal when any required capability disappears, and recovery once restored.
+**Acceptance**: Two local applications cooperatively provide one instance; verify single external Offer, continuity while required capabilities remain, withdrawal when any required capability disappears, and recovery once restored.
 
 #### PR-009 Service Operation Ownership
 
-**Requirement**: Track explicit ownership for provide, use, publish, subscribe, and registration operations; duplicate requests, duplicate releases, and partial failures must be deterministic and isolated from other apps.
+**Requirement**: Track explicit ownership for provide, use, publish, subscribe, and registration operations; duplicate requests, duplicate releases, and partial failures must be deterministic and isolated from other applications.
 
-**Acceptance**: Test duplicate requests, duplicate releases, and mid-operation failures across all resource types, verifying isolation to the owning app.
+**Acceptance**: Test duplicate requests, duplicate releases, and mid-operation failures across all resource types, verifying isolation to the owning application.
 
 #### PR-010 Exclusive Method Registration
 
@@ -127,19 +127,19 @@ Accordingly, product responsibilities are bounded as follows:
 
 #### PR-011 Application Exit, Control Loss, and Local Direct Transport
 
-**Requirement**: On app exit or direct-peer failure, terminate affected traffic, clean up resources, and deliver clear outcomes to reachable callers while preserving shared capabilities for surviving apps. On control disconnect, revoke all direct grants immediately, fail pending calls, retain committed results, and disallow new calls/grants/registrations while offline. Authorized local FF methods and subscribed events (including E2E) shall work directly without a prior RR call; simultaneous direct and centralized subscribers each receive exactly one notification. Fields, collaborative services, and remote traffic remain daemon-routed.
+**Requirement**: On application exit or direct-peer failure, terminate affected traffic, clean up resources, and deliver clear outcomes to reachable callers while preserving shared capabilities for surviving applications. On control disconnect, revoke all direct grants immediately, fail pending calls, retain committed results, and disallow new calls, grants, or registrations while offline. Authorized local FF methods and subscribed events (including E2E) shall work directly without a prior RR call; simultaneous direct and centralized subscribers each receive exactly one notification. Fields, collaborative services, and remote traffic remain daemon-routed.
 
-**Acceptance**: Induce control loss, daemon termination, direct disconnect, and app exit; verify single completion per call, token invalidation, and scoped cleanup.
+**Acceptance**: Induce control loss, daemon termination, direct disconnect, and application exit; verify single completion per call, token invalidation, and scoped cleanup.
 
 #### PR-012 Startup, Shutdown, and Fresh Application Lifecycles
 
 **Requirement**: Provide explicit ready and stopped states; withdraw cleanly per protocol on graceful shutdown. Re-attaching after exit starts a fresh lifecycle requiring explicit re-registration. After daemon restart, re-verify identity, ownership, and permissions before granting new direct channels without replaying historical calls.
 
-**Acceptance**: Test startup failure, graceful stop, app restart, daemon-only restart, and differing recovery orders across unchanged, tightened, released, and reassigned ownership scenarios.
+Invalidated service tokens shall offer a bounded-deadline drain interface waiting for all callbacks tied to that token (covering callbacks queued or running during creation, failed cleanup, unsubscription, or unregistration) so token context can be freed safely without closing the entire application; callback accounting shall not depend on the registration table still existing.
+
+**Acceptance**: Test startup failure, graceful stop, application restart, daemon-only restart, and differing recovery orders across unchanged, tightened, released, and reassigned ownership scenarios; verify bounded-deadline drain, timeout reporting, and safe context release when invalidated service tokens race with queued or active callbacks.
 
 ### 2.4 Service Provisioning and Discovery
-
-Invalidated service tokens shall offer a bounded-deadline drain interface waiting for all callbacks tied to that token (queued or running, regardless of whether registrations remain) so token context can be freed safely without closing the entire application.
 
 #### PR-013 Offering and Withdrawing Services
 
@@ -151,7 +151,7 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 **Requirement**: Discover services by Service ID, Instance ID, and version with exact and wildcard matching. Incoming Finds use exact minor or standard wildcards rather than the consumer's minimum-compatible Offer rule. Multiple major versions of the same `(service, instance)` may coexist within one application with major preserved in calls and callbacks.
 
-**Acceptance**: Verify multiple instances, versions, exact/wildcard queries, and multi-domain isolation.
+**Acceptance**: Verify multiple instances, versions (including multi-major coexistence within one application), exact/wildcard queries, and multi-domain isolation, confirming calls and callbacks preserve major version.
 
 #### PR-015 TTL and Availability State
 
@@ -161,9 +161,9 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-016 Discovery Timing
 
-**Requirement**: Follow AUTOSAR Initial Wait, Repetition, and Cyclic Offer timers with per-service overrides inheriting from domain defaults, including `cyclic_offer_ms = 0` for a silent Main Phase after Repetition Phase (requiring `ttl_seconds = 0xFFFFFF` in SD-enabled domains). Ignore Finds during Initial Wait; implement half-cycle multicast optimization (`cyclic_offer_ms / 2`) in Main Phase without a toggle when `cyclic_offer_ms > 0`, and disable half-cycle multicast when `cyclic_offer_ms == 0` so valid Finds receive passive replies per spec. Omit active Find when unconfigured; respond to Offers immediately when subscription response delay is unconfigured. Default local SD port to multicast destination port with a warning on asymmetric test ports.
+**Requirement**: Follow AUTOSAR Initial Wait, Repetition, and Cyclic Offer timers with per-service overrides (including random ranges for Initial Wait and multicast response delay) inheriting from domain defaults and built-in defaults, including setting the cyclic offer interval to `0` for a silent Main Phase after Repetition Phase (requiring an infinite lease TTL `0xFFFFFF` in SD-enabled domains). Ignore Finds during Initial Wait; implement half-cycle multicast optimization in Main Phase without a toggle when the cyclic offer interval is greater than `0`, and disable half-cycle multicast when the interval is `0` so valid Finds receive passive replies per spec. Omit active Find when unconfigured; respond to Offers immediately when subscription response delay is unconfigured. Periodic Offers and active Finds use the same address-family multicast destination, with the local SD port defaulting to the multicast destination port (issuing a warning on asymmetric test ports); unicast is used for Find replies, Subscribe, and ACK per spec, honoring SD Endpoint Option destination port overrides.
 
-**Acceptance**: Run two instances with different timing schedules in one domain and verify state transitions, send times, and suppression across availability, loss, and recovery.
+**Acceptance**: Run two instances with different timing schedules in one domain and verify state transitions, send times, silent Main Phase behavior, and suppression across availability, loss, and recovery.
 
 #### PR-018 Peer Reboot and Recovery
 
@@ -181,13 +181,15 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-020 Events and Eventgroups
 
-**Requirement**: Map Events and Field notifiers to configured Eventgroups and translate app subscriptions accurately without expanding network subscriptions to unrelated Eventgroups.
+**Requirement**: Map Events and Field notifiers to configured Eventgroups and translate application subscriptions accurately without expanding network subscriptions to unrelated Eventgroups.
 
 **Acceptance**: Verify multi-event groups, multi-group events, shared local subscribers, and duplicate subscriptions.
 
 #### PR-021 Subscription States
 
-**Requirement**: Distinguish waiting-to-subscribe, pending-ACK, active, rejected, expired, and recovering states. Phase 1 caps each domain's SD engine at 1,024 logical peers (keyed by SD IP/port, honoring valid SD Endpoint Options): once full, unknown peers receive protective silence without evicting admitted peers, while capacity, active peer count, and drops remain inspectable; admitted peers still receive NACKs for unknown entries. See [standards.md](standards.md) for the deviation note.
+**Requirement**: Distinguish waiting-to-subscribe, pending-ACK, active, rejected, expired, and recovering states. Dynamic subscriptions become active on matching valid ACKs; static subscriptions activate per config.
+
+Each domain's SD engine admits up to 1,024 logical peers (keyed by SD IP/port, honoring valid SD Endpoint Options): once full, unknown peers receive protective silence without evicting admitted peers, while capacity, active peer count, and drops remain inspectable; admitted peers still receive NACKs for unknown entries. Peer protocol state persists for the lifetime of the local SD instance and shall not reset sequence numbers via subscription expiry or idle eviction. See [standards.md](standards.md) for the deviation note.
 
 **Acceptance**: Inject valid, invalid, duplicate, and late ACK/NACKs; fill the 1,024-peer table and verify new-peer protection, existing-peer continuity, SD Endpoint Option identity, and clean lifecycle reset on SD restart.
 
@@ -211,7 +213,7 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-025 Publishing and Fan-Out
 
-**Requirement**: Fan out published data to active subscribers scoped by service instance, event, source, and domain. Bind publishes to the active offer generation (and Field updates to registration handles) so queued work never leaks across `stop_offer`/re-offer or unregister/re-register and completion callbacks fire at most once.
+**Requirement**: Fan out published data to active subscribers scoped by service instance, event, source, and domain. Bind publishes to the active offer generation (and Field updates to registration handles) so queued work never leaks across withdrawing/re-offering or unregistering/re-registering and completion callbacks fire at most once.
 
 **Acceptance**: Concurrent multi-instance/multi-peer publishing, unregistered publishes, unsubscribe/expiry/reboot transitions, and offer-generation isolation.
 
@@ -225,9 +227,9 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-027 Request-Response Calls
 
-**Requirement**: Dispatch RR calls to the owning handler and correlate Response or Error back to the caller with exactly one final outcome. Support budget-bounded deferred response handles (including for Field setters, updating cached value only on valid success).
+**Requirement**: Dispatch RR calls to the owning handler and correlate Response or Error back to the caller with exactly one final outcome. Support budget-bounded deferred response handles that may be handed to application threads (including for Field setters, updating cached value only on valid success), ensuring late replies after timeout or cancellation never alter completed outcomes.
 
-**Acceptance**: Concurrent multi-app calls with out-of-order replies covering `Ok`, non-zero response codes, `Error`, and deferred completion/timeout races.
+**Acceptance**: Concurrent multi-application calls with out-of-order replies covering success, non-zero application return codes, protocol `ERROR` replies, and deferred completion/timeout/cancellation races.
 
 #### PR-028 Fire-and-Forget Calls
 
@@ -237,7 +239,7 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-029 Request Correlation
 
-**Requirement**: Correlate replies accurately across multiple apps, peers, concurrency limits, ID wrap-around, and reconnects. Replies arriving before full request transmission cannot succeed. Support configurable `client_id_prefix` for vehicle-wide isolation, reporting `ResourceExhausted` rather than reusing IDs that may collide with late replies.
+**Requirement**: Correlate replies accurately across multiple applications, peers, concurrency limits, ID wrap-around, and reconnects. Replies arriving before full request transmission cannot succeed. Support a configurable Client ID prefix for vehicle-wide isolation, reporting explicit resource exhaustion rather than reusing IDs that may collide with late replies.
 
 **Acceptance**: Test concurrency ceilings, Session ID wrap, identical IDs from distinct peers, premature/duplicate/late replies, and reconnects.
 
@@ -249,9 +251,9 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-031 Method Errors and Handler Resilience
 
-**Requirement**: Report missing service, missing handler, overload, timeout, disconnect, malformed payload, and business errors accurately. Preserve wire `RESPONSE` (even with non-zero codes) vs. `ERROR` explicitly in Rust and C APIs. Handler exit terminates affected work without disrupting other methods/events.
+**Requirement**: Report missing service, missing handler, overload, timeout, disconnect, malformed payload, and application errors accurately. Preserve wire `RESPONSE` (even with non-zero codes) vs. `ERROR` explicitly across Rust, C99, and C++17 APIs. Handler exit terminates affected work without disrupting other methods or events.
 
-**Acceptance**: Inject every error category, verify local errors and wire return codes, and kill one method owner while verifying surviving traffic.
+**Acceptance**: Inject every error category, verify local errors and wire return codes, and stop one method owner while verifying surviving traffic.
 
 ### 2.7 Field Communication
 
@@ -263,13 +265,13 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-033 Field Current Value
 
-**Requirement**: Serve Getters, Setter actual values, and Notifier initial values from application-provided current values (raw bytes in Phase 1). Unregistering a required Field withdraws service availability; `stop_offer` preserves registration and value until unregister or exit.
+**Requirement**: Serve Getters, Setter actual values, and Notifier initial values from application-provided current values. Unregistering a required Field withdraws service availability; pausing an offer preserves registration and value until unregister or exit.
 
 **Acceptance**: Verify Getter, Setter, initial value, and pause/resume preservation.
 
 #### PR-034 Getter and Setter
 
-**Requirement**: Getters accept empty payloads and return current values; Setters return the actual stored value (potentially normalized/clamped by business logic) and reject disallowed operations per spec.
+**Requirement**: Getters accept empty payloads and return current values; Setters return the actual stored value (potentially normalized/clamped by application logic) and reject disallowed operations per spec.
 
 **Acceptance**: Verify Setter clamping reflected in subsequent Getter/Notifier values, read-only rejections, and invalid payloads.
 
@@ -313,7 +315,7 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-041 IP Configuration and Network Communication
 
-**Requirement**: Support configured target IPs across UDP, TCP, multicast, multi-NIC, and VLAN setups with per-domain configurable UDP/DTLS and TCP/TLS socket buffer requests. Report requested and kernel-reported buffer sizes and warn when either direction is limited on an active UDP/DTLS application socket. Expose cumulative receive drops per socket where supported and distinguish unavailable measurements from zero.
+**Requirement**: Support configured target IPs across UDP, TCP, multicast, multi-NIC, and VLAN setups with per-domain configurable UDP/DTLS and TCP/TLS application socket buffer requests (omitting settings preserves default OS behavior, and offline inspection displays requested sizes or notes OS-managed defaults). Report requested and kernel-reported buffer sizes and warn when either direction is limited on an active UDP/DTLS application socket. Expose cumulative receive drops per socket where supported and distinguish unavailable measurements from zero.
 
 **Acceptance**: Verify multi-IP/VLAN routing, interface/multicast isolation, and socket buffer defaults, overrides, and invalid-value rejections. Compare status with kernel readback and verify drop attribution across receive queue overflow and socket replacement.
 
@@ -327,7 +329,7 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-043 Large Message Transport
 
-**Requirement**: Automatically segment UDP/DTLS messages exceeding the direct boundary (1,400 B plaintext, 1,392 B non-final segments; tightened for DTLS; no TP on TCP/TLS) using SOME/IP-TP and deliver complete reassembled payloads. Accept payloads up to protocol length limits governed only by available buffer/queue budgets with no arbitrary fixed user toggle.
+**Requirement**: Automatically segment UDP/DTLS messages exceeding the direct boundary (1,400 B plaintext, 1,392 B non-final segments; tightened for DTLS; no TP on TCP/TLS) using SOME/IP-TP and deliver complete reassembled application payloads. Accept payloads up to protocol length limits governed only by available buffer/queue budgets with no arbitrary fixed user toggle.
 
 **Acceptance**: Test 1,399/1,400/1,401 B and large payloads across IPv4/IPv6/DTLS, budget exhaustion recovery, and pcap verification of TP headers/offsets/alignment.
 
@@ -345,29 +347,31 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-046 Large Message Capacity and Resource Behavior
 
-**Requirement**: Bound queues, in-flight payloads, Field caches, and TP reassembly by both byte and object/concurrency budgets, reserving before payload allocation and releasing on drop without leaks.
+**Requirement**: Never substitute an arbitrary fixed single-message cap for resource reservations. Bound queues, in-flight payloads, Field caches, and TP reassembly by both cumulative byte and object/concurrency budgets, reserving before payload allocation and releasing as buffer references drop. Result callbacks reserve a result slot and account actual payload size on arrival, still delivering an explicit failure if byte budget is insufficient. Failed Field updates retain the prior value; cancellation, timeout, exit, and drops must never leak budgets. Measure capacity and resource behavior under mixed single-message, multi-peer, incomplete-reassembly, and regular-message workloads and benchmark against peer stacks.
 
-**Acceptance**: Stress mixed direct/TP/malformed/huge-offset/multi-peer traffic verifying budgets, recovery after release, and clean exit (`Q01`/`Q02`).
+**Acceptance**: Combine regular direct messages, multi-segment payloads exceeding the single-datagram direct boundary, incomplete segments, huge offsets, multi-peer loads, cumulative budget exhaustion and recovery, reassembly completion allocation failure, retained slices, and clean exit (`Q01`/`Q02`).
 
-### 2.10 Business Data, Interoperability, and Serialization
+### 2.10 Application Data, Interoperability, and Serialization
 
-#### PR-047 Phase 1 Byte-Stream Communication
+#### PR-047 Byte-Stream Communication
 
-**Requirement**: Carry opaque byte payloads faithfully across Methods (RR/FF), Events, Fields, and automatic TP without exposing segmentation to applications.
+**Requirement**: Carry opaque byte payloads faithfully across Methods (RR/FF), Events, Fields, and automatic TP without exposing segmentation to applications; applications define payload semantics.
 
 **Acceptance**: Verify empty, arbitrary binary, boundary-length, and large payloads end to end.
 
 #### PR-048 Protocol Validation and Interoperability
 
-**Requirement**: Separate protocol errors from business errors and enforce domain return-code receive policies (`low_6_bits` vs. `full_byte`) across UDP, TCP, TP, TLS, and DTLS (not SD or outbound encoding).
+**Requirement**: Separate protocol errors from application errors, validate payload formats against standard type and serialization rules, and enforce domain return-code receive policies (low-6-bit vs. full-byte) across UDP, TCP, TP, TLS, and DTLS (not SD or outbound encoding), keeping normalized message-type and return-code checks active in low-6-bit mode.
 
-**Acceptance**: Verify header/length/type interoperability and `0xC0`/`0xC1` return-code edge cases under both modes.
+**Acceptance**: Verify header, length, message-type, payload-byte, and standard-type interoperability plus invalid-data rejection, and test `0xC0`/`0xC1` return-code edge cases under both modes.
 
 #### PR-064 Standard Data Types, Serialization, and E2E Protection
 
-**Requirement**: Support all SOME/IP standard data types and serialization rules via schema-driven codegen. When E2E is enabled, applications continue sending/receiving raw business payloads while Rust and C99 APIs expose per-frame status, reception state-machine status, and SOME/IP return code separately. Protect all 12 profiles in the application SDK across remote, centralized, and direct paths (general profiles covering `message[8..]`, method profiles covering payload only), protecting each notification/Field update once on the provider.
+**Requirement**: Support all SOME/IP standard data types and serialization rules (byte order, length, alignment, encoding, and composition) via lightweight schema-driven codegen (`someipx-gen`) producing Rust, C99, and zero-dependency C++17 header codecs (`ara::com` Proxy/Skeleton codegen remains out of scope per Section 1.5).
 
-**Acceptance**: Verify full type catalog against independent vectors and peers; verify all 12 E2E profiles across standard vectors, tampering, counter wrap, recovery, TP/Field/multi-source concurrency, and TC8 E2E cases.
+When E2E is enabled, applications continue sending and receiving raw application payloads while Rust, C99, and C++17 APIs expose per-frame check status, reception state-machine status, and SOME/IP application return code separately. Servers either return a configured error or pass failed requests to the handler. Methods, FF requests, Events, and Fields all support per-member protection; source-identified method replies match their originating request across concurrent and deferred replies. Ordinary profiles protect from Request ID through the end of the payload while method-specific profiles protect the wire payload only; IPC and local direct channels carry real protected payloads with full verification in the receiving application. Each notification or Field update is protected once on the publisher, sharing a single counter and Session ID forwarded verbatim by the daemon.
+
+**Acceptance**: Verify the full type catalog across normal, boundary, and malformed inputs confirming consistent Rust, C99, and C++17 codec behavior and independent-peer roundtrips; verify all 12 E2E profiles across standard vectors, tampering, counter wrap, recovery, TP/Field/multi-source concurrency, and TC8 E2E cases.
 
 ### 2.11 Security and IAM Extensibility
 
@@ -385,27 +389,27 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-051 TLS and DTLS Secure Transport
 
-**Requirement**: Support TLS over TCP and DTLS over UDP with configurable credentials/trust/CRL, enforcing security association prerequisites before secure subscriptions.
+**Requirement**: Support TLS over TCP and DTLS over UDP with configurable credentials, trust material, and CRLs, enforcing security association prerequisites before secure subscriptions.
 
 **Acceptance**: Exchange SOME/IP traffic over TLS and DTLS with an independent peer across valid/failed handshakes, teardown, and reconnect.
 
 #### PR-052 Diagnostic Data Protection
 
-**Requirement**: Redact sensitive payloads and credentials in logs, metrics, and snapshots, bound output volume, and keep core communication running if log I/O fails.
+**Requirement**: Redact sensitive application payloads and credentials in logs, metrics, and snapshots, bound output volume, and keep core communication running if log I/O fails.
 
-**Acceptance**: Inject sensitive payloads, high error rates, blocked output, and full disk verifying redaction, rate limits, and uninterrupted business traffic.
+**Acceptance**: Inject sensitive application inputs, high error rates, blocked output, and full disk verifying redaction, rate limits, and uninterrupted application traffic.
 
 ### 2.12 Logging, Status, and Diagnostics
 
 #### PR-053 Logging and Fault Correlation
 
-**Requirement**: Provide a single lightweight, pluggable logging pipeline shared by `someipxd` and SDK applications: default output goes directly to `stderr` without implicitly creating local files or background log threads; explicit bounded rotating file output, external log callbacks (Rust/C), and host log-facade bridging (such as `ara::log`, DLT, QNX `slog2`, host tools, or third-party loggers) are first-class backends. Every record includes wall-clock time, node-wide monotonic milliseconds, level, target, PID, and originating OS TID, with dynamic level/target-prefix filtering (via `SOMEIPX_LOG`, SDK APIs, and live `someipxctl` commands without restarting `someipxd`).
+**Requirement**: Provide a single lightweight, pluggable logging pipeline shared by the daemon and SDK applications: default output goes directly to `stderr` without implicitly creating local files or background log threads; explicit bounded rotating file output, external log callbacks (Rust/C/C++17), and host log-facade bridging (such as `ara::log`, DLT, QNX `slog2`, host tools, or third-party loggers) are first-class backends. Every record includes wall-clock time, node-wide monotonic milliseconds, level, target, PID, and originating OS TID, with dynamic level and module-prefix filtering via environment variables, SDK APIs, and runtime daemon control commands without restarting the daemon.
 
 **Acceptance**: Verify default `stderr` output (zero files or sink threads), explicit rotating files, external callbacks (with sanitization, truncation, and pre-format level filtering), environment/runtime filter changes with timed auto-revert, cross-process call correlation across centralized and direct paths, and uninterrupted traffic under log I/O failures.
 
 #### PR-054 Status and Diagnostics
 
-**Requirement**: Provide read-only status snapshots and diagnostic tools inspecting apps, services, endpoints, connections, subscriptions, pending calls, and capacities with redaction.
+**Requirement**: Provide read-only status snapshots and diagnostic tools inspecting applications, services, endpoints, connections, subscriptions, pending calls, and capacities with redaction.
 
 **Acceptance**: Cross-check snapshots against live state and diagnose conflicts, rejected subscriptions, and capacity faults.
 
@@ -417,9 +421,9 @@ Invalidated service tokens shall offer a bounded-deadline drain interface waitin
 
 #### PR-056 Status and Readiness
 
-**Requirement**: Report liveness, core readiness, and per-service/connection/domain runtime status separately; let apps distinguish control loss, direct disconnect, and centralized availability.
+**Requirement**: Report liveness, core readiness, and per-service/connection/domain runtime status separately; let applications distinguish control loss, direct disconnect, and centralized availability. Dispatch application callbacks, control status, method results, and loss warnings on separate lanes so saturated application workers do not block control, result, or warning delivery.
 
-**Acceptance**: Inject single-service loss, domain loss, diagnostic failure, and daemon disconnect verifying accurate scoped status reporting and callback-lane isolation.
+**Acceptance**: Inject single-service loss, domain loss, saturated application callbacks, diagnostic failure, and daemon disconnect verifying accurate scoped status reporting and callback-lane isolation.
 
 ## 3. Acceptance, Quality Targets, and Traceability
 
@@ -427,13 +431,13 @@ Quantitative targets and traceability requirements are numbered alongside functi
 
 ### PR-057 Performance Measurement and Benchmarking
 
-**Requirement**: Measure latency, throughput, CPU, and memory under fixed target workloads and benchmark against peer stacks. Support zero-code-change per-service/method timed latency tracing (default off, no payloads logged), including an authorized bounded option to temporarily suspend local direct method routing for sampling and automatically restore direct transport on window expiry or early diagnostic disconnect.
+**Requirement**: Measure latency, throughput, CPU, and memory under fixed target hardware, network, and workload conditions and benchmark against peer stacks to establish performance thresholds. Support zero-code-change per-service/method timed latency tracing (default off, no application payloads logged) breaking down provider receive, SDK callback, reply submission, and transmit stages, including an authorized bounded option to temporarily suspend local direct method routing for sampling and automatically restore direct transport on window expiry or early diagnostic disconnect.
 
-**Acceptance**: Benchmark small, large, concurrent, and multi-subscriber workloads (`Q01`) and verify trace filtering, incomplete/dropped accounting, and automatic stop.
+**Acceptance**: Benchmark small-payload, large-payload, concurrent, and multi-subscriber workloads (`Q01`) and verify trace filtering, incomplete/dropped accounting, and automatic stop.
 
 ### PR-058 Capacity and Resource Measurement
 
-**Requirement**: Measure ceilings and memory footprint across apps, services, subscriptions, pending calls, queued data, and TP reassembly (`Q02`).
+**Requirement**: Measure ceilings and memory footprint across applications, services, subscriptions, pending calls, queued data, and TP reassembly, determining capacity targets from target-hardware measurements and peer comparisons (`Q02`).
 
 **Acceptance**: Sweep each dimension individually and combined, recording throughput, memory, errors, and post-test cleanup.
 
@@ -445,13 +449,13 @@ Quantitative targets and traceability requirements are numbered alongside functi
 
 ### PR-060 Mixed Workload Measurement
 
-**Requirement**: Deliver repeatable latency, throughput, error, and resource metrics under concurrent apps, peers, slow receivers, large payloads, and malformed input.
+**Requirement**: Deliver repeatable latency, throughput, error, and resource metrics under concurrent applications, peers, slow receivers, large payloads, and malformed input.
 
-**Acceptance**: Measure and benchmark healthy traffic under mixed stress to establish `Q01`/`Q02`.
+**Acceptance**: Measure and benchmark healthy application traffic under mixed stress to establish `Q01`/`Q02`.
 
 ### PR-061 Long-Term Stability
 
-**Requirement**: Maintain stable memory and FD usage across sustained operation and repeated lifecycle churn (`Q03`).
+**Requirement**: Maintain stable memory and FD usage across sustained operation and repeated lifecycle churn, establishing duration, churn-cycle, and recovery bounds from target-hardware endurance tests and peer comparisons (`Q03`).
 
 **Acceptance**: Run continuous traffic with repeated attach/exit, offer/withdraw, subscribe/unsubscribe, timeouts, reboots, and network toggles, verifying flat steady-state memory and clean teardown.
 
@@ -459,29 +463,29 @@ Quantitative targets and traceability requirements are numbered alongside functi
 
 **Requirement**: Monitor interface availability continuously and process loss per protocol; handle protocol-level disconnects per standard timers.
 
-**Acceptance**: Inject interface loss and measure SDK detection, state update, and callback notification latency.
+**Acceptance**: Inject interface loss and measure SDK detection, state update, and callback notification latency; verify protocol-level disconnects separately per standard.
 
-### PR-063 Independent Interoperability and Phase 2 TC8 Qualification
+### PR-063 Independent Interoperability and TC8 Qualification
 
-**Requirement**: Verify interoperability against an independent SOME/IP peer and execute OPEN Alliance TC8 v3.0 SOME/IP conformance tests after Phase 2 serialization.
+**Requirement**: Verify interoperability against an independent SOME/IP peer and execute the OPEN Alliance TC8 v3.0 SOME/IP conformance specification.
 
-**Acceptance**: Phase 1 byte-stream interop across all features; Phase 2 typed serialization and TC8 Server/ETS suites with archived configs, captures, and per-case results.
+**Acceptance**: Verify service discovery, Events, RR/FF, Fields, TCP/UDP, multicast, TP, standard-type serialization, and TC8 v3.0 Server/ETS suites with archived configs, captures, and per-case results.
 
 ### PR-065 Standards Traceability
 
 **Requirement**: Annotate standard protocol implementations with exact AUTOSAR document/clause IDs and maintain baseline, review scope, and deviations in [standards.md](standards.md).
 
-**Acceptance**: Navigate from protocol code to spec clauses and read complete review/deviation summaries in `standards.md`.
+**Acceptance**: Navigate from protocol code to spec clauses and read complete review/deviation summaries in [standards.md](standards.md).
 
 ### 3.1 Quantitative Targets
 
 | ID | Target & Determination | Measurement Conditions |
 | --- | --- | --- |
-| Q01 | Meet latency, throughput, and memory ceilings without regressions or sacrificing correctness/bounds. Current constrained ARM64 Linux reference baseline: local direct small-payload (64 B–1400 B) 1-client P50 `<= 100 µs` and `>= 10,000 calls/s`, 64 KiB `>= 4,500 calls/s`; cross-host LAN small-payload single-call provider processing on the order of `100 µs`, zero-error concurrent & 64 KiB TP delivery; provider RSS `<= 20 MiB`. Final ECU absolutes confirmed on target hardware | Fixed OS, CPU, governor, network, MTU, payload, concurrency, app/subscriber count, warmup, and sample size |
-| Q02 | Capacity and resource ceilings confirmed from v1 benchmarks and peer comparisons | Individual and combined sweeps of apps, services, subscriptions, calls, buffers, and TP |
-| Q03 | Endurance duration, churn cycles, and resource recovery bounds confirmed from v1 soak and peer comparisons | Sustained traffic interleaved with attach/exit, timeouts, reboots, and link toggles |
+| Q01 | Meet latency, throughput, and memory ceilings without regressions or sacrificing correctness/bounds. Current constrained ARM64 Linux reference baseline: local direct small-payload (64 B–1,400 B) 1-client P50 `<= 100 µs` and `>= 10,000 calls/s`, 64 KiB `>= 4,500 calls/s`; cross-node LAN small-payload single-call provider processing on the order of `100 µs`, zero-error concurrent and 64 KiB TP delivery; provider RSS `<= 20 MiB`. Final ECU absolutes confirmed on target hardware | Fixed OS, CPU, governor, network, MTU, payload, concurrency, application/subscriber count, warmup, and sample size |
+| Q02 | Capacity and resource ceilings confirmed from target-hardware measurements and peer comparisons | Individual and combined sweeps of applications, services, subscriptions, calls, buffers, and TP |
+| Q03 | Endurance duration, churn cycles, and resource recovery bounds confirmed from target-hardware endurance tests and peer comparisons | Sustained communication interleaved with attach/exit, timeouts, reboots, and link toggles |
 | Q04 | 200 ms target for interface-loss handling (measurement endpoints TBD; see Section 5) | Fixed link-loss injection and OS conditions recording SDK detection and notification latency |
-| Q05 | Phase 1 independent-peer byte-stream interop; Phase 2 standard serialization & TC8 SOME/IP suites | Fixed independent peer, schema, tool versions, configs, and archived results |
+| Q05 | Independent-peer byte-stream and typed interoperability plus OPEN Alliance TC8 v3.0 SOME/IP suites | Fixed independent peer, schema, tool versions, configs, and archived results |
 
 ## 4. Acceptance Scenarios
 
@@ -489,10 +493,10 @@ Every requirement has normal, boundary, and fault test cases; these end-to-end s
 
 | Scenario | Expected Outcome |
 | --- | --- |
-| SDK Integration & Delivery | Daemon runs, SDK links cleanly, developers build and run standalone apps |
-| Phase 2 Multi-Platform & Embedded | Linux, QNX, macOS, Windows, and target `aarch64` complete core traffic with resource measurements |
-| Runtime Attachment | Conflict-free dynamic attach succeeds; conflicting attach fails cleanly without affecting live apps |
-| Multi-App Collaboration | Multiple local apps present one external provider; Method ownership conflicts resolve deterministically |
+| SDK Integration & Delivery | Daemon runs, Rust/C99/C++17 SDK interfaces link cleanly, developers build and run standalone applications |
+| Multi-Platform & Embedded | Linux, QNX, Android Automotive, macOS, Windows, and target `aarch64` complete core traffic with resource measurements |
+| Runtime Attachment | Conflict-free dynamic attach succeeds; conflicting attach fails cleanly without affecting live applications |
+| Multi-App Collaboration | Multiple local applications present one external provider; Method ownership conflicts resolve deterministically |
 | Exit & Re-Attach | Clean teardown on exit; re-attach starts a fresh lifecycle isolated from stale calls/replies |
 | Shared Event Subscriptions | Independent subscribe/unsubscribe; last exit triggers wire StopSubscribe and cleanup |
 | Peer Reboot | Spec-compliant detection, state transitions, timers, and outbound packets |
@@ -504,15 +508,15 @@ Every requirement has normal, boundary, and fault test cases; these end-to-end s
 | TLS & DTLS | Independent peer exchange across success and failure paths with fail-closed behavior |
 | Malformed Input & Overload | Safe handling, spec-compliant overload behavior, and uninterrupted healthy traffic |
 | Static Communication | Static endpoints/subscriptions work without SD and resolve mixed SD conflicts per spec |
-| Phase 1 Interop & Benchmarking | Byte-stream interop and paired benchmarking under identical workloads |
-| Phase 2 Serialization & TC8 | Full standard type serialization and TC8 v3.0 SOME/IP test suites pass |
+| Interop & Benchmarking | Independent-peer interoperability and paired benchmarking under identical workloads |
+| Standard Serialization & TC8 | Full standard type serialization and OPEN Alliance TC8 v3.0 SOME/IP test suites pass |
 
 ## 5. Open Items & Future Quantification
 
 ### 200 ms Interface-Loss Measurement Boundaries
 
-The **200 ms target applies to network interface unavailability**. Exact start/end points remain to be finalized (physical link loss vs. OS notification as start; daemon update vs. SDK app callback as end) and applied uniformly across `PR-042`, `PR-062`, and `Q04`.
+The **200 ms target applies to network interface unavailability**. Exact start/end points remain to be finalized (physical link loss vs. OS notification as start; daemon update vs. SDK application callback as end) and applied uniformly across `PR-042`, `PR-062`, and `Q04`. Protocol-level disconnects and recovery are qualified separately per specification.
 
 ### Performance & Target ECU Environment
 
-Remaining `Q01` absolutes plus `Q02` and `Q03` thresholds will be finalized on target ECU hardware, together with concrete `Q05` external peer environments.
+Remaining `Q01` absolutes plus `Q02` and `Q03` thresholds will be finalized on target ECU hardware against peer benchmarks, together with concrete `Q05` external peer qualification environments.

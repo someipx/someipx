@@ -110,7 +110,7 @@ transport = "tls"
 ## Node-Wide Logging Configuration
 <a id="node-wide-logging-configuration"></a>
 
-someipx does not use a hidden standalone logging file or separate daemon `--log-*` CLI flags. Startup logging lives directly in the unified deployment TOML (`schema_version = 1`) and is validated offline by `someipxctl config check`. When omitted, both `someipxd` and Rust/C SDKs emit single-line structured logs to `stderr` with zero local files or SDK background threads:
+Startup logging is configured directly in the unified deployment TOML (`schema_version = 1`) and validated offline by `someipxctl config check`. When omitted, both `someipxd` and Rust/C SDKs emit single-line structured logs to `stderr` with no implicit local files or background SDK logging threads:
 
 - **Daemon logging (`[logging]`)**: Placed in any TOML file loaded via `someipxd --config <FILE>` (applies to daemon deployment files only; top-level `[logging]` in an application-attached config is ignored by `someipxd` so daemon and apps can safely share one TOML):
 
@@ -126,7 +126,7 @@ rate_limit = "protocol=20/500ms,data=10/1s" # Optional; supports off / default /
 
 - **Application logging (`[sdk.logging]`)**: Placed under `[sdk]` in an application TOML using the same keys; parsed locally by the SDK and stripped before attaching to `someipxd`. If an external log handler is already installed, `[sdk.logging].file` does not override it.
 - **Environment overrides**: `SOMEIPX_LOG` (e.g. `SOMEIPX_LOG=warn,network.sd=debug,sdk.call=trace`) and `SOMEIPX_LOG_RATE_LIMIT` (e.g. `off` or `protocol=30/250ms,data=10/1s`) take precedence over config files for quick troubleshooting.
-- **Live control and external frameworks**: Adjust daemon verbosity and rate limits live via `someipxctl log level` / `log rate-limit` / `log reset`. Use `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter` / `set_log_rate_limit` in Rust, or `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` / `sx_set_log_rate_limit` in C to connect `ara::log`, DLT, QNX `slog2`, host tool UIs, or an explicit rotating file (see [Application API](api.md#embedding-hooks-rust-and-c)).
+- **Live control and external frameworks**: Adjust daemon verbosity and rate limits live via `someipxctl log level` / `log rate-limit` / `log reset`. Use `set_log_handler` / `use_rust_log_facade` / `set_log_file` / `set_log_level` / `set_log_filter` / `set_log_rate_limit` in Rust, or `sx_set_log_handler` / `sx_set_log_file` / `sx_set_log_level` / `sx_set_log_filter` / `sx_set_log_rate_limit` in C to connect `ara::log`, DLT, QNX `slog2`, diagnostic tool UIs, or an explicit rotating file (see [Application API](api.md#embedding-hooks-rust-and-c)).
 - See [Logs and Diagnostics](runtime.md#logs-and-diagnostics) for log format and tracing guidance.
 
 ---
@@ -143,13 +143,13 @@ rate_limit = "protocol=20/500ms,data=10/1s" # Optional; supports off / default /
 | `client_id_prefix` | table | `{ value = 0, bits = 0 }` | High-bit Client ID prefix for isolating Client ID spaces across ECUs |
 | `tp_reassembly_timeout_ms` | integer | `1000` | Timeout (ms) while waiting for subsequent UDP TP segments |
 | `tp_separation_time_us` | integer | `0` | Minimum inter-segment pacing delay (`0..=1_000_000` µs, `PRS_SOMEIP_00731`) for outbound UDP/DTLS TP bursts; `0` preserves full-rate batched transmission |
-| `multicast_ttl` | integer | Optional | Outbound multicast hop limit (`1..=255`, IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS`) for SD and business sockets; OS default when omitted |
+| `multicast_ttl` | integer | Optional | Outbound multicast hop limit (`1..=255`, IPv4 `IP_MULTICAST_TTL` / IPv6 `IPV6_MULTICAST_HOPS`) for SD and application transport sockets; OS default when omitted |
 | `discovery` | table | Optional | SOME/IP-SD settings; omit for purely static communication |
-| `socket_buffers` | table | Optional | Requested OS send/receive socket buffer sizes for business sockets |
-| `tcp_keepalive` | table | Optional | TCP/TLS keepalive probe settings and optional Linux `TCP_USER_TIMEOUT` dead-peer timeout |
+| `socket_buffers` | table | Optional | Requested OS send/receive socket buffer sizes for application transport sockets |
+| `tcp_keepalive` | table | Optional | TCP/TLS keepalive settings and optional Linux `TCP_USER_TIMEOUT` dead-peer timeout |
 | `qos` | table | Optional | Default domain-level DSCP and Linux `SO_PRIORITY` QoS markings |
 
-#### `[domains.socket_buffers]` Business Socket Buffers
+#### `[domains.socket_buffers]` Application Transport Socket Buffers
 
 If UDP bursts cause kernel receive-queue drops, raise the domain's UDP receive buffer request (for example, to 2 MiB):
 
@@ -160,7 +160,7 @@ udp_receive_bytes = 2097152
 
 | Field | Default when omitted | Scope |
 | --- | --- | --- |
-| `udp_receive_bytes` | Requests 1 MiB | UDP/DTLS receive (including business multicast) |
+| `udp_receive_bytes` | Requests 1 MiB | UDP/DTLS receive (including data multicast) |
 | `udp_send_bytes` | Requests 1 MiB | UDP/DTLS send |
 | `tcp_receive_bytes` | OS-managed | TCP/TLS receive |
 | `tcp_send_bytes` | OS-managed | TCP/TLS send |
@@ -173,27 +173,27 @@ After startup, [check UDP/DTLS diagnostics](runtime.md#udp-socket-diagnostics) t
 
 #### `[domains.tcp_keepalive]` TCP/TLS Dead-Peer Detection
 
-Configure TCP keepalive probes and optional Linux `TCP_USER_TIMEOUT` to detect silent peer power-off or severed links on both accepted server sockets and outbound client sockets:
+Configure TCP keepalive timers and optional Linux `TCP_USER_TIMEOUT` to detect silent peer power-off or severed links on both accepted server sockets and outbound client sockets:
 
 ```toml
 [domains.tcp_keepalive]
 enabled = true
-idle_secs = 5            # Idle time before first keepalive probe (1..=86400 s)
-interval_secs = 2        # Interval between probes (1..=3600 s)
-probes = 3               # Probe count before declaring the peer dead (1..=64)
-user_timeout_ms = 10000  # Optional (Linux only): TCP_USER_TIMEOUT (1..=3600000 ms)
+idle_secs = 5            # Idle time before first keepalive check (1..=86400 s)
+interval_secs = 2        # Interval between keepalive retries (1..=86400 s)
+probes = 3               # Retry count before declaring the peer dead (1..=127)
+user_timeout_ms = 10000  # Optional (Linux only): TCP_USER_TIMEOUT (1..=86400000 ms)
 ```
 
-Omit this table to leave OS defaults untouched. Setting `user_timeout_ms` on non-Linux hosts returns `Unsupported` rather than silently ignoring the setting.
+Omit this table to leave OS defaults untouched. Setting `idle_secs`, `interval_secs`, or `probes` requires `enabled = true`; `user_timeout_ms` can be set independently even when `enabled = false` and applies to all TCP/TLS sockets in that domain. Setting `user_timeout_ms` on non-Linux platforms returns `Unsupported` rather than silently ignoring the setting.
 
 #### Multicast Hop Limit (`multicast_ttl`) and Outbound TP Pacing (`tp_separation_time_us`)
 
-- **`multicast_ttl`** (`1..=255`, optional): Applied to both SOME/IP-SD and UDP/DTLS business multicast sockets (`IP_MULTICAST_TTL` on IPv4, `IPV6_MULTICAST_HOPS` on IPv6). Set `1` to keep multicast on the local L2 segment or raise it when traversing L3 automotive gateways.
+- **`multicast_ttl`** (`1..=255`, optional): Applied to both SOME/IP-SD and UDP/DTLS data multicast sockets (`IP_MULTICAST_TTL` on IPv4, `IPV6_MULTICAST_HOPS` on IPv6). Set `1` to keep multicast on the local L2 segment or raise it when traversing L3 automotive gateways.
 - **`tp_separation_time_us`** (`0..=1_000_000`, default `0`): Enforces a minimum inter-segment spacing in microseconds (`PRS_SOMEIP_00731`) when sending multi-segment UDP/DTLS SOME/IP-TP payloads so fast ECUs do not overrun constrained receivers. Overrides follow `member > service > domain` across `[[domains]]`, `[[services]]` / `[[remote_services]]`, and UDP/DTLS `methods` / `events` (explicitly rejected on pure TCP/TLS services or members). Distinct services sharing a UDP/DTLS port or client association may configure different values without blocking `0 µs` unpaced messages on the same writer (`0` keeps full-rate transmission and Linux `sendmmsg` batching).
 
 #### `[domains.qos]` and Service-Level QoS
 
-Configure `dscp` (`0..=63`, mapped to IPv4 `IP_TOS` / IPv6 `IPV6_TCLASS` as `dscp << 2`) and `so_priority` (`0..=2147483647`, mapped to Linux `SO_PRIORITY` for 802.1Q VLAN PCP egress) separately for SD and business transports. Setting `so_priority` on non-Linux hosts returns `Unsupported` rather than silently ignoring the option.
+Configure `dscp` (`0..=63`, mapped to IPv4 `IP_TOS` / IPv6 `IPV6_TCLASS` as `dscp << 2`) and `so_priority` (`0..=2147483647`, mapped to Linux `SO_PRIORITY` for 802.1Q VLAN PCP egress) separately for SD and data transports. Setting `so_priority` on non-Linux platforms returns `Unsupported` rather than silently ignoring the option.
 
 ```toml
 [domains.qos.discovery]
@@ -375,6 +375,11 @@ handshake_timeout_ms = 5000                           # Handshake timeout (ms)
 
 Consumers always verify certificate chain, validity dates, and hostname/IP identity. Setting `require_client_auth = true` requires server identity (`certificate_file` plus `private_key_file` or `private_key_uri`), and servers enforce the same chain, validity, optional CRL, and `allowed_client_names` checks for clients on both TLS and DTLS. `private_key_uri` loads private keys non-interactively (`UI_null()`) via OpenSSL 3 `OSSL_STORE` (for provider-managed or PKCS#11 HSM keys) and is mutually exclusive with `private_key_file`; `file:` URIs enforce the same regular-file check (rejecting FIFOs, devices, directories, and non-local authorities) and 4 MiB size limit as `private_key_file`. When `crl_file` is set, unreadable or malformed CRLs fail load or roll back reload. Rotate certificates, CAs, or CRLs online via `SIGHUP` or [`someipxctl security reload`](cli.md): a successful reload bumps `context_generation` and resets existing secure connections so they rebuild under the new context; only a failed reload rolls back without disturbing existing contexts or in-flight connections.
 
+> [!CAUTION] Security Constraints
+> - Certificate and key files must be regular files (FIFOs and device files are rejected); recommended mode is `0600`.
+> - Private keys must not be passphrase-encrypted (the daemon does not prompt interactively).
+> - On TLS/DTLS handshake failure, **the connection is terminated immediately and never downgrades to plaintext**.
+
 ### 5. Daemon Deployment Resource Limits and Per-Session Isolation: `[runtime]`
 
 An optional top-level `[runtime]` table may be declared only in `someipxd` startup deployment configurations to bound node-wide centralized memory and isolate noisy local applications. **Any application submitting `[runtime]` during IPC `Attach` is rejected immediately**, regardless of `--lock-platform-config`.
@@ -389,7 +394,7 @@ max_session_pending_calls = 4096       # Per-local-session pending centralized c
 
 When a session hits `max_session_pending_calls`, new centralized calls return `ResourceExhausted`; `max_session_memory_bytes` is shared across that session's pending centralized calls, queued publications, and retained Field values. Sibling applications keep their own session limits while sharing the global `centralized_memory_bytes` pool. Use `someipxctl config check` to inspect the merged `[runtime]` settings offline. After an application disconnects, any still-referenced publication batch or shared Field slice holds its session credit until its final reference drops.
 
-When multiple domains share a shard and one domain borrows idle publication queue space for large messages, a sibling domain arriving within its protected allowance can reclaim tail entries from the borrower; the affected publisher receives an `Event::Gap` notification. If `writer_history_exhausted` appears in the log, an older connection has reached its service-takeover history cap and is retiring; verify connection readiness and subscriptions after reconnection.
+When multiple domains share a shard and one domain borrows idle publication queue space for large messages, a sibling domain arriving within its protected allowance can reclaim tail entries from the borrower and trigger the affected publisher's SDK data-loss callback.
 
 ### 6. SDK Thread Pool Sizing: `[sdk]`
 
@@ -403,8 +408,3 @@ control_workers = 1
 business_workers = 1
 subscription_workers = 1
 ```
-
-> [!CAUTION] Security Constraints
-> - Certificate and key files must be regular files (FIFOs and device files are rejected); recommended mode is `0600`.
-> - Private keys must not be passphrase-encrypted (the daemon does not prompt interactively).
-> - On TLS/DTLS handshake failure, **the connection is terminated immediately and never downgrades to plaintext**.

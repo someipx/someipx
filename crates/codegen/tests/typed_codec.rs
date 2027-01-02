@@ -665,7 +665,7 @@ fn c_and_cross_language_via_someipxd() {
         debug_dir.display()
     );
 
-    let bin_path = unique_tmp_path("c_typed_codec_probe", "bin");
+    let bin_path = unique_tmp_path("c_typed_codec", "bin");
     let _bin_guard = TempFile(bin_path.clone());
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let rpath_arg = format!("-Wl,-rpath,{}", debug_dir.display());
@@ -680,9 +680,7 @@ fn c_and_cross_language_via_someipxd() {
             include_dir.to_str().unwrap(),
             "-I",
             root.join("examples").to_str().unwrap(),
-            root.join("examples/c_typed_codec_probe.c")
-                .to_str()
-                .unwrap(),
+            root.join("examples/c_typed_codec.c").to_str().unwrap(),
             root.join("examples/idl/generated/vehicle.c")
                 .to_str()
                 .unwrap(),
@@ -1410,7 +1408,7 @@ fn cpp_and_cross_language_via_someipxd() {
         debug_dir.display()
     );
 
-    let cpp_bin = unique_tmp_path("cpp_typed_codec_probe", "bin");
+    let cpp_bin = unique_tmp_path("cpp_typed_codec", "bin");
     let _cpp_guard = TempFile(cpp_bin.clone());
     let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".to_string());
     let rpath_arg = format!("-Wl,-rpath,{}", debug_dir.display());
@@ -1428,9 +1426,7 @@ fn cpp_and_cross_language_via_someipxd() {
             include_dir.to_str().unwrap(),
             "-I",
             root.join("examples").to_str().unwrap(),
-            root.join("examples/cpp_typed_codec_probe.cpp")
-                .to_str()
-                .unwrap(),
+            root.join("examples/cpp_typed_codec.cpp").to_str().unwrap(),
             "-L",
             debug_dir.to_str().unwrap(),
             "-lsomeipx_sdk_c",
@@ -1460,9 +1456,7 @@ fn cpp_and_cross_language_via_someipxd() {
             include_dir.to_str().unwrap(),
             "-I",
             root.join("examples").to_str().unwrap(),
-            root.join("examples/c_typed_codec_probe.c")
-                .to_str()
-                .unwrap(),
+            root.join("examples/c_typed_codec.c").to_str().unwrap(),
             root.join("examples/idl/generated/vehicle.c")
                 .to_str()
                 .unwrap(),

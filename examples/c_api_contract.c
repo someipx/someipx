@@ -10,7 +10,7 @@
 #include <sys/time.h>
 #include <arpa/inet.h>
 #include <unistd.h>
-#include "c_probe_helpers.h"
+#include "c_example_helpers.h"
 _Static_assert(sizeof(sx_result)==4,"sx_result ABI requires 32-bit enums");
 _Static_assert(sizeof(sx_return_code)==4,"sx_return_code ABI requires 32-bit enums");
 _Static_assert(sizeof(sx_response_kind)==4,"sx_response_kind ABI requires 32-bit enums");

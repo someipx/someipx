@@ -2,7 +2,7 @@
 
 [English](en/standards.md) | 简体中文
 
-本文档说明 someipx 依据哪些 SOME/IP 规范基线、代码中如何引用规范条款、各项协议主题的复核结论，以及产品既定的偏差与 TC8 互操作差异。
+本文档说明 someipx 依据哪些 SOME/IP 规范基线、源码中如何引用规范条款、各项协议主题的遵循范围，以及产品既定的偏差与 TC8 互操作差异。
 <!-- repository-only:start -->
 产品具体的功能需求定义请参阅 [requirements.md](requirements.md)，各特性的实现进度请参阅 [progress.md](progress.md)。
 <!-- repository-only:end -->
@@ -15,56 +15,57 @@ someipx 以 AUTOSAR Foundation R24-11 发布的核心协议规范为基线：
 
 - **[SOME/IP Protocol Specification](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_SOMEIPProtocol.pdf)**：报文格式、Method 调用、Event 发布订阅、Field 读写通知以及 SOME/IP-TP 传输分片与重组。
 - **[SOME/IP Service Discovery Protocol Specification](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_SOMEIPServiceDiscoveryProtocol.pdf)**：服务发现（SOME/IP-SD）、Offer/Find 通告与查找、订阅协商、ACK/NACK 确认、端点选项等。
-
 - **[E2E Protocol Specification](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_E2EProtocol.pdf)**：保护头、计数器、CRC 及接收状态机。
 
-下文区分已核对的协议行为与产品保留的偏差；例如，默认的 Find 回复策略与 R24-11 的严格接收规则不同。
+下文区分遵循标准的行为与产品既定的偏差；例如，默认的 Find 回复策略与 R24-11 的严格接收规则不同。
 
 > [!NOTE] 安全传输规范归属
-> 基于 TCP 的 TLS 与基于 UDP 的 DTLS 安全通信属于系统产品需求（PR-051），不在上述 AUTOSAR 规范正文范围内，其系统级设计详见 [design.md](design.md)。
+> 基于 TCP 的 TLS 与基于 UDP 的 DTLS 安全通信属于扩展传输安全能力，不在上述 AUTOSAR 规范正文范围内，其系统级设计详见 [design.md](design.md)。
 
 ---
 
-## 条款编号与代码注释规范
+## 条款编号与源码注释约定
 
 AUTOSAR 规范中的每一条强制或建议要求均有唯一编号：
 - SOME/IP 协议条款形如 `PRS_SOMEIP_00746`；
-- 服务发现条款形如 `PRS_SOMEIPSD_00464`。
+- 服务发现条款形如 `PRS_SOMEIPSD_00464`；
+- 端到端保护条款形如 `PRS_E2E_00920`（用例与映射条款形如 `PRS_E2E_UC_00238`、`PRS_E2E_USE_00741`）。
 
-在实现涉及标准协议行为的代码时，注释中需清晰标明条款编号及其要求的核心行为：
+涉及标准协议行为的源码注释会标明对应条款编号及其要求的核心行为：
 
 ```rust
 // PRS_SOMEIP_00746: 完成重组后清除 TP 标志位并重新计算 Length。
 ```
 
 - **区间引用**：若一段逻辑连续覆盖相邻条款，采用区间表示（如 `PRS_SOMEIPSD_00126..00129`）；
-- **已知偏差**：对于有意偏离标准条款的设计取舍，注释中需明确注明偏离原因并指向本文档（如 `// PRS_SOMEIP_00749: 有意偏离，详见 doc/standards.md。`）；
-- **以原文为准**：仓库不镜像规范原文，条款措辞以 AUTOSAR 官方 PDF 为准；本文档只记录主题索引、复核范围与结论。
+- **已知偏差**：对于有意偏离标准条款的设计取舍，注释中注明偏离原因并指向本文档（如 `// PRS_SOMEIP_00749: 有意偏离，详见 doc/standards.md。`）；
+- **以官方规范为准**：条款措辞以 AUTOSAR 官方 PDF 为准；本文档记录主题索引、遵循范围与既定偏差。
 
 ---
 
 ## 条款与实现的对照总览
 
-下表按协议主题归纳规范章节、对应产品需求、代码核心位置以及复核状态：
+下表按协议主题归纳规范章节、核心代码位置以及协议遵循范围（`crates/wire`、`crates/protocol`、`crates/codegen` 与 `crates/sdk-rs` 随 SDK 交付包提供；`crates/daemon`、`crates/transport` 与 `crates/platform` 路径对应源码工作区内的守护进程内部模块）：
 
-| 协议主题 | 规范章节索引 | 对应产品需求 | 核心代码实现 | 复核结论与范围 |
-| --- | --- | --- | --- | --- |
-| 报文头、消息类型与返回码 | FO §4.1.2–§4.1.3 | PR-037、PR-038、PR-039、PR-048 | `crates/wire/src/lib.rs`、`crates/wire/src/protocol.rs` | 已核实 ERROR 与返回码组合、内部保留码拦截；其余常规项测试通过 |
-| 数据类型与序列化 | FO §4.1.4–§4.1.5 | PR-064 | `crates/wire/src/codec.rs`、`crates/codegen/src/` | 已核对整数位域承载（00300）、网络序长度与标签（00759）、普通与带标签联合体长度差异（00126、00229）、动态数组与 TLV 跳字段（00114、00205、00217）、TLV 长度宽度继承（00241–00244）及报文偏移对齐（00569、00611） |
-| UDP 承载与多消息处理 | FO §4.2.1–§4.2.1.1 | PR-038、PR-040、PR-041 | `crates/transport/src/datagram.rs`、`crates/wire/src/lib.rs` | 已核实报文级错误处理与同数据报后续合法消息解析 |
-| TCP 承载与流解码 | FO §4.2.1.2 | PR-039、PR-040、PR-041 | `crates/wire/src/lib.rs`、`crates/platform/src/lib.rs`、`crates/daemon/src/async_gateway.rs`、`crates/daemon/src/outbound.rs` | 已核实基于 Length 的流式成帧与跨包解码、同流错误恢复与连接重连恢复 |
-| TP 分片与重组 | FO §4.2.1.4 | PR-043、PR-044、PR-045、PR-046 | `crates/wire/src/tp.rs`、`crates/daemon/src/outbound.rs`、`crates/daemon/src/async_gateway.rs` | 13 条复核项中 12 条完全通过（含 `PRS_SOMEIP_00731` 可选域级/服务级/成员级片间发送间隔 `tp_separation_time_us`）；1 条既定产品偏离（容忍有界乱序分片，见下文） |
-| Method 调用与延迟响应 | FO §4.2.2–§4.2.3 | PR-027–PR-031 | `crates/daemon/src/execution.rs`、`crates/daemon/src/outbound.rs` | 已核实区分 RR 与 FF 两种调用方式、异步延迟回复、迟到响应隔离与过载保护 |
-| Event、Notification 与 Field | FO §4.2.4–§4.2.5 | PR-025、PR-026、PR-032–PR-036 | `crates/daemon/src/event_bridge.rs` | 已核实共享订阅合并、协作提供中断保护与 Field 初始值补发机制 |
-| 报文错误与异常输入 | FO §4.2.6、§6.2 | PR-031、PR-048、PR-050 | `crates/wire/src/lib.rs`、`crates/daemon/src/async_gateway.rs` | 已核实非法 Getter 载荷拦截、未就绪错误码回复与格式损坏拒绝 |
-| SD 报文、Entry 与 Options 格式 | SD §5.1.2.2–§5.1.2.4 | PR-013–PR-018、PR-020–PR-024、PR-035 | `crates/wire/src/sd.rs`、`crates/transport/src/discovery.rs` | 15 项已核实条款全部通过 |
-| SD Offer、Find 与 Subscribe 条目 | SD §5.1.2.5 | 同上 | `crates/transport/src/discovery.rs` | 5 项已核实条款全部通过 |
-| SD 消息处理与 ACK/NACK | SD §5.1.4.6 | 同上 | `crates/transport/src/discovery.rs`、`crates/daemon/src/discovery.rs` | 12 项复核条款中 7 项通过；5 项受对端容量接纳边界约束（见已知偏差） |
-| SD 订阅、初值与 TTL 生命周期 | SD §5.1.6 | PR-020–PR-024、PR-035 | `crates/transport/src/discovery.rs`、`crates/daemon/src/event_bridge.rs` | 16 项复核条款中 15 项通过；1 项受对端容量接纳边界约束 |
+| 协议主题 | 规范章节索引 | 核心代码实现 | 遵循范围与偏差说明 |
+| --- | --- | --- | --- |
+| 报文头、消息类型与返回码 | FO §4.1.2–§4.1.3 | `crates/wire/src/lib.rs`、`crates/wire/src/protocol.rs` | 覆盖 16 字节报文头、协议/接口版本、`RESPONSE`/`ERROR` 与返回码组合校验及内部保留码拦截；返回码接收模式默认采用互操作配置（见[已知偏差](#已知偏差)） |
+| 数据类型与序列化 | FO §4.1.4–§4.1.5 | `crates/wire/src/codec.rs`、`crates/codegen/src/` | 覆盖整数位域承载（00300）、网络序长度与标签（00759）、普通与带标签联合体长度（00126、00229）、动态数组与 TLV 跳字段（00114、00205、00217）、TLV 长度宽度继承（00241–00244）及报文偏移对齐（00569、00611）；超长动态数组严格拒绝（见[已知偏差](#已知偏差)） |
+| UDP 承载与多消息处理 | FO §4.2.1–§4.2.1.1 | `crates/transport/src/datagram.rs`、`crates/wire/src/lib.rs` | 覆盖单数据报多 SOME/IP 报文解析、报文级错误处理及同数据报后续合法消息继续处理 |
+| TCP 承载与流解码 | FO §4.2.1.2 | `crates/wire/src/lib.rs`、`crates/platform/src/lib.rs`、`crates/daemon/src/async_gateway.rs`、`crates/daemon/src/outbound.rs` | 覆盖基于 Length 的 TCP 字节流成帧与跨包重组、同流错误恢复、客户端连接复用及断连重连恢复 |
+| TP 分片与重组 | FO §4.2.1.4 | `crates/wire/src/tp.rs`、`crates/daemon/src/outbound.rs`、`crates/daemon/src/async_gateway.rs` | 覆盖分片对齐、头标志位清除与长度重算、Session 替换及可选域/服务/成员级片间间隔 `tp_separation_time_us`（`PRS_SOMEIP_00731`）；容忍有界乱序分片（见[已知偏差](#已知偏差)） |
+| Method 调用与延迟响应 | FO §4.2.2–§4.2.3 | `crates/protocol/src/call.rs`、`crates/protocol/src/outbound.rs`、`crates/daemon/src/execution.rs`、`crates/daemon/src/outbound.rs` | 区分 RR 与 FF 语义，支持异步延迟回复、Session ID 回绕纪元轮转（`PRS_SOMEIP_00521`）、迟到响应隔离与过载保护 |
+| Event、Notification 与 Field | FO §4.2.4–§4.2.5 | `crates/protocol/src/subscription.rs`、`crates/protocol/src/field.rs`、`crates/protocol/src/service.rs`、`crates/daemon/src/event_bridge.rs` | 覆盖共享订阅合并、事件组成员约束、协作提供中断保护与 Field 初始值补发同步 |
+| 报文错误与异常输入 | FO §4.2.6、§6.2 | `crates/wire/src/lib.rs`、`crates/daemon/src/async_gateway.rs` | 覆盖非法 Getter 载荷拦截、服务未就绪返回 `E_NOT_READY` 及畸形帧与越界长度拒绝 |
+| SD 报文、Entry 与 Options 格式 | SD §5.1.2.2–§5.1.2.4 | `crates/wire/src/sd.rs`、`crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/options.rs`、`crates/transport/src/discovery.rs` | 覆盖 SD 报文头、Flags、Entry/Option 数组边界及 IPv4/IPv6 Endpoint/Multicast 选项格式；按 Discardable 规则忽略 Load Balancing Option（见[已知偏差](#已知偏差)） |
+| SD Offer、Find 与 Subscribe 条目 | SD §5.1.2.5 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/timing.rs`、`crates/transport/src/discovery.rs` | 覆盖 Offer/StopOffer、Find、Subscribe/StopSubscribe 及 ACK/NACK 条目语义、Initial Wait、Repetition、Main Phase 与静默主阶段时序 |
+| SD 消息处理与 ACK/NACK | SD §5.1.4.6 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/sd/options.rs`、`crates/transport/src/discovery.rs`、`crates/daemon/src/discovery.rs` | 覆盖对端重启检测、条目与选项引用校验及 ACK/NACK 应答；单域超对端接纳上限时对新对端保护性静默，且 `Find` 的 `Unicast Flag = 0` 默认采用互操作回复策略（见[已知偏差](#已知偏差)） |
+| SD 订阅、初值与 TTL 生命周期 | SD §5.1.6 | `crates/protocol/src/sd/mod.rs`、`crates/protocol/src/subscription.rs`、`crates/transport/src/discovery.rs`、`crates/daemon/src/event_bridge.rs` | 覆盖订阅 TTL 续订与过期、预确认样本隔离、连续退订重订回复顺序及初值发送义务；超对端接纳上限时受容量边界约束（见[已知偏差](#已知偏差)） |
+| E2E 保护（12 种 Profile 与状态机） | E2E §6.7–§6.20 | `crates/wire/src/e2e/`、`crates/sdk-rs/src/e2e.rs` | 覆盖 8 种普通 Profile（P04/P05/P06/P07/P08/P11/P22/P44）与 4 种方法 Profile（P04m/P07m/P08m/P44m）、SOME/IP 保护范围映射及连续接收状态机（见[第 4 节](#4-e2e-保护范围)） |
 
 ---
 
-## 核心协议特性核查详述
+## 核心协议特性详述
 
 ### 1. 客户端物理连接复用与生命周期
 - **共享关联（PRS_SOMEIP_00707、00943）**：同一服务实例的方法调用、事件接收与通知必须共享同一条物理 TCP 连接或 UDP 单播关联。someipx 在客户端实现了统一的连接管理器与单路解码器，即使同一端点上运行多个服务，也能精确按服务分发数据。
@@ -74,11 +75,10 @@ AUTOSAR 规范中的每一条强制或建议要求均有唯一编号：
 - **组播目标与端口绑定（PRS_SOMEIPSD_00500、00501、00600、00601）**：周期性 Offer 与主动 Find 严格使用 SD 组播目标地址，默认以该域的 `SD_PORT` 同时作为本地端口和目的端口。显式指定不同本地端口供非对称测试使用；该模式偏离标准的同端口部署，因此配置生效和离线检查时都会提示。
 - **时序、静默主阶段与半周期优化（PRS_SOMEIPSD_00356、00404–00413、00421–00423、00434）**：节点在 Initial Wait 阶段随机取样并忽略收到的 Find。进入主阶段（Main Phase）后，若 `cyclic_offer_ms > 0`，收到 Find 时距离上一次广播不足半个周期采用单播回复，达到或超过半个周期则通过组播回复并重置周期定时器；若配置 `cyclic_offer_ms = 0`，完成 Initial Wait 与 Repetition Phase 后不再发送周期组播 Offer（在启用 SD 的域中强制要求 `ttl_seconds = 0xFFFFFF`），且关闭半周期组播优化，仅按标准被动单播回复携带 `Unicast Flag = 1` 的合法 Find。
 - **对端重启识别（PRS_SOMEIPSD_00430、00435、00449）**：系统通过跟踪 Session ID 与 Reboot 标志位的变化识别对端重启。对端重启或收到 StopOffer 时，客户端会立即停止主动 Find 并清理旧路由，等待后续 Offer 到来后重新建立状态。
-
-2026-11-18 按 R24-11 的 `PRS_SOMEIPSD_00449`、`00462`、`00463`、`00577` 复核了 Offer 与 Field 初值请求交错的场景。客户端仍按 Offer 续订，缺少确认时按适用条件发送 Stop/Subscribe，不通过省略恢复报文规避交错。服务端在处理后续单播退订前先尝试发送已排队的确认，避免批量处理输入产生无谓 NACK；真正受阻或已失效的旧注册仍受原有编号校验保护。
+- **Offer 续订与退订交错处理（PRS_SOMEIPSD_00449、00462、00463、00577）**：客户端收到 Offer 时按规范续订，缺少确认时按适用条件发送 StopSubscribe/Subscribe 恢复；服务端在处理后续单播退订前先尝试发送已排队的确认，避免批量收包产生无谓 NACK，同时通过注册编号校验防止受阻或已失效的旧注册污染新订阅。
 
 ### 3. 应用回复类型与 Field 初始值机制
-- **区分普通响应与扩展错误（PRS_SOMEIP_00901、00902、00903）**：在 AUTOSAR 规范中，业务返回码非零的操作依然可以使用 `RESPONSE` 报文类型携带正常的响应载荷；而 `ERROR` 类型则专门用于携带约定的扩展错误详情。Rust 和 C SDK 在 API 层面对两者做了显式类型区分，读取侧完整保留原始类型。
+- **区分普通响应与扩展错误（PRS_SOMEIP_00901、00902、00903）**：在 AUTOSAR 规范中，非零返回码的操作依然可以使用 `RESPONSE` 报文类型携带正常的响应载荷；而 `ERROR` 类型则专门用于携带约定的扩展错误详情。Rust 和 C SDK 在 API 层面对两者做了显式类型区分，读取侧完整保留原始类型。
 - **事件组成员（PRS_SOMEIP_00365）**：每个事件组至少包含一个事件或 Field。配置中 Field 通过其通知事件归组，提供端与消费端都不能用静态组播端点代替组成员。
 - **Field 初始值同步（PRS_SOMEIP_00909）**：当网络订阅生效（收到 ACK）后，服务端必须向新订阅者发送 Field 的当前初始值。如果服务在多应用协作提供期间发生部分能力暂时缺失，恢复就绪后，系统会自动为当前订阅者补发一次最新的 Field 初始值。
 
@@ -86,20 +86,19 @@ AUTOSAR 规范中的每一条强制或建议要求均有唯一编号：
 
 ### 4. E2E 保护范围
 
-R24-11 E2E §6.7–6.14、§6.16–6.19 定义了本项目使用的 P04、P05、P06、P07、P08、P11、P22、P44 和四个方法 Profile（P04m、P07m、P08m、P44m）。P44 与 P04 的头布局相同，但 P44 可保护超过 4 KiB 的数据。P44m 的配置表允许上限 65536 字节，而其线上长度只有 16 位；实现拒绝不能表示的 65536 字节。方法头只用请求和响应两种类型，错误响应另用 Message Result 标识；通知使用普通 Profile。P11 采用相邻的 CRC 与计数器字节，支持 00583 定义的两种 Data ID 模式。
+R24-11 E2E §6.7–6.14、§6.16–6.19 定义了 someipx 实现的 P04、P05、P06、P07、P08、P11、P22、P44 和四个方法 Profile（P04m、P07m、P08m、P44m）。P44 与 P04 的头布局相同，但 P44 可保护超过 4 KiB 的数据。P44m 的配置表允许上限 65536 字节，而其线上长度只有 16 位；实现拒绝不能表示的 65536 字节。方法头只用请求和响应两种类型，错误响应另用 Message Result 标识；通知使用普通 Profile。P11 采用相邻的 CRC 与计数器字节，支持 00583 定义的两种 Data ID 模式。
 
-**SOME/IP 上的保护范围。** PRS_SOMEIP_00941 和 PRS_E2E_UC_00238 规定了保护头的位置与默认偏移。普通 Profile 从 Request ID 开始保护到报文末尾，即 `message[8..]`：Client ID、Session ID、Protocol Version、Interface Version、Message Type、Return Code 和整个载荷都参与保护，CRC 字段自身按各 Profile 的规则排除。默认偏移 64 位，保护头紧跟 Return Code。PRS_E2E_UC_00239 明列的 Profile 中，本项目实现 P04、P05、P06、P07、P11、P22；P08、P44 也使用相同的 SOME/IP 映射。PRS_E2E_USE_00741 则明确规定四个方法专用 Profile 只保护载荷；它们以载荷起点为偏移零点，默认偏移为 0。
+**SOME/IP 上的保护范围。** PRS_SOMEIP_00941 和 PRS_E2E_UC_00238 规定了保护头的位置与默认偏移。普通 Profile 从 Request ID 开始保护到报文末尾，即 `message[8..]`：Client ID、Session ID、Protocol Version、Interface Version、Message Type、Return Code 和整个载荷都参与保护，CRC 字段自身按各 Profile 的规则排除。默认偏移 64 位，保护头紧跟 Return Code。PRS_E2E_UC_00239 明列的 Profile 中，someipx 实现 P04、P05、P06、P07、P11、P22；P08、P44 也使用相同的 SOME/IP 映射。PRS_E2E_USE_00741 则明确规定四个方法专用 Profile 只保护载荷；它们以载荷起点为偏移零点，默认偏移为 0。
 
-对方法使用普通 Profile 时，服务端用收到并验证的请求计数器保护正常或错误响应。§9.2 的标准配置在服务端取计数器最大值作为跳变阈值，客户端取 1；TC8 本机配置使用较小的服务端阈值来验证跳变错误。客户端发送普通 Profile E2E 请求时，守护进程按 `(service_id, method_id, client_id)` 跟踪当前传输纪元内已发送的最大 Session ID；按 `PRS_SOMEIP_00521` / `PRS_SOMEIP_00932`，在 `65535 -> 1` 回绕时等待在途请求结束后轮转 UDP 临时端口或 TCP/TLS/DTLS 连接（并对旧 UDP 套接字执行隔离期保留），避免迟到响应错配新请求。
+对方法使用普通 Profile 时，服务端用收到并验证的请求计数器保护正常或错误响应。§9.2 的标准配置在服务端取计数器最大值作为跳变阈值，客户端取 1。客户端发送普通 Profile E2E 请求时，守护进程按 `(service_id, method_id, client_id)` 跟踪当前传输纪元内已发送的最大 Session ID；按 `PRS_SOMEIP_00521` / `PRS_SOMEIP_00932`，在 `65535 -> 1` 回绕时等待在途请求结束后轮转 UDP 临时端口或 TCP/TLS/DTLS 连接（并对旧 UDP 套接字执行隔离期保留），避免迟到响应错配新请求。
 
 E2E §6.20 的单帧映射按 00920 将 OK 和 OKSomeLost 一起计入成功数；重复、跳变和无数据不是 CRC 错误。状态机分别按 Init、Valid、Invalid 的窗口计算，扩展迁移及 NoData/Init 共用计数见 01437。
 
 ### 5. TC8 默认测试接口与规格差异说明
-<a id="tc8-默认测试接口与本机类型样例"></a>
 
 OPEN Alliance *Automotive Ethernet ECU Test Specification Layer 3–7* v3.0（§5.1.4 定义 ETS 接口，§5.1.5 定义 Server 用例，§5.1.6 定义 ETS 用例）部分条款引用了较早基线或存在用例内部矛盾。运行 TC8 测试套件时，以下 ETS 用例与原文步骤或预期存在明确差异（表中“协议”指 R24-11 `PRS_SOMEIP_`，SD 指 `PRS_SOMEIPSD_`）：
 
-| ETS 用例（页） | 规格依据或用例矛盾 | someipx 的当前行为与测试处理 |
+| ETS 用例（页） | 规格依据或用例矛盾 | someipx 的行为与测试处理 |
 | --- | --- | --- |
 | 003（565） | 步骤指定标量 `echoUINT8`，但通过条件要求按数组长度截短（对应动态数组条款 00375、00107、00377） | 测试改用数组方法验证：声明 2、实带 `abc` 时回 `ab`，声明超过可用字节仍报错 |
 | 008（567） | 步骤与通过条件要求参数同序，但 §5.1.4.4 接口定义表要求逆序输出 | 保留接口定义：九个值按输出表逆序编码 |
@@ -138,7 +137,7 @@ OPEN Alliance *Automotive Ethernet ECU Test Specification Layer 3–7* v3.0（§
 
 ### 2. SD 对端接纳上限与保护性静默（PRS_SOMEIPSD_00126 等偏离）
 - **规范要求**：规范期望服务端对所有发来的合法订阅均应回复 ACK 或 NACK。
-- **someipx 实现**：为防止网络风暴或异常节点耗尽内存，守护进程对单个网络域维护的 SD 逻辑对端数量设立了固定上限（默认 1024 个）。在容量上限内，所有订阅均正常回复 ACK 或 NACK；超出上限后，守护进程对新未知对端实施保护性静默（不分配新状态、不回复 NACK），并递增 `peer_capacity_drops` 计数，保证已接纳业务不受冲击。
+- **someipx 实现**：为防止网络风暴或异常节点耗尽内存，守护进程对单个网络域维护的 SD 逻辑对端数量设立了固定上限（默认 1024 个）。在容量上限内，所有订阅均正常回复 ACK 或 NACK；超出上限后，守护进程对新未知对端实施保护性静默（不分配新状态、不回复 NACK），并递增 `peer_capacity_drops` 计数，保证已接纳对端通信不受冲击。
 
 ### 3. 不实现自动负载均衡选择（PRS_SOMEIPSD_00711–00713）
 - **规范内容**：Load Balancing Option 允许客户端根据服务端广播的负载权重动态选择最优实例。
@@ -151,9 +150,5 @@ OPEN Alliance *Automotive Ethernet ECU Test Specification Layer 3–7* v3.0（§
 - `find_without_unicast_flag`：默认 `"multicast_reply"`（向 Unicast Flag 为 0 的有效 Find 组播回复 Offer）；设为 `"ignore"` 时严格遵循 R24-11 `PRS_SOMEIPSD_00843` 忽略该条目。
 - `someip_receive_return_code`：默认 `"low_6_bits"`（按低 6 位解析非 SD 报文返回码）；设为 `"full_byte"` 时严格遵循 R24-11 `PRS_SOMEIP_00187` 校验完整 8 位字节。
 
-### 5. 业务载荷的严格解码选项
+### 5. 应用载荷的严格解码选项
 字符串默认使用 BOM 和终止符，UTF-16 的接收长度和定长上限处理见上文 ETS_044、047；仅当两端显式约定无 BOM、无终止符时才关闭对应检查。动态数组超过配置的元素上限时整段拒绝，不采用 `PRS_SOMEIP_00919` 仅保留前面元素的截断做法，通信双方应约定一致的上限策略。
-
-### 6. 会话回绕与传输安全基线
-- **Session ID 回绕（`PRS_SOMEIP_00521`）**：非 E2E 与 Ordinary Profile E2E 远端调用在 `session_id` 从 `65535` 回绕到 `1` 时均轮转传输纪元，隔离旧周期迟到响应。
-- **TLS 1.2+ / DTLS 1.2 安全、无状态 Cookie 与 mTLS**：客户端校验服务端信任链、有效期、主体名与可选 CRL；DTLS 监听端默认执行 RFC 6347 无状态 Cookie 交换（`DTLSv1_listen`）以隔离源地址伪造洪泛；启用 `require_client_auth` 后，服务端在 TLS 与 DTLS 上同样强制执行客户端证书链、有效期、CRL 与可选 `allowed_client_names` 校验，任何握手或策略失败均拒绝连接且不降级明文。

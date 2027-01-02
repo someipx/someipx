@@ -13,10 +13,10 @@ Understanding the communication model and resource lifecycles before writing app
 Automotive Ethernet communication demands strict resource isolation and predictable timing. In SOME/IP, Service Discovery (SD) timers, multicast listeners, UDP TP reassembly, and TLS/DTLS handshakes all require complex node-wide protocol state machines.
 
 someipx uses a classic **resident daemon (`someipxd`) + application SDK** architecture:
-- **Daemon (`someipxd`)**: The sole owner of host network protocol state. It binds ports, handles multicast traffic, drives SOME/IP-SD state machines, multiplexes UDP/TCP connections, and handles TP segmentation.
-- **Application SDK**: Exposes a unified `Application` API for Rust and C developers. Applications talk to the daemon over high-performance local IPC without touching raw sockets or wire serialization.
+- **Daemon (`someipxd`)**: The sole owner of node network protocol state. It binds ports, handles multicast traffic, drives SOME/IP-SD state machines, multiplexes UDP/TCP connections, and handles TP segmentation.
+- **Application SDK**: Exposes a unified `Application` API for Rust, C, and C++17 developers. Applications talk to the daemon over high-performance local IPC without touching raw sockets or wire serialization.
 
-This separation guarantees that if an application process crashes, the host network stack remains intact without leaking network ports or triggering SD announcement storms.
+This separation guarantees that if an application process crashes, the node network stack remains intact without leaking network ports or triggering SD announcement storms.
 
 ---
 
@@ -39,7 +39,7 @@ flowchart LR
 
 ### 2. Methods
 Methods trigger explicit operations or data queries between applications:
-- **Request-Response (RR)**: The client sends a request and waits (async or blocking) for the provider's reply. Even an empty payload is a valid business response.
+- **Request-Response (RR)**: The client sends a request and waits (async or blocking) for the provider's reply. Even an empty payload is a valid application response.
 - **Fire-and-Forget (FF)**: The client sends a request without expecting a reply (commonly used for high-frequency sensor sampling or logging). The SDK reports success once the request is accepted into the local send path.
 
 ### 3. Events and Eventgroups
@@ -78,7 +78,7 @@ To prevent races in distributed calls, someipx uses `ServiceToken`:
 1. **Continuous discovery (`watch_service`)**: Applications register watches during startup and continue initializing without blocking for providers.
 2. **Receiving a token (`Available`)**: When a matching service becomes available, the SDK invokes the `Available(ServiceToken)` callback with an unforgeable access token.
 3. **Using the token**: Subsequent `subscribe`, `call`, and `post` operations require an active `ServiceToken`.
-4. **Offline invalidation**: If the peer goes offline (TTL expiry or StopOffer), the token is immediately invalidated so late responses or in-flight calls cannot corrupt application state. When the peer returns, a new `ServiceToken` is issued.
+4. **Service unavailability and token invalidation**: If the peer becomes unavailable (TTL expiry or StopOffer), the token is immediately invalidated so late responses or in-flight calls cannot corrupt application state. When the peer becomes available again, a new `ServiceToken` is issued.
 
 ---
 
@@ -100,7 +100,7 @@ To guarantee deterministic latency and high throughput, the SDK decouples I/O an
 
 - **Network I/O & protocol state**: Runs on dedicated async event loops, never blocking application threads.
 - **Isolated callback lanes**: Incoming work is separated by role:
-  - **Business lane**: Method request handlers, field setters, and event notifications;
+  - **Application lane**: Method request handlers, field setters, and event notifications;
   - **Control lane**: Service discovery updates and subscription ACK/NACK notices;
   - **Result lane**: Async call completion callbacks;
   - **Diagnostic lane**: Disconnect and data-loss alerts.

@@ -11,7 +11,7 @@
 #include <sys/wait.h>
 #include <spawn.h>
 extern char **environ;
-#include "c_probe_helpers.h"
+#include "c_example_helpers.h"
 static sx_app *consumer;
 static atomic_int release_slow,loss_observed;
 static sx_service_token *second;

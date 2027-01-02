@@ -3,7 +3,7 @@
  *   log:     sx_set_log_handler before connect; no local app-*.log files created.
  */
 #include "someipx.h"
-#include "c_probe_helpers.h"
+#include "c_example_helpers.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>

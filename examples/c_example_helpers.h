@@ -1,5 +1,5 @@
-#ifndef SX_C_PROBE_HELPERS_H
-#define SX_C_PROBE_HELPERS_H
+#ifndef SX_C_EXAMPLE_HELPERS_H
+#define SX_C_EXAMPLE_HELPERS_H
 /* Test-only explicit waits around the production nonwaiting entry points. */
 #include "someipx.h"
 #include <stdatomic.h>

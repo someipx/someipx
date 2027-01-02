@@ -2,22 +2,24 @@
 
 English | [简体中文](../../validation/performance.md)
 
-This document records the current performance baselines, capacity limits, endurance (soak) results, known bottlenecks, and reproduction commands for someipx. Historical optimization commits live in Git history.
+This document summarizes someipx local and cross-node performance baselines, capacity limits, endurance (soak) measurements, known bottlenecks, and reproduction commands. Each physical-node and external-peer measurement records its test date and release; historical optimization commits live in Git history.
 
 ---
 
 ## 1. Local Inter-Process Call Baseline
 <a id="1-local-ipc-baseline"></a>
 
-Measured on 2026-12-20 on two Linux hosts with daemon, provider, and consumer running in three separate processes. Binaries were cross-compiled with `cargo zigbuild --release --locked --features vendored-openssl` (rustc 1.99.1) and driven via `scripts/performance.py --log-mode console-error` (5 rounds per point, median reported; latencies from the slowest client).
+Measured on 2026-12-20 (prior release, `v0.3.0` baseline; `v0.4.0` passed the paired local `ipc-reference` check on macOS ARM64, while Linux physical-node re-validation is pending) on two Linux nodes with daemon, provider, and consumer running in three separate processes. Binaries were cross-compiled with `cargo zigbuild --release --locked --features vendored-openssl` (rustc 1.99.1) and driven via `scripts/performance.py --log-mode console-error` (5 rounds per point, median reported; latencies from the slowest client).
 
 Two call styles are reported:
 - **Async await**: Client calls Rust `call().await` with 1 in-flight request per client.
 - **Registered callback**: Each client registers one persistent callback reused for every reply (used for vSomeIP comparison).
 
-All 120 local benchmark runs across both hosts used local direct transport (zero centralized forwarding, zero errors, zero timeouts). The daemon ran with 9 default threads at 8.6–9.6 MiB RSS; the provider used 4.4–5.2 MiB RSS. Daemon CPU was `0.00–1.00 µs/call` on x86_64 and `0.00–0.33 µs/call` for 64 B–64 KiB (`33.33 µs/call` at 512 KiB) on ARM64.
+All 120 local benchmark runs across both nodes used local direct transport (zero centralized forwarding, zero errors, zero timeouts). The daemon ran with 9 default threads at 8.6–9.6 MiB RSS; the provider used 4.4–5.2 MiB RSS. Daemon CPU was `0.00–1.00 µs/call` on `x86_64` and `0.00–0.33 µs/call` for 64 B–64 KiB (`33.33 µs/call` at 512 KiB) on ARM64.
 
-### 1.1 Linux x86_64 (28 vCPU, Linux Kernel 6.6.87)
+### 1.1 Linux `x86_64` (28 vCPU, Linux Kernel 6.6.87)
+
+Note: This section used a separate 28-vCPU Linux `x86_64` node, distinct from the 6-core `x86_64` physical node used in §2 and §3.
 
 | Case | Payload / Concurrency | Samples/Round | Throughput (calls/s, CV) | P50 (µs) | P95 (µs) | P99 (µs) | Total CPU (µs/call) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -55,9 +57,9 @@ All 120 local benchmark runs across both hosts used local direct transport (zero
 | Event fan-out | 64 KiB, 8 subscribers | 200 | 857 (1.15%) | 1,156.27 | 1,286.75 | 1,371.67 | 3,400.00 |
 | In-process loopback | 64 B, 1 client | 10,000 | 12,020 (1.31%) | 81.09 | 90.07 | 97.01 | 126.00 |
 
-### 1.3 Linux ARM64 Local Comparison vs. vSomeIP 3.8.0
+### 1.3 Linux ARM64 Local Comparison vs. vSomeIP 3.8.0 (2026-12-20, Prior Release)
 
-5 interleaved rounds (30 pairs total, zero errors): someipx with registered callbacks + local direct transport vs. vSomeIP 3.8.0 with standalone `routingmanagerd`, debounce/max-retention set to `0`, log level `error`. Cells show `someipx / vSomeIP`:
+5 interleaved rounds (30 pairs total, zero errors; `v0.4.0` re-validation pending): someipx with registered callbacks + local direct transport vs. vSomeIP 3.8.0 with standalone `routingmanagerd`, debounce/max-retention set to `0`, log level `error`. Cells show `someipx / vSomeIP`:
 
 | Payload / Concurrency | Throughput (calls/s) | Delta | P50 (µs) | P95 (µs) | P99 (µs) | Total CPU (µs/call) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -68,71 +70,17 @@ All 120 local benchmark runs across both hosts used local direct transport (zero
 | 64 KiB, 1 client | 4,669 / 2,651 | +76.1% | 210.01 / 373.34 | 245.55 / 431.63 | 276.99 / 474.67 | 315.0 / 510.0 |
 | 512 KiB, 1 client | 563 / 291 | +93.7% | 1,772.21 / 3,436.99 | 1,841.35 / 3,503.03 | 1,871.08 / 3,534.93 | 3,100.0 / 4,725.0 |
 
-### 1.4 Multi-Domain Centralized Domain-Sharding Comparison (2026-12-24)
-<a id="14-multi-domain-centralized-domain-sharding-comparison"></a>
-
-To measure lock-contention elimination and multi-core scaling after splitting the single global `Mutex<Runtime>` into worker-aligned `DomainShard`s (with lock-free connection queue counters and per-shard padded metrics), 5 interleaved before/after rounds were executed on two physical Linux hosts and across their physical Gigabit Ethernet link using an identical benchmark driver source (`tests/performance/driver.rs` SHA-256 unchanged, `cargo zigbuild --release --locked --target {x86_64,aarch64}-unknown-linux-gnu.2.31 --features someipx-daemon/vendored-openssl`, `rustc 1.99.1`, `zig 0.17.1`, `--log-mode console-error`, median reported, `errors == 0` in every run):
-
-- **Node A (Linux `x86_64`)**: 6-core / 12-thread `x86_64` (up to 4.28 GHz, 13 GiB RAM), Linux Kernel 7.2, glibc 2.44, Gigabit Ethernet.
-- **Node B (Linux `ARM64`)**: 4-core Cortex-A72 (1.5 GHz, 3.7 GiB RAM), Linux Kernel 6.18, glibc 2.41, Gigabit Ethernet.
-- **Multi-domain centralized workloads**:
-  - `multi-domain-rr`: 4 independent domains (`perf-0`–`perf-3`, hashing 1:1 onto 4 workers and 4 `DomainShard`s), 1 TCP echo peer and 2 client sessions per domain (8 clients total), all routed centrally through `someipxd` (`direct.active_grants == 0`, `centralized_calls_forwarded_delta == total_ops`).
-  - `multi-domain-events`: 4 independent domains, each served by two collaborative local provider sessions (keeping `direct.active_grants == 0` so local direct channels are bypassed) with 1 local publisher and 2 local subscribers per domain (8 subscribers total), measuring **4-domain collaborative local publish and multi-subscriber centralized delivery** (`DomainShard` enqueueing, `event_bridge` draining, and local subscriber fan-out, rather than cross-host wire subscriptions).
-
-Cells show `single-lock baseline → domain-sharded`:
-
-#### Linux `x86_64` (6-Core, Single-Node 5-Round Medians)
-
-| Scenario (`--workers 4`) | Ops/Round | Throughput (ops/s) | Delta | P50 (µs) | P99 (µs) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `multi-domain-rr` 64 B, 8 clients | 160,000 | 31,269 → 43,573 | +39.4% | 250.4 → 175.0 | 382.4 → 289.6 | 327,675 → 0 | 5,235.95 → 0.00 | `200,446 × 4` |
-| `multi-domain-rr` 1400 B, 8 clients | 160,000 | 30,943 → 42,349 | +36.9% | 251.1 → 179.7 | 387.9 → 343.9 | 325,741 → 0 | 5,256.31 → 0.00 | `200,457 × 4` |
-| `multi-domain-events` 64 B, 8 subscribers | 40,000 | 33,298 → 34,009 | +2.1% | 115.2 → 113.1 | 190.4 → 185.6 | 14,786 → 0 | 90.24 → 0.00 | `20,143 × 4` |
-| `multi-domain-events` 1400 B, 8 subscribers | 40,000 | 33,033 → 33,762 | +2.2% | 116.4 → 113.8 | 191.8 → 187.8 | 14,771 → 0 | 90.50 → 0.00 | `20,144 × 4` |
-| Single-domain `network` 64 B, 1 client | 5,000 | 8,629 → 8,612 | -0.2% | 110.7 → 111.0 | 146.8 → 149.0 | 19 → 0 | 0.09 → 0.00 | Active shard |
-| Single-domain `network` 1400 B, 1 client | 5,000 | 9,010 → 8,973 | -0.4% | 107.1 → 108.0 | 144.5 → 147.4 | 22 → 0 | 0.09 → 0.00 | Active shard |
-| Single-domain direct `ipc` 64 B (`async`), 1 client | 5,000 | 23,894 → 23,442 | -1.9% | 39.6 → 39.9 | 56.8 → 62.0 | 0 → 0 | 0.00 → 0.00 | Tick only |
-| Single-domain direct `ipc` 1400 B (`async`), 1 client | 5,000 | 23,190 → 23,147 | -0.2% | 40.6 → 40.9 | 58.7 → 63.9 | 0 → 0 | 0.00 → 0.00 | Tick only |
-
-- **Multi-worker scaling**: On `x86_64`, domain-sharded `multi-domain-rr` scales from `--workers 1` (`20,251` ops/s at 64 B; `19,865` ops/s at 1400 B) to `43,573` and `42,349` ops/s at `--workers 4` (**2.15× and 2.13×**, with measured daemon CPU scaling from `100.0%` to `384.5%` and `376.8%`).
-
-#### Linux `ARM64` (4-Core Cortex-A72, Single-Node 5-Round Medians)
-
-In single-node mode, `someipxd` (~202% CPU) and the co-located 8-client + 4-echo driver process (~198% CPU) saturate all 4 Cortex-A72 cores:
-
-| Scenario (`--workers 4`) | Ops/Round | Throughput (ops/s) | Delta | P50 (µs) | P99 (µs) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `multi-domain-rr` 64 B, 8 clients | 80,000 | 7,811 → 8,603 | +10.1% | 983.9 → 879.7 | 1,896.9 → 1,492.4 | 84,533 → 0 | 6,154.46 → 0.00 | `101,128 × 4` |
-| `multi-domain-rr` 1400 B, 8 clients | 80,000 | 7,026 → 7,714 | +9.8% | 1,095.6 → 988.2 | 2,083.8 → 1,639.5 | 83,731 → 0 | 6,532.16 → 0.00 | `101,265 × 4` |
-| `multi-domain-events` 64 B, 8 subscribers | 40,000 | 6,884 → 7,669 | +11.4% | 570.9 → 510.3 | 910.9 → 770.2 | 26,473 → 0 | 1,754.86 → 0.00 | `20,649–20,650` |
-| `multi-domain-events` 1400 B, 8 subscribers | 40,000 | 6,451 → 7,171 | +11.2% | 609.3 → 544.7 | 1,030.7 → 848.6 | 26,327 → 0 | 1,937.12 → 0.00 | `20,703–20,704` |
-| Single-domain `network` 64 B, 1 client | 5,000 | 4,111 → 4,224 | +2.8% | 234.7 → 230.2 | 328.0 → 326.6 | 14 → 0 | 0.13 → 0.00 | Active shard |
-| Single-domain `network` 1400 B, 1 client | 5,000 | 3,984 → 3,913 | -1.8% | 242.9 → 249.2 | 337.4 → 348.7 | 18 → 0 | 0.24 → 0.00 | Active shard |
-| Single-domain direct `ipc` 64 B (`async`), 1 client | 5,000 | 10,577 → 10,526 | -0.5% | 94.0 → 93.7 | 114.4 → 121.5 | 0 → 0 | 0.00 → 0.00 | Tick only |
-| Single-domain direct `ipc` 1400 B (`async`), 1 client | 5,000 | 10,381 → 10,277 | -1.0% | 95.9 → 96.1 | 116.6 → 129.5 | 0 → 0 | 0.00 → 0.00 | Tick only |
-
-- **Multi-worker scaling**: Even with the driver sharing half of the 4-core CPU budget, domain-sharded `multi-domain-rr` on the ARM64 node scales positively from `--workers 1` (`7,612` ops/s at 64 B; `6,796` ops/s at 1400 B) to `8,603` (**+13.0%**) and `7,714` ops/s (**+13.5%**) at `--workers 4`, cutting P99 latency by **21.3%** vs. the single-lock baseline.
-
-#### Physical Gigabit Ethernet Dual-Node 4-Domain 8-Client Centralized RR (ARM64 ↔ `x86_64`, 5-Round Medians)
-
-The `x86_64` node hosted 4 remote TCP SOME/IP echo domains while the ARM64 node ran `someipxd --workers 4` and 8 local C99 SDK clients (1 synchronous in-flight call per client, 24,000 physical-LAN calls/round; aggregate rate is RTT-bounded across 8 synchronous clients):
-
-| Payload | Throughput (calls/s) | P50 (µs) | P95 (µs) | P99 (µs) | Daemon CPU (µs/call) | Lock Contended | Lock Wait (ms) | 4-Shard Call Split |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 64 B | 3,855 → 3,915 (+1.6%) | 2,062.1 → 2,040.5 | 2,496.9 → 2,466.2 | 2,687.9 → 2,629.7 | 283.8 → 269.2 (-5.1%) | 29,213 → 0 | 1,697.19 → 0.00 | `30,746 × 4` |
-| 1400 B | 3,519 → 3,576 (+1.6%) | 2,267.9 → 2,236.0 | 2,740.9 → 2,704.2 | 2,938.5 → 2,873.6 | 307.5 → 292.1 (-5.0%) | 27,433 → 0 | 1,749.40 → 0.00 | `30,814–30,815` |
-
 ---
 
-## 2. Cross-Host Network Baseline
-<a id="2-cross-host-network-baseline"></a>
+## 2. Cross-Node Network Baseline
+<a id="2-cross-node-network-baseline"></a>
 
-### 2.1 Physical Wired Dual-Host Comparison vs. vSomeIP 3.8.0 (2026-12-21)
-<a id="linux-dual-host-vs-vsomeip"></a>
+### 2.1 Physical Wired Dual-Node Comparison vs. vSomeIP 3.8.0 (2026-12-21, Prior Release)
+<a id="linux-dual-node-vs-vsomeip"></a>
 
-Client on the `x86_64` node (~1.5 ms base LAN RTT), provider on the ARM64 node (see [Physical Dual-Host Setup](local.md#physical-dual-host-validation), default buffers, all 4 cores pinned to `performance` 1500 MHz to eliminate `ondemand` frequency jitter). 5 interleaved rounds comparing someipx against unmodified [vSomeIP 3.8.0](interop.md#11-building-the-vsomeip-380-peer) (90 measurements total, zero errors), driven by `tests/performance/rr_window.py` with standalone router + echo processes on both stacks (vSomeIP SD disabled, debounce/retention `0`, log level `error`). Provider CPU sums `/proc/<pid>/task/<tid>/schedstat` col 1 across router and echo threads divided by total calls including warmup.
+Client on the `x86_64` node (~1.5 ms base LAN RTT), provider on the ARM64 node (see [Physical Dual-Node Validation](local.md#physical-dual-node-validation), default buffers, all 4 cores pinned to `performance` 1500 MHz to eliminate `ondemand` frequency jitter; `v0.4.0` re-validation pending). 5 interleaved rounds comparing someipx against unmodified [vSomeIP 3.8.0](interop.md#11-building-the-vsomeip-380-peer) (90 measurements total, zero errors), driven by `tests/performance/rr_window.py` with standalone router + echo application processes on both stacks (vSomeIP SD disabled, debounce/retention `0`, log level `error`). Provider CPU sums `/proc/<pid>/task/<tid>/schedstat` col 1 across router and echo threads divided by total calls including warmup.
 
-Cells show `someipx / vSomeIP` ("16 in-flight" = pipelined window of 16):
+Cells show `someipx / vSomeIP` ("window 16" = pipelined window of 16 requests):
 
 | Transport, Payload, Window | Throughput (calls/s) | Delta | P50 (µs) | Paired P50 Δ (µs) | P95 (µs) | P99 (µs) | Provider CPU (µs/call) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -150,7 +98,7 @@ Cells show `someipx / vSomeIP` ("16 in-flight" = pipelined window of 16):
 - **Concurrency & large payloads**: At window 16 / 64 B, provider total CPU is 37%–44% lower (55–58 µs vs. 88–104 µs); 64 KiB UDP single-call throughput is +7.8% higher, P50 is 270.5 µs lower, and CPU is 20% lower.
 - **Memory**: Both stacks stay at 15–16 MiB provider RSS.
 
-Reverse direction (ARM64 client → x86_64 provider, ~0.3 ms base RTT), 3 rounds (someipx only, zero errors):
+Reverse direction (ARM64 client → `x86_64` provider, ~0.3 ms base RTT), 3 rounds (someipx only, zero errors):
 
 | Transport, Payload, Window | Throughput (calls/s) | P50 / P95 / P99 (ms) |
 | --- | ---: | ---: |
@@ -166,9 +114,9 @@ Reverse direction (ARM64 client → x86_64 provider, ~0.3 ms base RTT), 3 rounds
 
 ### 2.2 Physical Wired Large-UDP Load & 16-Subscriber Events
 <a id="physical-gigabit-link-measurements"></a>
-<a id="physical-dual-host-tiers"></a>
+<a id="physical-dual-node-tiers"></a>
 
-Tested on the ARM64 ↔ `x86_64` Gigabit link with `tests/acceptance/physical.py --topic udp-load`:
+Tested on the ARM64 ↔ `x86_64` Gigabit link with `tests/acceptance/physical.py --topic udp-load` (prior release; `v0.4.0` re-validation pending):
 
 - **64 KiB UDP concurrent echo**: With adequate socket receive buffers (e.g., `net.core.rmem_max >= 4 MiB`) and serial warmup of new UDP 5-tuples, concurrency `4 / 16 / 32` passed with zero drops or timeouts across repeated rounds. Timeouts in misconfigured environments stem from two causes: (1) default `net.core.rmem_max` (212 KiB) cannot hold a ~1.1 MiB 16-way TP reply burst (`RcvbufErrors`); (2) un-warmed UDP flows switching from software to hardware fast-path on intermediate switches interleave segments across sessions, triggering `PRS_SOMEIP_00742` / `00750` superseding (`tp_session_superseded` with 0 kernel drops).
 - **16-subscriber 64 KiB unicast events**:
@@ -180,10 +128,10 @@ Tested on the ARM64 ↔ `x86_64` Gigabit link with `tests/acceptance/physical.py
 | 100 Hz (~892 Mbit/s line rate, 4 MiB buffers) | Python receiver 4800/4800 | 16 SDK receivers 10/10 rounds 4800/4800, 0 drops (see [ARM64 100 Hz physical reception](#arm64-100hz-reception)) |
 | 200 Hz overload (~1.68 Gbit/s) | Expected drops; recovers immediately to 1600/1600 at 10 Hz | Expected drops; recovers immediately to 1600/1600 at 10 Hz |
 
-#### ARM64 100 Hz Physical Reception (2026-12-27)
+#### ARM64 100 Hz Physical Reception (2026-12-27, Prior Release)
 <a id="arm64-100hz-reception"></a>
 
-Linux `x86_64` (6 cores, kernel 7.2.15) sent 16-subscriber 64 KiB unicast events to Linux ARM64 (4 Cortex-A72 cores, kernel 6.18.60, `performance` governor) over wired GbE with MTU 1500. Both daemons used Release builds with `--workers 2`; all 16 receive sockets requested 4 MiB each and Linux reported 8 MiB each (none clamped by kernel limits).
+Linux `x86_64` (6 cores, Kernel 7.2.15) sent 16-subscriber 64 KiB unicast events to Linux ARM64 (4 Cortex-A72 cores, Kernel 6.18.60, `performance` governor) over wired GbE with MTU 1500. Both daemons used Release builds with `--workers 2`; all 16 receive sockets requested 4 MiB each and Linux reported 8 MiB each (none clamped by kernel limits).
 
 Each run warmed up with five publications at 50 Hz, then sent 300 publications of 64 KiB to 16 subscribers per tier (4,800 expected deliveries per round; 3 s per 100 Hz round) across one 50 Hz round and 10 consecutive 100 Hz rounds:
 
@@ -192,50 +140,14 @@ Each run warmed up with five publications at 50 Hz, then sent 300 publications o
 | 50 Hz | 1/1 | 4,800/4,800 | 5.988 s | All 0 | `someipx-io-0`: 2.46 s; `someipx-io-1`: 2.28 s |
 | 100 Hz | 10/10 | 48,000/48,000 | 2.993–2.999 s | `RcvbufErrors=0`, `session_queue_failure=0`, `tp_session_superseded=0`, `tp_timeouts=0` | `someipx-io-0`: 2.42–2.52 s (15 offloaded UDP/TP receivers); `someipx-io-1`: 2.27–2.71 s (1 local UDP/TP receiver, event bridge, 4 IPC writers) |
 
-Every round recorded zero duplicates and zero payload errors, remaining zero-loss even in rounds where `someipx-io-1` ran on `cpu0` alongside NIC softirqs. All 10 rounds were 3-second bursts; multi-minute or multi-hour continuous near-gigabit endurance remains unmeasured.
+Every round recorded zero duplicates and zero payload errors, remaining zero-loss even in rounds where `someipx-io-1` ran on `cpu0` alongside NIC softirqs.
 
-#### Offloaded UDP sends and mixed traffic (2026-12-27)
-<a id="udp-send-mixed"></a>
-
-Both physical Linux nodes above used Release builds with `--workers 2`. We cross-compiled the same source with `cargo zigbuild --locked --release`, glibc 2.31 targets and `vendored-openssl`. The baseline disabled only idle direct sends and TP batching on associations with offloaded reception. It queued small requests and sent TP segments individually. Both builds shared the same receive, reassembly, deadline and port quarantine logic. Tables show baseline → optimized.
-
-**Send cost.** On each node's loopback interface, a C SDK client kept one UDP association open and used a second association for sequential requests with offloaded reception. A separate native UDP peer validated each complete request and returned 64 B. TP separation was zero. A separate `strace -f -e trace=sendto,sendmsg,sendmmsg` run tracked the daemon, filtering by service, method and message type to exclude warmup. On each architecture, 20 requests of 64 KiB took 960 `sendto` calls before and 40 `sendmmsg` calls after, each accepting 24 segments. Send syscalls fell from 48 to 2 per request (−95.8%). The datagram count stayed at 48.
-
-Timing runs used no tracing. Values are medians of five pairs with alternating execution order. Each round measured 700 requests of 64 KiB after 50 warmups and 5,000 requests of 64 B after 100 warmups. CPU is the change in daemon process CPU time across all threads divided by completed calls. Latency runs from just before SDK submission to entry into the result callback.
-
-| Node | Request | CPU (µs/call) | Calls/s | P50 (µs) | P99 (µs) |
-|---|---|---:|---:|---:|---:|
-| ARM64 | 64 KiB | 1,458.68 → 1,427.30 | 826 → 844 | 1,183 → 1,152 | 1,451 → 1,439 |
-| x86_64 | 64 KiB | 1,054.56 → 503.69 | 1,547 → 2,973 | 629 → 316 | 715 → 422 |
-| ARM64 | 64 B | 177.90 → 179.06 | 4,445 → 4,512 | 204 → 200 | 333 → 366 |
-| x86_64 | 64 B | 113.77 → 104.09 | 8,125 → 9,135 | 113 → 100 | 145 → 135 |
-
-The 64 KiB requests used less CPU in every pair. The same reduction in syscall count yielded a 2.2% CPU saving on ARM64 and 52.2% on x86_64.
-
-**Wired mixed traffic.** The x86_64 publisher kept the current build throughout. Each round warmed up with five publications at 50 Hz, then published 300 times at 100 Hz, unicasting 64 KiB to each of 16 ARM64 SDK subscribers per publication. Four instances shared each application session. All 16 ARM64 sockets requested 4 MiB of receive space and reported 8 MiB. After subscriptions became active, a 17th UDP association in the same domain carried 64 B requests from the ARM64 C SDK to an x86_64 C SDK echo service returning 64 B. The RR and event applications shared each node's daemon.
-
-We used the pacing criteria in `tests/acceptance/physical_load.py`, the sequence and payload checks in `performance-server`, and a separate temporary RR client. After 96 warmup calls, the client kept one request outstanding, sending the next immediately after each reply. A pilot took 3.80 s for 1,200 calls and exceeded the publication window, so we excluded it. Timed runs issued calls for 2 s and waited for the last response. All started 0.19–0.36 s after publication began and finished before publication ended. Only the ARM64 daemon varied, in the order AB, BA, AB, BA, AB (A is the baseline).
-
-| Pair | Completed calls A → B | RR P99 (ms) A → B | Notifications delivered A → B |
-|---|---:|---:|---:|
-| 1 | 288 → 345 | 16.39 → 15.20 | 4,800 → 4,800 |
-| 2 | 252 → 456 | 16.70 → 8.56 | 4,800 → 4,800 |
-| 3 | 230 → 406 | 17.05 → 14.07 | 4,800 → 4,800 |
-| 4 | 294 → 299 | 15.98 → 16.05 | 4,800 → 4,800 |
-| 5 | 322 → 393 | 15.11 → 14.94 | 4,800 → 4,800 |
-
-Medians across the five pairs: completed 2 s calls rose from 288 to 393 (143.5 → 195.4 calls/s), P50 fell from 6.76 to 4.11 ms, P99 fell from 16.39 to 14.94 ms (improved in 4 of 5 pairs, with noticeable run-to-run spread), and max fell from 19.20 to 16.66 ms. As a no-event control on the same wired link with the 16 subscription sockets idle (five 2 s rounds per build, A → B medians): completed calls 1,095 → 1,069 (547.1 → 534.5 calls/s), P50 1.70 → 1.68 ms, P99 3.31 → 3.30 ms, P99.9 3.70 → 3.51 ms, and max 4.75 → 3.91 ms.
-
-All ten rounds met the pacing criteria. Maximum enqueue lateness was 4.85 ms. Each build delivered 24,000/24,000 notifications, with 300 per subscriber per round and receive spans of 2.996–2.998 s. No duplicates, payload errors or RR timeouts occurred. Neither node recorded any increase in UDP receive or send buffer errors, session queue failures, TP timeouts, superseded sessions, resource rejections or invalid segments. These separate 3 s windows do not establish loss-free sustained operation.
-
-### 2.3 Connected UDP batch reassembly replay
+### 2.3 Connected UDP Batch Reassembly Replay
 <a id="tp-batch"></a>
 
-In a Linux ARM64 VM (4 vCPUs, kernel 7.0.14, Release), the single-threaded replay took **25.49 ms per 4,800 messages** with one datagram per decoder call and **18.64 ms** with up to 16, a 26.9% reduction in median elapsed time. Each run used the same binary in the order 1, 16, 16, 1. Six runs yielded 12 observations per width.
+In a Linux ARM64 VM (4 vCPUs, Kernel 7.0.14, Release, prior release), the single-threaded replay took **25.49 ms per 4,800 messages** with one datagram per decoder call and **18.64 ms** with up to 16, a 26.9% reduction in median elapsed time. Each run used the same binary in the order 1, 16, 16, 1. Six runs yielded 12 observations per width.
 
-The input consists of 16 independent reassemblers, each receiving 300 sequential 64 KiB notifications of 48 segments. Each burst contains 24 segments, processed individually or in groups of 16 then 8. Timing includes decoding, membership checks, reassembly, payload comparison and budget release. It excludes socket I/O, IPC and application callbacks. A separate Linux loopback test queues a 48-segment notification followed by a small notification and checks delivery order.
-
-See [ARM64 100 Hz physical reception](#arm64-100hz-reception) for end-to-end delivery. The 26.9% reduction applies only to replay time.
+The input consists of 16 independent reassemblers, each receiving 300 sequential 64 KiB notifications of 48 segments. Each burst contains 24 segments, processed individually or in groups of 16 then 8. Timing includes decoding, membership checks, reassembly, payload comparison and budget release. It excludes socket I/O, IPC and application callbacks. A separate Linux loopback test queues a 48-segment notification followed by a small notification and checks delivery order. See [ARM64 100 Hz physical reception](#arm64-100hz-reception) for end-to-end delivery.
 
 Cross-compile on the development machine:
 
@@ -254,10 +166,10 @@ done
 
 ---
 
-## 3. Cross-Host Endurance (6-Hour Soak)
+## 3. Cross-Node Endurance (6-Hour Soak)
 <a id="six-hour-physical-soak"></a>
 
-Run on 2026-11-18 for 6 hours on the ARM64 ↔ `x86_64` physical link with bidirectional mixed traffic (64 B / 64 KiB UDP & TCP echo, FF, Fields, unicast/multicast TP & TCP events), injecting malformed packets and missing TP segments every 5 s, alternating `SIGKILL` and graceful provider stops every 240 s, and restarting the forward daemon every 4 cycles while keeping the reverse daemon resident:
+Run on 2026-11-18 (prior release; `v0.4.0` re-validation pending) for 6 hours on the ARM64 ↔ `x86_64` physical link with bidirectional mixed traffic (64 B / 64 KiB UDP & TCP echo, FF, Fields, unicast/multicast TP & TCP events), injecting malformed packets and missing TP segments every 5 s, alternating `SIGKILL` and graceful provider stops every 240 s, and restarting the forward daemon every 4 cycles while keeping the reverse daemon resident:
 
 - Completed 183,106 mixed traffic cycles, 7,626 malformed/TP-recovery rounds, 78 app restarts per direction, and 19 forward daemon restarts—with zero errors, corruptions, duplicates, reorders, or event gaps during healthy windows.
 - 360 per-minute samples showed flattening RSS in the second half; after stopping traffic, apps, resources, and pending calls returned to `0` and FDs dropped back to `16`.
@@ -271,11 +183,9 @@ Run on 2026-11-18 for 6 hours on the ARM64 ↔ `x86_64` physical link with bidir
 
 ## 4. Known Bottlenecks and Evaluated Trade-Offs
 
-- **Cross-host single-call fixed overhead**: +29–32 µs P50 vs. vSomeIP 3.8.0 at 64 B / 1400 B stems from daemon-side Tokio task scheduling, per-shard state lock, byte-budget accounting, and single-writer forwarding; echo app CPU is on par.
-- **Same-domain multi-client shard serialization**: Partitioning runtime state by network domain eliminates cross-domain lock contention (`lock_contended == 0` under 4 domains × 8 clients at `--workers 4`); multiple local sessions attached to the *same* network domain share that domain's worker and `DomainShard` sequentially by design, contending on the shard lock only when multi-domain applications access that domain from other workers.
+- **Cross-node single-call fixed overhead**: +29–32 µs P50 vs. vSomeIP 3.8.0 at 64 B / 1400 B stems from daemon-side Tokio task scheduling, per-shard state lock, byte-budget accounting, and single-writer forwarding; echo app CPU is on par.
+- **Same-domain multi-client shard serialization**: Partitioning runtime state by network domain eliminates cross-domain lock contention; multiple local sessions attached to the *same* network domain share that domain's worker and `DomainShard` sequentially by design, contending on the shard lock only when multi-domain applications access that domain from other workers.
 - **Cross-process UDS queueing**: Single-writer UDS queueing adds ~22 µs across both hops; idle direct UDS writes were prototyped and rejected due to coordination complexity vs. marginal gain.
-- **Sustained near-gigabit endurance**: The four-core Cortex-A72 passed 10 consecutive 3-second rounds at 100 Hz × 16 × 64 KiB with zero drops under `--workers 2` (see [ARM64 100 Hz physical reception](#arm64-100hz-reception)); sustained multi-minute/multi-hour near-gigabit endurance remains to be measured.
-- **Unmerged experiments**: Method-pattern indexes, domain-keyed member indexes, inline first-request proxy forwarding, immediate `WouldBlock` vectored retry, direct publish-result pop, idle UDS direct writes, split TCP readers, reused close-notify waits, stack `MaybeUninit` buffers, and empty-buffer TCP fast paths were evaluated and dropped (skipping redundant proxy ACKs was merged).
 
 ---
 
@@ -292,7 +202,7 @@ python3 tests/integration/loopback_business.py --network-check --duration 3
 python3 tests/integration/full_sessions.py
 ```
 
-### Automatic local IPC regression checks
+### Automatic Local IPC Regression Checks
 <a id="ipc-regression"></a>
 
 **Relative comparison.** The PR job runs the base revision and the proposed merge on the same Linux runner using the same driver. To reproduce on a development machine, run `cargo fetch --locked` and `python3 scripts/performance.py --build-only --output "$DIR"` in each checkout with distinct absolute output directories. Set `BASE_DIR` to the baseline and `BUILD_DIR` to the candidate. Use the same Rust toolchain, driver source and build options.
@@ -351,7 +261,7 @@ python3 tests/performance/paired_vsomeip_ipc.py \
   --output target/validation/vsomeip-ipc-64
 ```
 
-### Cross-Host Benchmark, Capacity & Endurance
+### Cross-Node Benchmark, Capacity & Endurance
 
 ```sh
 run=target/performance-$(date +%Y%m%d-%H%M%S)
@@ -380,6 +290,6 @@ python3 tests/acceptance/vm_soak.py --packages --seconds 21600 --hold 240 --samp
 
 ## 6. Untested Scope
 
-- Soak runs beyond 8 hours, continuous single-app endurance, and target automotive ECU / QNX `Q01`–`Q03` qualification.
-- `x86_64` local IPC and ARM64 → `x86_64` cross-host comparisons against vSomeIP 3.8.0, and cross-host multi-domain remote wire event-subscription throughput benchmarks (`multi-domain-events` above measures same-host 4-domain collaborative publish and centralized delivery).
+- Soak runs beyond 8 hours, sustained multi-minute/multi-hour near-gigabit endurance ([ARM64 100 Hz physical reception](#arm64-100hz-reception) ran 10 consecutive 3-second bursts), continuous single-app endurance, and target automotive ECU / QNX `Q01`–`Q03` qualification.
+- `x86_64` local IPC and ARM64 → `x86_64` cross-node comparisons against vSomeIP 3.8.0, cross-node multi-domain remote wire event-subscription throughput benchmarks (`multi-domain-events` measures same-node 4-domain collaborative publish and centralized delivery), and `v0.4.0` re-validation of the Linux physical-node baselines above.
 - Physical link-down pulls, sustained fragment floods, and malformed-traffic concurrency over TLS/DTLS.

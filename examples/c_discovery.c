@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "c_probe_helpers.h"
+#include "c_example_helpers.h"
 static atomic_int failed;
 typedef struct { sx_app *app; sx_service_id service; atomic_int available,unavailable,active,events,results; _Atomic(sx_service_token*) saved; } observed;
 static void pause_ms(long n){struct timespec t={n/1000,(n%1000)*1000000};nanosleep(&t,NULL);}

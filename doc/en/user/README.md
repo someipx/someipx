@@ -21,7 +21,7 @@ Choose the guide that matches your current goal:
 | --- | --- | --- |
 | **Try end-to-end communication quickly** | [Quick Start](quickstart.md) | Start the daemon, provider, and consumer locally and observe discovery and method calls |
 | **Understand the communication model** | [Core Concepts](concepts.md) | Daemon-centric architecture, services/instances, RR vs. FF, field caching, and readiness |
-| **Write application code** | [Application API Reference](api.md) | Compilable Rust/C consumer examples, API reference, and callback rules |
+| **Write application code** | [Application API Reference](api.md) | Compilable Rust/C/C++17 examples, API reference, and callback rules |
 | **Configure deployment & network topology** | [Configuration Reference](configuration.md) | Local and cross-ECU templates plus the full TOML schema |
 | **Run the daemon & troubleshoot failures** | [Runtime & Troubleshooting](runtime.md) | Startup options, local direct transport, resource limits, symptom-based troubleshooting, and call log tracing |
 | **Profile latency & inspect state via CLI** | [someipxctl CLI Reference](cli.md) | Runtime snapshot inspection and microsecond-level `trace` stage sampling |
@@ -38,10 +38,10 @@ After obtaining an SDK delivery package, run all setup and integration commands 
 - `bin/` contains prebuilt `someipxd`, `someipxctl`, `someipx-gen`, and the ETS test binary for the target platform.
 - `include/someipx.h` provides the C99 API and `include/someipx.hpp` provides the zero-dependency header-only C++17 RAII wrapper (`-fno-exceptions` compatible); `lib/` contains the C shared and static libraries.
 - `rust/` is the Rust SDK and codegen workspace, containing `Cargo.toml`, `Cargo.lock`, `crates/`, `vendor/`, and `.cargo/config.toml`.
-- `examples/` contains sample configs, C examples, and `.sidl` schemas; `tests/` contains bundled TC8 and interoperability test sources.
+- `examples/` contains sample configs, C/C++17 examples, and `.sidl` schemas; `tests/` contains bundled TC8 and interoperability test sources.
 - `doc/en/user/` (English) and `doc/user/` (Chinese) contain the User Manual; `doc/en/design.md` and `doc/en/standards.md` (with Chinese counterparts under `doc/`) cover architecture and AUTOSAR standards conformance.
 
-Choose the release package matching your platform (Linux x86-64, Linux ARM64 or macOS ARM64). When built against system OpenSSL, the target machine must provide the `libssl` and `libcrypto` versions linked by `someipxd` (inspect with `otool -L bin/someipxd` on macOS or `readelf -d bin/someipxd` on Linux). When built with `vendored-openssl`, OpenSSL is statically linked into the daemon; Linux GNU packages still require a compatible glibc. Building the Rust examples requires a Rust toolchain and building C examples requires a C compiler; all crate dependencies are vendored in the package, so no network access is needed for Rust builds.
+Choose the release package matching your platform (Linux x86-64, Linux ARM64 or macOS ARM64). When built against system OpenSSL, the target ECU must provide the `libssl` and `libcrypto` versions linked by `someipxd` (inspect with `otool -L bin/someipxd` on macOS or `readelf -d bin/someipxd` on Linux). When built with `vendored-openssl`, OpenSSL is statically linked into the daemon; Linux GNU packages still require a compatible glibc. Building the Rust examples requires a Rust toolchain and building C/C++17 examples requires a C/C++ compiler; all crate dependencies are vendored in the package, so no network access is needed for Rust builds.
 
 <!-- repository-only:start -->
 ### Packaging from Source for Another Device
@@ -67,12 +67,14 @@ macOS support covers Apple silicon only. Use the Apple SDK and `aarch64-apple-da
 
 For Windows GNU artifacts, run `rustup target add x86_64-pc-windows-gnu` and pass `--target x86_64-pc-windows-gnu` to the same packaging command.
 
+QNX builds do not use the Zig packaging command above; use the vendor QNX SDP, matching toolchain, and target system libraries.
+
 The script prints the resulting directory, tarball, and checksum file paths. Copy and extract the archive on the target system. Linux and macOS targets can then follow the [Quick Start](quickstart.md); cross-packaging on the build host verifies package contents and offline Rust SDK compilation only.
 <!-- repository-only:end -->
 
-Windows GNU C artifacts consist of `someipx_sdk_c.dll`, the GNU import library `libsomeipx_sdk_c.dll.a`, and the static library `libsomeipx_sdk_c.a`. Applications linked against the DLL must locate it at runtime (for example, next to the executable). Windows named-pipe IPC is not yet implemented, so the daemon reports local IPC as unavailable. The runtime steps below apply to Linux and macOS.
+Windows GNU C artifacts consist of `someipx_sdk_c.dll`, the GNU import library `libsomeipx_sdk_c.dll.a`, and the static library `libsomeipx_sdk_c.a`. Applications linked against the DLL must locate it at runtime (for example, next to the executable). Windows local daemon IPC is not supported, so the daemon reports local IPC as unavailable; the runtime steps below apply to Linux and macOS.
 
-QNX is Tier 3: it requires the vendor QNX SDP, matching toolchain, and target libraries, and does not use the Zig packaging command above.
+QNX targets require building from the full source repository with the vendor QNX SDP.
 
 ### Building and Running Bundled Rust Examples
 
@@ -124,13 +126,13 @@ cc -std=c99 -pthread -I"$SDK_DIR/include" my_app.c \
   -o /tmp/my-app
 ```
 
-You can start from the [complete C example](api.md#complete-c-example). Some bundled C test harnesses use C11 atomics and require `-std=c11`. The shared library is `libsomeipx_sdk_c.dylib` on macOS or `libsomeipx_sdk_c.so` on Linux; for static linking, pass `lib/libsomeipx_sdk_c.a` along with any platform system libraries it requires.
+You can start from the [complete C example](api.md#complete-c-example). The shared library is `libsomeipx_sdk_c.dylib` on macOS or `libsomeipx_sdk_c.so` on Linux; for static linking, pass `lib/libsomeipx_sdk_c.a` along with any platform system libraries it requires.
 
-In C++17 projects, include `include/someipx.hpp` directly (header-only RAII over the C99 ABI, zero external dependencies, compatible with `-fno-exceptions`), and optionally pair it with zero-dependency C++17 RAII data-type headers emitted by `bin/someipx-gen --cpp-header` (such as `examples/idl/generated/vehicle.hpp`, additionally compatible with `-fno-rtti`; see `examples/cpp_typed_codec_probe.cpp`):
+In C++17 projects, include `include/someipx.hpp` directly (header-only RAII over the C99 ABI, zero external dependencies, compatible with `-fno-exceptions`), and optionally pair it with zero-dependency C++17 RAII data-type headers emitted by `bin/someipx-gen --cpp-header` (such as `examples/idl/generated/vehicle.hpp`, additionally compatible with `-fno-rtti`; see `examples/cpp_typed_codec.cpp`):
 
 ```sh
 SDK_DIR="$(pwd)"
-c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_application_probe.cpp \
+c++ -std=c++17 -fno-exceptions -pthread -I"$SDK_DIR/include" examples/cpp_application.cpp \
   -L"$SDK_DIR/lib" -lsomeipx_sdk_c -Wl,-rpath,"$SDK_DIR/lib" \
   -o /tmp/cpp-app
 ```

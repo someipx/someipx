@@ -2,7 +2,7 @@
 
 English | [简体中文](../../validation/interop.md)
 
-This document explains how to build a standalone vSomeIP 3.8.0 peer, run bidirectional functional and crash-recovery interoperability tests, and review current coverage and limitations. Both sides take turns acting as provider over real network interfaces, checking discovery, methods, events, fields, multicast, SOME/IP-TP, crash recovery, and resource cleanup.
+This document explains how to build a standalone vSomeIP 3.8.0 peer, run bidirectional functional and forced-termination (`SIGKILL`) recovery interoperability tests, and review current coverage and limitations. Both sides take turns acting as provider over real network interfaces, checking discovery, methods, events, fields, multicast, SOME/IP-TP, forced-termination recovery, and resource cleanup.
 
 ---
 
@@ -11,7 +11,7 @@ This document explains how to build a standalone vSomeIP 3.8.0 peer, run bidirec
 ### 1.1 Building the vSomeIP 3.8.0 Peer
 <a id="11-building-the-vsomeip-380-peer"></a>
 
-The peer host (`<peer-host>`) requires Git, `curl`, `tar`, CMake, a C++20 compiler, and Python 3. From the repository root:
+The peer node (`<peer-host>`) requires Git, `curl`, `tar`, CMake, a C++20 compiler, and Python 3. From the repository root:
 
 ```sh
 ssh <peer-host> 'mkdir -p /path/to/someipx-interop'
@@ -31,7 +31,7 @@ python3 tests/interop/counter_peer.py \
 ```
 
 ### 1.2 Multicast Route and Host Environment
-Both hosts communicate directly over real network interfaces (default example: `192.168.64.1`/`bridge100` and `192.168.64.2`/`enp0s1`); the runner never alters firewall rules or routes and never tunnels traffic over SSH.
+Both nodes communicate directly over network interfaces (the runner's default parameters `192.168.64.1`/`bridge100` and `192.168.64.2`/`enp0s1` target a macOS host + Linux VM bridge and are overridden via CLI flags on physical NICs); the runner never alters firewall rules or routes and never tunnels traffic over SSH.
 
 - **Linux multicast route for vSomeIP**: vSomeIP 3.8.0 on Linux requires an explicit route covering the SD multicast address (someipx itself works with only the default route):
   ```sh
@@ -60,7 +60,7 @@ python3 tests/interop/run_vsomeip.py \
 Override `--ssh`, `--remote-root`, `--local-ip`, `--remote-ip`, and `--local-interface` for your environment. The output directory must be new and stores configs, logs, `wire.pcap`, and `results.json` (plus `failure.json` and non-zero exit on failure).
 
 ### Covered Checks
-Both directions run identical business and pcap checks (Service `0x6a61`, UDP `30571`, TCP `30572`, SD `239.255.43.78:30490`, multicast event `239.255.43.79:30573`):
+Both directions run identical functional and pcap checks (Service `0x6a61`, UDP `30571`, TCP `30572`, SD `239.255.43.78:30490`, multicast event `239.255.43.79:30573`):
 - Dynamic SD Find/Offer discovery and version matching (no static remote routes in someipx);
 - Byte-exact UDP and TCP RR calls at 0, 64, 1400, 1401, and 65,536 bytes;
 - UDP Fire-and-Forget calls and received-count verification;
@@ -71,9 +71,9 @@ Both directions run identical business and pcap checks (Service `0x6a61`, UDP `3
 
 ---
 
-## 3. Running Crash-Recovery and Stability Tests
+## 3. Running Forced-Termination (`SIGKILL`) Recovery and Stability Tests
 
-Run Release-build crash injection and sustained traffic (default 1 hour per direction, including 3 pre-run and 1 post-run fast crash cycles):
+Run Release-build forced-termination (`SIGKILL`) injection and sustained traffic (default 1 hour per direction, including 3 pre-run and 1 post-run fast recovery cycles):
 
 ```sh
 cargo build --release --locked -p someipx-daemon -p someipx-sdk --bins --example network_acceptance
@@ -89,5 +89,5 @@ The runner sends `SIGKILL` to vSomeIP, the someipx SDK app, and `someipxd` acros
 ## 4. Coverage and Known Limitations
 <a id="vsomeip-interoperability"></a>
 
-- **Verified**: With the two vSomeIP 3.8.0 patches and sufficient macOS ARP hold queue, bidirectional functional interop (with pcap verification) and 1-hour-per-direction endurance with 42 forced `SIGKILL` restarts passed; someipx also passed bidirectional multicast SD and TP events on Linux with no explicit multicast route. For physical dual-host performance comparisons vs. vSomeIP 3.8.0 see [Performance Validation](performance.md#linux-dual-host-vs-vsomeip).
-- **Not yet covered**: IPv6 interoperability, TLS/DTLS interoperability against third-party stacks, multi-day soak trends, and real automotive ECU hardware links.
+- **Verified (measured on a prior release; `v0.4.0` re-validation pending)**: In a macOS host + Linux VM virtual-NIC environment (with the two vSomeIP 3.8.0 patches applied and the macOS ARP hold queue raised), bidirectional functional interop (with pcap verification) and 1-hour-per-direction endurance with 42 forced `SIGKILL` restarts passed; someipx also passed bidirectional multicast SD and TP events on Linux with no explicit multicast route (default route only). For physical dual-node performance comparisons vs. vSomeIP 3.8.0 see [Performance Validation](performance.md#linux-dual-node-vs-vsomeip).
+- **Not yet covered**: `v0.4.0` re-validation, IPv6 interoperability, TLS/DTLS interoperability against third-party stacks, multi-day soak trends, and real automotive ECU hardware links.

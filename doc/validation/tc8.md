@@ -34,8 +34,8 @@ python3 tests/tc8/server/tester.py run --config /tmp/tc8-parameters.json \
   --case SOMEIPSRV_FORMAT_01 --output /tmp/tc8-format-01-results.json
 ```
 
-### 1.2 跨主机测试 someipx 服务端
-[运行脚本](../../tests/tc8/server/run_someipx.py) 在本机启动 `someipxd` 与 `tc8_server` 示例应用，并通过 SSH 将独立 Python Tester 部署到对端主机运行（SOME/IP 报文直接经网络接口互通，SSH 仅用于启停控制与结果收集）：
+### 1.2 跨节点测试 someipx 服务端
+[运行脚本](../../tests/tc8/server/run_someipx.py) 在本机启动 `someipxd` 与 `tc8_server` 示例应用，并通过 SSH 将独立 Python Tester 部署到对端节点运行（SOME/IP 报文直接经网络接口互通，SSH 仅用于启停控制与结果收集）：
 
 ```sh
 cargo build --locked -p someipx-daemon --bins
@@ -64,7 +64,7 @@ python3 tests/tc8/server/run_someipx.py \
 
 - `protocol_baseline`：可填 `R4.1.3` 或 `R24-11`。
 - `find_response_mode`：`unicast`（基础单播回复）或 `half_cycle_multicast`（someipx 默认的半周期优化）。
-- `find_without_unicast_flag` 与 `someip_receive_return_code`：默认分别采用 `multicast_reply` 与 `low_6_bits`，此时 93 条 Server 用例全部适用；若在 `run_someipx.py` 上显式传入 `--find-without-unicast-flag ignore --someip-receive-return-code full_byte` 测试严格 R24-11 策略（详见[配置参考](../user/configuration.md#网络域协议互操作选项)与[标准遵循](../standards.md#网络域互操作行为)），则 `SD_BEHAVIOR_04` 与 `RPC_07` 会标记为 `NOT_APPLICABLE`（共 91 项适用）。
+- `find_without_unicast_flag` 与 `someip_receive_return_code`：默认分别采用 `multicast_reply` 与 `low_6_bits`，此时 93 条 Server 用例全部适用；若在 `run_someipx.py` 上显式传入 `--find-without-unicast-flag ignore --someip-receive-return-code full_byte` 测试严格 R24-11 策略（详见[配置参考](../user/configuration.md#网络域协议互操作选项)与[标准遵循](../standards.md#网络域互操作行为)），则 `SD_BEHAVIOR_04` 与 `SOMEIPSRV_RPC_07` 会标记为 `NOT_APPLICABLE`（共 91 项适用）。
 
 ### 1.4 接入外部 DUT 控制命令
 配置 `control.command` 后，Tester 在每条用例的启动/停止步骤通过标准输入向控制程序发送 JSON（含 `command`: `"start"`/`"stop"`、`service_id`、`instances`、`transport`、`shared_port_with_service_id` 等字段）；控制程序退出码为 `0` 表示成功，非零退出码并在标准错误说明失败原因。失败或中断后，Tester 会自动执行停止步骤清理 DUT 状态。
@@ -86,8 +86,8 @@ python3 -m unittest discover -s tests/tc8/server -p 'test_*.py' -v
 - **SD_MESSAGE_11 与 BASIC_03**：按 `PRS_SOMEIPSD_00846` 使用实际 Subscribe 中携带的客户端接收端口验证 Field 初值，而非 Offer 中的服务端口。
 - **SD_BEHAVIOR_01**：统一原页错写的微秒/毫秒单位，按 `2 * REP-BASE-INTV ± ToleranceTime` 保留严格开区间边界。
 - **SD_BEHAVIOR_03**：仅在声明支持半周期组播优化（`PRS_SOMEIPSD_00423`）时适用；测试等待最近 Offer 年龄进入 `[半周期, 1 周期)` 窗口后再发送 Find，若期间收到新 Offer 则重新计时。
-- **RPC_07 与 SD_BEHAVIOR_04**：分别对应忽略返回码高两位与回复 Unicast Flag=0 的 Find，按 DUT 声明的接收策略决定适用性。
-- **RPC_13**：在步骤发送 Find 前先等待两项服务完成初始等待并发出启动 Offer，且仅当单条消息同时包含两项目标服务时才进行双服务合包与单端点选项断言。
+- **SOMEIPSRV_RPC_07 与 SD_BEHAVIOR_04**：分别对应忽略返回码高两位与回复 Unicast Flag=0 的 Find，按 DUT 声明的接收策略决定适用性。
+- **SOMEIPSRV_RPC_13**：在步骤发送 Find 前先等待两项服务完成初始等待并发出启动 Offer，且仅当单条消息同时包含两项目标服务时才进行双服务合包与单端点选项断言。
 
 ---
 
@@ -108,7 +108,7 @@ cargo build --offline --locked -p someipx-sdk --example tc8_ets
 python3 tests/tc8/ets/run_ets.py --case SOMEIP_ETS_034 --case SOMEIP_ETS_149
 ```
 
-ETS_034 和 ETS_149 使用普通 P04，偏移为 64 位。独立 Python 对端从实际请求、响应或通知取第 8–15 字节，与 E2E 长度、计数器、Data ID 和业务字节一起计算 CRC-32/AUTOSAR。ETS_034 以 UDP 调用方法 11，比较完整回显、重复和跳变错误响应；另以错误 CRC、错误 Data ID 或与实际 Client ID、Session ID、Message Type、Return Code 不符的 CRC 检查拒绝行为，最后验证正常通信恢复。ETS_149 等到事件组 2 的 ACK 后，以方法 6 触发事件 0x8004，使用实际 Notification Session ID 验证完整通知。这些用例验证本机 Rust、C99 提供端与独立报文字节的一致性；真实 CP/AP 对端的互通进度见[实现进度](../progress.md)。
+ETS_034 和 ETS_149 使用普通 P04，偏移为 64 位。独立 Python 对端从实际请求、响应或通知取第 8–15 字节，与 E2E 长度、计数器、Data ID 和载荷字节一起计算 CRC-32/AUTOSAR。ETS_034 以 UDP 调用方法 11，比较完整回显、重复和跳变错误响应；另以错误 CRC、错误 Data ID 或与实际 Client ID、Session ID、Message Type、Return Code 不符的 CRC 检查拒绝行为，最后验证正常通信恢复。ETS_149 等到事件组 2 的 ACK 后，以方法 6 触发事件 0x8004，使用实际 Notification Session ID 验证完整通知。这些用例验证本机 Rust、C99 提供端与独立报文字节的一致性；真实 CP/AP 对端的互通进度见[实现进度](../progress.md)。
 
 - **端口与多地址前提**：`ETS_041`/`ETS_050` 需要本机 UDP 源端口 `30492` 空闲；`ETS_120` 与 `ETS_162` 需要第二个本机 IPv4 地址，可通过环境变量 `SOMEIPX_ETS_ALTERNATE_IP=<备用地址>` 传入（未设置时这两项跳过不运行）。
 - **报告说明**：结果默认输出至 `target/validation/` 下的新建目录（或通过 `--output-dir` 指定）。`summary.json` 汇总总体状态，各用例报告包含原始收发十六进制字节与判定结果：
@@ -131,6 +131,7 @@ python3 tests/tc8/ets/run_ets.py --case SOMEIP_ETS_152
 ## 3. 当前验证状态与限制
 <a id="tc8-someip-server-tester"></a>
 
-- **§5.1.5 Server（93 项）**：在跨虚拟机默认接收策略下，全部 93 项修正后的检查均已通过；显式切换为严格 R24-11 接收策略时，91 项适用用例全部通过（`SD_BEHAVIOR_04` 与 `RPC_07` 为 `NOT_APPLICABLE`）。
-- **§5.1.6 ETS（137 项）**：配置第二个本机 IPv4 地址后，Rust 与 C99 提供端各执行全部 137 项：115 项按原预期通过（含 `ETS_152`），11 项按修正步骤通过，11 项与 TC8 原文预期不同，无跳过或执行失败。
-- **适用边界**：上述结果覆盖本机与虚拟网络接口，尚未以真实 ECU 或 CP/AP 对端验证 E2E。
+- **§5.1.6 ETS 本机默认子集（135 项，`v0.4.0`）**：`scripts/test.sh` 在未配置 `SOMEIPX_ETS_ALTERNATE_IP` 时跳过 `ETS_120` 与 `ETS_162`，由 Rust 与 C99 提供端执行其余 135 项；`v0.4.0` 已在 macOS ARM64 本机回归中通过。
+- **§5.1.6 ETS 全量（137 项，早期版本；`v0.4.0` 复测待执行）**：配置第二个本机 IPv4 地址后，Rust 与 C99 提供端各执行全部 137 项：115 项按原预期通过（含 `ETS_152`），11 项按修正步骤通过，11 项与 TC8 原文预期不同，无跳过或执行失败。
+- **§5.1.5 Server（93 项，早期版本；`v0.4.0` 复测待执行）**：在跨虚拟机默认接收策略下，全部 93 项修正后的检查均已通过；显式切换为严格 R24-11 接收策略时，91 项适用用例全部通过（`SD_BEHAVIOR_04` 与 `SOMEIPSRV_RPC_07` 为 `NOT_APPLICABLE`）。
+- **适用边界**：上述结果覆盖本机与虚拟网络接口，尚未在目标车载 ECU 上完成 Server/ETS 验收，也尚未与商用 CP/AP 对端完成 E2E 互操作验证。

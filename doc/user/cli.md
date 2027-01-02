@@ -7,7 +7,7 @@
 部署前，用 `someipxctl config check` 离线检查配置；启动守护进程后，用 `status` 查看状态，用 `events` 回放近期内存协议事件，用 `trace` 采样请求耗时。
 
 > [!NOTE] 职责边界
-> `someipxctl` 的 `status`、`events` 与 `trace` 只读取运行状态；`security reload`、`domain pause/resume` 与 `log level/reset` 会修改运行状态，守护进程会校验调用进程的 UID（`--admin-uid`）及可选的专用控制套接字（`--admin-socket`），不走普通的只读诊断通道。`--admin-socket` 固定为 `0600`，供 `root` 或与 `someipxd` 同 UID 的系统管理进程调用；如果需要放行其他非 root 进程（如上层状态管理或密钥管理进程），请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）并用 `--admin-uid` 指定允许的 UID。守护进程的启停与重启请通过执行管理框架（如 AUTOSAR AP `ara::exec`）、系统进程管理器（如 `systemd`）或 `SIGINT` / `SIGTERM` 信号控制。
+> `someipxctl` 的 `status`、`events` 与不带 `--include-direct` 的 `trace` 只读取运行状态；`security reload`、`domain pause/resume`、`log level/rate-limit/reset` 以及 `trace --include-direct` 会修改运行状态，守护进程会校验调用进程的 UID（`--admin-uid`）及可选的专用控制套接字（`--admin-socket`），不走普通的只读诊断通道。`--admin-socket` 固定为 `0600`，供 `root` 或与 `someipxd` 同 UID 的系统管理进程调用；如果需要放行其他非 root 进程（如上层状态管理或密钥管理进程），请复用主 `--socket`（配合 `--socket-mode` / `--socket-group`）并用 `--admin-uid` 指定允许的 UID。守护进程的启停与重启请通过执行管理框架（如 AUTOSAR AP `ara::exec`）、系统进程管理器（如 `systemd`）或 `SIGINT` / `SIGTERM` 信号控制。
 
 以下命令从 SDK 包根目录执行；工具位于 `bin/`，不要求预先加入 `PATH`。
 
@@ -19,7 +19,7 @@
 someipxctl config check FILE...
 someipxctl [--socket PATH] [status]
 someipxctl [--socket PATH] events [--domain DOMAIN] [--category CAT] [--limit 1..1024]
-someipxctl [--socket PATH] trace SERVICE METHOD SECONDS
+someipxctl [--socket PATH] trace SERVICE METHOD SECONDS [--include-direct]
 someipxctl [--socket PATH] security reload
 someipxctl [--socket PATH] domain pause DOMAIN
 someipxctl [--socket PATH] domain resume DOMAIN
@@ -33,10 +33,10 @@ someipxctl --help
 | --- | --- | --- |
 | `config check FILE...` | 合并检查 1～64 个部署配置文件并输出格式化 JSON | 不连接守护进程；错误返回非零退出码；不输出私钥路径或 URI |
 | `status`（可省略） | 获取守护进程当前完整的运行时快照（JSON 格式） | 输出到标准输出；只读操作 |
-| `events [--domain D] [--category C] [--limit N]` | 导出守护进程内存环形缓冲区中最近的结构化协议事件（JSON 格式） | 只读操作；容量上限 1024 条，不保存业务载荷与密钥；`category` 支持 `domain`/`sd`/`subscription`/`direct`/`tp`/`security`/`session` |
-| `trace <SERVICE> <METHOD> <SECONDS>` | 对指定服务与方法开启限时耗时采样 | 采样窗口 1～60 秒，结束后输出统计 JSON |
+| `events [--domain D] [--category C] [--limit N]` | 导出守护进程内存环形缓冲区中最近的结构化协议事件（JSON 格式） | 只读操作；默认 `--limit 64`，容量上限 1024 条，不保存应用载荷与密钥；`category` 支持 `domain`/`sd`/`subscription`/`direct`/`tp`/`security`/`session` |
+| `trace <SERVICE> <METHOD> <SECONDS> [--include-direct]` | 对指定服务与方法开启限时耗时采样 | 采样窗口 1～60 秒，结束后输出统计 JSON；默认只读，启用 `--include-direct` 时需通过 `--admin-uid` / `--admin-socket` 校验 |
 | `security reload` | 原子重载全部已配置的证书、私钥与 CRL | 需通过 `--admin-uid` / `--admin-socket` 校验；成功递增上下文代次并重置现有安全连接按新上下文重建；失败原子回滚不影响旧上下文与在途连接 |
-| `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与业务通信（发出 `StopOffer`/`StopSubscribe`） | 需通过 `--admin-uid` / `--admin-socket` 校验；不影响其他域与物理网卡状态 |
+| `domain pause <DOMAIN>` | 显式暂停指定网络域的 SD 与服务通信（发出 `StopOffer`/`StopSubscribe`） | 需通过 `--admin-uid` / `--admin-socket` 校验；不影响其他域与物理网卡状态 |
 | `domain resume <DOMAIN>` | 恢复先前暂停的网络域，重新进入发现、通告与订阅流程 | 需通过 `--admin-uid` / `--admin-socket` 校验；若物理网卡离线则仍等待网卡就绪 |
 | `log level <SPEC> [--filter TARGET=LEVEL ...] [--duration SECONDS]` | 运行期免重启调整守护进程日志级别与模块前缀过滤 | 需通过 `--admin-uid` / `--admin-socket` 校验；可选 `--duration`（1～3600 秒）到期后自动恢复启动配置 |
 | `log rate-limit <SPEC> [--duration SECONDS]` | 运行期免重启调整高频异常日志令牌桶限流（如 `off`、`default`、`20/500ms`、`protocol=30/250ms,data=10/1s`） | 需通过 `--admin-uid` / `--admin-socket` 校验；可选 `--duration`（1～3600 秒）到期后自动恢复启动配置 |
@@ -55,10 +55,10 @@ bin/someipxctl config check examples/sdk-example.toml
 ```
 
 在输出结果中：
-- `services` 展示本地提供服务的事件组、业务端口以及合并继承后的 `offer_timing`；
+- `services` 展示本地提供服务的事件组、服务端口以及合并继承后的 `offer_timing`；
 - `remote_services` 展示远端依赖配置：静态直连（`static_direct`）会列出对端地址和端口，动态发现（`wait_for_offer`）的 `ports` 在收到 Offer 前为 `null`（`configured_ports` 仅为接口参考值，不代表实际发送目的地）；
 - 各域的 `discovery` 展示本域的本地 SD 端口、组播目标及 Find/订阅时序，若使用了非对称测试端口，会在 `warnings` 中提示；
-- 各域的 `socket_buffers` 展示业务套接字缓冲区的请求值；`null` 表示由操作系统管理。此处不读取内核实际采用的大小。
+- 各域的 `socket_buffers` 展示应用传输套接字缓冲区的请求值；`null` 表示由操作系统管理。此处不读取内核实际采用的大小。
 - 各域的 `tcp_keepalive`、`multicast_ttl` 与 `tp_separation_time_us` 展示已校验生效的死链检测、组播跳数及 TP 片间间隔设置。
 - 各域的 `qos` 与各服务的 `qos` 展示合并继承后的 `dscp` 和 `so_priority` 设置（`discovery`、`udp`、`tcp`）。
 
@@ -131,7 +131,7 @@ jq '.Ok.Snapshot.value | {complete, incomplete, dropped, stages_us, slowest}' tr
 flowchart LR
     NetRecv["网络接收"] -->|receive_to_ipc| DaemonIPC["daemon 写入 IPC"]
     DaemonIPC -->|ipc_to_sdk| SDKDec["SDK 解码"]
-    SDKDec -->|sdk_to_callback| AppCB["应用业务回调"]
+    SDKDec -->|sdk_to_callback| AppCB["应用回调"]
     AppCB -->|callback_to_submit| RespSub["提交回复"]
     RespSub -->|submit_to_write| SDKWrite["SDK 写入 IPC"]
     SDKWrite -->|write_to_daemon| DaemonRecv["daemon 核对回复"]
@@ -143,9 +143,9 @@ flowchart LR
 | --- | --- | --- |
 | `receive_to_ipc` | 从网络层读取完整数据帧（含 TP 分片组包），到 daemon 准备写入本地 IPC | 网络反序列化、大报文 TP 重组或本地 IPC 队列拥塞 |
 | `ipc_to_sdk` | daemon 写入 IPC 到 SDK 完成 IPC 帧解码 | 进程间通信调度延迟或 CPU 抢占 |
-| `sdk_to_callback` | SDK 接收完成到开始调用业务回调函数 | SDK 内部业务调度通道繁忙 |
-| `callback_to_submit` | 业务回调函数开始执行，到业务提交响应（含延迟回复处理） | **最常见的瓶颈**：应用逻辑计算慢、同步文件 I/O 或阻塞等待外部外设 |
-| `submit_to_write` | 业务提交回复到 SDK 开始向 IPC 发送 | SDK 内部结果编码与排队耗时 |
+| `sdk_to_callback` | SDK 接收完成到开始调用应用回调函数 | SDK 内部应用回调通道繁忙 |
+| `callback_to_submit` | 应用回调函数开始执行，到应用提交响应（含延迟回复处理） | **最常见的瓶颈**：应用逻辑计算慢、同步文件 I/O 或阻塞等待外部外设 |
+| `submit_to_write` | 应用提交回复到 SDK 开始向 IPC 发送 | SDK 内部结果编码与排队耗时 |
 | `write_to_daemon` | SDK 写入 IPC 到 daemon 接收并核实回复归属 | 本地 IPC 写入调度 |
 | `daemon_to_writer` | daemon 确认回复到移交网络发送任务 | daemon 内部网络路由分发 |
 | `network_write` | 网络发送任务开始到套接字写入成功 | 底层网络物理链路拥塞或对端 TCP 窗口已满 |
@@ -154,7 +154,7 @@ flowchart LR
 
 ### 3. 导出内存协议事件回放（`events`）
 
-守护进程在内存中维护固定容量的环形事件记录器（最多 1024 条，零磁盘写入，不记录业务载荷或密钥），持续捕获域启停与网卡变化、服务可用性迁移、SD 对端重启、订阅状态变化、直连授权/撤销、TP 重组失败及 TLS/DTLS 证书重载与握手告警。即使当时未开启磁盘日志或已过日志轮转窗口，也能即时按域或类别回放现场：
+守护进程在内存中维护固定容量的环形事件记录器（最多 1024 条，零磁盘写入，不记录应用载荷或密钥），持续捕获域启停与网卡变化、服务可用性迁移、SD 对端重启、订阅状态变化、直连授权/撤销、TP 重组失败及 TLS/DTLS 证书重载与握手告警。即使当时未开启磁盘日志或已过日志轮转窗口，也能即时按域或类别回放现场：
 
 ```sh
 # 导出最近 100 条结构化协议事件

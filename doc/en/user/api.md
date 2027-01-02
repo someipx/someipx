@@ -1,4 +1,4 @@
-# Application API Reference (Rust & C)
+# Application API Reference (Rust, C, and C++)
 
 English | [简体中文](../../user/api.md)
 
@@ -41,11 +41,10 @@ pub struct ServiceMatch {
 Discovery supports wildcard matching. Providers advertise their concrete `minor` in Offers; consumers configure a minimum compatible version and advertised `minor` must be greater than or equal to that floor.
 
 ### 2. Errors and Return Codes
-<a id="errors-and-return-codes"></a>
 
 SOME/IP distinguishes two layers of outcomes, kept strictly separate in the SDK:
 1. **SDK local errors (`ErrorCode`)**: Local failures such as invalid config, disconnect, resource exhaustion, or call timeout;
-2. **Wire return codes (`ReturnCode`)**: Protocol/business status returned by the remote peer (e.g., `Ok`, `NotReady`, or application-defined codes).
+2. **Wire return codes (`ReturnCode`)**: Protocol/application status returned by the remote peer (e.g., `Ok`, `NotReady`, or application-defined codes).
 
 ```rust
 #[non_exhaustive]
@@ -58,12 +57,12 @@ pub enum ReturnCode {
 ```
 
 Two response kinds are supported:
-- **Normal response (`Response`)**: `MethodResponse::response(code, payload)` can carry a normal response payload even with a non-zero business return code (such as `NotOk`);
+- **Normal response (`Response`)**: `MethodResponse::response(code, payload)` can carry a normal response payload even with a non-zero application return code (such as `NotOk`);
 - **Extended error (`Error`)**: `MethodResponse::error(code, error_details)` carries contract-defined error detail payloads.
 
 ### 3. Reading E2E-Protected Data
 
-Before interpreting business payload bytes, inspect `e2e`. Rust requests, event notifications, method result callbacks, `call().await` responses, and timeout errors (`Error.e2e`) all expose this field (`None` when E2E is disabled). When enabled, `profile` holds the per-frame check outcome and `state` holds the optional reception state-machine status; both are independent of the SOME/IP return code. The business payload has the protection header stripped and can be passed directly to your decoder. Protection and verification execute inside the application SDK for remote, centralized local, and local direct paths alike—IPC and direct `socketpair` frames always carry authentic protected payloads.
+Before interpreting application payload bytes, inspect `e2e`. Rust requests, event notifications, method result callbacks, `call().await` responses, and timeout errors (`Error.e2e`) all expose this field (`None` when E2E is disabled). When enabled, `profile` holds the per-frame check outcome and `state` holds the optional reception state-machine status; both are independent of the SOME/IP return code. The application payload has the protection header stripped and can be passed directly to your decoder. Protection and verification execute inside the application SDK for remote, centralized local, and local direct paths alike—IPC and direct `socketpair` frames always carry authentic protected payloads.
 
 ```rust
 let reply = app.call(&token, method_id, payload, timeout).await?;
@@ -81,13 +80,12 @@ if let Some(check) = reply.e2e {
 In C99 callbacks, inspect `request->e2e`, `result->e2e`, or `event->e2e`. `profile == SX_E2E_UNPROTECTED` means unchecked and `state == SX_SM_DISABLED` means no state-machine status; do not treat these enum values as bitmasks. See [E2E Configuration](configuration.md#enabling-end-to-end-protection-for-members).
 
 ### 4. Callbacks and Threading Model
-<a id="callbacks-and-threading-model"></a>
 
-On connect, the SDK creates 3 thread pools by default (5–7 threads total) and lazily creates a 2-thread subscription pool on first event subscription (7–9 threads total). Each logical lane maintains independent item and byte budgets so high-rate business traffic cannot starve control notices:
+On connect, the SDK creates 3 thread pools by default (5–7 threads total) and lazily creates a 2-thread subscription pool on first event subscription (7–9 threads total). Each logical lane maintains independent item and byte budgets so high-rate application traffic cannot starve control notices:
 - **I/O pool (1 thread by default)**: Runs a single-threaded Tokio event loop driving IPC, direct channels, and timers;
-- **Business callback pool (2–4 threads based on CPU count)**: Dispatches method requests, Field setters, and event notifications;
+- **Application callback pool (2–4 threads based on CPU count)**: Dispatches method requests, Field setters, and event notifications;
 - **Control callback pool (2 threads)**: Shared across service discovery (Available/Unavailable), explicit call result callbacks, and diagnostic alerts (disconnect/data loss);
-- **Subscription callback pool (2 threads, created on first subscribe)**: Executes subscription status callbacks separately from discovery, results, and business traffic; retained until shutdown (retries are safe if creation fails).
+- **Subscription callback pool (2 threads, created on first subscribe)**: Executes subscription status callbacks separately from discovery, results, and application traffic; retained until shutdown (retries are safe if creation fails).
 
 > [!IMPORTANT] Callback Rules
 > Invocations of the same callback handler are strictly serialized; different handlers may run concurrently. **Never block synchronously inside a callback waiting for another callback**, and avoid long blocking compute. Offload heavy work to your own worker threads.
@@ -182,7 +180,7 @@ app.register_request_handler(service, Method::Exact(2), |req| {
 
 #### Publishing Events
 
-`app.publish_event(service, event, payload)?` returns a publish operation. Submission reserves result capacity up front and occupies business queue capacity only when queueing is needed. If submission immediately returns `ResourceExhausted`, nothing was delivered. Once a publish operation handle is returned, a later error while awaiting completion means some subscribers may already have received the event (see [local direct delivery notes](runtime.md#local-direct-transport-for-methods-and-events)).
+`app.publish_event(service, event, payload)?` returns a publish operation. Submission reserves result capacity up front and occupies send queue capacity only when queueing is needed. If submission immediately returns `ResourceExhausted`, nothing was delivered. Once a publish operation handle is returned, a later error while awaiting completion means some subscribers may already have received the event (see [local direct delivery notes](runtime.md#local-direct-transport-for-methods-and-events)).
 
 #### Field Registration and Publishing
 ```rust
@@ -210,10 +208,10 @@ publish.await?; // wait for local write completion
 ```rust
 let watch = app.watch_service(query, |status| match status {
     ServiceAvailability::Available(token) => {
-        // Service is online; use ServiceToken to subscribe or invoke methods
+        // Service is available; use ServiceToken to subscribe or invoke methods
     }
     ServiceAvailability::Unavailable(service) => {
-        // Service went offline; previous token is now invalid
+        // Service became unavailable; previous token is now invalid
     }
     ServiceAvailability::Failed(err) => {
         // Discovery error
@@ -294,7 +292,7 @@ The C99 header is at `include/someipx.h`. Every C function returns an `int32_t` 
 | `SX_NOT_OWNER` | -7 | Caller does not own the resource or handle mismatch |
 | `SX_STALE_HANDLE` | -8 | Handle invalidated (service restart or session changed) |
 | `SX_ALREADY_RELEASED` | -9 | Resource already released |
-| `SX_UNAVAILABLE` | -10 | Service offline or underlying endpoint not ready |
+| `SX_UNAVAILABLE` | -10 | Service unavailable or underlying endpoint not ready |
 | `SX_TIMEOUT` | -11 | Operation timed out |
 | `SX_CANCELLED` | -12 | Operation cancelled |
 | `SX_DISCONNECTED` | -13 | Control connection to daemon lost |
@@ -377,10 +375,9 @@ int main(int argc, char **argv) {
 ```
 
 ### Lifecycle and Callback Safety Rules
-<a id="lifecycle-and-callback-safety"></a>
 
 1. **Borrowed pointers and token ownership**: `payload`, `context`, and `token` passed into a callback are valid only for the duration of that callback. To retain `token` across threads or after the callback returns, call `sx_app_retain_service_token` to obtain an independently owned handle. Each owned handle must be released once without racing against concurrent calls; if multiple threads accidentally call `sx_app_release_service` concurrently, only one executes the release while others receive `SX_INVALID_ARGUMENT`, and in-flight calls never touch freed memory. If daemon revocation fails, the token stays in the table so release can be retried.
-2. **Safe shutdown (`sx_app_deinit`)**: `sx_app_deinit(app)` waits for all running and pending callbacks to drain up to `sdk.control_timeout_ms`. Once callback pools have stopped during shutdown, late completion notices are dropped without invoking C callbacks and without hanging `sx_app_deinit`. If a stuck business callback causes `SX_TIMEOUT`, `app` remains valid so you can unblock the callback and retry cleanup safely.
+2. **Safe shutdown (`sx_app_deinit`)**: `sx_app_deinit(app)` waits for all running and pending callbacks to drain up to `sdk.control_timeout_ms`. Once callback pools have stopped during shutdown, late completion notices are dropped without invoking C callbacks and without hanging `sx_app_deinit`. If a stuck application callback causes `SX_TIMEOUT`, `app` remains valid so you can unblock the callback and retry cleanup safely.
 3. **No blocking re-entry (`SX_CALLBACK_FORBIDDEN`)**: Inside any SDK callback call stack, blocking APIs such as `sx_app_deinit`, `sx_app_resolve_service`, and `sx_app_subscribe_wait_active` are forbidden and return `SX_CALLBACK_FORBIDDEN` to prevent deadlocks.
 4. **Per-instance input staging budget**: Submitting requests, replies, deferred replies, events, or field updates copies caller bytes into an internal staging buffer before returning. Each `sx_app` instance owns an isolated 8 MiB budget so multiple instances in one process never starve one another; exceeding the budget returns `SX_RESOURCE_EXHAUSTED` until in-flight buffers drain.
 5. **Inspecting method and subscribed-event routes (`sx_app_method_path` / `sx_app_event_path`)**: Pass a live `sx_app *`, `sx_service_token *`, and method/event ID to populate `sx_method_path_status` or `sx_event_path_status` (`sx_event_route`), reporting `SX_ROUTE_CENTRALIZED`, `SX_ROUTE_DIRECT_ONLINE`, or `SX_ROUTE_UNAVAILABLE` alongside `sx_unavailable_reason` (including `SX_UNAVAILABLE_INVALID_EVENT`, `SX_UNAVAILABLE_NOT_SUBSCRIBED`, and `SX_UNAVAILABLE_SUBSCRIPTION_INACTIVE`). Both queries are non-blocking and callback-safe.
@@ -388,19 +385,18 @@ int main(int argc, char **argv) {
 ### Embedding Hooks (Rust and C)
 
 Upper frameworks (such as AUTOSAR AP `ara::exec` / `ara::log`) can register process-level hooks before connecting:
-- **Thread-start hook**: Use `Config::with_thread_start_hook` in Rust (`someipx_runtime::set_thread_start_hook` for the daemon) or `sx_set_thread_start_hook(handler, user)` in C. Invoked once on each spawned worker thread (`io`/`ctl`/`biz`/`sub`) with role, index, and name; combine with `[sdk]` worker counts or 4-argument `Config::with_worker_counts(io, control, business, subscription)` to run lightweight single-thread-per-pool deployments.
+- **Thread-start hook**: Use `Config::with_thread_start_hook` in Rust (`someipx_runtime::set_thread_start_hook` is also available when embedding the daemon directly from the source workspace; that crate is not bundled in the prebuilt binary SDK archive) or `sx_set_thread_start_hook(handler, user)` in C. Invoked once on each spawned worker thread (`io`/`ctl`/`biz`/`sub`) with role, index, and name; combine with `[sdk]` worker counts or 4-argument `Config::with_worker_counts(io, control, business, subscription)` to run lightweight single-thread-per-pool deployments.
 - **Unified pluggable logging APIs**: Default output goes directly to `stderr` (zero local files or background sink threads; respects `SOMEIPX_LOG` and `SOMEIPX_LOG_RATE_LIMIT`). Rust exposes `set_log_handler`, `clear_log_handler`, `use_rust_log_facade`, `set_log_file`, `set_log_level`, `set_log_filter`, and `set_log_rate_limit`; C exposes `sx_set_log_handler` (`NULL` restores default `stderr`), `sx_set_log_file`, `sx_set_log_level`, `sx_set_log_filter`, and `sx_set_log_rate_limit`. Callback records include `wall_unix_ms`, node-wide `mono_ms`, `pid`, OS `tid`, and sanitized bounded text, with pre-format level/target filtering.
-- **Authorization policy and embedded daemon host**: Rust host processes can embed the daemon in-process via `someipx_daemon::DaemonBuilder` (configuring sockets, configs, worker count, `AdminPolicy`, custom `Authorizer`, and `on_ready` callback) returning a `DaemonHandle` for graceful shutdown, with built-in Unix `NOTIFY_SOCKET` (`sd_notify` `READY=1` / `STOPPING=1`) support. When an `Authorizer` is installed, both `authorize` and fail-closed `authorize_direct` receive kernel `PeerIdentity`.
+- **Authorization policy and embedded daemon integration (source workspace only)**: When embedding the daemon in-process from the full source workspace, Rust integrators can use `someipx_daemon::DaemonBuilder` (not bundled in the prebuilt binary SDK archive) to configure sockets, configs, worker count, `AdminPolicy`, a custom `Authorizer`, and `on_ready`, returning a `DaemonHandle` for graceful shutdown with built-in Unix `NOTIFY_SOCKET` (`sd_notify` `READY=1` / `STOPPING=1`) support. When an `Authorizer` is installed, both `authorize` and fail-closed `authorize_direct` receive kernel `PeerIdentity`.
 
 ## C++17 RAII Wrapper (`include/someipx.hpp`)
 
 `include/someipx.hpp` provides a zero-dependency header-only C++17 wrapper over the C99 ABI designed for automotive `-fno-exceptions` builds (returning `int32_t` status codes via `someipx::Result<T>` without throwing):
 - **Deterministic RAII ownership**: `someipx::Application`, `ServiceToken` (with explicit `retain()` for cross-thread sharing), `WatchGuard`, `SubscriptionGuard`, and `DeferredResponse` are move-only guards that automatically unsubscribe, stop watching, release tokens, or drain/close cleanly on destruction;
 - **Safe callback lifetime**: Heap-stable callback contexts manage both persistent and one-shot `std::function` handlers, reclaiming unexecuted one-shot contexts only after `Application::deinit()` drains all SDK callback pools;
-- **Full feature parity**: Supports sync/deferred RR, FF, `SX_ERROR` extended errors, event pub/sub, Field getter/setter/notifier, symmetric `ServiceToken::method_path(uint16_t)` / `ServiceToken::event_path(uint16_t)` route inspection, and `someipx::hooks` for logging and thread-start hooks. See `examples/cpp_application_probe.cpp` and [C/C++ integration](README.md#integrating-into-a-cc-project).
+- **Full feature parity**: Supports sync/deferred RR, FF, `SX_ERROR` extended errors, event pub/sub, Field getter/setter/notifier, symmetric `ServiceToken::method_path(uint16_t)` / `ServiceToken::event_path(uint16_t)` route inspection, and `someipx::hooks` for logging and thread-start hooks. See `examples/cpp_application.cpp` and [C/C++ integration](README.md#integrating-into-a-cc-project).
 
 ## Generating Rust, C99, and C++17 Codecs from One `.sidl` Schema
-<a id="generating-rust-and-c99-codecs-from-one-sidl-schema"></a>
 <a id="generating-rust-c99-and-cpp17-codecs-from-one-sidl-schema"></a>
 
 When Rust, C99, and C++17 applications communicate, share a single [schema file](../../../examples/idl/vehicle.sidl) and bind it to the same [serialization profile](../../../examples/idl/profiles.toml) (with optional [exception overrides](../../../examples/idl/vehicle.override.toml) for rare field bounds or bitfields). `.sidl` defines field order, types, `optional` flags, and TLV tags; `profiles.toml` defines endianness, alignment, string encoding, and length-field widths independently of daemon network config. `someipx-gen` emits pure data structures and wire serializers/deserializers only—never `ara::com`-style Proxy/Skeleton service stubs.
@@ -418,8 +414,8 @@ bin/someipx-gen \
 
 Pass only the output flags needed by your target project:
 - **Rust**: Depend on `someipx-wire` and call `status.encode()?` / `VehicleStatus::decode(&payload)?`.
-- **C99**: Compile and link the generated `.c`, include the `.h`, pass a fresh output struct to `vehicle_status_decode`, and release dynamic strings/arrays with `vehicle_status_free` on success (see the [complete C typed codec example](../../../examples/c_typed_codec_probe.c)).
-- **C++17 (`--cpp-header`)**: Emits a zero-dependency header-only RAII codec using standard C++17 headers only, compatible with `-std=c++17 -fno-exceptions -fno-rtti`. Fields use RAII containers (`std::vector`, `std::string` with UTF-8/UTF-16 helpers, `std::optional`, `std::array`, and index-addressed `std::variant`) with no manual free calls, exposing non-throwing `encode()` (`someipx::codec::EncodeVecResult`), fixed-buffer `encode_into(buf, cap)` (`EncodeResult`, supporting dry-run sizing with `nullptr, 0`), and `Type::decode(buf, len)` (`DecodeResult<Type>` / `CodecError`). See the [complete C++17 typed codec example](../../../examples/cpp_typed_codec_probe.cpp) pairing `include/someipx.hpp` with generated C++17 types.
+- **C99**: Compile and link the generated `.c`, include the `.h`, pass a fresh output struct to `vehicle_status_decode`, and release dynamic strings/arrays with `vehicle_status_free` on success (see the [complete C typed codec example](../../../examples/c_typed_codec.c)).
+- **C++17 (`--cpp-header`)**: Emits a zero-dependency header-only RAII codec using standard C++17 headers only, compatible with `-std=c++17 -fno-exceptions -fno-rtti`. Fields use RAII containers (`std::vector`, `std::string` with UTF-8/UTF-16 helpers, `std::optional`, `std::array`, and index-addressed `std::variant`) with no manual free calls, exposing non-throwing `encode()` (`someipx::codec::EncodeVecResult`), fixed-buffer `encode_into(buf, cap)` (`EncodeResult`, supporting dry-run sizing with `nullptr, 0`), and `Type::decode(buf, len)` (`DecodeResult<Type>` / `CodecError`). See the [complete C++17 typed codec example](../../../examples/cpp_typed_codec.cpp) pairing `include/someipx.hpp` with generated C++17 types.
 
 - Scalars follow the profile's `byte_order` (`"big"` or `"little"`, default big-endian). Length prefixes, TLV tags, and union selectors are always big-endian (network byte order); lengths count bytes, not elements. By default `struct_length_field_bytes = 0` and `fixed_array_length_field_bytes = 0`, while strings, dynamic arrays, and unions default to 4-byte length prefixes. Lengthless unions accept only fixed-size, equal-length variants.
 - Use `--override` only for exceptions such as `min_elements`/`max_elements` on dynamic arrays or `alignment_bytes` (`1`, `2`, `4`, `8`, `16`, or `32`) after variable-length strings/arrays. Alignment offsets are measured from the start of the SOME/IP payload, with no trailing padding after the final member.

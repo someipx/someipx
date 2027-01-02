@@ -23,13 +23,13 @@ work=$(mktemp -d /tmp/sx-c-san-XXXXXX)
 daemon=""
 trap 'if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi; rm -rf "$work"' EXIT INT TERM
 
-${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_application_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/probe"
-${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_discovery_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/discovery-probe"
-${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_api_contract_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/contract-probe"
-${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_typed_codec_probe.c examples/idl/generated/vehicle.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/typed-codec-probe"
-${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_embed_hooks_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/embed-hooks-probe"
-${CXX:-c++} -std=c++17 -fno-exceptions $SAN_FLAGS -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include examples/cpp_application_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-probe"
-${CXX:-c++} -std=c++17 -fno-exceptions -fno-rtti $SAN_FLAGS -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include -Iexamples examples/cpp_typed_codec_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-typed-codec-probe"
+${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_application.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/probe"
+${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_discovery.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/discovery-probe"
+${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_api_contract.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/contract-probe"
+${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_typed_codec.c examples/idl/generated/vehicle.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/typed-codec-probe"
+${CC:-cc} -std=c11 $SAN_FLAGS -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_embed_hooks.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/embed-hooks-probe"
+${CXX:-c++} -std=c++17 -fno-exceptions $SAN_FLAGS -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include examples/cpp_application.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-probe"
+${CXX:-c++} -std=c++17 -fno-exceptions -fno-rtti $SAN_FLAGS -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include -Iexamples examples/cpp_typed_codec.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-typed-codec-probe"
 
 python3 - "$work/config.toml" "$work/discovery.toml" "$work/contract.toml" "$work/probe-config.toml" "$work/min-workers.toml" <<'PY'
 import pathlib, platform, re, socket, sys

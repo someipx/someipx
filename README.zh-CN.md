@@ -6,15 +6,13 @@ someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议
 
 应用进程通过轻量级本地 IPC 接入守护进程，由守护进程统一管理本节点的网络套接字、服务发现（SOME/IP-SD）状态机、连接多路复用、TP 传输分片重组与 TLS/DTLS 安全通道。应用层无需关注底层 socket 操作与原始报文编解码，专注于应用功能本身的实现。
 
-当前版本为 `v0.4.0`。本版本将协议核心状态机独立拆入 `someipx-protocol`，并将各网络域分片的读写归属固定到对应工作线程、补齐全链路资源配额边界。此前的 Linux 物理双机、vSomeIP 互操作及 TC8 Server 实测基于早期版本，尚未在当前版本重新执行；Windows 守护进程本地 IPC、QNX、硬件 HSM 与目标车规 ECU 验收未纳入本版范围。
-
 ---
 
 ## 快速导航
 
 - **第一次体验通信？** 阅读 [快速开始指南](doc/user/quickstart.md)，在本地三步运行 daemon、消费者与提供者，观察异步发现与方法调用。
 - **将 SDK 接入已有工程？** 查阅 [构建与安装](doc/user/README.md#构建与安装)。
-- **编写应用代码？** 查阅 [应用 API 参考（Rust 与 C）](doc/user/api.md)，或[用同一份 `.sidl` 生成 Rust、C99 与 C++17 编解码器](doc/user/api.md#用同一份-sidl-定义生成-rustc99-与-c17-编解码器)。
+- **编写应用代码？** 查阅 [应用 API 参考（Rust、C 与 C++）](doc/user/api.md)，或[用同一份 `.sidl` 生成 Rust、C99 与 C++17 编解码器](doc/user/api.md#用同一份-sidl-定义生成-rustc99-与-c17-编解码器)。
 - **配置网络域、端点与安全？** 查阅 [配置参考指南](doc/user/configuration.md)，部署前用 [`someipxctl config check`](doc/user/cli.md#部署前离线检查配置) 查看生效值。
 - **了解本机方法和事件的 SDK 直连？** 参阅 [本机方法和事件直连](doc/user/runtime.md#本机方法和事件直连)。
 - **排查通信故障或调用超时？** 查阅 [常见症状排查](doc/user/runtime.md#按症状排查) 与 [命令行诊断工具](doc/user/cli.md)。
@@ -29,13 +27,13 @@ someipx 是一套用 Rust 实现的高性能车载以太网 SOME/IP 通信协议
   - **方法调用（Method）**：支持请求-响应（Request-Response / RR）与单向调用（Fire-and-Forget / FF），具备超时控制、请求取消与迟到响应隔离。
   - **字段（Field）**：支持 Getter、Setter 与 Notifier 的自由组合，支持服务端当前值缓存及新订阅者初始值同步。
 - **类型化序列化与代码生成**：提供 `someipx-gen` 代码生成工具（[代码生成器源码](crates/codegen/)），支持读取语言中立的 `.sidl` 数据定义与项目共享的 `profiles.toml` 序列化规则，分别为 Rust、C99 与零外部依赖 C++17 RAII 单头文件（`--cpp-header`，兼容 `-std=c++17 -fno-exceptions -fno-rtti`）生成独立的数据类型编解码代码，配合 `someipx` 完成端到端与跨语言数据收发。
-- **端到端保护（E2E）**：可为方法、事件和 Field [配置保护](doc/user/configuration.md#给成员启用端到端保护)。Rust 与 C99 应用分别收到业务数据、单帧检查结果和可选的连续接收状态。
+- **端到端保护（E2E）**：可为方法、事件和 Field [配置保护](doc/user/configuration.md#给成员启用端到端保护)。Rust 与 C99 应用分别收到应用数据、单帧检查结果和可选的连续接收状态。
 - **高性能传输栈**：
   - 支持 UDP、TCP、单播与组播，提供按域配置的 TCP Keepalive / Linux `TCP_USER_TIMEOUT` 死链检测、组播跳数限制（`multicast_ttl`）以及以太网 QoS（DSCP 与 Linux `SO_PRIORITY`）；
   - **透明 TP 分片（SOME/IP-TP）**：UDP 大数据自动分片传输、可选片间发送间隔节流（`tp_separation_time_us`，`PRS_SOMEIP_00731`）与乱序重组，应用始终提交与接收完整数据，无需关心网络 MTU。
 - **汽车网络安全**：支持基于 TCP 的 TLS 与基于 UDP 的 DTLS 安全传输，强制证书、主体身份与[证书吊销列表](doc/user/configuration.md)校验，内置 RFC 6347 无状态 DTLS Cookie 交换（`DTLSv1_listen`）抵御源地址伪造洪泛，支持 OpenSSL 3 `OSSL_STORE` / PKCS#11 私钥 URI 加载与在线证书更新（`SIGHUP` / `someipxctl security reload`），握手失败即停止连接。
 - **多应用协作服务**：多个本地独立进程可协同提供同一服务实例的不同方法与字段，对外统一呈现为单一服务提供者。
-- **运行诊断与日志**：内置状态快照、零磁盘 I/O 内存协议事件回放（`someipxctl events`）、原生 `NOTIFY_SOCKET`（`sd_notify` `READY=1`/`STOPPING=1` 及与 `CoreHealth` 联动的 `WATCHDOG=1`）监管通知、自动轮转日志，以及基于 `someipxctl trace`（含按需授权的 `--include-direct`）的微秒级请求分段耗时采样。
+- **运行诊断与日志**：内置状态快照、零磁盘 I/O 内存协议事件回放（`someipxctl events`）、原生 `NOTIFY_SOCKET`（`sd_notify` `READY=1`/`STOPPING=1` 及与核心运行状态联动的 `WATCHDOG=1`）监管通知、自动轮转日志，以及基于 `someipxctl trace`（含按需授权的 `--include-direct`）的微秒级请求分段耗时采样。
 
 ---
 

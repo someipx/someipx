@@ -10,13 +10,13 @@ python3 scripts/check-c-exports.py
 work=$(mktemp -d /tmp/sx-c-app-XXXXXX)
 daemon=""
 trap 'if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; fi; rm -rf "$work"' EXIT INT TERM
-${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_application_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/probe"
-${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_discovery_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/discovery-probe"
-${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_api_contract_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/contract-probe"
-${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_typed_codec_probe.c examples/idl/generated/vehicle.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/typed-codec-probe"
-${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_embed_hooks_probe.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/embed-hooks-probe"
-${CXX:-c++} -std=c++17 -fno-exceptions -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include examples/cpp_application_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-probe"
-${CXX:-c++} -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include -Iexamples examples/cpp_typed_codec_probe.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-typed-codec-probe"
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_application.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/probe"
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_discovery.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/discovery-probe"
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include examples/c_api_contract.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/contract-probe"
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_typed_codec.c examples/idl/generated/vehicle.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/typed-codec-probe"
+${CC:-cc} -std=c11 -Wall -Wextra -Werror -pthread -Icrates/sdk-c/include -Iexamples examples/c_embed_hooks.c -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/embed-hooks-probe"
+${CXX:-c++} -std=c++17 -fno-exceptions -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include examples/cpp_application.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-probe"
+${CXX:-c++} -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -Wpedantic -pthread -Icrates/sdk-c/include -Iexamples examples/cpp_typed_codec.cpp -Ltarget/debug -lsomeipx_sdk_c -Wl,-rpath,"$PWD/target/debug" -o "$work/cpp-typed-codec-probe"
 python3 - "$work/config.toml" "$work/discovery.toml" "$work/contract.toml" "$work/probe-config.toml" "$work/min-workers.toml" <<'PY'
 import pathlib,platform,socket,sys
 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
@@ -35,7 +35,7 @@ pathlib.Path(sys.argv[5]).write_text(
     f'[[services.events]]\nid = 32769\ntransport = "udp"\ngroups = [1]\n'
     f'[sdk]\nio_workers = 1\ncontrol_workers = 1\nbusiness_workers = 1\nsubscription_workers = 1\n'
 )
-# Add an unused method held by a separate IPC session so c_application_probe's
+# Add an unused method held by a separate IPC session so c_application's
 # service is collaborative and exercises centralized daemon callback correlation.
 pathlib.Path(sys.argv[4]).write_text(text.replace(
     '[[services.events]]',

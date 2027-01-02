@@ -30,7 +30,7 @@ std::string read_file(const char* path) {
 
 void require(bool cond, const char* msg) {
   if (!cond) {
-    std::fprintf(stderr, "FAIL cpp_application_probe: %s\n", msg);
+    std::fprintf(stderr, "FAIL cpp_application: %s\n", msg);
     std::exit(1);
   }
 }
@@ -363,6 +363,6 @@ int main(int argc, char** argv) {
   require(consumer.deinit() == SX_OK, "consumer deinit");
   require(provider.deinit() == SX_OK, "provider deinit");
 
-  std::printf("PASS cpp_application_probe: C++17 RAII (-fno-exceptions) RR, deferred, FF, Error, Event, Field, teardown\n");
+  std::printf("PASS cpp_application: C++17 RAII (-fno-exceptions) RR, deferred, FF, Error, Event, Field, teardown\n");
   return 0;
 }

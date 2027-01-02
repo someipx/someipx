@@ -2,7 +2,7 @@
 
 English | [简体中文](../standards.md)
 
-This document records the SOME/IP specification baseline followed by someipx, how standard clauses are referenced in source code, per-topic review conclusions, TC8 interoperability differences, and intentional product deviations.
+This document records the SOME/IP specification baseline followed by someipx, how standard clauses are referenced in source code, per-topic conformance scope, TC8 interoperability differences, and intentional product deviations.
 <!-- repository-only:start -->
 For functional requirements see [requirements.md](requirements.md), and for per-requirement status see [progress.md](progress.md).
 <!-- repository-only:end -->
@@ -17,10 +17,10 @@ someipx targets the core protocol specifications published in **AUTOSAR Foundati
 - **[SOME/IP Service Discovery Protocol Specification](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_SOMEIPServiceDiscoveryProtocol.pdf)**: SOME/IP-SD Offers, Finds, Subscribe/ACK/NACK negotiation, and Endpoint Options.
 - **[E2E Protocol Specification](https://www.autosar.org/fileadmin/standards/R24-11/FO/AUTOSAR_FO_PRS_E2EProtocol.pdf)**: Protection headers, sequence counters, CRCs, and reception state machines.
 
-Reviewed behaviors and intentional product deviations are clearly separated below (for example, default Find-reply interoperability differs from strict R24-11 mode).
+Standard-conforming behaviors and intentional product deviations are clearly separated below (for example, default Find-reply interoperability differs from strict R24-11 mode).
 
 > [!NOTE] Secure Transport Scope
-> TLS over TCP and DTLS over UDP are product security requirements (`PR-051`) outside the AUTOSAR SOME/IP protocol specs above; see [design.md](design.md) for their design.
+> TLS over TCP and DTLS over UDP are extended transport-security capabilities outside the AUTOSAR SOME/IP protocol specs above; see [design.md](design.md) for their design.
 
 ---
 
@@ -29,8 +29,9 @@ Reviewed behaviors and intentional product deviations are clearly separated belo
 Every AUTOSAR requirement carries a unique identifier:
 - SOME/IP protocol clauses: `PRS_SOMEIP_00746`
 - Service Discovery clauses: `PRS_SOMEIPSD_00464`
+- End-to-end protection clauses: `PRS_E2E_00920` (use-case and mapping clauses: `PRS_E2E_UC_00238`, `PRS_E2E_USE_00741`)
 
-Code implementing standard behavior cites the exact clause ID and summarizes the behavior:
+Source comments on protocol-relevant code cite the exact clause ID and summarize the behavior:
 
 ```rust
 // PRS_SOMEIP_00746: Clear the TP flag and recompute Length after reassembly completes.
@@ -38,30 +39,33 @@ Code implementing standard behavior cites the exact clause ID and summarizes the
 
 - **Range citations**: Consecutive clauses use range notation (e.g., `PRS_SOMEIPSD_00126..00129`).
 - **Intentional deviations**: Explicit trade-offs document the reason and reference this file (e.g., `// PRS_SOMEIP_00749: Intentional deviation; see doc/standards.md.`).
-- **Authoritative text**: The repository does not mirror normative AUTOSAR PDF text; refer to the official PDFs for exact wording.
+- **Authoritative specification**: Refer to the official AUTOSAR PDFs for authoritative normative wording; this document summarizes topic scope, conformance, and intentional deviations.
 
 ---
 
 ## Conformance Overview by Protocol Topic
 
-| Protocol Topic | Spec Section | Product Requirements | Core Implementation | Review Scope & Conclusion |
-| --- | --- | --- | --- | --- |
-| Header, Message Types & Return Codes | FO §4.1.2–§4.1.3 | PR-037, PR-038, PR-039, PR-048 | `crates/wire/src/lib.rs`, `crates/wire/src/protocol.rs` | Verified ERROR/return-code combinations and reserved-code rejection; standard checks pass |
-| Data Types & Serialization | FO §4.1.4–§4.1.5 | PR-064 | `crates/wire/src/codec.rs`, `crates/codegen/src/` | Verified integer bitfield carriers (00300), network-order lengths/tags (00759), plain vs. tagged union lengths (00126, 00229), dynamic arrays & TLV skipping (00114, 00205, 00217), TLV length-width inheritance (00241–00244), and payload-offset alignment (00569, 00611) |
-| UDP Transport & Multi-Message Datagrams | FO §4.2.1–§4.2.1.1 | PR-038, PR-040, PR-041 | `crates/transport/src/datagram.rs`, `crates/wire/src/lib.rs` | Verified per-message error handling and parsing of subsequent valid messages in the same datagram |
-| TCP Transport & Stream Framing | FO §4.2.1.2 | PR-039, PR-040, PR-041 | `crates/wire/src/lib.rs`, `crates/platform/src/lib.rs`, `crates/daemon/src/async_gateway.rs`, `crates/daemon/src/outbound.rs` | Verified Length-based stream framing, in-stream error recovery, and reconnect recovery |
-| SOME/IP-TP Segmentation & Reassembly | FO §4.2.1.4 | PR-043, PR-044, PR-045, PR-046 | `crates/wire/src/tp.rs`, `crates/daemon/src/outbound.rs`, `crates/daemon/src/async_gateway.rs` | 12 of 13 reviewed clauses fully conform (including optional domain/service/member-level `PRS_SOMEIP_00731` segment separation `tp_separation_time_us`); 1 intentional deviation (bounded out-of-order reassembly, see below) |
-| Methods & Deferred Responses | FO §4.2.2–§4.2.3 | PR-027–PR-031 | `crates/daemon/src/execution.rs`, `crates/daemon/src/outbound.rs` | Verified RR vs. FF semantics, async deferred replies, late-reply isolation, and overload protection |
-| Events, Notifications & Fields | FO §4.2.4–§4.2.5 | PR-025, PR-026, PR-032–PR-036 | `crates/daemon/src/event_bridge.rs` | Verified shared subscription coalescing, collaborative-provider withdrawal, and Field initial-value replay |
-| Message Errors & Malformed Input | FO §4.2.6, §6.2 | PR-031, PR-048, PR-050 | `crates/wire/src/lib.rs`, `crates/daemon/src/async_gateway.rs` | Verified invalid Getter payload rejection, `E_NOT_READY` replies, and malformed frame rejection |
-| SD Message, Entry & Option Formats | SD §5.1.2.2–§5.1.2.4 | PR-013–PR-018, PR-020–PR-024, PR-035 | `crates/wire/src/sd.rs`, `crates/transport/src/discovery.rs` | All 15 reviewed clauses pass |
-| SD Offer, Find & Subscribe Entries | SD §5.1.2.5 | Same as above | `crates/transport/src/discovery.rs` | All 5 reviewed clauses pass |
-| SD Processing & ACK/NACK | SD §5.1.4.6 | Same as above | `crates/transport/src/discovery.rs`, `crates/daemon/src/discovery.rs` | 7 of 12 reviewed clauses pass; 5 bounded by peer admission cap (see Intentional Deviations) |
-| SD Subscriptions, Initial Values & TTL | SD §5.1.6 | PR-020–PR-024, PR-035 | `crates/transport/src/discovery.rs`, `crates/daemon/src/event_bridge.rs` | 15 of 16 reviewed clauses pass; 1 bounded by peer admission cap |
+The table below summarizes specification sections, core implementation paths, and conformance scope by protocol topic (`crates/wire`, `crates/protocol`, `crates/codegen`, and `crates/sdk-rs` ship in the SDK package; `crates/daemon`, `crates/transport`, and `crates/platform` refer to internal daemon modules in the source workspace):
+
+| Protocol Topic | Spec Section | Core Implementation | Conformance Scope & Deviations |
+| --- | --- | --- | --- |
+| Header, Message Types & Return Codes | FO §4.1.2–§4.1.3 | `crates/wire/src/lib.rs`, `crates/wire/src/protocol.rs` | Covers the 16-byte header, protocol/interface versions, `RESPONSE`/`ERROR` and return-code validation, and internal reserved-code rejection; return-code reception defaults to interop mode (see [Intentional Deviations](#intentional-deviations)) |
+| Data Types & Serialization | FO §4.1.4–§4.1.5 | `crates/wire/src/codec.rs`, `crates/codegen/src/` | Covers integer bitfield carriers (00300), network-order lengths/tags (00759), plain vs. tagged union lengths (00126, 00229), dynamic arrays & TLV skipping (00114, 00205, 00217), TLV length-width inheritance (00241–00244), and payload-offset alignment (00569, 00611); oversized dynamic arrays fail strictly (see [Intentional Deviations](#intentional-deviations)) |
+| UDP Transport & Multi-Message Datagrams | FO §4.2.1–§4.2.1.1 | `crates/transport/src/datagram.rs`, `crates/wire/src/lib.rs` | Covers multi-message UDP datagram framing, per-message error handling, and continued parsing of subsequent valid messages in the same datagram |
+| TCP Transport & Stream Framing | FO §4.2.1.2 | `crates/wire/src/lib.rs`, `crates/platform/src/lib.rs`, `crates/daemon/src/async_gateway.rs`, `crates/daemon/src/outbound.rs` | Covers Length-delimited TCP stream framing and reassembly, in-stream error recovery, client connection reuse, and reconnect recovery |
+| SOME/IP-TP Segmentation & Reassembly | FO §4.2.1.4 | `crates/wire/src/tp.rs`, `crates/daemon/src/outbound.rs`, `crates/daemon/src/async_gateway.rs` | Covers segment alignment, TP flag clearing and length recomputation, session superseding, and optional domain/service/member-level segment separation `tp_separation_time_us` (`PRS_SOMEIP_00731`); accepts bounded out-of-order segments (see [Intentional Deviations](#intentional-deviations)) |
+| Methods & Deferred Responses | FO §4.2.2–§4.2.3 | `crates/protocol/src/call.rs`, `crates/protocol/src/outbound.rs`, `crates/daemon/src/execution.rs`, `crates/daemon/src/outbound.rs` | Distinguishes RR and FF semantics, supporting async deferred replies, Session ID wrap epoch rotation (`PRS_SOMEIP_00521`), late-reply isolation, and overload protection |
+| Events, Notifications & Fields | FO §4.2.4–§4.2.5 | `crates/protocol/src/subscription.rs`, `crates/protocol/src/field.rs`, `crates/protocol/src/service.rs`, `crates/daemon/src/event_bridge.rs` | Covers shared subscription coalescing, Eventgroup membership constraints, collaborative-provider withdrawal protection, and Field initial-value synchronization |
+| Message Errors & Malformed Input | FO §4.2.6, §6.2 | `crates/wire/src/lib.rs`, `crates/daemon/src/async_gateway.rs` | Covers invalid Getter payload rejection, `E_NOT_READY` replies for unavailable services, and malformed-frame / out-of-bounds rejection |
+| SD Message, Entry & Option Formats | SD §5.1.2.2–§5.1.2.4 | `crates/wire/src/sd.rs`, `crates/protocol/src/sd/mod.rs`, `crates/protocol/src/sd/options.rs`, `crates/transport/src/discovery.rs` | Covers SD header, Flags, Entry/Option array bounds, and IPv4/IPv6 Endpoint/Multicast Option formats; safely ignores Load Balancing Options as Discardable (see [Intentional Deviations](#intentional-deviations)) |
+| SD Offer, Find & Subscribe Entries | SD §5.1.2.5 | `crates/protocol/src/sd/mod.rs`, `crates/protocol/src/sd/timing.rs`, `crates/transport/src/discovery.rs` | Covers Offer/StopOffer, Find, Subscribe/StopSubscribe, and ACK/NACK entry semantics plus Initial Wait, Repetition, Main Phase, and silent Main Phase timing |
+| SD Processing & ACK/NACK | SD §5.1.4.6 | `crates/protocol/src/sd/mod.rs`, `crates/protocol/src/sd/options.rs`, `crates/transport/src/discovery.rs`, `crates/daemon/src/discovery.rs` | Covers peer reboot detection, entry/option reference validation, and ACK/NACK replies; applies protective silence beyond the per-domain peer cap and defaults `Find` with `Unicast Flag = 0` to interop reply mode (see [Intentional Deviations](#intentional-deviations)) |
+| SD Subscriptions, Initial Values & TTL | SD §5.1.6 | `crates/protocol/src/sd/mod.rs`, `crates/protocol/src/subscription.rs`, `crates/transport/src/discovery.rs`, `crates/daemon/src/event_bridge.rs` | Covers subscription TTL renewal/expiry, pre-ACK sample isolation, ordered Stop/Subscribe replies, and initial-value delivery; bounded by the per-domain peer admission cap (see [Intentional Deviations](#intentional-deviations)) |
+| E2E Protection (12 Profiles & State Machine) | E2E §6.7–§6.20 | `crates/wire/src/e2e/`, `crates/sdk-rs/src/e2e.rs` | Covers 8 general profiles (P04/P05/P06/P07/P08/P11/P22/P44), 4 method profiles (P04m/P07m/P08m/P44m), SOME/IP wire coverage mapping, and reception state machines (see [Section 4](#4-e2e-protection-scope)) |
 
 ---
 
-## Detailed Protocol Review Notes
+## Detailed Protocol Conformance Notes
 
 ### 1. Client Transport Reuse and Lifecycle
 - **Shared association (`PRS_SOMEIP_00707`, `00943`)**: Methods, events, and notifications for a service share one physical TCP connection or UDP unicast association. A unified connection manager and decoder demultiplexes multiple services on the same endpoint cleanly.
@@ -71,8 +75,7 @@ Code implementing standard behavior cites the exact clause ID and summarizes the
 - **Multicast target & port binding (`PRS_SOMEIPSD_00500`, `00501`, `00600`, `00601`)**: Cyclic Offers and Finds use the SD multicast target and default to `SD_PORT` for both local and destination ports. Asymmetric `local_port` is allowed for testing with an explicit warning.
 - **Initial Wait, silent Main Phase, & half-cycle multicast (`PRS_SOMEIPSD_00356`, `00404–00413`, `00421–00423`, `00434`)**: Incoming Finds are ignored during random Initial Wait. In Main Phase with `cyclic_offer_ms > 0`, Finds arriving `< cyclic_offer_ms / 2` after the last Offer receive a unicast Offer, while Finds arriving `>= cyclic_offer_ms / 2` receive a multicast Offer and reset the cyclic timer. With `cyclic_offer_ms == 0`, periodic multicast Offers stop after Repetition Phase (requiring `ttl_seconds = 0xFFFFFF` in SD-enabled domains), half-cycle multicast is disabled, and valid Finds with `Unicast Flag = 1` receive unicast Offers.
 - **Peer reboot detection (`PRS_SOMEIPSD_00430`, `00435`, `00449`)**: Session ID and Reboot flag tracking detects reboots; on reboot or StopOffer, clients halt active Finds, clear stale routes, and await fresh Offers.
-
-Reviewed on 2026-11-18 against R24-11 `PRS_SOMEIPSD_00449`, `00462`, `00463`, and `00577` for interleaved Offers and Field initial-value traffic: clients renew on Offer and send Stop/Subscribe when ACKs are missing; servers flush queued ACKs before processing subsequent unicast StopSubscribes so batched input does not generate spurious NACKs while registration IDs still guard against stale deliveries under real backpressure.
+- **Interleaved Offer renewal and Stop/Subscribe ordering (`PRS_SOMEIPSD_00449`, `00462`, `00463`, `00577`)**: Clients renew subscriptions on incoming Offers and send StopSubscribe/Subscribe recovery when ACKs are missing; servers flush queued ACKs before processing subsequent unicast StopSubscribes so batched input does not generate spurious NACKs, while registration IDs guard against stale deliveries under real backpressure.
 
 ### 3. Response Types and Field Initial Values
 - **`RESPONSE` vs. `ERROR` (`PRS_SOMEIP_00901`, `00902`, `00903`)**: Non-zero return codes may still use `RESPONSE` with normal payloads, while `ERROR` carries extended error details. Both Rust and C SDKs preserve this distinction explicitly.
@@ -84,11 +87,11 @@ Reviewed on 2026-11-18 against R24-11 `PRS_SOMEIPSD_00449`, `00462`, `00463`, an
 ### 4. E2E Protection Scope
 <a id="4-e2e-protection-scope"></a>
 
-R24-11 E2E §6.7–6.14 and §6.16–6.19 define the 8 general profiles (`P04`, `P05`, `P06`, `P07`, `P08`, `P11`, `P22`, `P44`) and 4 method profiles (`P04m`, `P07m`, `P08m`, `P44m`) implemented here. `P44` shares `P04`'s header layout but supports payloads beyond 4 KiB. Although the `P44m` table lists 65,536 bytes as a ceiling, its wire length field is 16-bit, so unrepresentable 65,536-byte lengths are rejected. Method headers use Request/Response types with error replies distinguished by Message Result; notifications use general profiles. `P11` uses adjacent CRC and counter bytes and supports both Data ID modes (`00583`).
+R24-11 E2E §6.7–6.14 and §6.16–6.19 define the 8 general profiles (`P04`, `P05`, `P06`, `P07`, `P08`, `P11`, `P22`, `P44`) and 4 method profiles (`P04m`, `P07m`, `P08m`, `P44m`) implemented by someipx. `P44` shares `P04`'s header layout but supports payloads beyond 4 KiB. Although the `P44m` table lists 65,536 bytes as a ceiling, its wire length field is 16-bit, so unrepresentable 65,536-byte lengths are rejected. Method headers use Request/Response types with error replies distinguished by Message Result; notifications use general profiles. `P11` uses adjacent CRC and counter bytes and supports both Data ID modes (`00583`).
 
 **Wire coverage over SOME/IP.** Per `PRS_SOMEIP_00941` and `PRS_E2E_UC_00238`, general profiles protect `message[8..]` (Client ID, Session ID, Protocol Version, Interface Version, Message Type, Return Code, and full payload, excluding the CRC field itself per profile rules), with a default offset of 64 bits so the header immediately follows Return Code. `P04`, `P05`, `P06`, `P07`, `P11`, `P22` (listed in `PRS_E2E_UC_00239`) as well as `P08` and `P44` share this mapping. Per `PRS_E2E_USE_00741`, the four method-specific profiles protect payload bytes only, with offset `0` at the payload start.
 
-When a method uses a general profile, the server reuses the validated request counter to protect normal or error replies. Per §9.2, standard profiles use max counter jump on the server and `1` on the client; local TC8 configs use smaller server thresholds to verify delta-counter errors. For outbound general-profile E2E method calls, the daemon tracks the highest Session ID sent per `(service_id, method_id, client_id)` within the current transport epoch; per `PRS_SOMEIP_00521` / `PRS_SOMEIP_00932`, wrapping `65535 -> 1` waits for in-flight calls to drain and rotates the ephemeral UDP port (quarantining the retired socket) or TCP/TLS/DTLS connection so late responses cannot alias the wrapped request.
+When a method uses a general profile, the server reuses the validated request counter to protect normal or error replies. Per §9.2, standard profiles use max counter jump on the server and `1` on the client. For outbound general-profile E2E method calls, the daemon tracks the highest Session ID sent per `(service_id, method_id, client_id)` within the current transport epoch; per `PRS_SOMEIP_00521` / `PRS_SOMEIP_00932`, wrapping `65535 -> 1` waits for in-flight calls to drain and rotates the ephemeral UDP port (quarantining the retired socket) or TCP/TLS/DTLS connection so late responses cannot alias the wrapped request.
 
 Single-frame mapping per E2E §6.20 (`00920`) counts both `OK` and `OKSomeLost` as successes; repeated, wrong-sequence, and no-data results are not CRC errors. Reception state machines compute per-state windows (`Init`, `Valid`, `Invalid`), extended invalidation, and shared NoData/Init counters per `01437`.
 
@@ -148,9 +151,5 @@ For robustness and bounded memory in automotive deployments, someipx makes the f
 - `find_without_unicast_flag`: defaults to `"multicast_reply"` (multicast Offer reply to Find with `U=0`); set `"ignore"` for strict R24-11 `PRS_SOMEIPSD_00843`.
 - `someip_receive_return_code`: defaults to `"low_6_bits"` (mask top 2 bits on non-SD return codes); set `"full_byte"` for strict R24-11 `PRS_SOMEIP_00187`.
 
-### 5. Strict Business Payload Decoding
+### 5. Strict Application Payload Decoding
 Strings default to BOM and null termination (see ETS_044 and ETS_047 above for UTF-16 length/limit rules); disable only when both peers explicitly agree. Dynamic arrays exceeding configured `max_elements` are rejected whole rather than truncated (`PRS_SOMEIP_00919`); both peers must agree on limits.
-
-### 6. Session Wrap and Transport Security Baseline
-- **Session ID wrap (`PRS_SOMEIP_00521`)**: Both unprotected and Ordinary Profile E2E outbound calls rotate the transport epoch when `session_id` wraps from `65535` to `1`, isolating late responses from the prior cycle.
-- **TLS 1.2+ / DTLS 1.2, stateless cookies, and mTLS**: Clients verify server trust chain, validity, hostname/IP, and optional CRL; DTLS listeners enforce RFC 6347 stateless cookie exchange (`DTLSv1_listen`) against spoofed UDP floods; when `require_client_auth` is enabled, servers enforce the same chain, validity, CRL, and optional `allowed_client_names` checks on both TLS and DTLS, failing closed without plaintext downgrade.
