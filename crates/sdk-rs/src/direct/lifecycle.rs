@@ -113,17 +113,24 @@ impl DirectManager {
             DirectRole::Provider => grant.provider_resource,
         };
         let peer = grant.peer.session;
+        let channel_key = (role, service, grant.channel, peer);
         let find_shared = |state: &DirectState| {
             state
-                .grants
-                .values()
-                .find(|g| {
-                    g.role == role
-                        && g.service == service
-                        && g.conn.channel == Some(grant.channel)
-                        && g.conn.peer_session == peer
+                .shared_channels
+                .get(&channel_key)
+                .cloned()
+                .or_else(|| {
+                    state
+                        .grants
+                        .values()
+                        .find(|g| {
+                            g.role == role
+                                && g.service == service
+                                && g.conn.channel == Some(grant.channel)
+                                && g.conn.peer_session == peer
+                        })
+                        .map(|g| g.conn.clone())
                 })
-                .map(|g| g.conn.clone())
         };
         if !state.daemon_online
             || owner.session != session
@@ -188,6 +195,7 @@ impl DirectManager {
             token_handle,
             &methods,
         )?;
+        state.shared_channels.insert(channel_key, conn.clone());
         state.grants.insert(
             (key, generation),
             GrantRecord {
@@ -653,6 +661,7 @@ impl DirectManager {
             state
                 .draining
                 .retain(|_, rec| !Arc::ptr_eq(&rec.conn, conn));
+            state.shared_channels.retain(|_, c| !Arc::ptr_eq(c, conn));
             state.online_client()
         };
         if !route_keys.is_empty() {
@@ -702,6 +711,11 @@ impl DirectManager {
             for (_, grant) in state.draining.drain() {
                 if seen.insert(Arc::as_ptr(&grant.conn) as usize) {
                     list.push(grant.conn);
+                }
+            }
+            for (_, conn) in state.shared_channels.drain() {
+                if seen.insert(Arc::as_ptr(&conn) as usize) {
+                    list.push(conn);
                 }
             }
             for (_, weak) in state.ff_draining_conns.drain() {

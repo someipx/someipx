@@ -347,12 +347,21 @@ struct GrantRecord {
 }
 
 #[cfg(unix)]
+type SharedChannelKey = (DirectRole, ServiceId, u64, Session);
+
+#[cfg(unix)]
 struct DirectState {
     grants: HashMap<(GrantKey, u64), GrantRecord>,
     /// Grants removed from active routing (`grants`) that are still draining
     /// (diagnostic soft-drain or caller-departure FF drain) while retaining
     /// full revocation identity so hard authority revocation can override them.
     draining: HashMap<(GrantKey, u64), GrantRecord>,
+    /// Open shared direct connections indexed by `(role, service, channel_id, peer_session)`.
+    /// Kept until connection teardown (`on_connection_failed`) or control disconnect so
+    /// incremental `DirectAttach(fd = None)` still finds the live shared socketpair even
+    /// if an earlier grant's in-band `GrantDrained` overtook the control-lane `DirectAttach`
+    /// of a sibling grant on the same channel.
+    shared_channels: HashMap<SharedChannelKey, Arc<DirectConnection>>,
     /// Provider connections whose grant slot or data socket already closed while
     /// admitted FF tasks are still queued/executing (`active_ff > 0`), keyed by
     /// `(GrantKey, generation)`. Entries are inserted ONLY while `active_ff > 0`
@@ -377,6 +386,7 @@ impl Default for DirectState {
         Self {
             grants: HashMap::new(),
             draining: HashMap::new(),
+            shared_channels: HashMap::new(),
             ff_draining_conns: HashMap::new(),
             session_authority_gate: Arc::new(AtomicBool::new(true)),
             daemon_client: None,

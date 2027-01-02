@@ -724,3 +724,204 @@ fn shared_channel_1000_round_token_churn_and_ff_gate_reclamation() {
     let _ = caller_srv.join();
     let _ = prov_srv.join();
 }
+
+#[test]
+fn grant_drained_before_incremental_attach_preserves_shared_channel() {
+    use crate::engine::test_support::Peer;
+    use crate::engine::{Reply, ServerMessage};
+    use crate::{Application, Config};
+    use someipx_ipc::{ControlResourceRef, DirectPeerRef, ServiceKey};
+
+    let spawn_app = |tag: &str, sess_id: u64| {
+        let listener_path = std::env::temp_dir().join(format!(
+            "sx-gd-race-{tag}-{}-{}.sock",
+            std::process::id(),
+            NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&listener_path);
+        let listener = std::os::unix::net::UnixListener::bind(&listener_path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = Peer::accept(
+                &listener,
+                Session {
+                    boot: 1,
+                    id: sess_id,
+                    generation: 1,
+                },
+            );
+            loop {
+                let req = match peer.read() {
+                    Ok(req) => req,
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                    Err(_) => break,
+                };
+                if peer
+                    .try_write(&ServerMessage::Result {
+                        id: req.id,
+                        result: Ok(Reply::Accepted),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let cfg = Config::from_toml(include_str!("../../../../../examples/sdk-example.toml"))
+            .unwrap()
+            .with_control_timeout(Duration::from_millis(500))
+            .unwrap();
+        let app = Application::connect_blocking(&listener_path, tag, cfg).unwrap();
+        let _ = std::fs::remove_file(&listener_path);
+        (app, server)
+    };
+
+    let (caller_app, caller_srv) = spawn_app("caller-gd", 1);
+    let (prov_app, prov_srv) = spawn_app("prov-gd", 2);
+    let caller_sess = caller_app.inner.client().session();
+    let prov_sess = prov_app.inner.client().session();
+    let svc = test_service();
+    let svc_key = ServiceKey {
+        domain: "local".into(),
+        service_id: 0x1234,
+        instance_id: 1,
+        major: 1,
+    };
+    {
+        let mut book = prov_app.inner.book.lock();
+        book.open_local_offer(svc);
+        book.requests.insert(
+            (svc, 1),
+            (
+                10,
+                Arc::new(|req, mut resp| {
+                    let _ = resp
+                        .respond_blocking(MethodResponse::response(ReturnCode::Ok, req.payload));
+                }),
+            ),
+        );
+    }
+
+    let make_grant = |generation: u64, role: DirectRole, tok: u64| DirectGrant {
+        key: test_grant_key(generation),
+        generation,
+        channel: 77,
+        role,
+        service: svc_key.clone(),
+        minor: 0,
+        methods: vec![1],
+        fire_and_forget: vec![],
+        subscription: None,
+        peer: DirectPeerRef {
+            session: if role == DirectRole::Caller {
+                prov_sess
+            } else {
+                caller_sess
+            },
+            application: if role == DirectRole::Caller {
+                "prov-gd".into()
+            } else {
+                "caller-gd".into()
+            },
+        },
+        token_resource: ControlResourceRef {
+            session: caller_sess,
+            handle: tok,
+        },
+        provider_resource: ControlResourceRef {
+            session: prov_sess,
+            handle: 99,
+        },
+    };
+
+    // 1) Attach grant 1 on both sides with a fresh shared socketpair.
+    let (caller_sock, prov_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+    prov_app.inner.direct.attach(
+        &prov_app.inner,
+        make_grant(1, DirectRole::Provider, 101),
+        Some(Arc::new(prov_sock.into())),
+    );
+    caller_app.inner.direct.attach(
+        &caller_app.inner,
+        make_grant(1, DirectRole::Caller, 101),
+        Some(Arc::new(caller_sock.into())),
+    );
+
+    // 2) Caller receives incremental grant 2 (fd=None) BEFORE provider does,
+    //    then caller detaches grant 1 -> emits in-band GrantDrained(1) while
+    //    provider still only knows about grant 1.
+    caller_app.inner.direct.attach(
+        &caller_app.inner,
+        make_grant(2, DirectRole::Caller, 102),
+        None,
+    );
+    caller_app.inner.direct.revoke_token_grants(101);
+
+    // Wait until provider has processed GrantDrained(1) and retired grant 1.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while prov_app.inner.direct.grant_count() != 0 {
+        assert!(Instant::now() < deadline, "provider did not retire grant 1");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 3) Provider's delayed control-lane DirectAttach(2, fd=None) now arrives:
+    //    shared socketpair MUST still be open and accept grant 2.
+    prov_app.inner.direct.attach(
+        &prov_app.inner,
+        make_grant(2, DirectRole::Provider, 102),
+        None,
+    );
+    assert_eq!(prov_app.inner.direct.grant_count(), 1);
+
+    // 4) Method call on grant 2 succeeds over the preserved shared socketpair.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let iface = caller_app.inner.interfaces.get(&svc).unwrap();
+    caller_app
+        .inner
+        .direct
+        .try_submit_call(
+            &caller_app.inner,
+            102,
+            caller_sess,
+            &Arc::new(CallbackTracker::default()),
+            svc,
+            iface,
+            1,
+            Payload::from(b"after-overtaking-drain".to_vec()),
+            Duration::from_secs(2),
+            1,
+            MethodCompletion::Awaited(tx),
+        )
+        .ok()
+        .expect("call on sibling grant 2 must use preserved direct channel");
+    let res = rx.blocking_recv().unwrap();
+    match res.result.outcome {
+        RequestOutcome::Response(resp) => {
+            assert_eq!(resp.payload.as_slice(), b"after-overtaking-drain");
+        }
+        other => panic!("expected direct Response on sibling grant 2, got {other:?}"),
+    }
+
+    // 5) Releasing caller's final grant closes the socketpair and tears down provider side.
+    caller_app.inner.direct.revoke_token_grants(102);
+    let close_deadline = Instant::now() + Duration::from_secs(2);
+    while prov_app.inner.direct.grant_count() != 0
+        || !prov_app
+            .inner
+            .direct
+            .state
+            .lock()
+            .shared_channels
+            .is_empty()
+    {
+        assert!(
+            Instant::now() < close_deadline,
+            "provider did not clean up shared channel after peer EOF"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    drop(caller_app);
+    drop(prov_app);
+    let _ = caller_srv.join();
+    let _ = prov_srv.join();
+}

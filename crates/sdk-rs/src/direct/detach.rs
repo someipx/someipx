@@ -268,9 +268,13 @@ impl DirectConnection {
             manager.remove_grant_by_generation(self, generation);
         }
         let reason = Self::disconnected_err();
-        if out.is_empty {
-            self.fail_all("caller_detach_drain", reason.clone());
-        }
+        // Do NOT close the shared socketpair when `out.is_empty`: callers only
+        // emit in-band `GrantDrained` while retaining at least one sibling grant
+        // on this socketpair. That sibling grant's control-lane `DirectAttach`
+        // (`fd = None`) may still be in flight to this provider; tearing down
+        // the socket here would reject the incoming attach and break active
+        // caller grants. When the caller detaches its final grant it closes its
+        // half of the socketpair, terminating this connection cleanly via EOF.
         for (id, call) in out.calls {
             call.deliver.commit_error(id, reason.clone());
         }
