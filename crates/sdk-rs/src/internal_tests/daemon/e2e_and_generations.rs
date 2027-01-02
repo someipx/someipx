@@ -398,10 +398,6 @@ major = 1
 udp_port = {udp_port}
 groups = [1]
 [[services.methods]]
-id = 1
-transport = "udp"
-fire_and_forget = true
-[[services.methods]]
 id = 2
 transport = "udp"
 [[services.events]]
@@ -442,16 +438,6 @@ notifier = 32769
 
     let daemon1 = daemon_spawn(&sock);
     let provider = Application::connect_blocking(&sock, "provider", provider_cfg).unwrap();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let release_gate = Arc::new(std::sync::Barrier::new(2));
-    let worker_gate = release_gate.clone();
-    provider
-        .register_request_handler(svc, 1, move |req| {
-            let _ = entered_tx.send(());
-            worker_gate.wait();
-            MethodResponse::response(ReturnCode::Ok, req.payload)
-        })
-        .unwrap();
     let field = FieldAccessors {
         getter: Some(2),
         setter: None,
@@ -462,21 +448,15 @@ notifier = 32769
         .unwrap();
     provider.offer_service(svc).unwrap();
 
-    // Occupy the single business worker with a blocked FF request so subsequent
-    // publish_field / publish_event stay queued in the old session.
-    let c1 = Application::connect_blocking(&sock, "consumer-1", consumer_cfg.clone()).unwrap();
-    let tok1 = c1.resolve_service_blocking(svc.into(), WAIT).unwrap();
-    c1.call_with(&tok1, 1, vec![7u8].into(), WAIT, 0, Some(|_| {}))
-        .unwrap();
-    entered_rx.recv_timeout(WAIT).unwrap();
-
+    // Hold the async publication queue so subsequent publish_field / publish_event
+    // remain queued across daemon restart.
+    let pub_hold = provider.hold_publications_for_test();
     let old_field_pub = provider
         .publish_field(svc, field, vec![99u8].into())
         .unwrap();
     let old_event_pub = provider
         .publish_event(svc, 32770, vec![87u8].into())
         .unwrap();
-    c1.shutdown_blocking().unwrap();
 
     // Restart daemon (new daemon allocates identical numeric handles 32/64/96).
     drop(daemon1);
@@ -510,9 +490,9 @@ notifier = 32769
     // Confirmed recovery value [41] is restored before releasing the blocked worker.
     assert_eq!(call_getter(&c2, &tok2), vec![41u8]);
 
-    // Unblock worker -> queued old-session publications must fail with StaleHandle
+    // Release publication hold -> queued old-session publications must fail with StaleHandle
     // and never mutate the new daemon or deliver [87] to consumer-2!
-    release_gate.wait();
+    drop(pub_hold);
     assert_eq!(
         old_field_pub.wait_blocking(WAIT).unwrap_err().code,
         ErrorCode::StaleHandle

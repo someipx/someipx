@@ -1,8 +1,7 @@
 use super::types::{
     DirectAckRelease, DirectCoordAction, DirectDetachAuthError, DirectDetachCode, DirectExpiredFd,
-    DirectFinishDecision, DirectGrantKey, DirectGrantMember, DirectGrantPhase, DirectGrantPlan,
-    DirectGrantRecord, DirectGrantScope, DirectPairOutcome, DirectPeerRole, DirectProposalInput,
-    DirectProposalOutcome, DirectRecheckFacts, DirectRevokeScope,
+    DirectGrantKey, DirectGrantMember, DirectGrantRecord, DirectGrantScope, DirectIssuedGrant,
+    DirectPeerRole, DirectProposalInput, DirectProposalOutcome, DirectRevokeScope,
 };
 use crate::id::{HandleId, SessionId};
 use crate::time::{MonoDuration, MonoTime};
@@ -10,20 +9,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct UnackedFdRecord {
-    pub(super) generation: u64,
     pub(super) deadline: MonoTime,
     pub(super) provider_unacked: bool,
     pub(super) caller_unacked: bool,
 }
 
-type RevokeTarget = (DirectGrantKey, u64, Option<SessionId>, DirectDetachCode);
+type RevokeTarget = (DirectGrantKey, Option<SessionId>, DirectDetachCode);
 
 /// Pure-data 1:1 direct grant coordinator owned by each `DomainShard`.
 ///
 /// Sole authoritative owner of direct grant eligibility (`1 ServiceToken -> 1 method socketpair`,
-/// `1 Subscribe -> 1 event socketpair`), `Planned -> Active -> Revoked` lifecycle,
-/// unacked FD retention timers, and deterministic revocation. Holds zero sockets,
-/// FDs, or session `Arc`s.
+/// `1 Subscribe -> 1 event socketpair`), immediate activation with unacked FD retention
+/// timers, and deterministic revocation. Holds zero sockets, FDs, or session `Arc`s.
 #[derive(Debug)]
 pub struct DirectGrantCoordinator {
     shard_id: u8,
@@ -32,7 +29,7 @@ pub struct DirectGrantCoordinator {
     max_grants: usize,
     pub(super) grants: BTreeMap<DirectGrantKey, DirectGrantRecord>,
     pub(super) unacked_fds: BTreeMap<DirectGrantKey, UnackedFdRecord>,
-    pub(super) unacked_order: BTreeSet<(MonoTime, DirectGrantKey, u64)>,
+    pub(super) unacked_order: BTreeSet<(MonoTime, DirectGrantKey)>,
 }
 
 impl DirectGrantCoordinator {
@@ -50,19 +47,17 @@ impl DirectGrantCoordinator {
 
     fn insert_unacked_fd(&mut self, key: DirectGrantKey, record: UnackedFdRecord) {
         self.remove_unacked_fd(&key);
-        self.unacked_order
-            .insert((record.deadline, key, record.generation));
+        self.unacked_order.insert((record.deadline, key));
         self.unacked_fds.insert(key, record);
     }
 
     fn remove_unacked_fd(&mut self, key: &DirectGrantKey) -> Option<UnackedFdRecord> {
         let rec = self.unacked_fds.remove(key)?;
-        self.unacked_order
-            .remove(&(rec.deadline, *key, rec.generation));
+        self.unacked_order.remove(&(rec.deadline, *key));
         Some(rec)
     }
 
-    /// Count of live (`Planned` + `Active`) grants.
+    /// Count of active grants.
     #[inline]
     pub fn grant_count(&self) -> usize {
         self.grants.len()
@@ -104,11 +99,16 @@ impl DirectGrantCoordinator {
     /// policy-allowed members into at most 1 `Methods` grant per `ServiceToken`
     /// and 1 `Events` grant per `Subscribe` handle.
     ///
-    /// If an existing grant for the same `(token_resource, subscription)` has a
-    /// different authorized member set (for example, after dynamic registration
-    /// of another optional member), it is revoked and replaced by one fresh 1:1
-    /// grant covering the updated set.
-    pub fn propose_for_token(&mut self, input: DirectProposalInput) -> DirectProposalOutcome {
+    /// Newly issued grants are immediately active with their unacked-FD hold
+    /// timer armed (`now + fd_hold`). If an existing grant for the same
+    /// `(token_resource, subscription)` has a different authorized member set,
+    /// it is revoked and replaced by one fresh 1:1 grant covering the updated set.
+    pub fn propose_for_token(
+        &mut self,
+        input: DirectProposalInput,
+        now: MonoTime,
+        fd_hold: MonoDuration,
+    ) -> DirectProposalOutcome {
         if !input.platform_supports_direct
             || input.stopping
             || input.domain_offline
@@ -162,24 +162,25 @@ impl DirectGrantCoordinator {
             }
         }
 
+        let deadline = now.saturating_add(fd_hold);
         let mut outcome = DirectProposalOutcome::default();
         for scope in desired_scopes {
-            let existing: Vec<(DirectGrantKey, u64, bool)> = self
+            let existing: Vec<(DirectGrantKey, bool)> = self
                 .grants
                 .values()
                 .filter(|g| {
                     g.token_resource == input.token_resource
                         && g.scope.subscription() == scope.subscription()
                 })
-                .map(|g| (g.key, g.generation, g.scope == scope))
+                .map(|g| (g.key, g.scope == scope))
                 .collect();
 
-            if existing.len() == 1 && existing[0].2 {
+            if existing.len() == 1 && existing[0].1 {
                 continue;
             }
-            for (old_key, old_gen, _) in existing {
+            for (old_key, _) in existing {
                 self.apply_revoke(
-                    (old_key, old_gen, None, DirectDetachCode::Cancelled),
+                    (old_key, None, DirectDetachCode::Cancelled),
                     &mut outcome.revocations,
                 );
             }
@@ -189,14 +190,11 @@ impl DirectGrantCoordinator {
             let Some(key) = self.alloc_key(input.issuer_boot) else {
                 break;
             };
-            let generation = key.grant_id;
+            let is_method = scope.is_method();
             self.grants.insert(
                 key,
                 DirectGrantRecord {
                     key,
-                    generation,
-                    auth_gen: input.auth_gen,
-                    phase: DirectGrantPhase::Planned,
                     caller: input.caller,
                     provider: input.provider,
                     service: input.service.clone(),
@@ -204,132 +202,64 @@ impl DirectGrantCoordinator {
                     scope: scope.clone(),
                     provider_resource: input.provider_resource,
                     token_resource: input.token_resource,
+                    provider_acked: false,
                 },
             );
-            outcome.plans.push(DirectGrantPlan {
+            self.insert_unacked_fd(
                 key,
-                generation,
-                auth_gen: input.auth_gen,
+                UnackedFdRecord {
+                    deadline,
+                    provider_unacked: true,
+                    caller_unacked: true,
+                },
+            );
+            // Preserve established send order: Method -> Provider first, Event -> Caller first.
+            let (first_role, second_role) = if is_method {
+                (DirectPeerRole::Provider, DirectPeerRole::Caller)
+            } else {
+                (DirectPeerRole::Caller, DirectPeerRole::Provider)
+            };
+            outcome.issued.push(DirectIssuedGrant {
+                key,
                 scope,
+                first_role,
+                second_role,
             });
         }
         outcome
     }
 
-    /// Re-verify a `Planned` grant after unlocked `socketpair` creation and
-    /// either commit it to `Active` or abort cleanly without touching newer grants.
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish_attachment(
-        &mut self,
-        key: DirectGrantKey,
-        generation: u64,
-        auth_gen: u64,
-        recheck: DirectRecheckFacts,
-        pair: DirectPairOutcome,
-        now: MonoTime,
-        fd_hold: MonoDuration,
-    ) -> DirectFinishDecision {
-        let Some(rec) = self.grants.get(&key) else {
-            return DirectFinishDecision::Aborted;
-        };
-        let is_planned_match = matches!(rec.phase, DirectGrantPhase::Planned)
-            && rec.generation == generation
-            && rec.auth_gen == auth_gen;
-        if !is_planned_match {
-            return DirectFinishDecision::Aborted;
-        }
-        let is_method = rec.scope.is_method();
-        if pair != DirectPairOutcome::Created
-            || recheck.stopping
-            || recheck.current_auth_gen != auth_gen
-            || (is_method && recheck.method_paused)
-            || recheck.domain_offline
-            || !recheck.caller_alive
-            || !recheck.provider_alive
-            || !recheck.local_available
-            || !recheck.sole_provider_valid
-            || !recheck.token_valid
-            || !recheck.scope_valid
-        {
-            self.grants.remove(&key);
-            return DirectFinishDecision::Aborted;
-        }
-
-        let entry = self.grants.get_mut(&key).unwrap();
-        entry.phase = DirectGrantPhase::Active;
-
-        let deadline = now.saturating_add(fd_hold);
-        self.insert_unacked_fd(
-            key,
-            UnackedFdRecord {
-                generation,
-                deadline,
-                provider_unacked: true,
-                caller_unacked: true,
-            },
-        );
-
-        // Preserve established send order: Method -> Provider first, Event -> Caller first.
-        let (first_role, second_role) = if is_method {
-            (DirectPeerRole::Provider, DirectPeerRole::Caller)
-        } else {
-            (DirectPeerRole::Caller, DirectPeerRole::Provider)
-        };
-        DirectFinishDecision::Deliver {
-            key,
-            generation,
-            first_role,
-            second_role,
-        }
-    }
-
-    /// Roll back a grant whose `DirectAttach` delivery failed on either peer.
+    /// Roll back a grant whose `socketpair` creation or `DirectAttach` delivery failed.
     /// Emits `NotifyDetach` ONLY to `already_delivered_peer` (if the second peer failed).
     pub fn on_attach_delivery_failed(
         &mut self,
         key: DirectGrantKey,
-        generation: u64,
         already_delivered_peer: Option<SessionId>,
     ) -> Vec<DirectCoordAction> {
-        let Some(rec) = self.grants.get(&key) else {
-            return Vec::new();
-        };
-        if rec.generation != generation {
+        if self.grants.remove(&key).is_none() {
             return Vec::new();
         }
-        self.grants.remove(&key);
         self.remove_unacked_fd(&key);
         let mut actions = vec![DirectCoordAction::DropEndpoints { key }];
         if let Some(target) = already_delivered_peer {
             actions.push(DirectCoordAction::NotifyDetach {
                 target,
                 key,
-                generation,
                 code: DirectDetachCode::Cancelled,
             });
         }
         actions
     }
 
-    /// Process a peer's `DirectAttachAck`, releasing ONLY that peer's FD copy.
-    pub fn handle_attach_ack(
-        &mut self,
-        app: SessionId,
-        key: DirectGrantKey,
-        generation: u64,
-    ) -> DirectAckRelease {
-        let Some(rec) = self.grants.get(&key) else {
+    /// Process a peer's `DirectAttachAck`, releasing ONLY that peer's FD copy
+    /// and marking `provider_acked` once the provider acknowledges attachment.
+    pub fn handle_attach_ack(&mut self, app: SessionId, key: DirectGrantKey) -> DirectAckRelease {
+        let Some(rec) = self.grants.get_mut(&key) else {
             return DirectAckRelease {
                 release_provider_fd: false,
                 release_caller_fd: false,
             };
         };
-        if rec.generation != generation {
-            return DirectAckRelease {
-                release_provider_fd: false,
-                release_caller_fd: false,
-            };
-        }
         let is_provider = rec.provider == app;
         let is_caller = rec.caller == app;
         if !is_provider && !is_caller {
@@ -338,18 +268,15 @@ impl DirectGrantCoordinator {
                 release_caller_fd: false,
             };
         }
+        if is_provider {
+            rec.provider_acked = true;
+        }
         let Some(unacked) = self.unacked_fds.get_mut(&key) else {
             return DirectAckRelease {
                 release_provider_fd: false,
                 release_caller_fd: false,
             };
         };
-        if unacked.generation != generation {
-            return DirectAckRelease {
-                release_provider_fd: false,
-                release_caller_fd: false,
-            };
-        }
         let mut release_provider_fd = false;
         let mut release_caller_fd = false;
         if is_provider && unacked.provider_unacked {
@@ -376,13 +303,12 @@ impl DirectGrantCoordinator {
         while self
             .unacked_order
             .first()
-            .is_some_and(|(deadline, _, _)| *deadline <= now)
+            .is_some_and(|(deadline, _)| *deadline <= now)
         {
-            let Some((deadline, key, generation)) = self.unacked_order.pop_first() else {
+            let Some((deadline, key)) = self.unacked_order.pop_first() else {
                 break;
             };
             if let Some(unacked) = self.unacked_fds.get(&key)
-                && unacked.generation == generation
                 && unacked.deadline == deadline
                 && unacked.deadline <= now
             {
@@ -390,7 +316,6 @@ impl DirectGrantCoordinator {
                 if u.provider_unacked || u.caller_unacked {
                     expired.push(DirectExpiredFd {
                         key,
-                        generation: u.generation,
                         provider_unacked: u.provider_unacked,
                         caller_unacked: u.caller_unacked,
                     });
@@ -405,15 +330,11 @@ impl DirectGrantCoordinator {
         &mut self,
         app: SessionId,
         key: DirectGrantKey,
-        generation: u64,
         peer_reason_code: DirectDetachCode,
     ) -> Result<Vec<DirectCoordAction>, DirectDetachAuthError> {
         let Some(rec) = self.grants.get(&key) else {
             return Ok(Vec::new());
         };
-        if rec.generation != generation {
-            return Err(DirectDetachAuthError::GenerationMismatch);
-        }
         if rec.caller != app && rec.provider != app {
             return Err(DirectDetachAuthError::NotParticipant);
         }
@@ -430,26 +351,11 @@ impl DirectGrantCoordinator {
         let rec = self.grants.remove(&key).unwrap();
         self.remove_unacked_fd(&key);
         let mut actions = vec![DirectCoordAction::DropEndpoints { key }];
-        if rec.is_active() {
-            emit_detach_notifications(
-                &mut actions,
-                rec.caller,
-                rec.provider,
-                Some(app),
-                key,
-                generation,
-                code,
-            );
-        }
+        emit_detach_notifications(&mut actions, rec.caller, rec.provider, Some(app), key, code);
         Ok(actions)
     }
 
-    /// Revoke all grants matching `scope` in deterministic
-    /// `(key.issuer_boot, key.grant_id, generation)` order.
-    ///
-    /// Returns `(revoked_count, actions)`. Both `Planned` and `Active` grants
-    /// are removed; `NotifyDetach` is emitted only for `Active` grants (so
-    /// aborted `Planned` grants never spam peers with unknown detaches).
+    /// Revoke all grants matching `scope` in deterministic `(issuer_boot, grant_id)` order.
     pub fn revoke_scope(
         &mut self,
         scope: DirectRevokeScope<'_>,
@@ -474,31 +380,17 @@ impl DirectGrantCoordinator {
         let mut targets: Vec<RevokeTarget> = match scope {
             DirectRevokeScope::ExplicitKeys(keys) => keys
                 .into_iter()
-                .filter_map(|(k, g)| {
-                    self.grants
-                        .get(&k)
-                        .filter(|rec| rec.generation == g)
-                        .map(|_| (k, g, None, code))
-                })
+                .filter(|k| self.grants.contains_key(k))
+                .map(|k| (k, None, code))
                 .collect(),
             DirectRevokeScope::SessionDisconnect(app) => self
                 .grants
                 .values()
                 .filter_map(|rec| {
                     if rec.caller == app && rec.provider != app {
-                        Some((
-                            rec.key,
-                            rec.generation,
-                            Some(app),
-                            DirectDetachCode::Disconnected,
-                        ))
+                        Some((rec.key, Some(app), DirectDetachCode::Disconnected))
                     } else if rec.caller == app || rec.provider == app {
-                        Some((
-                            rec.key,
-                            rec.generation,
-                            Some(app),
-                            DirectDetachCode::Cancelled,
-                        ))
+                        Some((rec.key, Some(app), DirectDetachCode::Cancelled))
                     } else {
                         None
                     }
@@ -508,42 +400,32 @@ impl DirectGrantCoordinator {
                 .grants
                 .values()
                 .filter(|rec| matches_revoke_scope(rec, &other))
-                .map(|rec| (rec.key, rec.generation, None, code))
+                .map(|rec| (rec.key, None, code))
                 .collect(),
         };
-        targets.sort_by_key(|(k, g, _, _)| (k.issuer_boot, k.grant_id, *g));
-        targets.dedup_by_key(|(k, g, _, _)| (*k, *g));
+        targets.sort_by_key(|(k, _, _)| *k);
+        targets.dedup_by_key(|(k, _, _)| *k);
         targets
     }
 
     fn apply_revoke(
         &mut self,
-        (key, generation, exclude_app, detach_code): RevokeTarget,
+        (key, exclude_app, detach_code): RevokeTarget,
         actions: &mut Vec<DirectCoordAction>,
     ) -> bool {
-        if !self
-            .grants
-            .get(&key)
-            .is_some_and(|rec| rec.generation == generation)
-        {
-            return false;
-        }
         let Some(rec) = self.grants.remove(&key) else {
             return false;
         };
         self.remove_unacked_fd(&key);
         actions.push(DirectCoordAction::DropEndpoints { key });
-        if rec.is_active() {
-            emit_detach_notifications(
-                actions,
-                rec.caller,
-                rec.provider,
-                exclude_app,
-                key,
-                generation,
-                detach_code,
-            );
-        }
+        emit_detach_notifications(
+            actions,
+            rec.caller,
+            rec.provider,
+            exclude_app,
+            key,
+            detach_code,
+        );
         true
     }
 
@@ -555,19 +437,10 @@ impl DirectGrantCoordinator {
             return Err("unacked_order diverged from unacked_fds");
         }
         for (key, unacked) in &self.unacked_fds {
-            let Some(rec) = self.grants.get(key) else {
+            if !self.grants.contains_key(key) {
                 return Err("dangling unacked_fd entry without grant");
-            };
-            if rec.generation != unacked.generation {
-                return Err("unacked_fd generation mismatch");
             }
-            if !rec.is_active() {
-                return Err("unacked_fd attached to non-active grant");
-            }
-            if !self
-                .unacked_order
-                .contains(&(unacked.deadline, *key, unacked.generation))
-            {
+            if !self.unacked_order.contains(&(unacked.deadline, *key)) {
                 return Err("unacked_fd missing from unacked_order");
             }
         }
@@ -578,9 +451,7 @@ impl DirectGrantCoordinator {
 fn matches_revoke_scope(rec: &DirectGrantRecord, scope: &DirectRevokeScope<'_>) -> bool {
     match scope {
         DirectRevokeScope::All => true,
-        DirectRevokeScope::Grant { key, generation } => {
-            rec.key == *key && rec.generation == *generation
-        }
+        DirectRevokeScope::Grant(key) => rec.key == *key,
         DirectRevokeScope::Domain(dom) => rec.service.domain == *dom,
         DirectRevokeScope::ServiceMethodsOnly { service_id } => {
             rec.service.service.service == *service_id && rec.scope.is_method()
@@ -621,14 +492,12 @@ fn emit_detach_notifications(
     provider: SessionId,
     exclude_app: Option<SessionId>,
     key: DirectGrantKey,
-    generation: u64,
     code: DirectDetachCode,
 ) {
     if exclude_app != Some(caller) {
         actions.push(DirectCoordAction::NotifyDetach {
             target: caller,
             key,
-            generation,
             code,
         });
     }
@@ -636,7 +505,6 @@ fn emit_detach_notifications(
         actions.push(DirectCoordAction::NotifyDetach {
             target: provider,
             key,
-            generation,
             code,
         });
     }

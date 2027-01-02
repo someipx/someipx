@@ -2,8 +2,7 @@
 //! Business bytes occupy the frame tail and are shared on decode.
 
 mod codec;
-mod decode;
-mod encode;
+mod messages;
 
 pub use codec::EncodedFrame;
 
@@ -13,9 +12,10 @@ use crate::protocol::message_type;
 #[cfg(test)]
 use crate::protocol::return_code;
 use bytes::Bytes;
-use codec::{Decoder, Encoder, FrameHead, bad};
-use decode::{decode_command, decode_event, decode_reply};
-use encode::{encode_command, encode_event, encode_reply};
+use codec::{BinCodec, Decoder, Encoder, FrameHead, bad};
+use messages::{
+    decode_command, decode_event, decode_reply, encode_command, encode_event, encode_reply,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
@@ -117,11 +117,8 @@ impl BinaryMessage for Request {
 
     fn encode_into(&self, lane: Lane) -> io::Result<EncodedFrame> {
         let mut e = encoder(lane);
-        e.u64(&self.id);
-        e.bool(&self.session.is_some());
-        if let Some(s) = &self.session {
-            e.session(s)
-        }
+        self.id.enc(&mut e);
+        self.session.enc(&mut e);
         encode_command(&self.command, &mut e);
         let (head, payload) = e.finish()?;
         Ok(EncodedFrame { head, payload })
@@ -129,8 +126,8 @@ impl BinaryMessage for Request {
 
     fn from_binary(metadata: &[u8], payload: Bytes) -> io::Result<Self> {
         let mut d = decoder(metadata, payload);
-        let id = d.u64()?;
-        let session = if d.bool()? { Some(d.session()?) } else { None };
+        let id = BinCodec::dec(&mut d)?;
+        let session = BinCodec::dec(&mut d)?;
         let command = decode_command(&mut d)?;
         finish(&d)?;
         Ok(Self {
@@ -161,22 +158,22 @@ impl BinaryMessage for ServerMessage {
         let mut e = encoder(lane);
         match self {
             Self::Result { id, result } => {
-                e.u8(&1);
-                e.u64(id);
+                1u8.enc(&mut e);
+                id.enc(&mut e);
                 match result {
                     Ok(v) => {
-                        e.bool(&true);
-                        encode_reply(v, &mut e)
+                        true.enc(&mut e);
+                        encode_reply(v, &mut e);
                     }
                     Err(v) => {
-                        e.bool(&false);
-                        e.error(v)
+                        false.enc(&mut e);
+                        v.enc(&mut e);
                     }
                 }
             }
             Self::Event(v) => {
-                e.u8(&2);
-                encode_event(v, &mut e)
+                2u8.enc(&mut e);
+                encode_event(v, &mut e);
             }
         }
         let (head, payload) = e.finish()?;
@@ -185,13 +182,13 @@ impl BinaryMessage for ServerMessage {
 
     fn from_binary(metadata: &[u8], payload: Bytes) -> io::Result<Self> {
         let mut d = decoder(metadata, payload);
-        let result = match d.u8()? {
+        let result = match u8::dec(&mut d)? {
             1 => {
-                let id = d.u64()?;
-                let result = if d.bool()? {
+                let id = BinCodec::dec(&mut d)?;
+                let result = if bool::dec(&mut d)? {
                     Ok(decode_reply(&mut d)?)
                 } else {
-                    Err(d.error()?)
+                    Err(BinCodec::dec(&mut d)?)
                 };
                 Self::Result { id, result }
             }

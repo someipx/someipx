@@ -181,34 +181,26 @@ impl IntegratedWorld {
             );
         }
 
-        self.ecu_a
-            .sd
-            .set_service_udp_ready(wire_key, self.ecu_a.udp_ready && self.ecu_a.sec_ready);
-        self.ecu_a.sd.set_offered_group_specs(
+        self.ecu_a.sd.sync_service_udp_ready(BTreeMap::from([(
             wire_key,
-            BTreeMap::from([
-                (
-                    1u16,
-                    OfferedGroupSpec {
-                        transports: BTreeSet::from([
-                            ProviderTransport::Udp,
-                            ProviderTransport::Tcp,
-                        ]),
-                        has_udp_field: true,
-                    },
-                ),
-                (
-                    2u16,
-                    OfferedGroupSpec {
-                        transports: BTreeSet::from([
-                            ProviderTransport::Udp,
-                            ProviderTransport::Tcp,
-                        ]),
-                        has_udp_field: false,
-                    },
-                ),
-            ]),
-        );
+            self.ecu_a.udp_ready && self.ecu_a.sec_ready,
+        )]));
+        self.ecu_a.sd.sync_offered_group_specs(BTreeMap::from([
+            (
+                (wire_key, 1u16),
+                OfferedGroupSpec {
+                    transports: BTreeSet::from([ProviderTransport::Udp, ProviderTransport::Tcp]),
+                    has_udp_field: true,
+                },
+            ),
+            (
+                (wire_key, 2u16),
+                OfferedGroupSpec {
+                    transports: BTreeSet::from([ProviderTransport::Udp, ProviderTransport::Tcp]),
+                    has_udp_field: false,
+                },
+            ),
+        ]));
 
         let offer_actions = self.ecu_a.offer_tracker.plan(domain_online, &desired);
         for act in offer_actions {
@@ -337,8 +329,8 @@ impl IntegratedWorld {
                 let st =
                     self.ecu_b
                         .sd
-                        .subscription_attempt_state(wire_key, g, binding.sd_generation);
-                ledger.sync_group_attempt(g, binding.sd_generation, st, &mut cactions);
+                        .subscription_attempt_state(wire_key, g, binding.subscription);
+                ledger.sync_group_attempt(g, binding.subscription, st, &mut cactions);
             }
         }
         ledger.project_consumers(&self.ecu_b.event_members, consumers_map, &mut cactions);
@@ -452,45 +444,68 @@ impl IntegratedWorld {
     fn flush_sd_node(&mut self, node: NodeId) -> Result<(), WorldFailure> {
         let now = self.now();
         loop {
-            let attempt = match node {
-                NodeId::EcuA => self.ecu_a.sd.prepare_transmit(now),
-                NodeId::EcuB => self.ecu_b.sd.prepare_transmit(now),
-                NodeId::EcuC => self.ecu_c.sd.prepare_transmit(now),
+            let ready = match node {
+                NodeId::EcuA => self.ecu_a.sd.has_ready_transmit(now),
+                NodeId::EcuB => self.ecu_b.sd.has_ready_transmit(now),
+                NodeId::EcuC => self.ecu_c.sd.has_ready_transmit(now),
             };
-            let Ok(Some(att)) = attempt else {
+            if !ready {
                 break;
-            };
-
+            }
             // Check pre-wire local send failure on ECU-A (distinct from post-send wire drop!).
-            if node == NodeId::EcuA
-                && let Some((rid, kind)) = self.match_fault(FaultTarget::LocalSdSendA)
-            {
+            let local_fault = if node == NodeId::EcuA {
+                self.match_fault(FaultTarget::LocalSdSendA)
+            } else {
+                None
+            };
+            let outcome = match local_fault {
+                Some((_, FaultKind::LocalSendWouldBlock)) => TransmitOutcome::WouldBlock,
+                Some((_, FaultKind::LocalSendFailed)) => {
+                    TransmitOutcome::Failed(TransmitErrorKind::Other)
+                }
+                _ => TransmitOutcome::Sent,
+            };
+            let mut sent_packet: Option<(SocketAddr, Vec<u8>)> = None;
+            let commit = match node {
+                NodeId::EcuA => self.ecu_a.sd.flush_next(now, |target, bytes| {
+                    if outcome == TransmitOutcome::Sent {
+                        sent_packet = Some((target, bytes.to_vec()));
+                    }
+                    outcome
+                }),
+                NodeId::EcuB => self.ecu_b.sd.flush_next(now, |target, bytes| {
+                    if outcome == TransmitOutcome::Sent {
+                        sent_packet = Some((target, bytes.to_vec()));
+                    }
+                    outcome
+                }),
+                NodeId::EcuC => self.ecu_c.sd.flush_next(now, |target, bytes| {
+                    if outcome == TransmitOutcome::Sent {
+                        sent_packet = Some((target, bytes.to_vec()));
+                    }
+                    outcome
+                }),
+            };
+            if !matches!(commit, Ok(Some(_))) {
+                break;
+            }
+            if let Some((rid, kind)) = local_fault {
                 match kind {
                     FaultKind::LocalSendWouldBlock => {
-                        let _ = self.ecu_a.sd.complete_transmit(
-                            att.id,
-                            TransmitOutcome::WouldBlock,
-                            now,
-                        );
                         self.mark_fault_observed(rid);
                         self.record_trace(
                             "ecu-a",
-                            format!("sd_tx:id={}", att.id.raw()),
+                            "sd_tx".to_owned(),
                             "sd_local_would_block",
                             format!("fault_id={rid}"),
                         )?;
                         break;
                     }
                     FaultKind::LocalSendFailed => {
-                        let _ = self.ecu_a.sd.complete_transmit(
-                            att.id,
-                            TransmitOutcome::Failed(TransmitErrorKind::Other),
-                            now,
-                        );
                         self.mark_fault_observed(rid);
                         self.record_trace(
                             "ecu-a",
-                            format!("sd_tx:id={}", att.id.raw()),
+                            "sd_tx".to_owned(),
                             "sd_local_send_failed",
                             format!("fault_id={rid}"),
                         )?;
@@ -499,26 +514,13 @@ impl IntegratedWorld {
                     _ => {}
                 }
             }
-
-            // Local send succeeds -> commit Sent BEFORE wire transit faults!
-            let _ = match node {
-                NodeId::EcuA => self
-                    .ecu_a
-                    .sd
-                    .complete_transmit(att.id, TransmitOutcome::Sent, now),
-                NodeId::EcuB => self
-                    .ecu_b
-                    .sd
-                    .complete_transmit(att.id, TransmitOutcome::Sent, now),
-                NodeId::EcuC => self
-                    .ecu_c
-                    .sd
-                    .complete_transmit(att.id, TransmitOutcome::Sent, now),
+            let Some((target, bytes)) = sent_packet else {
+                break;
             };
             self.sd_packets_sent += 1;
 
             // Inspect decoded real SD packet entries to match wire fault targets accurately.
-            if let Some(ft) = classify_sd_packet(&att.bytes)
+            if let Some(ft) = classify_sd_packet(&bytes)
                 && let Some((rid, fkind)) = self.match_fault(ft)
             {
                 match fkind {
@@ -531,20 +533,20 @@ impl IntegratedWorld {
                             node.as_str(),
                             format!("sd_wire:target={}", ft.as_str()),
                             "sd_dropped_wire",
-                            format!("fault_id={rid} bytes={}", att.bytes.len()),
+                            format!("fault_id={rid} bytes={}", bytes.len()),
                         )?;
                         continue;
                     }
                     FaultKind::DelayUs(extra) => {
                         self.mark_fault_observed(rid);
-                        self.route_sd_datagram(node, att.target, att.bytes, extra)?;
+                        self.route_sd_datagram(node, target, bytes, extra)?;
                         continue;
                     }
                     _ => {}
                 }
             }
 
-            self.route_sd_datagram(node, att.target, att.bytes, 0)?;
+            self.route_sd_datagram(node, target, bytes, 0)?;
         }
         Ok(())
     }
@@ -745,13 +747,11 @@ impl IntegratedWorld {
                 }
                 SdEvent::Subscription {
                     group,
-                    generation,
                     attempt,
                     state,
                     ..
                 } => {
-                    self.oracle
-                        .observe_subscription(group, generation, attempt, &state);
+                    self.oracle.observe_subscription(group, attempt, &state);
                     let live_handles: BTreeSet<HandleId> =
                         self.ecu_b.subs.values().map(|&(_, h, _)| h).collect();
                     let mut cactions = Vec::new();
@@ -759,7 +759,6 @@ impl IntegratedWorld {
                         let applied = ledger.on_sd_subscription_state(
                             &self.ecu_b.event_members,
                             group,
-                            generation,
                             attempt,
                             state.clone(),
                             &live_handles,
@@ -774,11 +773,7 @@ impl IntegratedWorld {
                         .map_err(WorldFailure::Oracle)?;
                     self.record_trace(
                         "ecu-b",
-                        format!(
-                            "sd_sub:g={group}:gen={}:att={}",
-                            generation.raw(),
-                            attempt.raw()
-                        ),
+                        format!("sd_sub:g={group}:att={}", attempt.raw()),
                         "sd_subscription_event",
                         format!("{state:?}"),
                     )?;

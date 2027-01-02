@@ -3,6 +3,7 @@
 use super::{from_proto_service, from_proto_sub_state};
 use crate::direct::to_proto_resource_ref;
 use crate::global::GlobalState;
+use crate::service_state::LifetimeFlag;
 use crate::shard::DomainShard;
 use someipx_ipc::*;
 use someipx_protocol::call::{CentralizedCleanupScope, TerminalKind};
@@ -34,8 +35,8 @@ impl DomainShard {
         handle: HandleId,
         owner: SessionId,
     ) -> Option<Arc<crate::global::SessionRecord>> {
-        self.handle_meta
-            .get(&handle.raw())
+        self.registry
+            .meta(handle)
             .map(|m| Arc::clone(&m.owner))
             .or_else(|| global.session_by_id(owner.raw()).map(|s| s.0))
     }
@@ -56,8 +57,8 @@ impl DomainShard {
         };
         let token_handle = token.raw();
         let owner_session = self
-            .handle_meta
-            .get(&token_handle)
+            .registry
+            .meta(token)
             .map(|m| m.owner.session)
             .or_else(|| global.session_by_id(owner.raw()).map(|s| s.0.session));
         if let Some(session) = owner_session {
@@ -86,16 +87,15 @@ impl DomainShard {
             TerminalKind::Unavailable,
             now_mono,
         );
-        for term in terminated {
-            if let Some(res) = self.release_call_resources(global, &term.record, true) {
-                self.finish_call(
-                    global,
-                    &term.record,
-                    &res,
-                    Err(GlobalState::err(code.clone(), message)),
-                    "lifecycle",
-                );
-            }
+        for mut term in terminated {
+            self.release_call_resources(global, &term.record, &mut term.meta, true);
+            self.finish_call(
+                global,
+                &term.record,
+                &term.meta,
+                Err(GlobalState::err(code.clone(), message)),
+                "lifecycle",
+            );
         }
     }
 
@@ -110,16 +110,15 @@ impl DomainShard {
         let terminated = self
             .calls
             .drain_scope(scope, TerminalKind::Unavailable, now_mono);
-        for term in terminated {
-            if let Some(res) = self.release_call_resources(global, &term.record, true) {
-                self.finish_call(
-                    global,
-                    &term.record,
-                    &res,
-                    Err(GlobalState::err(ErrorCode::Unavailable, message)),
-                    "lifecycle",
-                );
-            }
+        for mut term in terminated {
+            self.release_call_resources(global, &term.record, &mut term.meta, true);
+            self.finish_call(
+                global,
+                &term.record,
+                &term.meta,
+                Err(GlobalState::err(ErrorCode::Unavailable, message)),
+                "lifecycle",
+            );
         }
     }
 
@@ -139,7 +138,10 @@ impl DomainShard {
         else {
             return;
         };
-        if let Some(retained) = self.field_payloads.get(&field_handle.raw())
+        if let Some(retained) = self
+            .registry
+            .meta(field_handle)
+            .and_then(|m| m.field_payload.as_deref())
             && let Some(payload) = &retained.value
         {
             global.event_to(
@@ -166,12 +168,11 @@ impl DomainShard {
         for action in actions {
             match action {
                 ServiceAction::LifetimeStarted(key) => {
-                    self.publication_lifetimes
-                        .insert(key, tokio::sync::watch::channel(true).0);
+                    self.publication_lifetimes.insert(key, LifetimeFlag::new());
                 }
                 ServiceAction::LifetimeEnded(key) => {
-                    if let Some(tx) = self.publication_lifetimes.remove(&key) {
-                        tx.send_replace(false);
+                    if let Some(flag) = self.publication_lifetimes.remove(&key) {
+                        flag.end();
                     }
                     lifetimes_ended = true;
                 }

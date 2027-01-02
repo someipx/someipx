@@ -8,18 +8,18 @@ use super::{
 use crate::file_diagnostics::DispatchProgress;
 use crate::global::{AppRole, GlobalState, PendingCallPermit, SessionRecord};
 use crate::registry::{
-    from_proto_service, map_service_error, session_member_e2e, to_proto_service,
+    as_service_ref, from_proto_service, map_service_error, session_member_e2e, to_proto_service,
 };
 use crate::shard::{DomainShard, RetainedFieldPayload};
 
 use someipx_ipc::*;
-use someipx_observability::resource::{ResourceKind, ResourceReason};
+use someipx_observability::resource::{RESOURCE_TARGET, ResourceReason};
 use someipx_protocol::call::{
-    CallMode, CallSlotState, CentralizedCallRecord, CentralizedReplyCheck, SendGate, TerminalKind,
+    CallMode, CallSlotState, CentralizedCallRecord, CompleteReplyOutcome, SendGate, TerminalKind,
 };
 use someipx_protocol::id::{DomainServiceKey as ProtoServiceKey, HandleId, SessionId};
 use someipx_protocol::service::{
-    FieldGetterDecision, FieldSetterCommit, MethodTargetDecision, ServiceError,
+    FieldGetterDecision, FieldSetterCommit, MethodTargetDecision, ServiceError, ServiceRef,
 };
 use someipx_protocol::time::FineMonoTime;
 use someipx_wire::protocol::{message_type, return_code};
@@ -43,7 +43,7 @@ impl DomainShard {
         caller: &Arc<SessionRecord>,
         operation: u64,
         access: Option<u64>,
-        context: &OperationContext,
+        context: &mut OperationContext,
         service: ServiceKey,
         method: u16,
         payload: Payload,
@@ -65,13 +65,20 @@ impl DomainShard {
                     global.boot, caller.name
                 ),
             );
+            context.failed_call_service = Some(service);
             return Err(GlobalState::err_resource(
                 ResourceReason::SingleItemTooLarge,
                 "centralized pending call byte budget",
             ));
         };
         let (session_call, session_memory) =
-            Self::reserve_session_call_quota(global, caller, operation, charged_bytes)?;
+            match Self::reserve_session_call_quota(global, caller, operation, charged_bytes) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    context.failed_call_service = Some(service);
+                    return Err(err);
+                }
+            };
         if let Err(reason) = self.calls_lease.try_acquire(
             &global.calls_quota,
             charged_bytes,
@@ -82,6 +89,7 @@ impl DomainShard {
         ) {
             drop(session_memory);
             drop(session_call);
+            context.failed_call_service = Some(service);
             return Err(GlobalState::err_resource(
                 reason,
                 "centralized pending call byte budget",
@@ -119,20 +127,21 @@ impl DomainShard {
             return Ok((None, None));
         }
         let app = caller.id();
-        let call_permit = match caller.session_quota.try_acquire_pending_call() {
+        let call_permit = match caller.try_acquire_pending_call() {
             Ok(permit) => {
-                if caller.rejections.has_active() {
-                    caller.rejections.record_recovered(
-                        ResourceKind::DaemonCentralizedCalls,
+                if caller.call_rejections.has_active() {
+                    caller.call_rejections.record_recovery(
                         ResourceReason::ItemsExhausted,
+                        RESOURCE_TARGET,
+                        format_args!(""),
                     );
                 }
                 permit
             }
             Err((used, limit)) => {
-                caller.rejections.record_rejection(
-                    ResourceKind::DaemonCentralizedCalls,
+                caller.call_rejections.record_rejection(
                     ResourceReason::ItemsExhausted,
+                    RESOURCE_TARGET,
                     format_args!(
                         "boot={} session={app} operation={operation} app={} stage=session_call_count used={used} limit={limit} requested=1",
                         global.boot, caller.name
@@ -156,9 +165,9 @@ impl DomainShard {
                 } else {
                     ResourceReason::BytesExhausted
                 };
-                caller.rejections.record_rejection(
-                    ResourceKind::DaemonCentralizedCalls,
+                caller.call_rejections.record_rejection(
                     reason,
+                    RESOURCE_TARGET,
                     format_args!(
                         "boot={} session={app} operation={operation} app={} stage=session_call_memory used={} limit={} requested={}",
                         global.boot, caller.name, rej.used, rej.limit, rej.requested
@@ -174,13 +183,13 @@ impl DomainShard {
 
     fn resolve_call_target(
         &mut self,
-        proto_svc: &ProtoServiceKey,
+        sref: ServiceRef<'_>,
         method: u16,
         fire_and_forget: bool,
         payload_empty: bool,
         token: u64,
     ) -> Result<ResolvedCallTarget, Error> {
-        if !self.registry.local_available(proto_svc) && !self.registry.remote_available(proto_svc) {
+        if !self.registry.local_available(sref) && !self.registry.remote_available(sref) {
             return Err(GlobalState::err(
                 ErrorCode::Unavailable,
                 "service unavailable",
@@ -188,7 +197,7 @@ impl DomainShard {
         }
         let target_decision = self
             .registry
-            .resolve_method_target(proto_svc, method, fire_and_forget, payload_empty, token)
+            .resolve_method_target(sref, method, fire_and_forget, payload_empty, token)
             .map_err(|err| match err {
                 ServiceError::ServiceUnavailable => {
                     GlobalState::err(ErrorCode::Unavailable, "no method handler")
@@ -199,8 +208,8 @@ impl DomainShard {
             MethodTargetDecision::Method { handle, .. } => {
                 let handler = Arc::clone(
                     &self
-                        .handle_meta
-                        .get(&handle.raw())
+                        .registry
+                        .meta(handle)
                         .ok_or_else(|| {
                             GlobalState::err(ErrorCode::Unavailable, "no method handler")
                         })?
@@ -217,8 +226,9 @@ impl DomainShard {
                 field_handle,
             }) => {
                 let value = self
-                    .field_payloads
-                    .get(&field_handle.raw())
+                    .registry
+                    .meta(field_handle)
+                    .and_then(|m| m.field_payload.as_deref())
                     .and_then(|p| p.value.clone())
                     .ok_or_else(|| {
                         GlobalState::err(ErrorCode::Unavailable, "field uninitialized")
@@ -231,8 +241,8 @@ impl DomainShard {
             }) => {
                 let handler = Arc::clone(
                     &self
-                        .handle_meta
-                        .get(&field_handle.raw())
+                        .registry
+                        .meta(field_handle)
                         .ok_or_else(|| {
                             GlobalState::err(ErrorCode::Unavailable, "no method handler")
                         })?
@@ -246,16 +256,14 @@ impl DomainShard {
                 })
             }
             MethodTargetDecision::FieldSetter(start) => {
-                let handler = Arc::clone(
-                    &self
-                        .handle_meta
-                        .get(&start.field_handle.raw())
-                        .ok_or_else(|| {
-                            self.registry.abort_field_setter(start.field_handle, token);
-                            GlobalState::err(ErrorCode::Unavailable, "no method handler")
-                        })?
-                        .owner,
-                );
+                let Some(meta) = self.registry.meta(start.field_handle) else {
+                    self.registry.abort_field_setter(start.field_handle, token);
+                    return Err(GlobalState::err(
+                        ErrorCode::Unavailable,
+                        "no method handler",
+                    ));
+                };
+                let handler = Arc::clone(&meta.owner);
                 Ok(ResolvedCallTarget::Handler {
                     handler,
                     field: Some(start.field_handle.raw()),
@@ -275,6 +283,16 @@ impl DomainShard {
         origin: &RequestOrigin,
         wire_prefix: Option<[u8; 8]>,
     ) -> Result<(), Error> {
+        // Fast path: neither participant declares any E2E profile.
+        if !caller.has_any_e2e && (is_remote || !handler.has_any_e2e) {
+            if wire_prefix.is_some() {
+                return Err(GlobalState::err(
+                    ErrorCode::InvalidMessage,
+                    "wire_prefix is only allowed for Ordinary Profile E2E calls",
+                ));
+            }
+            return Ok(());
+        }
         let is_network_inbound = matches!(origin, someipx_ipc::RequestOrigin::Network { .. });
         let caller_e2e = session_member_e2e(caller, service, method, true);
         let provider_e2e = (!is_remote)
@@ -417,7 +435,7 @@ impl DomainShard {
         caller: &Arc<SessionRecord>,
         operation: u64,
         access: Option<u64>,
-        context: &OperationContext,
+        context: &mut OperationContext,
         call_quota: &mut Option<PreparedCallQuota>,
         session_memory: Option<someipx_wire::Reservation>,
         session_call: Option<PendingCallPermit>,
@@ -428,17 +446,20 @@ impl DomainShard {
         wire_prefix: Option<[u8; 8]>,
     ) -> Result<Option<Reply>, Error> {
         let shard_idx = self.shard_index();
-        caller.mark_shard_touched(shard_idx)?;
+        if let Err(err) = caller.mark_shard_touched(shard_idx) {
+            context.failed_call_service = Some(service);
+            return Err(err);
+        }
         let token = context.request.trace_id;
-        let proto_svc = to_proto_service(&service);
         let (handler, field, handler_handle, field_e2e) = match self.resolve_call_target(
-            &proto_svc,
+            as_service_ref(&service),
             method,
             fire_and_forget,
             payload.is_empty(),
             token,
-        )? {
-            ResolvedCallTarget::CachedField(value) => {
+        ) {
+            Ok(ResolvedCallTarget::CachedField(value)) => {
+                context.failed_call_service = Some(service);
                 return Ok(Some(Reply::Response {
                     message_type: message_type::RESPONSE,
                     return_code: return_code::OK,
@@ -446,12 +467,16 @@ impl DomainShard {
                     wire_prefix: None,
                 }));
             }
-            ResolvedCallTarget::Handler {
+            Ok(ResolvedCallTarget::Handler {
                 handler,
                 field,
                 handler_handle,
                 field_e2e,
-            } => (handler, field, handler_handle, field_e2e),
+            }) => (handler, field, handler_handle, field_e2e),
+            Err(err) => {
+                context.failed_call_service = Some(service);
+                return Err(err);
+            }
         };
         let abort_setter = |shard: &mut Self| {
             if let Some(fh) = field {
@@ -460,6 +485,7 @@ impl DomainShard {
         };
         if let Err(err) = handler.mark_shard_touched(shard_idx) {
             abort_setter(self);
+            context.failed_call_service = Some(service);
             return Err(err);
         }
         let is_remote = handler.role == AppRole::RemoteProxy;
@@ -473,16 +499,18 @@ impl DomainShard {
             wire_prefix,
         ) {
             abort_setter(self);
+            context.failed_call_service = Some(service);
             return Err(err);
         }
         context
             .dispatch
             .set(DispatchProgress::selected(handler.id(), handler_handle));
         if (self.domain_effectively_offline(&service.domain)
-            || self.registry.discovery_flag(&proto_svc) == Some(false))
+            || self.registry.discovery_flag(as_service_ref(&service)) == Some(false))
             && is_remote
         {
             abort_setter(self);
+            context.failed_call_service = Some(service);
             return Err(GlobalState::err(
                 ErrorCode::Unavailable,
                 "network domain or service unavailable",
@@ -496,6 +524,7 @@ impl DomainShard {
             if let Some(deadline_elapsed) = adm.take_post_auth_cancel(operation) {
                 drop(adm);
                 abort_setter(self);
+                context.failed_call_service = Some(service);
                 return Err(if deadline_elapsed {
                     GlobalState::err(ErrorCode::Timeout, "SDK deadline elapsed before dispatch")
                 } else {
@@ -513,6 +542,7 @@ impl DomainShard {
                     .is_some());
         let wait_send = fire_and_forget && is_remote;
         if !fire_and_forget || wait_send {
+            let proto_svc = to_proto_service(&service);
             self.commit_pending_call(
                 caller,
                 &handler,
@@ -532,12 +562,15 @@ impl DomainShard {
                 wait_send,
             );
         }
-        let delivery = global.try_send_to(
+        // Move `context.request` into `Event::Invocation` without cloning; if
+        // delivery fails, recover `request` and `service` from the returned message.
+        let invocation_ctx = std::mem::take(&mut context.request);
+        let delivery = global.try_send_to_recover(
             shard_idx,
             &handler,
             ServerMessage::Event(Event::Invocation {
                 timing_ns: sampled.then_some(0),
-                context: Box::new(context.request.clone()),
+                context: Box::new(invocation_ctx),
                 token,
                 service,
                 method,
@@ -546,7 +579,17 @@ impl DomainShard {
                 wire_prefix,
             }),
         );
-        if let Err(error) = delivery {
+        if let Err((error, returned)) = delivery {
+            if let Some(msg) = returned
+                && let ServerMessage::Event(Event::Invocation {
+                    context: req_ctx,
+                    service,
+                    ..
+                }) = *msg
+            {
+                context.request = *req_ctx;
+                context.failed_call_service = Some(service);
+            }
             if call_quota.is_none() {
                 self.remove_call(global, token);
             }
@@ -584,130 +627,168 @@ impl DomainShard {
         let app = caller.id();
         let reply_kind = check_reply_header(msg_type, rc)?;
         let now_mono = global.mono_now();
-        let (field_handle, field_e2e, timed_out) =
-            match self.calls.check_reply(token, SessionId(app), now_mono) {
-                CentralizedReplyCheck::NotFound => {
-                    return Err(GlobalState::err(
-                        ErrorCode::StaleHandle,
-                        "completed/FF request",
-                    ));
-                }
-                CentralizedReplyCheck::FireAndForgetHasNoReply => {
-                    return Err(GlobalState::err(
-                        ErrorCode::InvalidMessage,
-                        "FF has no business reply",
-                    ));
-                }
-                CentralizedReplyCheck::WrongHandler => {
-                    return Err(GlobalState::err(ErrorCode::NotOwner, "request handler"));
-                }
-                CentralizedReplyCheck::Ready {
-                    field_handle,
-                    field_e2e,
-                    timed_out,
-                } => (field_handle, field_e2e, timed_out),
-            };
-        if let Some(s) = timing {
-            global.request_trace.sdk_reply(token, s);
-        }
-        let mut cached = None;
-        let payload = if !timed_out && rc == 0 && field_handle.is_some() && !field_e2e {
-            match global.retain_payload(caller, payload) {
-                Ok(value) => {
-                    cached = Some(value.clone());
-                    value
-                }
-                Err(error) => {
-                    if let Some((rec, mut res)) = self.remove_call(global, token) {
-                        res.site.progress.last_confirmed = "handler_reply";
-                        self.finish_call(global, &rec, &res, Err(error.clone()), "lifecycle");
-                    }
-                    return Err(error);
-                }
-            }
-        } else {
-            payload
-        };
-        // Complete Field Setter eligibility BEFORE removing the call record so
-        // Setter ownership/registration is verified while the slot is active.
-        let commit_decision = field_handle.map(|h| {
-            self.registry
-                .complete_field_setter(h, token, SessionId(app), rc, timed_out)
-        });
-        let term = self
+        match self
             .calls
-            .complete_reply(token, SessionId(app), reply_kind, now_mono)
-            .expect("validated reply must complete call");
-        let mut res = self
-            .release_call_resources(global, &term.record, false)
-            .expect("call resources must exist for active call");
-        res.site.progress.last_confirmed = "handler_reply";
-        if rc != return_code::OK {
-            res.site.progress.sdk_failure = sdk_failure;
-        }
-        if term.terminal == TerminalKind::Timeout {
-            self.finish_call(
-                global,
-                &term.record,
-                &res,
-                Err(GlobalState::err(ErrorCode::Timeout, "late reply")),
-                "reply",
-            );
-            return Err(GlobalState::err(ErrorCode::StaleHandle, "late reply"));
-        }
-        if let (Some(h), Some(decision)) = (term.record.field_handle, commit_decision) {
-            match decision {
-                FieldSetterCommit::CommitAndNotify {
-                    service, notifier, ..
-                } => {
-                    let value = cached.clone().unwrap();
-                    self.field_payloads.insert(
-                        h.raw(),
-                        RetainedFieldPayload {
-                            value: Some(value.clone()),
-                            wire_prefix: None,
-                        },
-                    );
-                    self.publish(
+            .complete_reply_or_check_field(token, SessionId(app), reply_kind, now_mono)
+        {
+            CompleteReplyOutcome::NotFound => Err(GlobalState::err(
+                ErrorCode::StaleHandle,
+                "completed/FF request",
+            )),
+            CompleteReplyOutcome::FireAndForgetHasNoReply => Err(GlobalState::err(
+                ErrorCode::InvalidMessage,
+                "FF has no business reply",
+            )),
+            CompleteReplyOutcome::WrongHandler => {
+                Err(GlobalState::err(ErrorCode::NotOwner, "request handler"))
+            }
+            CompleteReplyOutcome::Completed(mut term) => {
+                if let Some(s) = timing {
+                    global.request_trace.sdk_reply(token, s);
+                }
+                self.release_call_resources(global, &term.record, &mut term.meta, false);
+                term.meta.site.progress.last_confirmed = "handler_reply";
+                if rc != return_code::OK {
+                    term.meta.site.progress.sdk_failure = sdk_failure;
+                }
+                if term.terminal == TerminalKind::Timeout {
+                    self.finish_call(
                         global,
-                        h.raw(),
-                        &from_proto_service(&service),
-                        notifier,
-                        None,
-                        value,
-                        true,
-                        &[],
-                        0,
-                        None,
+                        &term.record,
+                        &term.meta,
+                        Err(GlobalState::err(ErrorCode::Timeout, "late reply")),
+                        "reply",
                     );
+                    return Err(GlobalState::err(ErrorCode::StaleHandle, "late reply"));
                 }
-                FieldSetterCommit::CommitSilent => {
-                    self.field_payloads.insert(
-                        h.raw(),
-                        RetainedFieldPayload {
-                            value: cached.clone(),
-                            wire_prefix: None,
-                        },
+                self.finish_call(
+                    global,
+                    &term.record,
+                    &term.meta,
+                    Ok(Reply::Response {
+                        message_type: msg_type,
+                        return_code: rc,
+                        payload,
+                        wire_prefix,
+                    }),
+                    "reply",
+                );
+                if !confirm {
+                    return Ok(None);
+                }
+                Ok(Some(Reply::Accepted))
+            }
+            CompleteReplyOutcome::NeedsFieldCommit {
+                field_handle,
+                field_e2e,
+                timed_out,
+            } => {
+                if let Some(s) = timing {
+                    global.request_trace.sdk_reply(token, s);
+                }
+                let mut cached = None;
+                let payload = if !timed_out && rc == 0 && !field_e2e {
+                    match global.retain_payload(caller, payload) {
+                        Ok(value) => {
+                            cached = Some(value.clone());
+                            value
+                        }
+                        Err(error) => {
+                            if let Some((rec, mut res)) = self.remove_call(global, token) {
+                                res.site.progress.last_confirmed = "handler_reply";
+                                self.finish_call(
+                                    global,
+                                    &rec,
+                                    &res,
+                                    Err(error.clone()),
+                                    "lifecycle",
+                                );
+                            }
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    payload
+                };
+                // Complete Field Setter eligibility BEFORE removing the call record so
+                // Setter ownership/registration is verified while the slot is active.
+                let commit_decision = self.registry.complete_field_setter(
+                    field_handle,
+                    token,
+                    SessionId(app),
+                    rc,
+                    timed_out,
+                );
+                let mut term = self
+                    .calls
+                    .complete_reply(token, SessionId(app), reply_kind, now_mono)
+                    .expect("validated reply must complete call");
+                self.release_call_resources(global, &term.record, &mut term.meta, false);
+                term.meta.site.progress.last_confirmed = "handler_reply";
+                if rc != return_code::OK {
+                    term.meta.site.progress.sdk_failure = sdk_failure;
+                }
+                if term.terminal == TerminalKind::Timeout {
+                    self.finish_call(
+                        global,
+                        &term.record,
+                        &term.meta,
+                        Err(GlobalState::err(ErrorCode::Timeout, "late reply")),
+                        "reply",
                     );
+                    return Err(GlobalState::err(ErrorCode::StaleHandle, "late reply"));
                 }
-                FieldSetterCommit::DoNotCommit => {}
+                match commit_decision {
+                    FieldSetterCommit::CommitAndNotify {
+                        service, notifier, ..
+                    } => {
+                        let value = cached.clone().unwrap();
+                        if let Some(meta) = self.registry.meta_mut(field_handle) {
+                            meta.field_payload = Some(Box::new(RetainedFieldPayload {
+                                value: Some(value.clone()),
+                                wire_prefix: None,
+                            }));
+                        }
+                        self.publish(
+                            global,
+                            field_handle.raw(),
+                            &from_proto_service(&service),
+                            notifier,
+                            None,
+                            value,
+                            true,
+                            &[],
+                            0,
+                            None,
+                        );
+                    }
+                    FieldSetterCommit::CommitSilent => {
+                        if let Some(meta) = self.registry.meta_mut(field_handle) {
+                            meta.field_payload = Some(Box::new(RetainedFieldPayload {
+                                value: cached.clone(),
+                                wire_prefix: None,
+                            }));
+                        }
+                    }
+                    FieldSetterCommit::DoNotCommit => {}
+                }
+                self.finish_call(
+                    global,
+                    &term.record,
+                    &term.meta,
+                    Ok(Reply::Response {
+                        message_type: msg_type,
+                        return_code: rc,
+                        payload,
+                        wire_prefix,
+                    }),
+                    "reply",
+                );
+                if !confirm {
+                    return Ok(None);
+                }
+                Ok(Some(Reply::Accepted))
             }
         }
-        self.finish_call(
-            global,
-            &term.record,
-            &res,
-            Ok(Reply::Response {
-                message_type: msg_type,
-                return_code: rc,
-                payload,
-                wire_prefix,
-            }),
-            "reply",
-        );
-        if !confirm {
-            return Ok(None);
-        }
-        Ok(Some(Reply::Accepted))
     }
 }

@@ -96,16 +96,13 @@ async fn assert_mixed_transport_pending_udp_write_cancels(retire_first: bool) {
         16,
     )
     .unwrap();
-    driver.set_offered_group_specs(
-        wire_key,
-        BTreeMap::from([(
-            1,
-            OfferedGroupSpec {
-                transports: BTreeSet::from([ProviderTransport::Udp, ProviderTransport::Tcp]),
-                has_udp_field: false,
-            },
-        )]),
-    );
+    driver.sync_offered_group_specs(BTreeMap::from([(
+        (wire_key, 1),
+        OfferedGroupSpec {
+            transports: BTreeSet::from([ProviderTransport::Udp, ProviderTransport::Tcp]),
+            has_udp_field: false,
+        },
+    )]));
     driver
         .provide(
             wire_key,
@@ -128,7 +125,7 @@ async fn assert_mixed_transport_pending_udp_write_cancels(retire_first: bool) {
             },
         )
         .unwrap();
-    driver.set_service_udp_ready(wire_key, true);
+    driver.sync_service_udp_ready(BTreeMap::from([(wire_key, true)]));
     driver.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
 
     let mut sub_entry =
@@ -237,7 +234,7 @@ async fn assert_mixed_transport_pending_udp_write_cancels(retire_first: bool) {
             false,
             &[NotificationTarget {
                 address: udp_target,
-                failures: vec![failure10.clone()],
+                participants: vec![failure10.clone()],
             }],
             &validity,
         )
@@ -341,7 +338,7 @@ async fn assert_mixed_transport_pending_udp_write_cancels(retire_first: bool) {
             false,
             &[NotificationTarget {
                 address: udp_target,
-                failures: vec![failure11],
+                participants: vec![failure11],
             }],
             &validity,
         )
@@ -490,19 +487,13 @@ async fn mixed_transport_late_refresh_cannot_rollback_or_resurrect_generation() 
                 16,
             )
             .unwrap();
-            driver.set_offered_group_specs(
-                wire_key,
-                BTreeMap::from([(
-                    1,
-                    OfferedGroupSpec {
-                        transports: BTreeSet::from([
-                            ProviderTransport::Udp,
-                            ProviderTransport::Tcp,
-                        ]),
-                        has_udp_field: false,
-                    },
-                )]),
-            );
+            driver.sync_offered_group_specs(BTreeMap::from([(
+                (wire_key, 1),
+                OfferedGroupSpec {
+                    transports: BTreeSet::from([ProviderTransport::Udp, ProviderTransport::Tcp]),
+                    has_udp_field: false,
+                },
+            )]));
             driver
                 .provide(
                     wire_key,
@@ -525,7 +516,7 @@ async fn mixed_transport_late_refresh_cannot_rollback_or_resurrect_generation() 
                     },
                 )
                 .unwrap();
-            driver.set_service_udp_ready(wire_key, true);
+            driver.sync_service_udp_ready(BTreeMap::from([(wire_key, true)]));
             driver.sync_provider_associations(
                 ctx.gateway().active_associations_for_domain(&domain.name),
             );
@@ -712,7 +703,7 @@ async fn mixed_transport_late_refresh_cannot_rollback_or_resurrect_generation() 
                     false,
                     &[NotificationTarget {
                         address: udp_target,
-                        failures: vec![failure11.clone()],
+                        participants: vec![failure11.clone()],
                     }],
                     &validity,
                 )
@@ -733,7 +724,7 @@ async fn mixed_transport_late_refresh_cannot_rollback_or_resurrect_generation() 
                     false,
                     &[NotificationTarget {
                         address: tcp_peer,
-                        failures: vec![failure11],
+                        participants: vec![failure11],
                     }],
                     &validity,
                 )

@@ -1,6 +1,7 @@
 //! Deferred/inline response delivery and Field setter commit coordination.
 use super::super::{
-    Client, Command, Error, ErrorCode, MethodResponse, Payload, RequestHandler, ReturnCode, err,
+    CallbackReservation, Client, Command, Error, ErrorCode, MethodResponse, Payload,
+    RequestHandler, ReturnCode, err,
 };
 use super::CallbackObservation;
 use someipx_ipc::protocol::{message_type, return_code};
@@ -32,13 +33,62 @@ pub struct ResponseSender {
     pub(in crate::engine::application) control_timeout: Duration,
     pub(in crate::engine::application) target: Option<ReplyTarget>,
     pub(in crate::engine::application) _handler: Option<RequestHandler>,
-    pub(in crate::engine::application) _budget: Option<(
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-    )>,
+    pub(in crate::engine::application) _budget: Option<CallbackReservation>,
 }
 
 type ProtectedWireReply = (u8, u8, Option<[u8; 8]>, Payload, bool, Option<Payload>);
+type FieldCommitContext = (
+    Box<super::super::e2e::FieldReplyInfo>,
+    Payload,
+    FieldCommitToken,
+    std::sync::Weak<super::super::Inner>,
+);
+
+type ReplyResources = (
+    Option<ReplyTarget>,
+    Option<RequestHandler>,
+    Option<CallbackReservation>,
+);
+
+fn finish_centralized_field_commit(
+    result: Result<(), Error>,
+    field_commit: Option<FieldCommitContext>,
+    reply_client: &Arc<Client>,
+    control_timeout: Duration,
+) -> Result<(), Error> {
+    if result.is_ok()
+        && let Some((info, business, ct, weak)) = field_commit
+        && let Some(inner) = weak.upgrade()
+    {
+        finalize_confirmed_field_commit(&inner, &info, ct, business, reply_client, control_timeout);
+    }
+    result
+}
+
+/// Allocate a registration-bound `FieldCommitToken` under `field_serial`, run
+/// `submit_fn`, and mark non-E2E fields as submitted in one shared helper used
+/// by `respond`, `respond_blocking`, and inline `submit_centralized_reply`.
+fn submit_with_field_commit<T>(
+    inner: &Arc<super::super::Inner>,
+    info: &super::super::e2e::FieldReplyInfo,
+    submit_fn: impl FnOnce(Option<FieldCommitToken>) -> Result<T, Error>,
+) -> Result<(Option<FieldCommitToken>, T), Error> {
+    let _serial = inner.field_serial.lock();
+    let commit_token = inner.book.lock().fields.begin_commit(
+        info.service,
+        info.accessors,
+        info.registration_id,
+        info.binding_id,
+        info.handle,
+    );
+    let submitted = submit_fn(commit_token)?;
+    if !info.is_e2e_field
+        && let Some(ct) = commit_token
+    {
+        inner.book.lock().fields.record_submitted(ct);
+    }
+    Ok((commit_token, submitted))
+}
 
 fn prepare_field_notification_payload(
     inner: &Arc<super::super::Inner>,
@@ -103,7 +153,7 @@ pub(super) fn commit_field_update(
     let handle = token.daemon_handle.raw();
     let cached_value = business_value.clone();
     let _serial = inner.field_serial.lock();
-    if !inner.e2e.lock().should_emit_setter_update(token) {
+    if !inner.book.lock().fields.should_emit_setter_update(token) {
         return false;
     }
     let Some((notif_prefix, notif_payload, notify)) =
@@ -123,7 +173,7 @@ pub(super) fn commit_field_update(
         Box::new(move |_id, res| match res {
             Ok(_) => {
                 if let Some(inner) = weak.upgrade() {
-                    inner.e2e.lock().confirm_field_value(token, cached_value);
+                    inner.book.lock().fields.confirm_value(token, cached_value);
                 }
             }
             Err(error) => {
@@ -146,7 +196,7 @@ pub(super) fn commit_field_update(
         }),
     ) {
         Ok(_) => {
-            inner.e2e.lock().record_field_submitted(token);
+            inner.book.lock().fields.record_submitted(token);
             true
         }
         Err(error) => {
@@ -181,7 +231,7 @@ pub(super) fn finalize_confirmed_field_commit(
     if info.is_e2e_field {
         commit_field_update(inner, info, token, business, reply_client, control_timeout);
     } else {
-        inner.e2e.lock().confirm_field_value(token, business);
+        inner.book.lock().fields.confirm_value(token, business);
     }
 }
 
@@ -211,11 +261,7 @@ impl ResponseSender {
             // Non-E2E Setter paired with an E2E Notifier must still check Notifier bounds.
             if commit
                 && let Some(field) = self.field_commit.as_ref()
-                && let Some(n_cfg) = field.notifier_e2e.as_ref()
-                && n_cfg
-                    .protection
-                    .validate_business_length(response.payload.len())
-                    .is_err()
+                && field.notifier_length_invalid(response.payload.len())
             {
                 static SETTER_NOTIF_E2E_RATE: someipx_observability::RateLimiter =
                     someipx_observability::RateLimiter::protocol();
@@ -269,90 +315,69 @@ impl ResponseSender {
         }
     }
 
-    /// Submit a confirmed centralized `Command::Reply`, allocating a
-    /// registration-bound `FieldCommitToken` under `field_serial` when this
-    /// reply commits a Field setter update.
-    #[allow(clippy::too_many_arguments)]
-    fn submit_centralized_confirmed_reply(
+    fn prepare_wire_reply(&self, response: MethodResponse) -> Result<ProtectedWireReply, Error> {
+        response.validate()?;
+        self.check_length(&response)?;
+        if self.target.is_none() {
+            return Err(err(ErrorCode::StaleHandle, "response already accepted"));
+        }
+        Ok(self.protect_reply(response))
+    }
+
+    fn take_reply_resources(&mut self) -> ReplyResources {
+        // Hold the reply target alongside budget/handler until ack so
+        // dropping the last external Arc<Client> cannot close IPC early.
+        let target = self.target.take();
+        self.observation.take();
+        let handler = self._handler.take();
+        let budget = self._budget.take();
+        (target, handler, budget)
+    }
+
+    fn submit_centralized_confirmed(
         &self,
         client: &Arc<Client>,
         token: u64,
-        msg_type: u8,
-        rc: u8,
-        wire_prefix: Option<[u8; 8]>,
-        payload: Payload,
-        info: Option<&super::super::e2e::FieldReplyInfo>,
-        owner: Option<&Arc<super::super::Inner>>,
-    ) -> Result<(Option<FieldCommitToken>, super::super::super::Operation), Error> {
+        wire: ProtectedWireReply,
+    ) -> Result<(super::super::super::Operation, Option<FieldCommitContext>), Error> {
+        let (msg_type, rc, wire_prefix, payload, commit, business_value) = wire;
         let command = self.reply_command(true, None, token, msg_type, rc, payload, wire_prefix);
-        if let (Some(info), Some(inner)) = (info, owner) {
-            let _serial = inner.field_serial.lock();
-            let commit_token = inner.e2e.lock().begin_field_commit(
-                info.service,
-                info.accessors,
-                info.registration_id,
-                info.binding_id,
-                info.handle,
-            );
-            let op = client.submit(command)?;
-            if !info.is_e2e_field
-                && let Some(ct) = commit_token
-            {
-                inner.e2e.lock().record_field_submitted(ct);
-            }
-            Ok((commit_token, op))
+        let pending_field = if commit {
+            self.field_commit
+                .as_ref()
+                .zip(business_value)
+                .zip(self.e2e_owner.as_ref())
         } else {
-            Ok((None, client.submit(command)?))
+            None
+        };
+        if let Some(((info, business), weak)) = pending_field
+            && let Some(inner) = weak.upgrade()
+        {
+            let (field_token, op) =
+                submit_with_field_commit(&inner, info, |_| client.submit(command))?;
+            let ctx = field_token.map(|ct| (info.clone(), business, ct, weak.clone()));
+            Ok((op, ctx))
+        } else {
+            Ok((client.submit(command)?, None))
         }
     }
 
-    /// Complete a reply and await local acknowledgement. The SDK reactor owns
-    /// the timer; polling this future requires no caller Tokio runtime.
+    /// Complete a reply. On centralized paths, awaits local daemon
+    /// acknowledgement (the SDK reactor owns the timer so polling requires no
+    /// caller Tokio runtime). On direct paths, validates local cancellation /
+    /// revocation / deadline and writes or enqueues the reply frame directly.
     /// Internal-only return codes are rejected locally with `InvalidMessage`.
     /// Validation or local admission failure leaves this sender available to retry.
     pub async fn respond(&mut self, response: MethodResponse) -> Result<(), Error> {
-        response.validate()?;
-        self.check_length(&response)?;
-        let (msg_type, rc, wire_prefix, payload, commit, business_value) =
-            self.protect_reply(response);
-        let target = self
-            .target
-            .as_ref()
-            .ok_or_else(|| err(ErrorCode::StaleHandle, "response already accepted"))?;
-        let reactor = match target {
-            ReplyTarget::Centralized { client, .. } => client.io_handle()?,
-            #[cfg(unix)]
-            ReplyTarget::Direct(direct) => direct.io_handle()?,
-        };
+        let wire = self.prepare_wire_reply(response)?;
         let control_timeout = self.control_timeout;
-        let task = match target {
+        let task = match self.target.as_ref().expect("checked by prepare_wire_reply") {
             ReplyTarget::Centralized { client, token } => {
-                let field_commit = if commit {
-                    self.field_commit
-                        .clone()
-                        .zip(business_value)
-                        .zip(self.e2e_owner.clone())
-                } else {
-                    None
-                };
-                let owner = field_commit.as_ref().and_then(|(_, weak)| weak.upgrade());
-                let (field_token, operation) = self.submit_centralized_confirmed_reply(
-                    client,
-                    *token,
-                    msg_type,
-                    rc,
-                    wire_prefix,
-                    payload,
-                    field_commit.as_ref().map(|((info, _), _)| info.as_ref()),
-                    owner.as_ref(),
-                )?;
+                let reactor = client.io_handle()?;
                 let reply_client = client.clone();
-                // Hold the reply target alongside budget/handler until ack so
-                // dropping the last external Arc<Client> cannot close IPC early.
-                let target = self.target.take();
-                self.observation.take();
-                let budget = self._budget.take();
-                let handler = self._handler.take();
+                let (operation, field_commit) =
+                    self.submit_centralized_confirmed(&reply_client, *token, wire)?;
+                let resources = self.take_reply_resources();
                 reactor.spawn(async move {
                     let result = tokio::time::timeout(control_timeout, operation)
                         .await
@@ -360,41 +385,24 @@ impl ResponseSender {
                             err(ErrorCode::Timeout, "reply acknowledgement deadline elapsed")
                         })?
                         .map(|_| ());
-                    if result.is_ok()
-                        && let Some(((info, business), weak)) = field_commit
-                        && let Some(inner) = weak.upgrade()
-                        && let Some(ct) = field_token
-                    {
-                        finalize_confirmed_field_commit(
-                            &inner,
-                            &info,
-                            ct,
-                            business,
-                            &reply_client,
-                            control_timeout,
-                        );
-                    }
-                    drop((target, budget, handler));
+                    let result = finish_centralized_field_commit(
+                        result,
+                        field_commit,
+                        &reply_client,
+                        control_timeout,
+                    );
+                    drop(resources);
                     result
                 })
             }
             #[cfg(unix)]
             ReplyTarget::Direct(direct) => {
-                let ack = direct.submit_reply_confirmed(msg_type, rc, wire_prefix, payload)?;
-                let target = self.target.take();
-                self.observation.take();
-                let budget = self._budget.take();
-                let handler = self._handler.take();
-                reactor.spawn(async move {
-                    let result =
-                        tokio::time::timeout(control_timeout, ack)
-                            .await
-                            .map_err(|_| {
-                                err(ErrorCode::Timeout, "reply acknowledgement deadline elapsed")
-                            })?;
-                    drop((target, budget, handler));
-                    result
-                })
+                let (msg_type, rc, wire_prefix, payload, _, _) = wire;
+                let result = direct.send_deferred_reply(msg_type, rc, wire_prefix, payload);
+                if !matches!(&result, Err(e) if e.code == ErrorCode::ResourceExhausted) {
+                    let _resources = self.take_reply_resources();
+                }
+                return result;
             }
         };
         task.await
@@ -406,61 +414,34 @@ impl ResponseSender {
     }
 
     pub fn respond_blocking(&mut self, response: MethodResponse) -> Result<(), Error> {
-        response.validate()?;
-        self.check_length(&response)?;
-        let (msg_type, rc, wire_prefix, payload, commit, business_value) =
-            self.protect_reply(response);
-        let target = self
-            .target
-            .as_ref()
-            .ok_or_else(|| err(ErrorCode::StaleHandle, "response already accepted"))?;
-        let (result, taken_target) = match target {
+        let wire = self.prepare_wire_reply(response)?;
+        let control_timeout = self.control_timeout;
+        match self.target.as_ref().expect("checked by prepare_wire_reply") {
             ReplyTarget::Centralized { client, token } => {
-                let owner = commit
-                    .then(|| self.e2e_owner.as_ref().and_then(|w| w.upgrade()))
-                    .flatten();
-                let (field_token, operation) = self.submit_centralized_confirmed_reply(
-                    client,
-                    *token,
-                    msg_type,
-                    rc,
-                    wire_prefix,
-                    payload,
-                    commit.then_some(self.field_commit.as_deref()).flatten(),
-                    owner.as_ref(),
-                )?;
                 let reply_client = client.clone();
-                let taken = self.target.take();
-                self.observation.take();
-                let result = operation.wait(self.control_timeout).map(|_| ());
-                if result.is_ok()
-                    && commit
-                    && let Some(business) = business_value
-                    && let Some(info) = &self.field_commit
-                    && let Some(inner) = self.e2e_owner.as_ref().and_then(|w| w.upgrade())
-                    && let Some(ct) = field_token
-                {
-                    finalize_confirmed_field_commit(
-                        &inner,
-                        info,
-                        ct,
-                        business,
-                        &reply_client,
-                        self.control_timeout,
-                    );
-                }
-                (result, taken)
+                let (operation, field_commit) =
+                    self.submit_centralized_confirmed(&reply_client, *token, wire)?;
+                let resources = self.take_reply_resources();
+                let result = operation.wait(control_timeout).map(|_| ());
+                let result = finish_centralized_field_commit(
+                    result,
+                    field_commit,
+                    &reply_client,
+                    control_timeout,
+                );
+                drop(resources);
+                result
             }
             #[cfg(unix)]
             ReplyTarget::Direct(direct) => {
-                let ack = direct.submit_reply_confirmed(msg_type, rc, wire_prefix, payload)?;
-                let taken = self.target.take();
-                self.observation.take();
-                (ack.wait(self.control_timeout), taken)
+                let (msg_type, rc, wire_prefix, payload, _, _) = wire;
+                let result = direct.send_deferred_reply(msg_type, rc, wire_prefix, payload);
+                if !matches!(&result, Err(e) if e.code == ErrorCode::ResourceExhausted) {
+                    let _resources = self.take_reply_resources();
+                }
+                result
             }
-        };
-        drop((taken_target, self._handler.take(), self._budget.take()));
-        result
+        }
     }
 
     fn submit_centralized_reply(
@@ -485,64 +466,57 @@ impl ResponseSender {
                 .unwrap_or_else(Instant::now);
             let reply_client = client.clone();
             let control_timeout = self.control_timeout;
-            let is_e2e_field = info.is_e2e_field;
-            let field_owner = weak.upgrade();
-            let _serial = field_owner.as_ref().map(|inner| inner.field_serial.lock());
-            let field_token = field_owner.as_ref().and_then(|inner| {
-                inner.e2e.lock().begin_field_commit(
-                    info.service,
-                    info.accessors,
-                    info.registration_id,
-                    info.binding_id,
-                    info.handle,
+            let command =
+                self.reply_command(true, sdk_failure, token, msg_type, rc, payload, wire_prefix);
+            let make_callback = move |field_token: Option<FieldCommitToken>| {
+                Box::new(
+                    move |_id: u64, result: Result<super::super::Reply, Error>| match result {
+                        Ok(_) => {
+                            if let Some(inner) = weak.upgrade()
+                                && let Some(ct) = field_token
+                            {
+                                finalize_confirmed_field_commit(
+                                    &inner,
+                                    &info,
+                                    ct,
+                                    business,
+                                    &reply_client,
+                                    control_timeout,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            static SETTER_REPLY_RATE: someipx_observability::RateLimiter =
+                                someipx_observability::RateLimiter::protocol();
+                            if let Some(suppressed) = SETTER_REPLY_RATE.check() {
+                                someipx_observability::warn(
+                                    "sdk.publish",
+                                    format_args!(
+                                        "stage=field_setter_reply_failed svc=0x{:04x} inst=0x{:04x} major={} field={} error={:?}{}",
+                                        info.service.service_id,
+                                        info.service.instance_id,
+                                        info.service.major,
+                                        info.handle,
+                                        error.code,
+                                        someipx_observability::Suppressed(suppressed)
+                                    ),
+                                );
+                            }
+                        }
+                    },
                 )
-            });
-            let submitted = client.submit_method(
-                self.reply_command(true, sdk_failure, token, msg_type, rc, payload, wire_prefix),
-                deadline,
-                None,
-                Box::new(move |_id, result| match result {
-                    Ok(_) => {
-                        if let Some(inner) = weak.upgrade()
-                            && let Some(ct) = field_token
-                        {
-                            finalize_confirmed_field_commit(
-                                &inner,
-                                &info,
-                                ct,
-                                business,
-                                &reply_client,
-                                control_timeout,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        static SETTER_REPLY_RATE: someipx_observability::RateLimiter =
-                            someipx_observability::RateLimiter::protocol();
-                        if let Some(suppressed) = SETTER_REPLY_RATE.check() {
-                            someipx_observability::warn(
-                                "sdk.publish",
-                                format_args!(
-                                    "stage=field_setter_reply_failed svc=0x{:04x} inst=0x{:04x} major={} field={} error={:?}{}",
-                                    info.service.service_id,
-                                    info.service.instance_id,
-                                    info.service.major,
-                                    info.handle,
-                                    error.code,
-                                    someipx_observability::Suppressed(suppressed)
-                                ),
-                            );
-                        }
-                    }
-                }),
-            );
-            if submitted.is_ok()
-                && !is_e2e_field
-                && let (Some(inner), Some(ct)) = (field_owner.as_ref(), field_token)
-            {
-                inner.e2e.lock().record_field_submitted(ct);
+            };
+            if let Some(inner) = self.e2e_owner.as_ref().and_then(|w| w.upgrade()) {
+                let info_ref = self.field_commit.as_deref().unwrap();
+                submit_with_field_commit(&inner, info_ref, |ct| {
+                    client.submit_method(command, deadline, None, make_callback(ct))
+                })
+                .map(|_| ())
+            } else {
+                client
+                    .submit_method(command, deadline, None, make_callback(None))
+                    .map(|_| ())
             }
-            submitted.map(|_| ())
         } else {
             client
                 .enqueue(

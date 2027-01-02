@@ -20,17 +20,12 @@ pub(crate) use test_support::{
     flush_stream_job_for_test,
 };
 #[cfg(test)]
-use writer::{
-    AssociationGuard, Binding, SupersededKey, WriteBody, WriteScope, stream_writer,
-    write_stream_job,
-};
+use writer::{AssociationGuard, Binding, WriteBody, WriteScope, stream_writer, write_stream_job};
 #[cfg(test)]
-pub(crate) use writer::{
-    MAX_SUPERSEDED_DOMAIN_BYTES, MAX_WRITER_SUPERSEDED_KEYS, WriteJob, Writer,
-};
+pub(crate) use writer::{WriteJob, Writer};
 
 #[cfg(test)]
-use crate::{context::WorkerContext, endpoint_pool::EndpointPool, stream_send::RcTcpWrite};
+use crate::{context::WorkerContext, endpoint_pool::EndpointPool, stream_send::RcTcpStream};
 #[cfg(test)]
 use codec_reply::{
     encode_send, error, runtime_error_code, try_idle_tcp_response, try_idle_udp_response,
@@ -99,14 +94,17 @@ impl Drop for Reservation {
     }
 }
 
-/// Synchronous liveness flag paired with an async cancellation signal.
+/// Synchronous liveness flag paired with an async cancellation signal and
+/// optional gateway readiness revision counter.
 ///
-/// Clearing the flag immediately invalidates synchronous `valid()` checks and
-/// wakes any parked async writer awaiting `WriteScope::invalidated()`.
+/// Clearing the flag immediately invalidates synchronous `is_alive()` checks,
+/// bumps any attached `GatewayRegistry` readiness revision, and wakes any
+/// parked async writer awaiting `WriteScope::invalidated()`.
 #[derive(Clone)]
 pub(crate) struct LivenessFlag {
     alive: Rc<Cell<bool>>,
     notify: Rc<tokio::sync::Notify>,
+    revision: Rc<std::cell::OnceCell<Rc<Cell<u64>>>>,
 }
 
 impl LivenessFlag {
@@ -114,7 +112,12 @@ impl LivenessFlag {
         Self {
             alive: Rc::new(Cell::new(true)),
             notify: Rc::new(tokio::sync::Notify::new()),
+            revision: Rc::new(std::cell::OnceCell::new()),
         }
+    }
+
+    pub(super) fn attach_revision(&self, revision: &Rc<Cell<u64>>) {
+        let _ = self.revision.set(Rc::clone(revision));
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -123,6 +126,9 @@ impl LivenessFlag {
 
     pub(crate) fn revoke(&self) {
         if self.alive.replace(false) {
+            if let Some(revision) = self.revision.get() {
+                revision.set(revision.get().wrapping_add(1));
+            }
             self.notify.notify_waiters();
         }
     }
@@ -136,18 +142,71 @@ impl LivenessFlag {
     }
 }
 
-/// Failures belong to the precise SD registration periods participating in this
-/// target's transmission. A queued old job never looks up a replacement period.
+/// Concrete participant representing one SD registration period or static
+/// subscriber participating in a target's notification transmission.
+/// A queued old job stays pinned to its exact registration rather than looking
+/// up a replacement period.
 #[derive(Clone)]
-pub struct NotificationFailure {
-    pub valid: Rc<dyn Fn() -> bool>,
-    pub fail: Rc<dyn Fn()>,
-    pub signals: Vec<Rc<tokio::sync::Notify>>,
+pub enum NotificationParticipant {
+    Static,
+    Dynamic {
+        validity: someipx_transport::discovery::SubscriptionValidity,
+        liveness: Vec<LivenessFlag>,
+    },
+    #[cfg(test)]
+    Test {
+        flag: Option<LivenessFlag>,
+        fail_count: Rc<Cell<usize>>,
+    },
 }
 
+impl NotificationParticipant {
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Static => true,
+            Self::Dynamic { validity, liveness } => {
+                validity.is_valid() && liveness.iter().all(LivenessFlag::is_alive)
+            }
+            #[cfg(test)]
+            Self::Test { flag, fail_count } => flag
+                .as_ref()
+                .map_or_else(|| fail_count.get() == 0, LivenessFlag::is_alive),
+        }
+    }
+
+    #[inline]
+    pub fn fail(&self) {
+        match self {
+            Self::Static => {}
+            Self::Dynamic { validity, .. } => validity.fail(),
+            #[cfg(test)]
+            Self::Test { fail_count, .. } => fail_count.set(fail_count.get() + 1),
+        }
+    }
+
+    pub(super) fn for_each_notifier<'a>(&'a self, mut f: impl FnMut(&'a tokio::sync::Notify)) {
+        match self {
+            Self::Static => {}
+            Self::Dynamic { liveness, .. } => {
+                for flag in liveness {
+                    f(&flag.notify);
+                }
+            }
+            #[cfg(test)]
+            Self::Test { flag, .. } => {
+                if let Some(flag) = flag {
+                    f(&flag.notify);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct NotificationTarget {
     pub address: SocketAddr,
-    pub failures: Vec<NotificationFailure>,
+    pub participants: Vec<NotificationParticipant>,
 }
 
 pub(super) fn peer_unreachable(error: &io::Error) -> bool {

@@ -3,8 +3,7 @@
 
 use super::NetworkPublication;
 use crate::Runtime;
-use crate::direct::DirectAttachment;
-use crate::registry::to_proto_service;
+use crate::registry::as_service_ref;
 use someipx_ipc::*;
 use someipx_protocol::id::{DomainServiceKey, EventgroupDemandPeriod, SubscriptionPeriod};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,7 +70,7 @@ impl Runtime {
         self.shards[shard_idx]
             .lock()
             .registry
-            .service_subscription_period(&to_proto_service(service))
+            .service_subscription_period(as_service_ref(service))
     }
 
     /// Authoritative continuous Eventgroup demand periods for a remote service,
@@ -86,7 +85,7 @@ impl Runtime {
         self.shards[shard_idx]
             .lock()
             .registry
-            .service_group_demand_periods(&to_proto_service(service))
+            .service_group_demand_periods(as_service_ref(service))
     }
 
     /// Authoritative continuous demand period for one `(service, group)`.
@@ -99,7 +98,7 @@ impl Runtime {
         self.shards[shard_idx]
             .lock()
             .registry
-            .eventgroup_demand_period(&to_proto_service(service), group)
+            .eventgroup_demand_period(as_service_ref(service), group)
     }
 
     pub fn used_services(&self) -> Vec<(ServiceKey, u64)> {
@@ -158,23 +157,16 @@ impl Runtime {
 
     pub async fn resume_domain_on_owner(&self, domain: String) -> Result<(), Error> {
         self.on_owner(self.shard_for_domain(&domain), 0, move |rt| {
-            let (_, plans) = rt.resume_domain(&domain);
-            for plan in plans {
-                let pair = plan.socket_pair();
-                rt.finish_direct_attachment(plan, pair);
-            }
+            let _ = rt.resume_domain(&domain);
         })
         .await
     }
 
-    pub fn resume_domain(&self, domain: &str) -> (bool, Vec<DirectAttachment>) {
+    pub fn resume_domain(&self, domain: &str) -> bool {
         let shard_idx = self.shard_for_domain(domain);
-        let mut attachments = Vec::new();
-        let changed =
-            self.shards[shard_idx]
-                .lock()
-                .resume_domain(&self.global, domain, &mut attachments);
-        (changed, attachments)
+        self.shards[shard_idx]
+            .lock()
+            .resume_domain(&self.global, domain)
     }
 
     pub fn is_domain_paused(&self, domain: &str) -> bool {
@@ -193,7 +185,7 @@ impl Runtime {
         let shard_idx = self.shard_for_domain(domain);
         self.shards[shard_idx]
             .lock()
-            .set_sd_domain_active(domain, active);
+            .set_sd_domain_active(&self.global, domain, active);
     }
 
     pub fn forget_domain(&self, domain: &str) {
@@ -287,13 +279,34 @@ impl Runtime {
     /// Synchronize authoritative normalized Event-to-Eventgroup mappings from
     /// the daemon's effective configuration into every domain shard's
     /// `ServiceRegistry`, reconciling live subscriptions' group sets and
-    /// continuous demand periods under the shard registry budget.
+    /// continuous demand periods atomically.
     pub fn sync_effective_event_groups(
         &self,
         effective: &someipx_config::EffectiveConfig,
     ) -> Result<(), Error> {
         let mut by_shard: Vec<BTreeMap<DomainServiceKey, BTreeMap<u16, BTreeSet<u16>>>> =
             vec![BTreeMap::new(); self.shards.len()];
+        let mut network_domains_by_shard: Vec<BTreeSet<String>> =
+            vec![BTreeSet::new(); self.shards.len()];
+        let mut static_subs_by_shard: Vec<BTreeSet<DomainServiceKey>> =
+            vec![BTreeSet::new(); self.shards.len()];
+        for domain in effective.domains.values() {
+            if domain.discovery.is_some() {
+                let shard_idx = self.shard_for_domain(&domain.name);
+                network_domains_by_shard[shard_idx].insert(domain.name.clone());
+            }
+        }
+        for service in effective.services.values() {
+            if !service.static_subscribers.is_empty() {
+                let shard_idx = self.shard_for_domain(&service.contract.domain);
+                static_subs_by_shard[shard_idx].insert(DomainServiceKey::new(
+                    &service.contract.domain,
+                    service.contract.service_id,
+                    service.contract.instance_id,
+                    service.contract.major,
+                ));
+            }
+        }
         for contract in effective
             .remote_services
             .values()
@@ -315,31 +328,33 @@ impl Runtime {
                     .extend(ev.groups.iter().copied());
             }
         }
-        let mut first_error = None;
-        for (shard_idx, mapping) in by_shard.into_iter().enumerate() {
-            if let Err(err) = self.control(shard_idx, move |rt| {
-                rt.shards[shard_idx]
-                    .lock()
-                    .sync_effective_event_groups(&rt.global, mapping)
-            })? && first_error.is_none()
-            {
-                first_error = Some(err);
-            }
+        for (shard_idx, ((mapping, network_domains), static_subs)) in by_shard
+            .into_iter()
+            .zip(network_domains_by_shard)
+            .zip(static_subs_by_shard)
+            .enumerate()
+        {
+            self.control(shard_idx, move |rt| {
+                rt.shards[shard_idx].lock().sync_effective_event_groups(
+                    &rt.global,
+                    mapping,
+                    network_domains,
+                    static_subs,
+                );
+            })?;
         }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
-    /// Check whether a service's local offer is currently available (for diagnostics/tests).
+    /// Read the currently cached Field value for `handle` (for diagnostics/tests).
     #[cfg(test)]
     pub(crate) fn field_payload_value(&self, handle: u64) -> Option<Payload> {
         let shard_idx = crate::shard::decode_shard_id(handle, self.shards.len())?;
         self.shards[shard_idx]
             .lock()
-            .field_payloads
-            .get(&handle)
+            .registry
+            .meta(someipx_protocol::id::HandleId(handle))
+            .and_then(|m| m.field_payload.as_deref())
             .and_then(|p| p.value.clone())
     }
 }

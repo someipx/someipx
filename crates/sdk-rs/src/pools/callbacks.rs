@@ -7,14 +7,103 @@ use super::{SdkThreadRole, ThreadStartHook, invoke_thread_start_hook};
 use parking_lot::{Condvar, Mutex};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::JoinHandle,
 };
 
-pub(in crate::engine::application) type CallbackReservation = (
-    tokio::sync::OwnedSemaphorePermit,
-    tokio::sync::OwnedSemaphorePermit,
-);
+/// Lock-free atomic slot/byte capacity budget without Tokio semaphore waiter-list overhead.
+#[derive(Debug)]
+pub(in crate::engine) struct AtomicBudget {
+    available: AtomicUsize,
+}
+
+impl AtomicBudget {
+    pub(in crate::engine) fn new(initial: usize) -> Arc<Self> {
+        Arc::new(Self {
+            available: AtomicUsize::new(initial),
+        })
+    }
+
+    #[inline]
+    pub(in crate::engine) fn available_permits(&self) -> usize {
+        self.available.load(Ordering::Acquire)
+    }
+
+    /// Try to acquire `amount` units atomically. On failure returns the
+    /// `available` count observed by the failed CAS for exact diagnostics.
+    #[inline]
+    pub(in crate::engine) fn try_acquire(
+        self: &Arc<Self>,
+        amount: usize,
+    ) -> Result<BudgetPermit, usize> {
+        if amount == 0 {
+            return Ok(BudgetPermit {
+                budget: None,
+                amount: 0,
+            });
+        }
+        self.available
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+                avail.checked_sub(amount)
+            })
+            .map(|_| BudgetPermit {
+                budget: Some(Arc::clone(self)),
+                amount,
+            })
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn try_acquire_many_owned(
+        self: Arc<Self>,
+        amount: u32,
+    ) -> Result<BudgetPermit, ()> {
+        self.try_acquire(amount as usize).map_err(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn add_permits(&self, extra: usize) {
+        self.available.fetch_add(extra, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::engine) struct BudgetPermit {
+    budget: Option<Arc<AtomicBudget>>,
+    amount: usize,
+}
+
+impl BudgetPermit {
+    pub(in crate::engine::application) fn split(&mut self, n: usize) -> Option<Self> {
+        if n > self.amount {
+            return None;
+        }
+        self.amount -= n;
+        Some(Self {
+            budget: if n == 0 { None } else { self.budget.clone() },
+            amount: n,
+        })
+    }
+}
+
+impl Drop for BudgetPermit {
+    #[inline]
+    fn drop(&mut self) {
+        if self.amount != 0
+            && let Some(budget) = &self.budget
+        {
+            budget.available.fetch_add(self.amount, Ordering::AcqRel);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::engine::application) struct CallbackReservation {
+    _slot: BudgetPermit,
+    _bytes: BudgetPermit,
+}
 
 type SerialQueue = Mutex<HashMap<usize, VecDeque<Job>>>;
 
@@ -22,9 +111,7 @@ pub(in crate::engine::application) struct Job {
     serial: usize,
     queue: Weak<SerialQueue>,
     pub(in crate::engine::application) action: Box<dyn FnOnce() + Send>,
-    pub(in crate::engine::application) after: Option<Box<dyn FnOnce() + Send>>,
-    _slot: tokio::sync::OwnedSemaphorePermit,
-    _bytes: tokio::sync::OwnedSemaphorePermit,
+    _reservation: Option<CallbackReservation>,
 }
 
 fn take_next_serial(serial: &SerialQueue, key: usize) -> Option<Job> {
@@ -81,9 +168,7 @@ fn run_callback_worker(
                 serial,
                 queue,
                 action,
-                after,
-                _slot,
-                _bytes,
+                _reservation,
             } = job;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).is_err() {
                 static CB_PANIC_RATE: someipx_observability::RateLimiter =
@@ -98,29 +183,11 @@ fn run_callback_worker(
                     );
                 }
             }
-            drop((_slot, _bytes));
+            drop(_reservation);
             burst += 1;
             let next = queue
                 .upgrade()
                 .and_then(|serial_map| take_next_serial(&serial_map, serial));
-            // Notify waiters only after the job's budget permits are
-            // returned and an idle serial key is cleared so a woken
-            // caller immediately observes the idle lane.
-            if let Some(after) = after
-                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(after)).is_err()
-            {
-                static CB_AFTER_PANIC_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = CB_AFTER_PANIC_RATE.check() {
-                    someipx_observability::error(
-                        "sdk.callback",
-                        format_args!(
-                            "reason=panic stage=after worker={kind}{}",
-                            someipx_observability::Suppressed(suppressed)
-                        ),
-                    );
-                }
-            }
             if let Some(next) = next {
                 if burst < MAX_SERIAL_BURST {
                     job = next;
@@ -238,6 +305,26 @@ impl ThreadCallbacks {
         self.push_locked(state, job);
     }
 
+    /// Run a single-shot terminal diagnostic callback (such as `data_loss`)
+    /// directly on this worker pool with a 1-slot bypass (no lane capacity lock).
+    pub(in crate::engine::application) fn enqueue_bypass(
+        &self,
+        action: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let job = Job {
+            serial: 0,
+            queue: Weak::new(),
+            action: Box::new(action),
+            _reservation: None,
+        };
+        let state = self.state.lock();
+        if state.closed || state.threads.is_empty() {
+            return false;
+        }
+        self.push_locked(state, job);
+        true
+    }
+
     fn push_locked(&self, mut state: parking_lot::MutexGuard<'_, ReadyState>, job: Job) {
         if let Some(index) = state.idle.pop() {
             state.assigned[index] = Some(job);
@@ -320,11 +407,10 @@ pub(in crate::engine::application) struct Callbacks {
     slots_limit: usize,
     incoming_bytes_limit: usize,
     result_bytes_limit: usize,
-    pub(in crate::engine::application) loss_slots: Arc<tokio::sync::Semaphore>,
-    pub(in crate::engine::application) incoming_slots: Arc<tokio::sync::Semaphore>,
-    pub(in crate::engine::application) incoming_bytes: Arc<tokio::sync::Semaphore>,
-    pub(in crate::engine) slots: Arc<tokio::sync::Semaphore>,
-    pub(in crate::engine) bytes: Arc<tokio::sync::Semaphore>,
+    pub(in crate::engine::application) incoming_slots: Arc<AtomicBudget>,
+    pub(in crate::engine::application) incoming_bytes: Arc<AtomicBudget>,
+    pub(in crate::engine) slots: Arc<AtomicBudget>,
+    pub(in crate::engine) bytes: Arc<AtomicBudget>,
 }
 
 impl Callbacks {
@@ -335,11 +421,10 @@ impl Callbacks {
             slots_limit: CALLBACK_SLOTS,
             incoming_bytes_limit: CALLBACK_INCOMING_BYTES,
             result_bytes_limit: CALLBACK_RESULT_BYTES,
-            loss_slots: Arc::new(tokio::sync::Semaphore::new(CALLBACK_SLOTS)),
-            incoming_slots: Arc::new(tokio::sync::Semaphore::new(CALLBACK_SLOTS)),
-            incoming_bytes: Arc::new(tokio::sync::Semaphore::new(CALLBACK_INCOMING_BYTES)),
-            slots: Arc::new(tokio::sync::Semaphore::new(CALLBACK_SLOTS)),
-            bytes: Arc::new(tokio::sync::Semaphore::new(CALLBACK_RESULT_BYTES)),
+            incoming_slots: AtomicBudget::new(CALLBACK_SLOTS),
+            incoming_bytes: AtomicBudget::new(CALLBACK_INCOMING_BYTES),
+            slots: AtomicBudget::new(CALLBACK_SLOTS),
+            bytes: AtomicBudget::new(CALLBACK_RESULT_BYTES),
         })
     }
 
@@ -355,11 +440,10 @@ impl Callbacks {
             slots_limit: slots,
             incoming_bytes_limit: bytes,
             result_bytes_limit: bytes,
-            loss_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
-            incoming_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
-            incoming_bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
-            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
-            bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
+            incoming_slots: AtomicBudget::new(slots),
+            incoming_bytes: AtomicBudget::new(bytes),
+            slots: AtomicBudget::new(slots),
+            bytes: AtomicBudget::new(bytes),
         })
     }
 
@@ -372,62 +456,41 @@ impl Callbacks {
         &self,
         bytes: usize,
     ) -> Result<CallbackReservation, Error> {
-        let slot = self.slots.clone().try_acquire_owned().map_err(|_| {
+        let slot = self.slots.try_acquire(1).map_err(|_| {
             resource_error(ResourceCause::ItemsExhausted, "callback capacity exhausted")
         })?;
-        let bytes = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(u32::try_from(bytes).map_err(|_| {
-                resource_error(
-                    ResourceCause::SingleItemTooLarge,
-                    "callback byte budget exhausted",
-                )
-            })?)
-            .map_err(|_| {
-                let cause = if bytes > self.result_bytes_limit {
-                    ResourceCause::SingleItemTooLarge
-                } else {
-                    ResourceCause::BytesExhausted
-                };
-                resource_error(cause, "callback byte budget exhausted")
-            })?;
-        Ok((slot, bytes))
+        let bytes = self.bytes.try_acquire(bytes).map_err(|_| {
+            let cause = if bytes > self.result_bytes_limit {
+                ResourceCause::SingleItemTooLarge
+            } else {
+                ResourceCause::BytesExhausted
+            };
+            resource_error(cause, "callback byte budget exhausted")
+        })?;
+        Ok(CallbackReservation {
+            _slot: slot,
+            _bytes: bytes,
+        })
     }
 
     pub(in crate::engine::application) fn reserve_result_bytes(
         &self,
         response_bytes: usize,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, IncomingLimit> {
-        let bytes_u32 = u32::try_from(response_bytes).map_err(|_| IncomingLimit {
-            kind: ResourceKind::CallbackResultBytes,
-            cause: ResourceCause::SingleItemTooLarge,
-            used: self
-                .result_bytes_limit
-                .saturating_sub(self.bytes.available_permits()) as u64,
-            limit: self.result_bytes_limit as u64,
-            requested: response_bytes as u64,
-        })?;
-        self.bytes
-            .clone()
-            .try_acquire_many_owned(bytes_u32)
-            .map_err(|_| {
-                let cause = if response_bytes > self.result_bytes_limit {
-                    ResourceCause::SingleItemTooLarge
-                } else {
-                    ResourceCause::BytesExhausted
-                };
-                IncomingLimit {
-                    kind: ResourceKind::CallbackResultBytes,
-                    cause,
-                    used: self
-                        .result_bytes_limit
-                        .saturating_sub(self.bytes.available_permits())
-                        as u64,
-                    limit: self.result_bytes_limit as u64,
-                    requested: response_bytes as u64,
-                }
-            })
+    ) -> Result<BudgetPermit, IncomingLimit> {
+        self.bytes.try_acquire(response_bytes).map_err(|avail| {
+            let cause = if response_bytes > self.result_bytes_limit {
+                ResourceCause::SingleItemTooLarge
+            } else {
+                ResourceCause::BytesExhausted
+            };
+            IncomingLimit {
+                kind: ResourceKind::CallbackResultBytes,
+                cause,
+                used: self.result_bytes_limit.saturating_sub(avail) as u64,
+                limit: self.result_bytes_limit as u64,
+                requested: response_bytes as u64,
+            }
+        })
     }
 
     pub(in crate::engine::application) fn charge_result_bytes(
@@ -435,7 +498,7 @@ impl Callbacks {
         result: Result<Reply, Error>,
     ) -> (
         Result<Reply, Error>,
-        Option<tokio::sync::OwnedSemaphorePermit>,
+        Option<BudgetPermit>,
         Option<IncomingLimit>,
     ) {
         let response_bytes = match &result {
@@ -480,30 +543,11 @@ impl Callbacks {
         }
     }
 
-    pub(in crate::engine::application) fn reserve_loss(
-        &self,
-    ) -> Result<CallbackReservation, Error> {
-        let slot = self.loss_slots.clone().try_acquire_owned().map_err(|_| {
-            resource_error(
-                ResourceCause::ItemsExhausted,
-                "application diagnostic slots exhausted",
-            )
-        })?;
-        let bytes = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(256)
-            .map_err(|_| {
-                resource_error(ResourceCause::BytesExhausted, "diagnostic bytes exhausted")
-            })?;
-        Ok((slot, bytes))
-    }
-
     pub(in crate::engine::application) fn reserve_incoming(
         &self,
         bytes: usize,
     ) -> Result<CallbackReservation, Error> {
-        self.reserve_incoming_slots(1, bytes).map_err(|limit| {
+        let (slot, bytes) = self.reserve_incoming_slots(1, bytes).map_err(|limit| {
             resource_error(
                 limit.cause,
                 if limit.cause == ResourceCause::ItemsExhausted {
@@ -512,6 +556,10 @@ impl Callbacks {
                     "incoming callback bytes exhausted"
                 },
             )
+        })?;
+        Ok(CallbackReservation {
+            _slot: slot,
+            _bytes: bytes,
         })
     }
 
@@ -537,67 +585,47 @@ impl Callbacks {
             });
         };
         let (mut slots, mut bytes) = self.reserve_incoming_slots(2, bytes)?;
-        let response = (
-            slots.split(1).unwrap(),
-            bytes.split(CALLBACK_PAYLOAD_OVERHEAD).unwrap(),
-        );
-        Ok(((slots, bytes), response))
+        let response = CallbackReservation {
+            _slot: slots.split(1).unwrap(),
+            _bytes: bytes.split(CALLBACK_PAYLOAD_OVERHEAD).unwrap(),
+        };
+        let invocation = CallbackReservation {
+            _slot: slots,
+            _bytes: bytes,
+        };
+        Ok((invocation, response))
     }
 
     fn reserve_incoming_slots(
         &self,
-        slots: u32,
+        slots: usize,
         bytes: usize,
-    ) -> Result<CallbackReservation, IncomingLimit> {
+    ) -> Result<(BudgetPermit, BudgetPermit), IncomingLimit> {
         let slot = self
             .incoming_slots
-            .clone()
-            .try_acquire_many_owned(slots)
-            .map_err(|_| IncomingLimit {
+            .try_acquire(slots)
+            .map_err(|avail| IncomingLimit {
                 kind: ResourceKind::CallbackIncomingSlots,
                 cause: ResourceCause::ItemsExhausted,
-                used: self
-                    .slots_limit
-                    .saturating_sub(self.incoming_slots.available_permits())
-                    as u64,
+                used: self.slots_limit.saturating_sub(avail) as u64,
                 limit: self.slots_limit as u64,
                 requested: slots as u64,
             })?;
-        let bytes_u32 = u32::try_from(bytes).map_err(|_| IncomingLimit {
-            kind: ResourceKind::CallbackIncomingBytes,
-            cause: ResourceCause::SingleItemTooLarge,
-            used: self
-                .incoming_bytes_limit
-                .saturating_sub(self.incoming_bytes.available_permits()) as u64,
-            limit: self.incoming_bytes_limit as u64,
-            requested: bytes as u64,
-        })?;
         let bytes = self
             .incoming_bytes
-            .clone()
-            .try_acquire_many_owned(bytes_u32)
-            .map_err(|_| {
-                let cause = if bytes > self.incoming_bytes_limit {
+            .try_acquire(bytes)
+            .map_err(|avail| IncomingLimit {
+                kind: ResourceKind::CallbackIncomingBytes,
+                cause: if bytes > self.incoming_bytes_limit {
                     ResourceCause::SingleItemTooLarge
                 } else {
                     ResourceCause::BytesExhausted
-                };
-                IncomingLimit {
-                    kind: ResourceKind::CallbackIncomingBytes,
-                    cause,
-                    used: self
-                        .incoming_bytes_limit
-                        .saturating_sub(self.incoming_bytes.available_permits())
-                        as u64,
-                    limit: self.incoming_bytes_limit as u64,
-                    requested: bytes as u64,
-                }
+                },
+                used: self.incoming_bytes_limit.saturating_sub(avail) as u64,
+                limit: self.incoming_bytes_limit as u64,
+                requested: bytes as u64,
             })?;
         Ok((slot, bytes))
-    }
-
-    pub(in crate::engine::application) fn serial_busy(&self, key: usize) -> bool {
-        self.serial.lock().contains_key(&key)
     }
 
     pub(in crate::engine::application) fn enqueue(
@@ -606,38 +634,11 @@ impl Callbacks {
         reservation: CallbackReservation,
         action: impl FnOnce() + Send + 'static,
     ) -> bool {
-        self.enqueue_job(serial_key, reservation, Box::new(action), None)
-    }
-
-    pub(in crate::engine::application) fn enqueue_with_after(
-        &self,
-        serial_key: usize,
-        reservation: CallbackReservation,
-        action: impl FnOnce() + Send + 'static,
-        after: impl FnOnce() + Send + 'static,
-    ) -> bool {
-        self.enqueue_job(
-            serial_key,
-            reservation,
-            Box::new(action),
-            Some(Box::new(after)),
-        )
-    }
-
-    fn enqueue_job(
-        &self,
-        serial_key: usize,
-        reservation: CallbackReservation,
-        action: Box<dyn FnOnce() + Send>,
-        after: Option<Box<dyn FnOnce() + Send>>,
-    ) -> bool {
         let job = Job {
             serial: serial_key,
             queue: Arc::downgrade(&self.serial),
-            action,
-            after,
-            _slot: reservation.0,
-            _bytes: reservation.1,
+            action: Box::new(action),
+            _reservation: Some(reservation),
         };
         // Admit both the first job and continuations under the shutdown lock.
         // A rejected first job must never leave an orphaned serial queue.

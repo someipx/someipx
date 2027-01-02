@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -153,25 +154,393 @@ class ResponseBuilder {
   sx_response* raw_;
 };
 
+namespace detail {
+
+struct ServiceKey {
+  uint16_t service_id;
+  uint16_t instance_id;
+  uint8_t major;
+  uint32_t minor;
+
+  static ServiceKey from(sx_service_id s) noexcept {
+    return ServiceKey{s.service_id, s.instance_id, s.major, s.minor};
+  }
+
+  bool operator<(const ServiceKey& o) const noexcept {
+    if (service_id != o.service_id) return service_id < o.service_id;
+    if (instance_id != o.instance_id) return instance_id < o.instance_id;
+    if (major != o.major) return major < o.major;
+    return minor < o.minor;
+  }
+};
+
+struct RequestHandlerKey {
+  ServiceKey service;
+  uint32_t method;
+
+  bool operator<(const RequestHandlerKey& o) const noexcept {
+    if (service < o.service) return true;
+    if (o.service < service) return false;
+    return method < o.method;
+  }
+};
+
+struct FieldKey {
+  ServiceKey service;
+  uint8_t has_getter;
+  uint8_t has_setter;
+  uint8_t has_notifier;
+  uint16_t getter;
+  uint16_t setter;
+  uint16_t notifier;
+
+  static FieldKey from(sx_service_id s, sx_field_accessors a) noexcept {
+    return FieldKey{
+        ServiceKey::from(s),
+        static_cast<uint8_t>(a.has_getter != 0 ? 1 : 0),
+        static_cast<uint8_t>(a.has_setter != 0 ? 1 : 0),
+        static_cast<uint8_t>(a.has_notifier != 0 ? 1 : 0),
+        a.has_getter != 0 ? a.getter : static_cast<uint16_t>(0),
+        a.has_setter != 0 ? a.setter : static_cast<uint16_t>(0),
+        a.has_notifier != 0 ? a.notifier : static_cast<uint16_t>(0),
+    };
+  }
+
+  bool operator<(const FieldKey& o) const noexcept {
+    if (service < o.service) return true;
+    if (o.service < service) return false;
+    if (has_getter != o.has_getter) return has_getter < o.has_getter;
+    if (has_setter != o.has_setter) return has_setter < o.has_setter;
+    if (has_notifier != o.has_notifier) return has_notifier < o.has_notifier;
+    if (getter != o.getter) return getter < o.getter;
+    if (setter != o.setter) return setter < o.setter;
+    return notifier < o.notifier;
+  }
+};
+
+struct TokenMemberKey {
+  uintptr_t token;
+  uint16_t member;
+
+  static TokenMemberKey from(sx_service_token* t, uint16_t m) noexcept {
+    return TokenMemberKey{reinterpret_cast<uintptr_t>(t), m};
+  }
+
+  bool operator<(const TokenMemberKey& o) const noexcept {
+    if (token != o.token) return token < o.token;
+    return member < o.member;
+  }
+};
+
+struct CallbackNode {
+  std::unique_ptr<CallbackNode> next;
+  virtual ~CallbackNode() = default;
+};
+
+struct CallbackRegistry {
+  std::mutex mu;
+  // Active handlers whose C unregister API confirms zero in-flight callbacks
+  // before returning SX_OK (destroyed immediately on successful unregister).
+  std::map<RequestHandlerKey, std::unique_ptr<CallbackNode>> request_handlers;
+  std::map<FieldKey, std::unique_ptr<CallbackNode>> field_setters;
+  std::map<TokenMemberKey, std::unique_ptr<CallbackNode>> result_handlers;
+  // Token-scoped subscriptions and retired unsubscribed handlers; reclaimed
+  // together when `sx_app_drain_service_callbacks` confirms drain, or moved to
+  // `app_retired` if released without draining (avoiding pointer-reuse ABA).
+  std::map<TokenMemberKey, std::unique_ptr<CallbackNode>> subscriptions;
+  std::map<uintptr_t, std::unique_ptr<CallbackNode>> token_retired;
+  // Watches and data-loss handlers whose C stop/replace calls do not drain
+  // in-flight callbacks (`someipx.h` requires context to live until `deinit`).
+  std::map<sx_watch_id, std::unique_ptr<CallbackNode>> watches;
+  std::unique_ptr<CallbackNode> data_loss;
+  std::unique_ptr<CallbackNode> app_retired;
+  std::unordered_set<CallbackNode*> oneshot;
+
+  static void push_chain(std::unique_ptr<CallbackNode>& head,
+                         std::unique_ptr<CallbackNode> node) noexcept {
+    if (!node) {
+      return;
+    }
+    node->next = std::move(head);
+    head = std::move(node);
+  }
+
+  static void splice_chain(std::unique_ptr<CallbackNode>& dst,
+                           std::unique_ptr<CallbackNode> src) noexcept {
+    while (src) {
+      auto next = std::move(src->next);
+      push_chain(dst, std::move(src));
+      src = std::move(next);
+    }
+  }
+
+  static void destroy_chain(std::unique_ptr<CallbackNode> head) noexcept {
+    while (head) {
+      auto next = std::move(head->next);
+      head.reset();
+      head = std::move(next);
+    }
+  }
+
+  void track_oneshot(CallbackNode* node) {
+    std::lock_guard<std::mutex> lock(mu);
+    oneshot.insert(node);
+  }
+
+  bool detach_oneshot(CallbackNode* node) noexcept {
+    std::lock_guard<std::mutex> lock(mu);
+    return oneshot.erase(node) > 0;
+  }
+
+  void set_data_loss(std::unique_ptr<CallbackNode> node) noexcept {
+    std::lock_guard<std::mutex> lock(mu);
+    push_chain(app_retired, std::move(data_loss));
+    data_loss = std::move(node);
+  }
+
+  void insert_request_handler(RequestHandlerKey key,
+                              std::unique_ptr<CallbackNode> node) {
+    std::unique_ptr<CallbackNode> replaced;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      auto& slot = request_handlers[key];
+      replaced = std::move(slot);
+      slot = std::move(node);
+    }
+    destroy_chain(std::move(replaced));
+  }
+
+  void erase_request_handler(RequestHandlerKey key) noexcept {
+    std::unique_ptr<CallbackNode> removed;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      auto it = request_handlers.find(key);
+      if (it != request_handlers.end()) {
+        removed = std::move(it->second);
+        request_handlers.erase(it);
+      }
+    }
+    destroy_chain(std::move(removed));
+  }
+
+  void insert_field_setter(FieldKey key, std::unique_ptr<CallbackNode> node) {
+    std::unique_ptr<CallbackNode> replaced;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      auto& slot = field_setters[key];
+      replaced = std::move(slot);
+      slot = std::move(node);
+    }
+    destroy_chain(std::move(replaced));
+  }
+
+  void erase_field_setter(FieldKey key) noexcept {
+    std::unique_ptr<CallbackNode> removed;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      auto it = field_setters.find(key);
+      if (it != field_setters.end()) {
+        removed = std::move(it->second);
+        field_setters.erase(it);
+      }
+    }
+    destroy_chain(std::move(removed));
+  }
+
+  void insert_result_handler(sx_service_token* token, uint16_t method,
+                             std::unique_ptr<CallbackNode> node) {
+    std::unique_ptr<CallbackNode> replaced;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      auto& slot = result_handlers[TokenMemberKey::from(token, method)];
+      replaced = std::move(slot);
+      slot = std::move(node);
+    }
+    destroy_chain(std::move(replaced));
+  }
+
+  void erase_result_handler(sx_service_token* token, uint16_t method) noexcept {
+    std::unique_ptr<CallbackNode> removed;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      auto it = result_handlers.find(TokenMemberKey::from(token, method));
+      if (it != result_handlers.end()) {
+        removed = std::move(it->second);
+        result_handlers.erase(it);
+      }
+    }
+    destroy_chain(std::move(removed));
+  }
+
+  void insert_subscription(sx_service_token* token, uint16_t event,
+                           std::unique_ptr<CallbackNode> node) {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto tok = reinterpret_cast<uintptr_t>(token);
+    // Pre-create the per-token retired bucket so `noexcept` unsubscribe never
+    // needs to allocate a map node.
+    auto& retired_head = token_retired[tok];
+    auto& slot = subscriptions[TokenMemberKey{tok, event}];
+    if (slot) {
+      push_chain(retired_head, std::move(slot));
+    }
+    slot = std::move(node);
+  }
+
+  void retire_subscription(sx_service_token* token, uint16_t event) noexcept {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto tok = reinterpret_cast<uintptr_t>(token);
+    auto it = subscriptions.find(TokenMemberKey{tok, event});
+    if (it == subscriptions.end()) {
+      return;
+    }
+    auto node = std::move(it->second);
+    subscriptions.erase(it);
+    auto rit = token_retired.find(tok);
+    if (rit != token_retired.end()) {
+      push_chain(rit->second, std::move(node));
+    } else {
+      push_chain(app_retired, std::move(node));
+    }
+  }
+
+  void insert_watch(sx_watch_id id, std::unique_ptr<CallbackNode> node) {
+    std::lock_guard<std::mutex> lock(mu);
+    auto& slot = watches[id];
+    if (slot) {
+      push_chain(app_retired, std::move(slot));
+    }
+    slot = std::move(node);
+  }
+
+  void retire_watch(sx_watch_id id) noexcept {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = watches.find(id);
+    if (it != watches.end()) {
+      push_chain(app_retired, std::move(it->second));
+      watches.erase(it);
+    }
+  }
+
+  void reclaim_token(sx_service_token* token) noexcept {
+    std::unique_ptr<CallbackNode> trash;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      extract_token_nodes_locked(reinterpret_cast<uintptr_t>(token), trash);
+    }
+    destroy_chain(std::move(trash));
+  }
+
+  void retire_token(sx_service_token* token) noexcept {
+    std::lock_guard<std::mutex> lock(mu);
+    extract_token_nodes_locked(reinterpret_cast<uintptr_t>(token), app_retired);
+  }
+
+  void clear() noexcept {
+    std::map<RequestHandlerKey, std::unique_ptr<CallbackNode>> rh;
+    std::map<FieldKey, std::unique_ptr<CallbackNode>> fs;
+    std::map<TokenMemberKey, std::unique_ptr<CallbackNode>> mr;
+    std::map<TokenMemberKey, std::unique_ptr<CallbackNode>> subs;
+    std::map<uintptr_t, std::unique_ptr<CallbackNode>> tr;
+    std::map<sx_watch_id, std::unique_ptr<CallbackNode>> ws;
+    std::unique_ptr<CallbackNode> dl;
+    std::unique_ptr<CallbackNode> ar;
+    std::unordered_set<CallbackNode*> os;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      rh.swap(request_handlers);
+      fs.swap(field_setters);
+      mr.swap(result_handlers);
+      subs.swap(subscriptions);
+      tr.swap(token_retired);
+      ws.swap(watches);
+      dl = std::move(data_loss);
+      ar = std::move(app_retired);
+      os.swap(oneshot);
+    }
+    rh.clear();
+    fs.clear();
+    mr.clear();
+    subs.clear();
+    for (auto& kv : tr) {
+      destroy_chain(std::move(kv.second));
+    }
+    tr.clear();
+    ws.clear();
+    destroy_chain(std::move(dl));
+    destroy_chain(std::move(ar));
+    for (CallbackNode* node : os) {
+      delete node;
+    }
+  }
+
+  ~CallbackRegistry() { clear(); }
+
+ private:
+  void extract_token_nodes_locked(uintptr_t tok,
+                                  std::unique_ptr<CallbackNode>& dst) noexcept {
+    auto extract_range =
+        [&](std::map<TokenMemberKey, std::unique_ptr<CallbackNode>>& map) {
+          auto it = map.lower_bound(TokenMemberKey{tok, 0});
+          while (it != map.end() && it->first.token == tok) {
+            push_chain(dst, std::move(it->second));
+            it = map.erase(it);
+          }
+        };
+    extract_range(subscriptions);
+    extract_range(result_handlers);
+    auto rit = token_retired.find(tok);
+    if (rit != token_retired.end()) {
+      splice_chain(dst, std::move(rit->second));
+      token_retired.erase(rit);
+    }
+  }
+};
+
+template <typename Fn>
+struct PersistentBox final : CallbackNode {
+  Fn fn;
+  explicit PersistentBox(Fn f) : fn(std::move(f)) {}
+};
+
+struct SubscribeBox final : CallbackNode {
+  std::function<void(const sx_event_notification&)> on_event;
+  std::function<void(const sx_subscription_status&)> on_status;
+  SubscribeBox(std::function<void(const sx_event_notification&)> ev,
+               std::function<void(const sx_subscription_status&)> st)
+      : on_event(std::move(ev)), on_status(std::move(st)) {}
+};
+
+template <typename Fn>
+struct OneShotBox final : CallbackNode {
+  CallbackRegistry* registry;
+  Fn fn;
+  OneShotBox(CallbackRegistry* reg, Fn f) : registry(reg), fn(std::move(f)) {}
+};
+
+}  // namespace detail
+
 /// Move-only RAII wrapper for an owned or retained `sx_service_token`.
 /// Must be destroyed (or explicitly released) before its owning `Application`.
 class ServiceToken {
  public:
   ServiceToken() noexcept = default;
-  ServiceToken(sx_app* app, sx_service_token* token) noexcept
-      : app_(app), token_(token) {}
+  ServiceToken(sx_app* app, sx_service_token* token,
+               std::weak_ptr<detail::CallbackRegistry> registry = {}) noexcept
+      : app_(app), token_(token), registry_(std::move(registry)) {}
 
   ServiceToken(const ServiceToken&) = delete;
   ServiceToken& operator=(const ServiceToken&) = delete;
 
   ServiceToken(ServiceToken&& other) noexcept
       : app_(std::exchange(other.app_, nullptr)),
-        token_(std::exchange(other.token_, nullptr)) {}
+        token_(std::exchange(other.token_, nullptr)),
+        registry_(std::move(other.registry_)) {}
   ServiceToken& operator=(ServiceToken&& other) noexcept {
     if (this != &other) {
       (void)release();
       app_ = std::exchange(other.app_, nullptr);
       token_ = std::exchange(other.token_, nullptr);
+      registry_ = std::move(other.registry_);
     }
     return *this;
   }
@@ -186,8 +555,14 @@ class ServiceToken {
     if (!valid()) {
       return SX_ALREADY_RELEASED;
     }
-    return static_cast<sx_result>(
+    const auto rc = static_cast<sx_result>(
         sx_app_drain_service_callbacks(app_, token_, timeout_ms));
+    if (rc == SX_OK) {
+      if (auto reg = registry_.lock()) {
+        reg->reclaim_token(token_);
+      }
+    }
+    return rc;
   }
 
   Result<sx_method_path_status> method_path(uint16_t method) const noexcept {
@@ -222,20 +597,29 @@ class ServiceToken {
     }
     sx_app* a = std::exchange(app_, nullptr);
     sx_service_token* t = std::exchange(token_, nullptr);
-    return static_cast<sx_result>(sx_app_release_service(a, t));
+    auto reg_weak = std::move(registry_);
+    const auto rc = static_cast<sx_result>(sx_app_release_service(a, t));
+    if (rc == SX_OK) {
+      if (auto reg = reg_weak.lock()) {
+        reg->retire_token(t);
+      }
+    }
+    return rc;
   }
 
  private:
   sx_app* app_ = nullptr;
   sx_service_token* token_ = nullptr;
+  std::weak_ptr<detail::CallbackRegistry> registry_;
 };
 
 /// Move-only RAII guard for a `watch_service` registration.
 class WatchGuard {
  public:
   WatchGuard() noexcept = default;
-  WatchGuard(sx_app* app, sx_watch_id id) noexcept
-      : app_(app), id_(id), active_(true) {}
+  WatchGuard(sx_app* app, sx_watch_id id,
+             std::weak_ptr<detail::CallbackRegistry> registry = {}) noexcept
+      : app_(app), id_(id), active_(true), registry_(std::move(registry)) {}
 
   WatchGuard(const WatchGuard&) = delete;
   WatchGuard& operator=(const WatchGuard&) = delete;
@@ -243,13 +627,15 @@ class WatchGuard {
   WatchGuard(WatchGuard&& other) noexcept
       : app_(std::exchange(other.app_, nullptr)),
         id_(std::exchange(other.id_, 0)),
-        active_(std::exchange(other.active_, false)) {}
+        active_(std::exchange(other.active_, false)),
+        registry_(std::move(other.registry_)) {}
   WatchGuard& operator=(WatchGuard&& other) noexcept {
     if (this != &other) {
       (void)stop();
       app_ = std::exchange(other.app_, nullptr);
       id_ = std::exchange(other.id_, 0);
       active_ = std::exchange(other.active_, false);
+      registry_ = std::move(other.registry_);
     }
     return *this;
   }
@@ -266,13 +652,21 @@ class WatchGuard {
     active_ = false;
     sx_app* a = std::exchange(app_, nullptr);
     sx_watch_id w = std::exchange(id_, 0);
-    return static_cast<sx_result>(sx_app_stop_watch_service(a, w));
+    auto reg_weak = std::move(registry_);
+    const auto rc = static_cast<sx_result>(sx_app_stop_watch_service(a, w));
+    if (rc == SX_OK) {
+      if (auto reg = reg_weak.lock()) {
+        reg->retire_watch(w);
+      }
+    }
+    return rc;
   }
 
  private:
   sx_app* app_ = nullptr;
   sx_watch_id id_ = 0;
   bool active_ = false;
+  std::weak_ptr<detail::CallbackRegistry> registry_;
 };
 
 /// Move-only RAII guard for an active event subscription on a `ServiceToken`.
@@ -280,9 +674,14 @@ class WatchGuard {
 class SubscriptionGuard {
  public:
   SubscriptionGuard() noexcept = default;
-  SubscriptionGuard(sx_app* app, sx_service_token* token,
-                    uint16_t event) noexcept
-      : app_(app), token_(token), event_(event), active_(true) {}
+  SubscriptionGuard(
+      sx_app* app, sx_service_token* token, uint16_t event,
+      std::weak_ptr<detail::CallbackRegistry> registry = {}) noexcept
+      : app_(app),
+        token_(token),
+        event_(event),
+        active_(true),
+        registry_(std::move(registry)) {}
 
   SubscriptionGuard(const SubscriptionGuard&) = delete;
   SubscriptionGuard& operator=(const SubscriptionGuard&) = delete;
@@ -291,7 +690,8 @@ class SubscriptionGuard {
       : app_(std::exchange(other.app_, nullptr)),
         token_(std::exchange(other.token_, nullptr)),
         event_(std::exchange(other.event_, 0)),
-        active_(std::exchange(other.active_, false)) {}
+        active_(std::exchange(other.active_, false)),
+        registry_(std::move(other.registry_)) {}
   SubscriptionGuard& operator=(SubscriptionGuard&& other) noexcept {
     if (this != &other) {
       (void)unsubscribe();
@@ -299,6 +699,7 @@ class SubscriptionGuard {
       token_ = std::exchange(other.token_, nullptr);
       event_ = std::exchange(other.event_, 0);
       active_ = std::exchange(other.active_, false);
+      registry_ = std::move(other.registry_);
     }
     return *this;
   }
@@ -325,7 +726,14 @@ class SubscriptionGuard {
     sx_app* a = std::exchange(app_, nullptr);
     sx_service_token* t = std::exchange(token_, nullptr);
     uint16_t e = std::exchange(event_, 0);
-    return static_cast<sx_result>(sx_app_unsubscribe(a, t, e));
+    auto reg_weak = std::move(registry_);
+    const auto rc = static_cast<sx_result>(sx_app_unsubscribe(a, t, e));
+    if (rc == SX_OK) {
+      if (auto reg = reg_weak.lock()) {
+        reg->retire_subscription(t, e);
+      }
+    }
+    return rc;
   }
 
  private:
@@ -333,77 +741,8 @@ class SubscriptionGuard {
   sx_service_token* token_ = nullptr;
   uint16_t event_ = 0;
   bool active_ = false;
+  std::weak_ptr<detail::CallbackRegistry> registry_;
 };
-
-namespace detail {
-
-struct CallbackNode {
-  virtual ~CallbackNode() = default;
-};
-
-struct CallbackRegistry {
-  std::mutex mu;
-  std::vector<std::unique_ptr<CallbackNode>> persistent;
-  std::unordered_set<CallbackNode*> oneshot;
-
-  void track_oneshot(CallbackNode* node) {
-    std::lock_guard<std::mutex> lock(mu);
-    oneshot.insert(node);
-  }
-
-  bool detach_oneshot(CallbackNode* node) {
-    std::lock_guard<std::mutex> lock(mu);
-    return oneshot.erase(node) > 0;
-  }
-
-  template <typename T, typename... Args>
-  T* add_persistent(Args&&... args) {
-    auto ptr = std::make_unique<T>(std::forward<Args>(args)...);
-    T* raw = ptr.get();
-    std::lock_guard<std::mutex> lock(mu);
-    persistent.push_back(std::move(ptr));
-    return raw;
-  }
-
-  void clear() {
-    std::vector<std::unique_ptr<CallbackNode>> p;
-    std::unordered_set<CallbackNode*> o;
-    {
-      std::lock_guard<std::mutex> lock(mu);
-      p.swap(persistent);
-      o.swap(oneshot);
-    }
-    p.clear();
-    for (CallbackNode* node : o) {
-      delete node;
-    }
-  }
-
-  ~CallbackRegistry() { clear(); }
-};
-
-template <typename Fn>
-struct PersistentBox final : CallbackNode {
-  Fn fn;
-  explicit PersistentBox(Fn f) : fn(std::move(f)) {}
-};
-
-struct SubscribeBox final : CallbackNode {
-  std::function<void(const sx_event_notification&)> on_event;
-  std::function<void(const sx_subscription_status&)> on_status;
-  SubscribeBox(std::function<void(const sx_event_notification&)> ev,
-               std::function<void(const sx_subscription_status&)> st)
-      : on_event(std::move(ev)), on_status(std::move(st)) {}
-};
-
-template <typename Fn>
-struct OneShotBox final : CallbackNode {
-  CallbackRegistry* registry;
-  Fn fn;
-  OneShotBox(CallbackRegistry* reg, Fn f) : registry(reg), fn(std::move(f)) {}
-};
-
-}  // namespace detail
 
 /// Move-only RAII wrapper for a connected `sx_app` instance.
 ///
@@ -511,13 +850,17 @@ class Application {
           sx_app_set_data_loss_handler(app_, nullptr, nullptr));
     }
     using Box = detail::PersistentBox<DataLossCallback>;
-    Box* box = registry_->add_persistent<Box>(std::move(handler));
-    return static_cast<sx_result>(sx_app_set_data_loss_handler(
+    auto box = std::make_unique<Box>(std::move(handler));
+    const auto rc = static_cast<sx_result>(sx_app_set_data_loss_handler(
         app_,
         [](void* user, uint64_t lost) {
           static_cast<Box*>(user)->fn(lost);
         },
-        box));
+        box.get()));
+    if (rc == SX_OK) {
+      registry_->set_data_loss(std::move(box));
+    }
+    return rc;
   }
 
   sx_result register_request_handler(sx_service_id service, uint32_t method,
@@ -529,14 +872,20 @@ class Application {
       return SX_INVALID_ARGUMENT;
     }
     using Box = detail::PersistentBox<RequestCallback>;
-    Box* box = registry_->add_persistent<Box>(std::move(handler));
-    return static_cast<sx_result>(sx_app_register_request_handler(
+    auto box = std::make_unique<Box>(std::move(handler));
+    const auto rc = static_cast<sx_result>(sx_app_register_request_handler(
         app_, service, method,
         [](void* user, const sx_app_request* req, sx_response* resp) {
           ResponseBuilder builder(resp);
           static_cast<Box*>(user)->fn(*req, builder);
         },
-        box));
+        box.get()));
+    if (rc == SX_OK) {
+      registry_->insert_request_handler(
+          detail::RequestHandlerKey{detail::ServiceKey::from(service), method},
+          std::move(box));
+    }
+    return rc;
   }
 
   sx_result unregister_request_handler(sx_service_id service,
@@ -544,8 +893,13 @@ class Application {
     if (!app_) {
       return SX_ALREADY_RELEASED;
     }
-    return static_cast<sx_result>(
+    const auto rc = static_cast<sx_result>(
         sx_app_unregister_request_handler(app_, service, method));
+    if (rc == SX_OK && registry_) {
+      registry_->erase_request_handler(
+          detail::RequestHandlerKey{detail::ServiceKey::from(service), method});
+    }
+    return rc;
   }
 
   sx_result register_field(sx_service_id service, sx_field_accessors accessors,
@@ -554,21 +908,27 @@ class Application {
     if (!app_) {
       return SX_ALREADY_RELEASED;
     }
+    using Box = detail::PersistentBox<RequestCallback>;
+    std::unique_ptr<Box> box;
     sx_request_handler c_setter = nullptr;
     void* user = nullptr;
     if (setter) {
-      using Box = detail::PersistentBox<RequestCallback>;
-      Box* box = registry_->add_persistent<Box>(std::move(setter));
+      box = std::make_unique<Box>(std::move(setter));
       c_setter = [](void* u, const sx_app_request* req, sx_response* resp) {
         ResponseBuilder builder(resp);
         static_cast<Box*>(u)->fn(*req, builder);
       };
-      user = box;
+      user = box.get();
     }
-    return static_cast<sx_result>(sx_app_register_field(
+    const auto rc = static_cast<sx_result>(sx_app_register_field(
         app_, service, accessors, initial.has_value() ? 1 : 0,
         initial ? initial->data() : nullptr, initial ? initial->size() : 0,
         c_setter, user));
+    if (rc == SX_OK && box) {
+      registry_->insert_field_setter(detail::FieldKey::from(service, accessors),
+                                     std::move(box));
+    }
+    return rc;
   }
 
   sx_result unregister_field(sx_service_id service,
@@ -576,8 +936,12 @@ class Application {
     if (!app_) {
       return SX_ALREADY_RELEASED;
     }
-    return static_cast<sx_result>(
+    const auto rc = static_cast<sx_result>(
         sx_app_unregister_field(app_, service, accessors));
+    if (rc == SX_OK && registry_) {
+      registry_->erase_field_setter(detail::FieldKey::from(service, accessors));
+    }
+    return rc;
   }
 
   sx_result offer_service(sx_service_id service) noexcept {
@@ -663,18 +1027,19 @@ class Application {
       return Result<WatchGuard>::err(SX_INVALID_ARGUMENT);
     }
     using Box = detail::PersistentBox<AvailabilityCallback>;
-    Box* box = registry_->add_persistent<Box>(std::move(handler));
+    auto box = std::make_unique<Box>(std::move(handler));
     sx_watch_id watch_id = 0;
     const auto rc = static_cast<sx_result>(sx_app_watch_service(
         app_, match,
         [](void* user, const sx_service_availability* avail) {
           static_cast<Box*>(user)->fn(*avail);
         },
-        box, &watch_id));
+        box.get(), &watch_id));
     if (rc != SX_OK) {
       return Result<WatchGuard>::err(rc);
     }
-    return Result<WatchGuard>::ok(WatchGuard(app_, watch_id));
+    registry_->insert_watch(watch_id, std::move(box));
+    return Result<WatchGuard>::ok(WatchGuard(app_, watch_id, registry_));
   }
 
   Result<ServiceToken> resolve_service(sx_service_match match,
@@ -688,7 +1053,7 @@ class Application {
     if (rc != SX_OK) {
       return Result<ServiceToken>::err(rc);
     }
-    return Result<ServiceToken>::ok(ServiceToken(app_, out));
+    return Result<ServiceToken>::ok(ServiceToken(app_, out, registry_));
   }
 
   Result<ServiceToken> retain_service_token(
@@ -702,7 +1067,7 @@ class Application {
     if (rc != SX_OK) {
       return Result<ServiceToken>::err(rc);
     }
-    return Result<ServiceToken>::ok(ServiceToken(app_, out));
+    return Result<ServiceToken>::ok(ServiceToken(app_, out, registry_));
   }
 
   Result<uint64_t> call(const ServiceToken& token, uint16_t method,
@@ -825,13 +1190,17 @@ class Application {
       return SX_INVALID_ARGUMENT;
     }
     using Box = detail::PersistentBox<MethodResultCallback>;
-    Box* box = registry_->add_persistent<Box>(std::move(handler));
-    return static_cast<sx_result>(sx_app_register_method_result_handler(
+    auto box = std::make_unique<Box>(std::move(handler));
+    const auto rc = static_cast<sx_result>(sx_app_register_method_result_handler(
         app_, token.raw(), method,
         [](void* user, const sx_app_result* res) {
           static_cast<Box*>(user)->fn(*res);
         },
-        box));
+        box.get()));
+    if (rc == SX_OK) {
+      registry_->insert_result_handler(token.raw(), method, std::move(box));
+    }
+    return rc;
   }
 
   sx_result unregister_method_result_handler(const ServiceToken& token,
@@ -839,8 +1208,12 @@ class Application {
     if (!app_ || !token.valid()) {
       return SX_ALREADY_RELEASED;
     }
-    return static_cast<sx_result>(
+    const auto rc = static_cast<sx_result>(
         sx_app_unregister_method_result_handler(app_, token.raw(), method));
+    if (rc == SX_OK && registry_) {
+      registry_->erase_result_handler(token.raw(), method);
+    }
+    return rc;
   }
 
   sx_result cancel_request(uint64_t request_id) noexcept {
@@ -859,8 +1232,8 @@ class Application {
     if (!on_event) {
       return Result<SubscriptionGuard>::err(SX_INVALID_ARGUMENT);
     }
-    auto* box = registry_->add_persistent<detail::SubscribeBox>(
-        std::move(on_event), std::move(on_status));
+    auto box = std::make_unique<detail::SubscribeBox>(std::move(on_event),
+                                                      std::move(on_status));
     const auto rc = static_cast<sx_result>(sx_app_subscribe(
         app_, token.raw(), event,
         [](void* user, const sx_event_notification* ev) {
@@ -872,12 +1245,13 @@ class Application {
             b->on_status(*st);
           }
         },
-        box));
+        box.get()));
     if (rc != SX_OK) {
       return Result<SubscriptionGuard>::err(rc);
     }
+    registry_->insert_subscription(token.raw(), event, std::move(box));
     return Result<SubscriptionGuard>::ok(
-        SubscriptionGuard(app_, token.raw(), event));
+        SubscriptionGuard(app_, token.raw(), event, registry_));
   }
 
  private:

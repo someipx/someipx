@@ -317,15 +317,15 @@ notifier = 0x8010
         caller["centralized_memory_bytes"]
     );
     assert!(capacity["centralized_calls_bytes_used"].as_u64().unwrap() > 32768);
-    assert!(capacity["registry_bytes_used"].as_u64().unwrap() > 0);
+    assert!(capacity["registrations_used"].as_u64().unwrap() > 0);
     assert_eq!(slots.available_permits(), CALLBACK_SLOTS - 2);
     assert_eq!(
         bytes.available_permits(),
         CALLBACK_RESULT_BYTES - 65536 - 512 - 2 * 256
     );
     eprintln!(
-        "mixed hold registry={} centralized={} field={} results={}",
-        capacity["registry_bytes_used"],
+        "mixed hold registrations={} centralized={} field={} results={}",
+        capacity["registrations_used"],
         capacity["centralized_calls_bytes_used"],
         provider["retained_field_bytes"],
         CALLBACK_RESULT_BYTES - bytes.available_permits()
@@ -474,7 +474,7 @@ notifier = 0x8010
             panic!("expected Snapshot reply");
         };
         if snap["applications"] == 1 && snap["resources"] == 0 && snap["pending_calls"] == 0 {
-            assert_eq!(snap["capacity"]["registry_bytes_used"], 0);
+            assert_eq!(snap["capacity"]["registrations_used"], 0);
             assert_eq!(snap["capacity"]["centralized_calls_bytes_used"], 0);
             assert_eq!(snap["network_publication_queue"], 0);
             assert_eq!(snap["direct"]["active_grants"], 0);

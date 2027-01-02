@@ -156,10 +156,9 @@ fn try_direct_udp_write(
             stream_offset: 0,
         };
     };
-    let mut packet = [0u8; 1416];
-    let total = 16 + message.payload.len();
-    packet[..16].copy_from_slice(&encoded_header);
-    packet[16..total].copy_from_slice(&message.payload);
+    let packet = crate::stream_send::SmallDatagramBuf::encode(&encoded_header, &message.payload);
+    let wire = packet.as_slice();
+    let total = wire.len();
     // Capture the send timestamp immediately before the non-blocking transmit
     // syscall so an offloaded receiver on another CPU core cannot observe the
     // peer's reply with a monotonic timestamp earlier than `written_at`.
@@ -170,7 +169,7 @@ fn try_direct_udp_write(
             .send(Err(failure(io::ErrorKind::TimedOut, "request deadline")));
         return DirectWriteOutcome::Handled;
     }
-    match udp.try_send(&packet[..total]) {
+    match udp.try_send(wire) {
         Ok(n) if n == total => {
             #[cfg(test)]
             udp.stats.direct_sends.set(udp.stats.direct_sends.get() + 1);
@@ -271,7 +270,13 @@ fn try_direct_tcp_write(
     } else {
         &parts[..]
     };
-    match tcp.try_write_vectored(active) {
+    let write_result = loop {
+        match tcp.try_write_vectored(active) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
+    match write_result {
         Ok(n) if n == total => {
             let sent_fine = fine_from_instant(origin, Instant::now());
             record_direct_completion(

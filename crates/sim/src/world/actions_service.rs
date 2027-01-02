@@ -902,7 +902,7 @@ impl IntegratedWorld {
                 "cancel_call",
                 "cancelled",
             )?;
-        } else if let Some((gen_id, direct_op)) = self.direct_ops.remove(&op_label) {
+        } else if let Some((grant_id, direct_op)) = self.direct_ops.remove(&op_label) {
             let _ = self.ecu_a.direct_submit.cancel_call(direct_op, self.now());
             self.oracle
                 .check_call_terminal(
@@ -925,7 +925,7 @@ impl IntegratedWorld {
                 .map_err(WorldFailure::Oracle)?;
             self.record_trace(
                 "ecu-a",
-                format!("direct:op={op_label}:gen={gen_id}"),
+                format!("direct:op={op_label}:grant={grant_id}"),
                 "cancel_direct",
                 "cancelled",
             )?;

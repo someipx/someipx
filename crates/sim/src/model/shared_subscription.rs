@@ -4,7 +4,7 @@
 use super::{ModelReport, ModelViolation, TerminalKindReport, run_bfs_prefix};
 use someipx_protocol::id::{
     DomainServiceKey, EventgroupDemandPeriod, HandleId, ProviderTransport, RemoteInterestPeriod,
-    SdSubscriptionAttempt, SdSubscriptionGeneration, SessionId, SubscriptionPeriod,
+    SdAttemptId, SessionId, SubscriptionPeriod,
 };
 use someipx_protocol::sd::{SdSubscriptionAttemptState, SubscriptionState as SdSubState};
 use someipx_protocol::service::{ServiceRegistry, SessionRole, SubscriptionStatus};
@@ -31,17 +31,18 @@ struct SharedSubWorld {
     /// True iff `SampleEvB` arrived while neither G1 nor G2 was active yet (so it entered
     /// the pre-ACK buffer under `admitted_g1` and `admitted_g2`).
     sample_buffered_pre_ack: bool,
-    sample_admitted_g1: Option<(u64, u64)>,
-    sample_admitted_g2: Option<(u64, u64)>,
+    sample_admitted_g1: Option<u64>,
+    sample_admitted_g2: Option<u64>,
     sample_flushed: bool,
     attempt_replaced: bool,
     g1_acked: bool,
     g2_acked: bool,
-    gen_g1: u64,
-    gen_g2: u64,
+    sub_g1: u64,
+    sub_g2: u64,
     dp_g1: EventgroupDemandPeriod,
     dp_g2: EventgroupDemandPeriod,
     attempt_g1: u64,
+    next_attempt: u64,
     pre_ack_admitted_handles: BTreeSet<HandleId>,
     flushed_recipients: BTreeSet<HandleId>,
     live_delivered_recipients: BTreeSet<HandleId>,
@@ -60,14 +61,14 @@ struct SharedSubKey {
     c2_reentered: bool,
     sample_arrived: bool,
     sample_buffered_pre_ack: bool,
-    sample_admitted_g1: Option<(u64, u64)>,
-    sample_admitted_g2: Option<(u64, u64)>,
+    sample_admitted_g1: Option<u64>,
+    sample_admitted_g2: Option<u64>,
     sample_flushed: bool,
     attempt_replaced: bool,
     g1_acked: bool,
     g2_acked: bool,
-    gen_g1: u64,
-    gen_g2: u64,
+    sub_g1: u64,
+    sub_g2: u64,
     attempt_g1: u64,
     pending_count: usize,
     active_groups: BTreeSet<u16>,
@@ -162,9 +163,9 @@ fn init_shared_sub(
     ledger.bind_dynamic_group(
         1,
         dp[&1],
-        SdSubscriptionGeneration(1),
+        SdAttemptId(1),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(1),
             pre_ack_eligible: true,
         }),
         &mut cactions,
@@ -172,9 +173,9 @@ fn init_shared_sub(
     ledger.bind_dynamic_group(
         2,
         dp[&2],
-        SdSubscriptionGeneration(2),
+        SdAttemptId(2),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(2),
             pre_ack_eligible: true,
         }),
         &mut cactions,
@@ -201,11 +202,12 @@ fn init_shared_sub(
         attempt_replaced: false,
         g1_acked: false,
         g2_acked: false,
-        gen_g1: 1,
-        gen_g2: 2,
+        sub_g1: 1,
+        sub_g2: 2,
         dp_g1: dp[&1],
         dp_g2: dp[&2],
         attempt_g1: 1,
+        next_attempt: 2,
         pre_ack_admitted_handles: BTreeSet::new(),
         flushed_recipients: BTreeSet::new(),
         live_delivered_recipients: BTreeSet::new(),
@@ -277,13 +279,14 @@ impl SharedSubWorld {
             SharedSubStep::C2ReenterH3 => self.apply_c2_reenter(reg, dom, members),
             SharedSubStep::ReplaceAttemptG1 => {
                 self.attempt_replaced = true;
-                self.attempt_g1 += 1;
+                self.next_attempt += 1;
+                self.attempt_g1 = self.next_attempt;
                 let mut ca = Vec::new();
                 self.ledger.sync_group_attempt(
                     1,
-                    SdSubscriptionGeneration(self.gen_g1),
+                    SdAttemptId(self.sub_g1),
                     Some(SdSubscriptionAttemptState {
-                        attempt: SdSubscriptionAttempt(self.attempt_g1),
+                        attempt: SdAttemptId(self.attempt_g1),
                         pre_ack_eligible: true,
                     }),
                     &mut ca,
@@ -294,7 +297,6 @@ impl SharedSubWorld {
                 self.apply_group_ack(
                     members,
                     1,
-                    self.gen_g1,
                     self.attempt_g1,
                     self.sample_admitted_g1,
                     inject_drop_flush,
@@ -302,12 +304,11 @@ impl SharedSubWorld {
             }
             SharedSubStep::AckG2 => {
                 self.g2_acked = true;
-                // Even if G1 attempt was replaced, G2 (gen_g2, attempt=1) STILL covers evB!
+                // Even if G1 attempt was replaced, G2 (`sub_g2`) STILL covers evB!
                 self.apply_group_ack(
                     members,
                     2,
-                    self.gen_g2,
-                    1,
+                    self.sub_g2,
                     self.sample_admitted_g2,
                     inject_drop_flush,
                 );
@@ -334,8 +335,8 @@ impl SharedSubWorld {
             }
         } else if self.ledger.pending_sample_count() > 0 {
             self.sample_buffered_pre_ack = true;
-            self.sample_admitted_g1 = Some((self.gen_g1, self.attempt_g1));
-            self.sample_admitted_g2 = Some((self.gen_g2, 1));
+            self.sample_admitted_g1 = Some(self.attempt_g1);
+            self.sample_admitted_g2 = Some(self.sub_g2);
             self.pre_ack_admitted_handles = live;
         } else {
             // Neither group active and both groups pre_ack_eligible -> MUST buffer!
@@ -381,15 +382,16 @@ impl SharedSubWorld {
         // generation for the fresh demand period.
         if dp[&1] != self.dp_g1 {
             self.dp_g1 = dp[&1];
-            self.gen_g1 = self.gen_g1.max(self.gen_g2) + 1;
-            self.attempt_g1 = 1;
+            self.next_attempt += 1;
+            self.sub_g1 = self.next_attempt;
+            self.attempt_g1 = self.next_attempt;
             self.g1_acked = false;
             self.ledger.bind_dynamic_group(
                 1,
                 self.dp_g1,
-                SdSubscriptionGeneration(self.gen_g1),
+                SdAttemptId(self.sub_g1),
                 Some(SdSubscriptionAttemptState {
-                    attempt: SdSubscriptionAttempt(1),
+                    attempt: SdAttemptId(self.attempt_g1),
                     pre_ack_eligible: true,
                 }),
                 &mut ca,
@@ -397,14 +399,15 @@ impl SharedSubWorld {
         }
         if dp[&2] != self.dp_g2 {
             self.dp_g2 = dp[&2];
-            self.gen_g2 = self.gen_g1.max(self.gen_g2) + 1;
+            self.next_attempt += 1;
+            self.sub_g2 = self.next_attempt;
             self.g2_acked = false;
             self.ledger.bind_dynamic_group(
                 2,
                 self.dp_g2,
-                SdSubscriptionGeneration(self.gen_g2),
+                SdAttemptId(self.sub_g2),
                 Some(SdSubscriptionAttemptState {
-                    attempt: SdSubscriptionAttempt(1),
+                    attempt: SdAttemptId(self.sub_g2),
                     pre_ack_eligible: true,
                 }),
                 &mut ca,
@@ -416,9 +419,8 @@ impl SharedSubWorld {
         &mut self,
         members: &[EventMemberSpec],
         group: u16,
-        gen_id: u64,
         attempt: u64,
-        sample_admitted: Option<(u64, u64)>,
+        sample_admitted: Option<u64>,
         inject_drop_flush: bool,
     ) {
         let live = self.live_handles();
@@ -426,8 +428,7 @@ impl SharedSubWorld {
         let applied = self.ledger.on_sd_subscription_state(
             members,
             group,
-            SdSubscriptionGeneration(gen_id),
-            SdSubscriptionAttempt(attempt),
+            SdAttemptId(attempt),
             SdSubState::Active,
             &live,
             &mut ca,
@@ -460,7 +461,7 @@ impl SharedSubWorld {
         }
         let expected_flush: BTreeSet<HandleId> = if self.sample_buffered_pre_ack
             && !self.sample_flushed
-            && sample_admitted == Some((gen_id, attempt))
+            && sample_admitted == Some(attempt)
         {
             self.pre_ack_admitted_handles
                 .intersection(&live)
@@ -491,8 +492,8 @@ impl SharedSubWorld {
             attempt_replaced: self.attempt_replaced,
             g1_acked: self.g1_acked,
             g2_acked: self.g2_acked,
-            gen_g1: self.gen_g1,
-            gen_g2: self.gen_g2,
+            sub_g1: self.sub_g1,
+            sub_g2: self.sub_g2,
             attempt_g1: self.attempt_g1,
             pending_count: self.ledger.pending_sample_count(),
             active_groups: self.ledger.active_groups().clone(),

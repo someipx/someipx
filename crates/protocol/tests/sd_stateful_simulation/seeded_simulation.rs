@@ -79,7 +79,6 @@ fn run_seeded_sd_simulation(seed: u64, steps: usize, tie_order: TieOrder) -> Tra
     let mut active_queries: BTreeSet<(u16, u16, u8, u32)> = BTreeSet::new();
     let mut remote_offer_deadlines: BTreeMap<ServiceKey, (SocketAddr, u64)> = BTreeMap::new();
     let mut wanted_groups: BTreeMap<(ServiceKey, u16), (SocketAddr, u8)> = BTreeMap::new();
-    let mut last_completed_tx: Option<TransmitId> = None;
     let mut assailant_cursor = 20_000u32;
 
     for (p_idx, peer) in active_peers.iter_mut().enumerate() {
@@ -391,43 +390,22 @@ fn run_seeded_sd_simulation(seed: u64, steps: usize, tie_order: TieOrder) -> Tra
                 wanted_groups.retain(|_, (owner, _)| *owner != peer_ip);
             }
             82..=85 => {
-                // Inject transmit pressure: WouldBlock, hard failure, and stale/duplicate TransmitId completion.
+                // Inject transmit pressure: WouldBlock or hard failure.
                 let now = host.now();
-                if let Ok(Some(attempt)) = host.machine.prepare_transmit(now) {
-                    if rng.bool_pct(50) {
-                        let commit = host
-                            .machine
-                            .complete_transmit(attempt.id, TransmitOutcome::WouldBlock, now)
-                            .unwrap();
+                if rng.bool_pct(50) {
+                    if let Ok(Some(commit)) = host
+                        .machine
+                        .flush_next(now, |_, _| TransmitOutcome::WouldBlock)
+                    {
                         assert_eq!(commit, TransmitCommit::Deferred);
-                    } else {
-                        let commit = host
-                            .machine
-                            .complete_transmit(
-                                attempt.id,
-                                TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable),
-                                now,
-                            )
-                            .unwrap();
-                        assert!(matches!(
-                            commit,
-                            TransmitCommit::ReplyBackedOff | TransmitCommit::Dropped
-                        ));
                     }
-                    // Duplicate completion on same TransmitId must always be ignored!
-                    assert_eq!(
-                        host.machine
-                            .complete_transmit(attempt.id, TransmitOutcome::Sent, now)
-                            .unwrap(),
-                        TransmitCommit::IgnoredStale
-                    );
-                } else if let Some(stale_id) = last_completed_tx {
-                    assert_eq!(
-                        host.machine
-                            .complete_transmit(stale_id, TransmitOutcome::Sent, now)
-                            .unwrap(),
-                        TransmitCommit::IgnoredStale
-                    );
+                } else if let Ok(Some(commit)) = host.machine.flush_next(now, |_, _| {
+                    TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable)
+                }) {
+                    assert!(matches!(
+                        commit,
+                        TransmitCommit::ReplyBackedOff | TransmitCommit::Dropped
+                    ));
                 }
             }
             86..=89 => {
@@ -455,7 +433,7 @@ fn run_seeded_sd_simulation(seed: u64, steps: usize, tie_order: TieOrder) -> Tra
         }
 
         // Drain frames already sent during this step first (preserving exact send order),
-        // then tick and flush any newly queued transmits while recording last TransmitId.
+        // then tick and flush any newly queued transmits.
         let now = host.now();
         for (target, raw) in host.sent.drain(..) {
             let (_, ses, pkt) = verifier.verify_frame(target, &raw);
@@ -470,16 +448,16 @@ fn run_seeded_sd_simulation(seed: u64, steps: usize, tie_order: TieOrder) -> Tra
             });
         }
         let _ = host.machine.tick(now, &mut host.sampler);
-        while let Ok(Some(attempt)) = host.machine.prepare_transmit(now) {
-            let target = attempt.target;
-            let bytes = attempt.bytes;
-            let id = attempt.id;
-            let commit = host
-                .machine
-                .complete_transmit(id, TransmitOutcome::Sent, now)
-                .unwrap();
+        loop {
+            let mut captured = None;
+            let Ok(Some(commit)) = host.machine.flush_next(now, |target, bytes| {
+                captured = Some((target, bytes.to_vec()));
+                TransmitOutcome::Sent
+            }) else {
+                break;
+            };
             assert_eq!(commit, TransmitCommit::Sent);
-            last_completed_tx = Some(id);
+            let (target, bytes) = captured.unwrap();
             let (_, ses, pkt) = verifier.verify_frame(target, &bytes);
             trace.record(TraceEntry {
                 step,

@@ -136,9 +136,9 @@ notifier=32769
                 receiver.ledger.bind_dynamic_group(
                     1,
                     g1_dp,
-                    SdSubscriptionGeneration(1),
+                    SdAttemptId(1),
                     Some(SdSubscriptionAttemptState {
-                        attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                        attempt: SdAttemptId(1),
                         pre_ack_eligible: true,
                     }),
                     &mut acts,
@@ -146,8 +146,7 @@ notifier=32769
                 receiver.ledger.on_sd_subscription_state(
                     &specs,
                     1,
-                    SdSubscriptionGeneration(1),
-                    someipx_protocol::id::SdSubscriptionAttempt(1),
+                    SdAttemptId(1),
                     WireState::Active,
                     &BTreeSet::from([HandleId(sub1)]),
                     &mut acts,
@@ -220,8 +219,7 @@ notifier=32769
                 &SdEvent::Subscription {
                     key: wire(&key),
                     group: 1,
-                    generation: SdSubscriptionGeneration(1),
-                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                    attempt: SdAttemptId(1),
                     state: WireState::Active,
                 },
             );
@@ -289,21 +287,17 @@ notifier=32769
                     &mut sampler,
                 )
                 .unwrap();
-            if let Some(attempt) = machine.prepare_transmit(MonoTime::ZERO).unwrap() {
-                machine
-                    .complete_transmit(
-                        attempt.id,
-                        someipx_protocol::sd::TransmitOutcome::Sent,
-                        MonoTime::ZERO,
-                    )
-                    .unwrap();
-            }
+            let _ = machine
+                .flush_next(MonoTime::ZERO, |_, _| {
+                    someipx_protocol::sd::TransmitOutcome::Sent
+                })
+                .unwrap();
             while machine.next_event().is_some() {}
             bridge.subscriptions.insert(
                 (key.clone(), 1),
                 LiveSubscription {
                     demand_period: EventgroupDemandPeriod(1),
-                    sd_generation: SdSubscriptionGeneration(1),
+                    sd_subscription: SdAttemptId(1),
                     endpoints: vec![OptionValue::ipv4([127, 0, 0, 1], 30542, false, false)],
                 },
             );
@@ -387,7 +381,7 @@ notifier=32769
 
             // Case 3: Group 1 and Group 2 both subscribed; Group 1 restarts while Group 2 stays alive.
             // Seed a discovered Offer in `driver` so real SD subscriptions and
-            // SdSubscriptionGeneration bindings are created through `bridge.reconcile`.
+            // SdAttemptId bindings are created through `bridge.reconcile`.
             {
                 let mut offer = someipx_wire::sd::Entry::service(
                     someipx_wire::sd::entry_type::OFFER_SERVICE,
@@ -474,12 +468,12 @@ notifier=32769
                 Some(&mut driver),
             );
             let shared_sub_period = current_subscription_period(&state, &key).unwrap();
-            // Mark both groups active via SdEvent using their live SD generations.
-            let g1_gen = bridge.lanes[0].receivers[&key]
+            // Mark both groups active via SdEvent using their live SD attempts.
+            let g1_sub = bridge.lanes[0].receivers[&key]
                 .ledger
                 .group_binding(1)
                 .expect("group 1 must have a fresh SD binding after StopSubscribe completes")
-                .sd_generation;
+                .subscription;
             for grp in [1u16, 2u16] {
                 let binding = bridge.lanes[0].receivers[&key]
                     .ledger
@@ -493,7 +487,6 @@ notifier=32769
                     &SdEvent::Subscription {
                         key: wire(&key),
                         group: grp,
-                        generation: binding.sd_generation,
                         attempt: binding.attempt,
                         state: WireState::Active,
                     },
@@ -547,8 +540,7 @@ notifier=32769
                 &SdEvent::Subscription {
                     key: wire(&key),
                     group: 1,
-                    generation: g1_gen,
-                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                    attempt: g1_sub,
                     state: WireState::Active,
                 },
             );

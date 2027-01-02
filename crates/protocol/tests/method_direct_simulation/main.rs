@@ -20,13 +20,11 @@ use someipx_protocol::call::{
     SessionCallAdmission, TerminalKind, validate_reply_header,
 };
 use someipx_protocol::direct::{
-    DEFAULT_MAX_DIRECT_GRANTS, DIRECT_ATTACH_FD_HOLD_MICROS, DirectAckRelease, DirectAckStatus,
-    DirectCallerSlot, DirectCandidate, DirectClaimDecision, DirectClaimedReplyDecision,
-    DirectCoordAction, DirectDetachCode, DirectExpiredFd, DirectFinishDecision,
-    DirectGrantCoordinator, DirectGrantKey, DirectGrantMember, DirectPairOutcome, DirectPeerRole,
-    DirectProposalInput, DirectProviderAdmit, DirectProviderCore, DirectProviderFinalAdmit,
-    DirectRecheckFacts, DirectReplyAckDecision, DirectResourceRef, DirectRevokeScope,
-    DirectRouteDecision, DirectSubmitCore,
+    DEFAULT_MAX_DIRECT_GRANTS, DIRECT_ATTACH_FD_HOLD_MICROS, DirectAckRelease, DirectCallerSlot,
+    DirectCandidate, DirectCoordAction, DirectDetachCode, DirectExpiredFd, DirectGrantCoordinator,
+    DirectGrantKey, DirectGrantMember, DirectPeerRole, DirectProposalInput, DirectProviderAdmit,
+    DirectProviderCore, DirectProviderFinalAdmit, DirectReplyDecision, DirectResourceRef,
+    DirectRevokeScope, DirectRouteDecision, DirectSubmitCore,
 };
 use someipx_protocol::field::{ProviderFieldKey, ProviderFieldTracker};
 use someipx_protocol::id::{DomainServiceKey, HandleId, ServiceKey, SessionId};

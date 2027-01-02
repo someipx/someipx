@@ -252,9 +252,50 @@ impl Entry {
         .into_iter()
         .any(|(i, n)| n != 0 && usize::from(i) + usize::from(n) > count)
     }
+
+    fn validate_for_options(&self, option_count: usize) -> Result<(), Error> {
+        if self.ttl > MAX_TTL
+            || self.first_count > OPTION_COUNT_MASK
+            || self.second_count > OPTION_COUNT_MASK
+            || self.missing_option(option_count)
+        {
+            return Err(Error::InvalidOption);
+        }
+        Ok(())
+    }
 }
 
 impl Packet {
+    /// Exact encoded SD payload byte lengths: `(entries_bytes, options_bytes, total_payload_bytes)`.
+    /// SD payload layout: flags+reserved (4) + entries_len (4) + entries (16 * N)
+    /// + options_len (4) + sum_i(len_u16 (2) + type_u8 (1) + data_i.len()).
+    fn wire_lengths(&self) -> Result<(u32, u32, usize), Error> {
+        let entries_bytes = self
+            .entries
+            .len()
+            .checked_mul(ENTRY_BYTES)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(Error::TooLarge)?;
+        let mut options_bytes = 0usize;
+        for o in &self.options {
+            let data_len = usize::from(u16::try_from(o.data.len()).map_err(|_| Error::TooLarge)?);
+            options_bytes = options_bytes
+                .checked_add(3 + data_len)
+                .ok_or(Error::TooLarge)?;
+        }
+        let options_len = u32::try_from(options_bytes).map_err(|_| Error::TooLarge)?;
+        let total = 12usize
+            .checked_add(entries_bytes as usize)
+            .and_then(|n| n.checked_add(options_bytes))
+            .ok_or(Error::TooLarge)?;
+        Ok((entries_bytes, options_len, total))
+    }
+
+    /// Exact byte length of this packet's encoded SOME/IP-SD payload.
+    pub fn encoded_payload_len(&self) -> Result<usize, Error> {
+        self.wire_lengths().map(|(_, _, total)| total)
+    }
+
     /// Transactionally append Entries, remapping both contiguous Option runs.
     /// Reuse an existing identical run where possible; preserve Entry order.
     /// False means the caller must start a new message; self remains unchanged.
@@ -264,16 +305,14 @@ impl Packet {
         options: &[OptionValue],
         max_payload: usize,
     ) -> Result<bool, Error> {
-        let source = Self {
-            reboot: self.reboot,
-            unicast: self.unicast,
-            entries: entries.to_vec(),
-            options: options.to_vec(),
-        };
         for entry in entries {
-            source.check(entry)?;
+            entry.validate_for_options(options.len())?;
         }
-        let mut candidate = self.clone();
+        for entry in &self.entries {
+            entry.validate_for_options(self.options.len())?;
+        }
+        let orig_entries = self.entries.len();
+        let orig_options = self.options.len();
         for entry in entries {
             let mut mapped = entry.clone();
             for (index, count) in [
@@ -286,7 +325,7 @@ impl Packet {
                     continue;
                 }
                 let run = &options[*index as usize..*index as usize + count as usize];
-                let start = if let Some(start) = candidate
+                let start = if let Some(start) = self
                     .options
                     .windows(run.len())
                     .take(OPTION_INDEX_CAPACITY)
@@ -296,54 +335,66 @@ impl Packet {
                 } else {
                     // Reuse a trailing prefix too: [UDP] followed by [UDP,TCP]
                     // extends the existing run instead of duplicating UDP.
-                    let overlap = (1..=run.len().min(candidate.options.len()))
+                    let overlap = (1..=run.len().min(self.options.len()))
                         .rev()
                         .find(|&count| {
-                            let start = candidate.options.len() - count;
-                            start < OPTION_INDEX_CAPACITY
-                                && candidate.options[start..] == run[..count]
+                            let start = self.options.len() - count;
+                            start < OPTION_INDEX_CAPACITY && self.options[start..] == run[..count]
                         })
                         .unwrap_or(0);
-                    let start = candidate.options.len() - overlap;
+                    let start = self.options.len() - overlap;
                     // The eight-bit field limits the run START, not its end.
                     // Index 255 with Count 15 can reference Options 255..269.
                     if start >= OPTION_INDEX_CAPACITY {
+                        self.entries.truncate(orig_entries);
+                        self.options.truncate(orig_options);
                         return Ok(false);
                     }
-                    candidate.options.extend_from_slice(&run[overlap..]);
+                    self.options.extend_from_slice(&run[overlap..]);
                     start
                 };
-                *index = u8::try_from(start).map_err(|_| Error::InvalidOption)?;
+                *index = match u8::try_from(start) {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        self.entries.truncate(orig_entries);
+                        self.options.truncate(orig_options);
+                        return Err(Error::InvalidOption);
+                    }
+                };
             }
-            candidate.entries.push(mapped);
+            self.entries.push(mapped);
         }
-        if candidate.encode(1)?.payload.len() > max_payload {
-            return Ok(false);
+        match self.encoded_payload_len() {
+            Ok(len) if len <= max_payload => Ok(true),
+            Ok(_) => {
+                self.entries.truncate(orig_entries);
+                self.options.truncate(orig_options);
+                Ok(false)
+            }
+            Err(err) => {
+                self.entries.truncate(orig_entries);
+                self.options.truncate(orig_options);
+                Err(err)
+            }
         }
-        *self = candidate;
-        Ok(true)
     }
     pub fn encode(&self, session: u16) -> Result<Message, Error> {
         if session == 0 {
             return Err(Error::InvalidOption);
         }
-        let mut p = vec![
+        let (el, ol, total) = self.wire_lengths()?;
+        let mut p = Vec::with_capacity(total);
+        p.extend_from_slice(&[
             (if self.reboot { REBOOT_FLAG } else { 0 })
                 | (if self.unicast { UNICAST_FLAG } else { 0 }),
             0,
             0,
             0,
-        ];
-        let el = self
-            .entries
-            .len()
-            .checked_mul(ENTRY_BYTES)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or(Error::TooLarge)?;
-        p.extend(el.to_be_bytes());
+        ]);
+        p.extend_from_slice(&el.to_be_bytes());
         for e in &self.entries {
-            self.check(e)?;
-            p.extend([
+            e.validate_for_options(self.options.len())?;
+            p.extend_from_slice(&[
                 e.kind,
                 if e.first_count == 0 {
                     0
@@ -357,25 +408,20 @@ impl Packet {
                 },
                 (e.first_count << 4) | e.second_count,
             ]);
-            p.extend(e.service.to_be_bytes());
-            p.extend(e.instance.to_be_bytes());
+            p.extend_from_slice(&e.service.to_be_bytes());
+            p.extend_from_slice(&e.instance.to_be_bytes());
             p.push(e.major);
-            p.extend(&e.ttl.to_be_bytes()[1..]);
-            p.extend(e.tail)
+            p.extend_from_slice(&e.ttl.to_be_bytes()[1..]);
+            p.extend_from_slice(&e.tail);
         }
-        let mut opts = vec![];
+        p.extend_from_slice(&ol.to_be_bytes());
         for o in &self.options {
             let n = u16::try_from(o.data.len()).map_err(|_| Error::TooLarge)?;
-            opts.extend(n.to_be_bytes());
-            opts.push(o.kind);
-            opts.extend(&o.data)
+            p.extend_from_slice(&n.to_be_bytes());
+            p.push(o.kind);
+            p.extend_from_slice(&o.data);
         }
-        p.extend(
-            u32::try_from(opts.len())
-                .map_err(|_| Error::TooLarge)?
-                .to_be_bytes(),
-        );
-        p.extend(opts);
+        debug_assert_eq!(p.len(), total);
         Ok(Message {
             service_id: SERVICE_ID,
             method_id: METHOD_ID,
@@ -386,18 +432,6 @@ impl Packet {
             return_code: return_code::OK,
             payload: p.into(),
         })
-    }
-    fn check(&self, e: &Entry) -> Result<(), Error> {
-        if e.ttl > MAX_TTL
-            || e.first_count > OPTION_COUNT_MASK
-            || e.second_count > OPTION_COUNT_MASK
-        {
-            return Err(Error::InvalidOption);
-        }
-        if e.missing_option(self.options.len()) {
-            return Err(Error::InvalidOption);
-        }
-        Ok(())
     }
     pub fn decode(
         m: &Message,
@@ -783,6 +817,56 @@ mod aggregation_tests {
         assert_eq!(tail_run, before_tail);
         let decoded = Packet::decode(&result.encode(1).unwrap(), 300, 300).unwrap();
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn encoded_payload_len_matches_encode_across_entries_and_options() {
+        let mut p = packet();
+        assert_eq!(
+            p.encoded_payload_len().unwrap(),
+            p.encode(1).unwrap().payload.len()
+        );
+        let v4 = OptionValue::ipv4([127, 0, 0, 1], 30490, false, false);
+        let v6 = OptionValue::ip("::1".parse().unwrap(), 30491, true, false);
+        let cfg = OptionValue {
+            kind: option_type::CONFIGURATION,
+            data: b"\0\x05k=val\0".to_vec(),
+        };
+        let mut e1 = Entry::service(entry_type::OFFER_SERVICE, 1, 1, 1, 0, 3);
+        e1.first_count = 2;
+        e1.second_option = 2;
+        e1.second_count = 1;
+        assert!(
+            p.try_append(
+                &[e1],
+                &[v4.clone(), v6.clone(), cfg.clone()],
+                MAX_PAYLOAD_BYTES
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            p.encoded_payload_len().unwrap(),
+            p.encode(1).unwrap().payload.len()
+        );
+        let mut e2 = Entry::eventgroup(entry_type::SUBSCRIBE_EVENTGROUP, 2, 1, 1, 7, 0, 3).unwrap();
+        e2.first_count = 1;
+        assert!(p.try_append(&[e2], &[v6], MAX_PAYLOAD_BYTES).unwrap());
+        let exact = p.encode(1).unwrap().payload.len();
+        assert_eq!(p.encoded_payload_len().unwrap(), exact);
+        // Exact budget boundary: fitting 0 extra entries succeeds, 1 more fails cleanly.
+        assert!(p.try_append(&[], &[], exact).unwrap());
+        let before = p.clone();
+        let extra = Entry::service(entry_type::FIND_SERVICE, 9, 1, 1, 0, FIND_TTL_PLACEHOLDER);
+        assert!(
+            !p.try_append(std::slice::from_ref(&extra), &[], exact + ENTRY_BYTES - 1)
+                .unwrap()
+        );
+        assert_eq!(p, before);
+        assert!(p.try_append(&[extra], &[], exact + ENTRY_BYTES).unwrap());
+        assert_eq!(
+            p.encoded_payload_len().unwrap(),
+            p.encode(1).unwrap().payload.len()
+        );
     }
 }
 

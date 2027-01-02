@@ -1,21 +1,11 @@
-//! Bounded async writer queue, stream writer loop, and writer supersession state.
+//! Bounded async writer queue, lazy invalidation polling, and stream writer loop.
 
-use super::{LivenessFlag, NotificationFailure, Reservation, invalid, peer_unreachable};
-use crate::endpoint_pool::EndpointPool;
-use someipx_config::Transport;
-use someipx_ipc::ServiceKey;
+use super::{LivenessFlag, NotificationParticipant, Reservation, invalid, peer_unreachable};
+use crate::endpoint_pool::{EndpointHandle, EndpointPool, SecurityContexts};
 use someipx_runtime::limits::*;
 use someipx_wire::Message;
 use someipx_wire::protocol::message_type;
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashSet,
-    io,
-    net::SocketAddr,
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cell::Cell, io, net::SocketAddr, rc::Rc, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::mpsc,
@@ -26,7 +16,7 @@ pub(super) enum WriteScope {
     Protocol,
     Publication(
         someipx_runtime::PublicationValidity,
-        Vec<NotificationFailure>,
+        Vec<NotificationParticipant>,
     ),
 }
 
@@ -43,23 +33,24 @@ impl WriteScope {
         }
     }
 
+    #[inline]
     pub(super) fn valid(&self) -> bool {
         match self {
             Self::Protocol | Self::Traced(..) => true,
             Self::Publication(validity, participants) => {
                 validity.is_valid()
                     && (participants.is_empty()
-                        || participants.iter().any(|participant| (participant.valid)()))
+                        || participants.iter().any(NotificationParticipant::is_valid))
             }
         }
     }
 
     pub(super) fn datagram_failed(&self, error: &io::Error) {
         if peer_unreachable(error)
-            && let Self::Publication(_, failures) = self
+            && let Self::Publication(_, participants) = self
         {
-            for failure in failures {
-                (failure.fail)();
+            for participant in participants {
+                participant.fail();
             }
         }
     }
@@ -72,14 +63,12 @@ impl WriteScope {
                 let mut waiters: Vec<(
                     &tokio::sync::Notify,
                     std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>,
-                )> = participants
-                    .iter()
-                    .flat_map(|participant| participant.signals.iter())
-                    .map(|signal| {
-                        let notify = signal.as_ref();
-                        (notify, Box::pin(notify.notified()))
-                    })
-                    .collect();
+                )> = Vec::new();
+                for participant in participants {
+                    participant.for_each_notifier(|notify| {
+                        waiters.push((notify, Box::pin(notify.notified())));
+                    });
+                }
                 std::future::poll_fn(|cx| {
                     if !self.valid() {
                         return std::task::Poll::Ready(());
@@ -121,16 +110,41 @@ impl NotificationSession {
 }
 
 #[derive(Clone)]
+enum BindingCheck {
+    Live {
+        handle: Option<EndpointHandle>,
+        security: Option<Box<SecurityContexts>>,
+    },
+    #[cfg(test)]
+    Custom(Rc<dyn Fn() -> bool>),
+}
+
+#[derive(Clone)]
 pub(super) struct Binding {
     endpoints: Option<Arc<EndpointPool>>,
-    check: Rc<dyn Fn() -> bool>,
+    check: BindingCheck,
 }
 
 impl Binding {
+    pub(super) fn endpoint(
+        endpoints: Arc<EndpointPool>,
+        handle: Option<EndpointHandle>,
+        security: Option<SecurityContexts>,
+    ) -> Self {
+        Self {
+            endpoints: Some(endpoints),
+            check: BindingCheck::Live {
+                handle,
+                security: security.map(Box::new),
+            },
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new(endpoints: Arc<EndpointPool>, check: impl Fn() -> bool + 'static) -> Self {
         Self {
             endpoints: Some(endpoints),
-            check: Rc::new(check),
+            check: BindingCheck::Custom(Rc::new(check)),
         }
     }
 
@@ -138,24 +152,70 @@ impl Binding {
     pub(super) fn from_fn(check: impl Fn() -> bool + 'static) -> Self {
         Self {
             endpoints: None,
-            check: Rc::new(check),
+            check: BindingCheck::Custom(Rc::new(check)),
         }
     }
 
+    #[inline]
     pub(super) fn is_valid(&self) -> bool {
-        (self.check)()
+        match &self.check {
+            BindingCheck::Live { handle, security } => {
+                handle.as_ref().is_some_and(EndpointHandle::is_valid)
+                    && security.as_deref().is_none_or(SecurityContexts::current)
+            }
+            #[cfg(test)]
+            BindingCheck::Custom(check) => check(),
+        }
     }
 
     pub(super) async fn wait_invalidated(&self) {
         if let Some(endpoints) = &self.endpoints {
-            endpoints.wait_invalidated(|| (self.check)()).await;
+            endpoints.wait_invalidated(|| self.is_valid()).await;
         } else {
-            if !(self.check)() {
+            if !self.is_valid() {
                 return;
             }
             std::future::pending::<()>().await;
         }
     }
+}
+
+/// Poll `future` first; only construct and poll binding/scope invalidation
+/// futures after `future` yields `Poll::Pending`. Returns `Some(val)` when
+/// `future` completes, or `None` when binding or scope becomes invalid.
+pub(super) async fn drive_until_invalidated<F, T>(
+    binding: &Binding,
+    scope: &WriteScope,
+    future: F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut future = std::pin::pin!(future);
+    let mut binding_inv: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>> =
+        None;
+    let mut scope_inv: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>> = None;
+    std::future::poll_fn(|cx| {
+        if !binding.is_valid() || !scope.valid() {
+            return std::task::Poll::Ready(None);
+        }
+        if let std::task::Poll::Ready(result) = future.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(result));
+        }
+        if !binding.is_valid() || !scope.valid() {
+            return std::task::Poll::Ready(None);
+        }
+        let b = binding_inv.get_or_insert_with(|| Box::pin(binding.wait_invalidated()));
+        if b.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        let s = scope_inv.get_or_insert_with(|| Box::pin(scope.invalidated()));
+        if s.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 pub(super) enum WriteBody {
@@ -226,46 +286,12 @@ impl Drop for AssociationGuard {
     }
 }
 
-// A configuration refresh may omit a service temporarily. Only a takeover
-// prohibits restoration. Never discard individual tombstones while a writer
-// can still register: retire that connection if exact tracking no longer fits.
-pub(crate) const MAX_WRITER_SUPERSEDED_KEYS: usize = 4096;
-pub(crate) const MAX_SUPERSEDED_DOMAIN_BYTES: usize = 128 * 1024;
-pub(super) type SupersededKey = (ServiceKey, SocketAddr, Transport);
-
-pub(crate) struct SupersessionState {
-    pub(super) active: LivenessFlag,
-    pub(super) keys: HashSet<SupersededKey>,
-    pub(super) domain_bytes: usize,
-}
-
-impl SupersessionState {
-    pub(super) fn mark_superseded(&mut self, key: &SupersededKey) {
-        if !self.active.is_alive() || self.keys.contains(key) {
-            return;
-        }
-        let bytes = key.0.domain.len();
-        if self.keys.len() >= MAX_WRITER_SUPERSEDED_KEYS
-            || bytes > MAX_SUPERSEDED_DOMAIN_BYTES - self.domain_bytes
-        {
-            self.active.revoke();
-            log::warn!(target: "network.connection",
-                "event=writer_history_exhausted peer={} keys={} domain_bytes={}",
-                key.1, self.keys.len(), self.domain_bytes);
-            return;
-        }
-        self.keys.insert(key.clone());
-        self.domain_bytes += bytes;
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Writer {
     pub(super) binding: Binding,
     pub(super) tx: mpsc::Sender<WriteJob>,
     pub(super) bytes: Rc<Cell<usize>>,
     pub(super) active: LivenessFlag,
-    pub(super) superseded: Rc<RefCell<SupersessionState>>,
     pub(super) notification_session: Rc<Cell<u16>>,
     pub(super) last_error: Rc<Cell<Option<io::ErrorKind>>>,
 }
@@ -279,11 +305,6 @@ impl Writer {
                 binding,
                 tx,
                 bytes: Rc::new(Cell::new(0)),
-                superseded: Rc::new(RefCell::new(SupersessionState {
-                    active: active.clone(),
-                    keys: HashSet::new(),
-                    domain_bytes: 0,
-                })),
                 active,
                 notification_session: Rc::new(Cell::new(1)),
                 last_error: Rc::new(Cell::new(None)),
@@ -312,26 +333,7 @@ impl Writer {
         self.bytes.get()
     }
 
-    #[cfg(test)]
-    pub(crate) fn superseded_len_for_test(&self) -> usize {
-        self.superseded.borrow().keys.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn superseded_storage_for_test(&self) -> (usize, usize) {
-        let state = self.superseded.borrow();
-        (state.keys.capacity(), state.domain_bytes)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn superseded_weak_for_test(&self) -> std::rc::Weak<RefCell<SupersessionState>> {
-        Rc::downgrade(&self.superseded)
-    }
-
-    pub(super) fn downgrade_superseded(&self) -> std::rc::Weak<RefCell<SupersessionState>> {
-        Rc::downgrade(&self.superseded)
-    }
-
+    #[inline]
     pub(crate) fn ready(&self) -> bool {
         self.binding.is_valid() && self.active.is_alive() && !self.tx.is_closed()
     }
@@ -570,21 +572,17 @@ pub(super) async fn write_stream_job<W: AsyncWrite + Unpin>(
     if let (Some(header), Some(notification)) = (&mut header, &job.notification) {
         header[10..12].copy_from_slice(&notification.next.get().to_be_bytes());
     }
-    let result = tokio::select! {
-        biased;
-        _ = job.binding.wait_invalidated() => None,
-        _ = job.scope.invalidated() => None,
-        result = async {
-            for packet in &job.packets {
-                if let Some(header) = &header {
-                    crate::stream_send::write_frame(&mut counted, header, packet).await?;
-                } else {
-                    counted.write_all(packet).await?;
-                }
+    let result = drive_until_invalidated(&job.binding, &job.scope, async {
+        for packet in &job.packets {
+            if let Some(header) = &header {
+                crate::stream_send::write_frame(&mut counted, header, packet).await?;
+            } else {
+                counted.write_all(packet).await?;
             }
-            Ok(())
-        } => Some(result),
-    };
+        }
+        Ok(())
+    })
+    .await;
     if !job.binding.is_valid() {
         return Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,

@@ -200,6 +200,7 @@ fn queued_publication_cannot_cross_offer_incarnation() {
         for _ in 0..workers {
             rx.recv_timeout(WAIT).unwrap();
         }
+        let pub_hold = p.hold_publications_for_test();
         let (done, completion) = mpsc::channel();
         p.publish_event(s, 32769, b"old-epoch".to_vec().into())
             .map(|publication| publication.on_complete(move |r| done.send(r).unwrap()))
@@ -217,6 +218,7 @@ fn queued_publication_cannot_cross_offer_incarnation() {
         .and_then(|subscription| subscription.wait_active_blocking(WAIT))
         .unwrap();
 
+        drop(pub_hold);
         gate.release();
         assert_eq!(
             completion.recv_timeout(WAIT).unwrap().unwrap_err().code,

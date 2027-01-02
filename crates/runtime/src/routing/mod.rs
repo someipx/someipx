@@ -28,11 +28,11 @@ pub(crate) fn origin_dynamic_bytes(origin: &RequestOrigin) -> usize {
     }
 }
 
-/// Checked in-flight metadata weight for one centralized call stored in
-/// `DomainShard::calls` + `DomainShard::call_resources`:
+/// Checked in-flight metadata weight for one centralized call stored inline in
+/// `DomainShard::calls` (`CentralizedCallTable<PendingCallResources>`):
 /// - fixed structs: `size_of::<CentralizedCallRecord>() + size_of::<PendingCallResources>()`
 /// - fixed map/heap overhead allowance: `128 B` (`calls`, `by_caller_op`,
-///   `deadlines`, `call_resources`, and `in_flight_ops`)
+///   `deadlines`, and `in_flight_ops`)
 /// - two cloned domain strings (`CentralizedCallRecord.service.domain` and
 ///   `PendingCallResources.site.service.domain`, both guaranteed `capacity() == len()`
 ///   via `String::clone()`; the caller's original `service` with any spare capacity
@@ -108,8 +108,8 @@ pub(crate) struct CallSite {
     pub(crate) outbound: Option<RequestOrigin>,
 }
 
-/// Execution-layer resources for one pending centralized call, keyed by the same
-/// `token` owned by [`someipx_protocol::call::CentralizedCallTable`].
+/// Execution-layer resources stored inline inside
+/// [`someipx_protocol::call::CentralizedCallTable<PendingCallResources>`].
 pub(crate) struct PendingCallResources {
     pub(crate) charged_bytes: usize,
     pub(crate) session_memory: Option<someipx_wire::Reservation>,
@@ -126,7 +126,12 @@ pub(crate) struct OperationContext {
     pub(crate) request: RequestContext,
     pub(crate) deadline: Option<Instant>,
     pub(crate) deadline_mono: Option<MonoTime>,
+    pub(crate) timeout_is_zero: bool,
+    pub(crate) crossed_mailbox: bool,
     pub(crate) cancel_epoch0: u64,
+    /// Populated only when a `Command::Call` fails or completes immediately
+    /// without queuing, avoiding a `ServiceKey` clone on the success path.
+    pub(crate) failed_call_service: Option<ServiceKey>,
 }
 
 pub(super) enum CommandTarget {

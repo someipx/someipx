@@ -24,7 +24,7 @@ fn b1_publication_queue_batch_byte_bound_field_replace_silent_and_notify_failure
     let cfg = RuntimeConfig {
         worker_count: 1,
         max_sessions: 8,
-        registry_quota_bytes: 1024 * 1024,
+        max_registrations: 4096,
         calls_quota_bytes: 2 * 1024 * 1024,
         max_session_memory_bytes: 2 * 1024 * 1024,
         max_session_pending_calls: 16,
@@ -187,7 +187,7 @@ fn b1_publication_queue_batch_byte_bound_field_replace_silent_and_notify_failure
     let field_cfg = RuntimeConfig {
         worker_count: 1,
         max_sessions: 8,
-        registry_quota_bytes: 1024 * 1024,
+        max_registrations: 4096,
         calls_quota_bytes: 1500,
         max_session_memory_bytes: 1600,
         max_session_pending_calls: 8,
@@ -374,7 +374,7 @@ fn b1_publication_queue_batch_byte_bound_field_replace_silent_and_notify_failure
     );
 
     assert!(frt.global.calls_quota.rejections.has_active());
-    assert!(!frt.global.registry_quota.rejections.has_active());
+    assert!(!frt.global.registry_rejections.has_active());
 
     // Clear the hog call and verify Field Setter retain_payload failure preserves
     // old 500 B value AND releases active_setter so a valid Setter succeeds next.
@@ -488,8 +488,8 @@ fn b1_publication_queue_batch_byte_bound_field_replace_silent_and_notify_failure
     frt.disconnect(&fprov);
     assert_eq!(frt.test_sole_shard().calls_lease.used(), 0);
     assert_eq!(frt.global.calls_quota.leased(), 0);
-    assert_eq!(frt.test_sole_shard().registry_lease.used(), 0);
-    assert_eq!(frt.global.registry_quota.leased(), 0);
+    assert_eq!(frt.test_sole_shard().registry.registrations().len(), 0);
+    assert_eq!(frt.global.registrations_used(), 0);
 
     runtime
         .execute(prov.id, 99, Command::Release { handle: prov_h })
@@ -500,6 +500,6 @@ fn b1_publication_queue_batch_byte_bound_field_replace_silent_and_notify_failure
     runtime.disconnect(&prov);
     assert_eq!(runtime.test_sole_shard().calls_lease.used(), 0);
     assert_eq!(runtime.global.calls_quota.leased(), 0);
-    assert_eq!(runtime.test_sole_shard().registry_lease.used(), 0);
-    assert_eq!(runtime.global.registry_quota.leased(), 0);
+    assert_eq!(runtime.test_sole_shard().registry.registrations().len(), 0);
+    assert_eq!(runtime.global.registrations_used(), 0);
 }

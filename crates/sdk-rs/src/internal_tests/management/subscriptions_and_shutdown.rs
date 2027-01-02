@@ -338,7 +338,7 @@ fn callback_entering_while_release_waits_keeps_its_context_until_retry() {
         eventually(|| {
             let book = mock.app.inner.book.lock();
             if is_field {
-                Arc::strong_count(&book.requests[&(service(), method)].1) == 1
+                !book.fields.is_setter_busy(service(), field())
             } else {
                 Arc::strong_count(&book.request_handlers[&(service(), Method::Exact(method))]) == 1
             }
@@ -599,14 +599,14 @@ fn retired_subscription_handles_clear_on_disconnect_so_restarted_daemon_delivers
         .book
         .lock()
         .retired_subscriptions
-        .push_back(reused_handle);
+        .insert(reused_handle);
     assert!(
         mock.app
             .inner
             .book
             .lock()
             .retired_subscriptions
-            .contains(&reused_handle)
+            .contains(reused_handle)
     );
     // Verify `finish_disconnect` clears `retired_subscriptions` on another short-lived mock.
     let disconnect_mock = Mock::start(Duration::from_millis(500), |peer, request| {
@@ -618,7 +618,7 @@ fn retired_subscription_handles_clear_on_disconnect_so_restarted_daemon_delivers
         .book
         .lock()
         .retired_subscriptions
-        .push_back(reused_handle);
+        .insert(reused_handle);
     let dc_client = disconnect_mock.app.inner.client();
     disconnect_mock
         .app

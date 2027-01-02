@@ -23,8 +23,9 @@ fn use_snapshot_and_domain_edges_support_discovery_without_polling() {
     assert!(
         r.test_sole_shard()
             .registry
-            .transport_ready_map()
-            .is_empty()
+            .transport_ready_entries()
+            .next()
+            .is_none()
     ); // No transport success is needed for local edge delivery.
     r.set_domain_online("local", false);
     assert_eq!(service_events(&rx), vec![(false, false)]);
@@ -199,6 +200,9 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
             .as_ptr(),
         other_head
     );
+    assert!(queue.domains["a"].is_empty());
+    assert_eq!(queue.domains["a"].bytes, 0);
+    queue.forget_domain("a");
     assert!(!queue.domains.contains_key("a"));
     assert_eq!((queue.items, queue.bytes), (2048, 2048 * 64));
     queue.clear();
@@ -212,6 +216,8 @@ fn publication_queue_keeps_global_limits_and_domain_fifo_without_copying_the_bac
     runtime.disconnect(&owner);
     queue.retain(|publication| publication.validity.is_valid());
     assert_eq!((queue.items, queue.bytes), (0, 0));
+    assert!(queue.domains.values().all(|q| q.is_empty()));
+    queue.clear();
     assert!(queue.domains.is_empty());
 }
 

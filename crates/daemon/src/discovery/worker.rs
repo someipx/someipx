@@ -1,9 +1,7 @@
 //! Per-domain static-control and SOME/IP-SD worker execution loops.
 
 use super::events::handle_sd_event;
-use super::policy::{
-    DaemonSync, reconcile_offers, sync_domain_policy, sync_driver_gateway_readiness,
-};
+use super::policy::{DaemonSync, GatewayReadinessCache, reconcile_offers, sync_domain_policy};
 use super::{SdDiagnostics, api, key, wire};
 use crate::remote::Route;
 use someipx_config::{ConfigStore, Domain, EffectiveConfig, ServiceKey};
@@ -24,7 +22,7 @@ use std::{
 #[allow(clippy::too_many_arguments)]
 async fn run_static_domain(
     domain: Domain,
-    network_generation: u64,
+    network_handle: crate::host::NetworkGeneration,
     local_bind: SocketAddr,
     ctx: Rc<crate::context::WorkerContext>,
     runtime: Arc<someipx_runtime::Runtime>,
@@ -54,7 +52,7 @@ async fn run_static_domain(
     let mut cached_routes: BTreeMap<ServiceKey, Route> = BTreeMap::new();
     let mut reconcile_due = true;
     let mut next_reconcile = tokio::time::Instant::now();
-    while !*stop.borrow() && ctx.host().generation(&domain) == Some(network_generation) {
+    while !*stop.borrow() && network_handle.is_live() {
         if reconcile_due {
             let current_rev = configs.borrow().effective().revision;
             if current_rev != cached_effective.revision {
@@ -209,7 +207,7 @@ fn setup_sd_driver(
 struct SdWorkerState {
     domain: Domain,
     domain_shard: usize,
-    network_generation: u64,
+    network_handle: crate::host::NetworkGeneration,
     ctx: Rc<crate::context::WorkerContext>,
     runtime: Arc<someipx_runtime::Runtime>,
     routes: Rc<RefCell<BTreeMap<ServiceKey, Route>>>,
@@ -219,6 +217,7 @@ struct SdWorkerState {
     driver: DiscoveryDriver,
     bridge: crate::event_bridge::Bridge,
     offered: NetworkOfferTracker,
+    readiness_cache: GatewayReadinessCache,
     queries: BTreeSet<(u16, u16, u8, u32)>,
     known_minor: BTreeMap<ServiceKey, u32>,
     // Identities only; endpoints and lifetime always come from the bounded SD engine.
@@ -227,7 +226,7 @@ struct SdWorkerState {
     discovered: BTreeSet<ServiceKey>,
     poll_had_error: bool,
     poll_error_rate: someipx_observability::RateLimiter,
-    cached_effective: Rc<EffectiveConfig>,
+    cached_effective: Arc<EffectiveConfig>,
     cached_routes: BTreeMap<ServiceKey, Route>,
 }
 
@@ -445,10 +444,10 @@ impl SdWorkerState {
     /// on success, or `None` if the domain's network generation changed mid-poll.
     fn reconcile_step(&mut self, configs: &RefCell<ConfigStore>) -> Option<Duration> {
         if configs.borrow().effective().revision != self.cached_effective.revision {
-            self.cached_effective = Rc::new(configs.borrow().effective().clone());
+            self.cached_effective = configs.borrow().effective().clone();
             sync_domain_policy(&self.domain, &self.cached_effective, &mut self.driver);
         }
-        let effective = Rc::clone(&self.cached_effective);
+        let effective = Arc::clone(&self.cached_effective);
         let provided = self.runtime.offered_services_in_shard(self.domain_shard);
         let used = self.runtime.used_services_in_shard(self.domain_shard);
         self.sync_queries_and_used_services(&effective, &used);
@@ -468,15 +467,18 @@ impl SdWorkerState {
                 Some((key, (LocalOfferPeriod(incarnation), config, udp_ready)))
             })
             .collect();
-        let domain_available = !self.runtime.is_domain_paused(&self.domain.name)
-            && self.ctx.host().online(&self.domain);
-        reconcile_offers(
+        let domain_available =
+            !self.runtime.is_domain_paused(&self.domain.name) && self.network_handle.is_live();
+        if reconcile_offers(
             &self.domain,
             domain_available,
             &desired,
             &mut self.offered,
             &mut self.driver,
-        );
+        ) {
+            self.readiness_cache.bump_offered();
+            sync_domain_policy(&self.domain, &effective, &mut self.driver);
+        }
         self.sync_offered_groups(&effective);
         self.issue_new_use_finds(&effective, used);
 
@@ -491,7 +493,8 @@ impl SdWorkerState {
                 entry.insert(route);
             }
         }
-        sync_driver_gateway_readiness(&self.domain, &self.offered, &self.ctx, &mut self.driver);
+        self.readiness_cache
+            .sync_driver(&self.domain, &self.offered, &self.ctx, &mut self.driver);
         self.bridge.reconcile(
             &self.domain,
             &effective,
@@ -506,6 +509,7 @@ impl SdWorkerState {
                 ctx: &self.ctx,
                 runtime: &self.runtime,
                 bridge: &self.bridge,
+                readiness_cache: &mut self.readiness_cache,
             };
             self.driver.poll_step_with(&mut sync)
         };
@@ -533,7 +537,7 @@ impl SdWorkerState {
         }
         // A new observation may arrive while poll_step handles its bounded
         // batch. Never publish those old-domain results into the new network.
-        if self.ctx.host().generation(&self.domain) != Some(self.network_generation) {
+        if !self.network_handle.is_live() {
             return None;
         }
         // Do not rescan rejected instances while the shared cache remains full.
@@ -657,9 +661,13 @@ pub(super) async fn run(
 ) {
     let runtime = Arc::clone(ctx.runtime());
     let domain_shard = runtime.shard_for_domain(&domain.name);
-    if ctx.host().generation(&domain) != Some(network_generation) {
+    let Some(network_handle) = ctx
+        .host()
+        .handle(&domain)
+        .filter(|handle| handle.generation() == network_generation)
+    else {
         return;
-    }
+    };
     let local_bind = match someipx_platform::scope_socket_addr(
         SocketAddr::new(domain.address, 0),
         &domain.interface,
@@ -683,7 +691,7 @@ pub(super) async fn run(
     let Some(sd) = domain.discovery.clone() else {
         run_static_domain(
             domain,
-            network_generation,
+            network_handle,
             local_bind,
             ctx,
             runtime,
@@ -703,13 +711,13 @@ pub(super) async fn run(
         return;
     };
     sd_diagnostics.update(driver.status(), 0);
-    let cached_effective = Rc::new(configs.borrow_mut().effective().clone());
+    let cached_effective = configs.borrow().effective().clone();
     sync_domain_policy(&domain, &cached_effective, &mut driver);
     let mut state = SdWorkerState {
         bridge: crate::event_bridge::Bridge::new(ctx.clone()),
         domain,
         domain_shard,
-        network_generation,
+        network_handle,
         ctx,
         runtime,
         routes,
@@ -718,6 +726,7 @@ pub(super) async fn run(
         sd_diagnostics,
         driver,
         offered: NetworkOfferTracker::new(),
+        readiness_cache: GatewayReadinessCache::default(),
         queries: BTreeSet::new(),
         known_minor: BTreeMap::new(),
         pending_discovery: BTreeSet::new(),
@@ -730,8 +739,7 @@ pub(super) async fn run(
     };
     let mut reconcile_due = true;
     let mut next_reconcile = tokio::time::Instant::now();
-    while !*stop.borrow() && state.ctx.host().generation(&state.domain) == Some(network_generation)
-    {
+    while !*stop.borrow() && state.network_handle.is_live() {
         if reconcile_due {
             let Some(idle_step) = state.reconcile_step(&configs) else {
                 break;
@@ -755,10 +763,10 @@ pub(super) async fn run(
             _ = binding_changes.changed() => { reconcile_due = true; }
             _ = publications.notified() => {
                 if configs.borrow().effective().revision != state.cached_effective.revision {
-                    state.cached_effective = Rc::new(configs.borrow().effective().clone());
+                    state.cached_effective = configs.borrow().effective().clone();
                     sync_domain_policy(&state.domain, &state.cached_effective, &mut state.driver);
                 }
-                sync_driver_gateway_readiness(
+                state.readiness_cache.sync_driver(
                     &state.domain,
                     &state.offered,
                     &state.ctx,

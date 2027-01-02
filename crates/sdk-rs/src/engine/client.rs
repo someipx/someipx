@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::lane::{read_handshake, start_lane};
-use super::methods::{Pending, Submission};
+use super::methods::{DirectDeadlines, Pending, Submission};
 use super::{
     Client, Completion, Error, EventQueues, Inner, Operation, Queued, SendLane, application,
     disconnected, event_channel, io_error, local_transport, methods, reactor, resource_error,
@@ -415,6 +415,7 @@ impl Client {
             rejections: RejectionTracker::new(),
             application: Default::default(),
             submit: Mutex::new(Submission::new()),
+            direct_deadlines: Mutex::new(DirectDeadlines::default()),
             earlier_deadline: tokio::sync::Notify::new(),
             control: control_tx,
             data: data_tx,
@@ -532,49 +533,76 @@ impl Client {
             (&self.inner.data, &self.inner.data_budget)
         };
         let mut frame = encode_frame(&request, lane, usize::MAX).map_err(io_error)?;
-        let mut state = self.inner.submit.lock();
-        if self.inner.closed.load(Ordering::Acquire) {
-            return Err(disconnected());
-        }
-        if let Some(pending) = completion.as_ref()
-            && let Err((used, limit, requested)) = state.can_admit(pending.weight())
-        {
-            let cause = if requested > limit {
-                ResourceCause::SingleItemTooLarge
-            } else {
-                ResourceCause::BytesExhausted
-            };
-            self.inner.report_rejection(
-                ResourceKind::SdkPendingRecords,
-                cause,
-                format_args!(
-                    "stage=submit_pending_records used={used} limit={limit} requested={requested}"
-                ),
-            );
-            return Err(resource_error(
-                cause,
-                "SDK pending record byte budget exhausted",
-            ));
-        }
-        let id = state.next;
-        if id >= methods::DIRECT_OP_BIT {
-            self.inner.report_rejection(
-                ResourceKind::SdkOperationId,
-                ResourceCause::IdSpaceExhausted,
-                format_args!(
-                    "stage=submit_operation_id used={id} limit={}",
-                    methods::DIRECT_OP_BIT - 1
-                ),
-            );
-            return Err(resource_error(
-                ResourceCause::IdSpaceExhausted,
-                "operation ID exhaustion",
-            ));
-        }
-        state.next = state.next.saturating_add(1);
-        frame.stamp_request_id(id);
-        let permit = reserve_lane_budget(&self.inner, budget, id, frame.wire_len())?;
-        if let Err(error) = queue.send(
+        let send_slot = match queue.reserve_write() {
+            Ok(slot) => slot,
+            Err(error) => {
+                if error.resource_cause == Some(ResourceCause::ItemsExhausted) {
+                    let used = 128u64.saturating_sub(queue.queue.capacity() as u64);
+                    self.inner.report_rejection(
+                        ResourceKind::SdkSendQueue,
+                        ResourceCause::ItemsExhausted,
+                        format_args!("stage=submit_send_queue used={used} limit=128 requested=1"),
+                    );
+                } else {
+                    self.inner.warn(
+                        "sdk.ipc",
+                        format_args!("stage=enqueue lane={lane:?} error={:?}", error.code),
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let (id, wake, had_method, permit) = {
+            let mut state = self.inner.submit.lock();
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(disconnected());
+            }
+            if let Some(pending) = completion.as_ref()
+                && let Err((used, limit, requested)) = state.can_admit(pending.weight())
+            {
+                let cause = if requested > limit {
+                    ResourceCause::SingleItemTooLarge
+                } else {
+                    ResourceCause::BytesExhausted
+                };
+                self.inner.report_rejection(
+                    ResourceKind::SdkPendingRecords,
+                    cause,
+                    format_args!(
+                        "stage=submit_pending_records used={used} limit={limit} requested={requested}"
+                    ),
+                );
+                return Err(resource_error(
+                    cause,
+                    "SDK pending record byte budget exhausted",
+                ));
+            }
+            let id = state.next;
+            if id >= methods::DIRECT_OP_BIT {
+                self.inner.report_rejection(
+                    ResourceKind::SdkOperationId,
+                    ResourceCause::IdSpaceExhausted,
+                    format_args!(
+                        "stage=submit_operation_id used={id} limit={}",
+                        methods::DIRECT_OP_BIT - 1
+                    ),
+                );
+                return Err(resource_error(
+                    ResourceCause::IdSpaceExhausted,
+                    "operation ID exhaustion",
+                ));
+            }
+            let permit = reserve_lane_budget(&self.inner, budget, id, frame.wire_len())?;
+            state.next = state.next.saturating_add(1);
+            frame.stamp_request_id(id);
+            let had_method = matches!(completion, Some(Pending::Method(_)));
+            // Register before releasing `submit` and writing to the socket so a fast
+            // reply cannot race ahead of registration, while `try_write_vectored`
+            // never holds `submit` and never blocks incoming reply handling or timers.
+            let wake = completion.is_some_and(|pending| state.insert(id, pending));
+            (id, wake, had_method, permit)
+        };
+        if let Err(error) = send_slot.send(
             Queued {
                 written: 0,
                 sampled_reply,
@@ -583,33 +611,24 @@ impl Client {
             },
             try_direct,
         ) {
-            drop(state);
-            if error.resource_cause == Some(ResourceCause::ItemsExhausted) {
-                let used = 128u64.saturating_sub(queue.queue.capacity() as u64);
-                self.inner.report_rejection(
-                    ResourceKind::SdkSendQueue,
-                    ResourceCause::ItemsExhausted,
-                    format_args!(
-                        "stage=submit_send_queue operation={id} used={used} limit=128 requested=1"
-                    ),
-                );
-            } else {
-                self.inner.warn(
-                    "sdk.ipc",
-                    format_args!(
-                        "stage=enqueue lane={lane:?} operation={id} error={:?}",
-                        error.code
-                    ),
-                );
-            }
+            let rolled_back = self.inner.submit.lock().remove(id);
+            self.inner.warn(
+                "sdk.ipc",
+                format_args!(
+                    "stage=enqueue lane={lane:?} operation={id} error={:?}",
+                    error.code
+                ),
+            );
             if error.code == ErrorCode::Transport {
                 self.inner.fail();
             }
+            // If a racing disconnect or deadline expiry already claimed and
+            // delivered the method completion, keep single-delivery semantics.
+            if had_method && rolled_back.is_none() {
+                return Ok(id);
+            }
             return Err(error);
         }
-        // A fast reply cannot pass the submit lock before registration.
-        let wake = completion.is_some_and(|pending| state.insert(id, pending));
-        drop(state);
         self.inner.maybe_recover(
             ResourceKind::SdkPendingRecords,
             ResourceCause::BytesExhausted,
@@ -633,7 +652,7 @@ impl Client {
         self.submit(command)?.wait_async(timeout).await
     }
 
-    pub async fn next_event_async(&self, timeout: Duration) -> Result<Event, Error> {
+    pub async fn next_event_async(&self) -> Result<Event, Error> {
         let mut stop = self.inner.stop.subscribe();
         if self.inner.closed.load(Ordering::Acquire) || *stop.borrow() {
             return Err(disconnected());
@@ -641,15 +660,11 @@ impl Client {
         // Session failure must wake observers even if the bounded control event
         // queue had no room for Closed. Subscribing before the state check also
         // covers failure racing with an otherwise idle event wait.
-        tokio::time::timeout(timeout, async {
-            tokio::select! {
-                biased;
-                _ = stop.changed() => Err(disconnected()),
-                event = self.events.receive() => event,
-            }
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Timeout, "event wait expired"))?
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Err(disconnected()),
+            event = self.events.receive() => event,
+        }
     }
 
     #[cfg(all(test, unix))]

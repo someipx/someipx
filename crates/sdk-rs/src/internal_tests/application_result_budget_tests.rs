@@ -1,16 +1,15 @@
 use super::*;
-fn test_pool(slots: usize, bytes: &Arc<tokio::sync::Semaphore>) -> Arc<Callbacks> {
+fn test_pool(slots: usize, bytes: &Arc<AtomicBudget>) -> Arc<Callbacks> {
     let ready = ThreadCallbacks::new("test", SdkThreadRole::Business, 1, None).unwrap();
     let pool = Callbacks::new_with_limits(ready, slots, bytes.available_permits());
     let mut owned = Arc::try_unwrap(pool).ok().unwrap();
-    owned.incoming_bytes = bytes.clone();
     owned.bytes = bytes.clone();
     Arc::new(owned)
 }
 
 #[test]
 fn awaited_result_keeps_capacity_but_not_service_guard_until_received_or_dropped() {
-    let bytes = Arc::new(tokio::sync::Semaphore::new(512));
+    let bytes = AtomicBudget::new(512);
     let pool = test_pool(1, &bytes);
     let tracker = Arc::new(CallbackTracker::default());
     let deliver = |tx| {
@@ -59,7 +58,7 @@ fn awaited_result_keeps_capacity_but_not_service_guard_until_received_or_dropped
 
 #[test]
 fn actual_response_budget_exhaustion_keeps_the_reserved_terminal_callback() {
-    let bytes = Arc::new(tokio::sync::Semaphore::new(8 * 1024 * 1024));
+    let bytes = AtomicBudget::new(8 * 1024 * 1024);
     let pool = test_pool(2, &bytes);
     let terminal = pool.reserve(256).unwrap();
     let held = bytes
@@ -111,7 +110,7 @@ fn stage6a_sdk_shared_result_pool_small_limit_direct_background_and_centralized_
     use someipx_ipc::{Lane, ReceiveBuffers, read_message_budgeted, write_message_async};
 
     // Codex Section 2 SDK-side shared result pool: 2 slots, 2,048 B.
-    let bytes = Arc::new(tokio::sync::Semaphore::new(2_048));
+    let bytes = AtomicBudget::new(2_048);
     let pool = test_pool(2, &bytes);
     let tracker = Arc::new(CallbackTracker::default());
     let recv_buffers = ReceiveBuffers::new(8 * 1024);

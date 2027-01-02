@@ -31,7 +31,7 @@ use self::calls::OracleCallRecord;
 use self::subscriptions::{OracleSubscription, PendingSample};
 use self::transport::OracleTpAssembly;
 use crate::scenario::{EventKind, NodeId};
-use someipx_protocol::id::{SdSubscriptionAttempt, SdSubscriptionGeneration};
+use someipx_protocol::id::SdAttemptId;
 use someipx_protocol::time::MonoTime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -100,8 +100,8 @@ pub struct IndependentOracle {
     ecu_b_observed_boot: u64,
     /// Confirmed remote active groups on ECU-B for current observed boot.
     confirmed_remote_groups: BTreeSet<u16>,
-    registrations: BTreeMap<u16, SdSubscriptionGeneration>,
-    eligible: BTreeMap<u16, (SdSubscriptionGeneration, SdSubscriptionAttempt)>,
+    registrations: BTreeMap<u16, SdAttemptId>,
+    eligible: BTreeMap<u16, SdAttemptId>,
     pending: BTreeMap<EventKind, PendingSample>,
     due: BTreeMap<EventKind, PendingSample>,
     received_ff: BTreeSet<u32>,

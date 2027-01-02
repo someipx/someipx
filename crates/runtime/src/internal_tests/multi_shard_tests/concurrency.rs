@@ -479,7 +479,7 @@ fn multi_domain_app_concurrent_call_cancel_and_disconnect_uphold_single_outcome_
                 "leaked direct grants on shard {s} in round {round}"
             );
         }
-        assert_eq!(runtime.global.registry_quota.leased(), 0);
+        assert_eq!(runtime.global.registrations_used(), 0);
         assert_eq!(runtime.global.calls_quota.leased(), 0);
     }
 }
@@ -564,8 +564,8 @@ fn concurrent_set_authorizer_revokes_inflight_unlocked_direct_attachment_without
         .unwrap();
     runtime.set_peer_identity(&caller, peer_identity);
 
-    // Step 1: Obtain unlocked `Vec<DirectAttachment>` plans from `Runtime::handle` WITHOUT finishing them yet.
-    let plans = runtime.handle(
+    // Step 1: AcquireService immediately attaches 1 active direct grant on shard 2.
+    runtime.handle(
         &caller,
         Request {
             id: 1,
@@ -576,9 +576,11 @@ fn concurrent_set_authorizer_revokes_inflight_unlocked_direct_attachment_without
             },
         },
     );
-    assert_eq!(plans.len(), 1, "expected direct attachment plan on shard 2");
+    assert_eq!(runtime.test_shard(2).direct.grant_count(), 1);
+    while crx.try_recv().is_ok() {}
+    while prx.try_recv().is_ok() {}
 
-    // Step 2: Before `finish_direct_attachment` runs, replace the Authorizer on another thread to deny direct!
+    // Step 2: Replace the Authorizer on another thread to deny direct -> must revoke shard 2's grant!
     allow_direct.store(false, Ordering::Release);
     {
         let r = Arc::clone(&runtime);
@@ -590,24 +592,27 @@ fn concurrent_set_authorizer_revokes_inflight_unlocked_direct_attachment_without
         .unwrap();
     }
 
-    // Step 3: Now execute socketpair creation and `finish_direct_attachment` — must observe revocation and NOT emit DirectAttach!
-    for plan in plans {
-        let pair = plan.socket_pair();
-        runtime.finish_direct_attachment(plan, pair);
-    }
-
+    let mut caller_detached = false;
     while let Ok(msg) = crx.try_recv() {
         assert!(
             !matches!(msg, ServerMessage::Event(Event::DirectAttach { .. })),
-            "revoked in-flight direct plan must never deliver DirectAttach to caller: {msg:?}"
+            "revoked direct grant must never deliver DirectAttach to caller: {msg:?}"
         );
+        if matches!(msg, ServerMessage::Event(Event::DirectDetach { .. })) {
+            caller_detached = true;
+        }
     }
+    let mut provider_detached = false;
     while let Ok(msg) = prx.try_recv() {
         assert!(
             !matches!(msg, ServerMessage::Event(Event::DirectAttach { .. })),
-            "revoked in-flight direct plan must never deliver DirectAttach to provider: {msg:?}"
+            "revoked direct grant must never deliver DirectAttach to provider: {msg:?}"
         );
+        if matches!(msg, ServerMessage::Event(Event::DirectDetach { .. })) {
+            provider_detached = true;
+        }
     }
+    assert!(caller_detached && provider_detached);
     let snap = runtime.snapshot();
     assert_eq!(snap["direct"]["active_grants"], 0);
     assert_eq!(runtime.test_shard(2).direct.grant_count(), 0);
@@ -709,12 +714,7 @@ fn concurrent_pause_and_resume_on_one_shard_never_disturb_or_wake_other_shards()
                     .unwrap();
                 assert!(changed);
                 assert!(r.is_domain_paused(&dom0));
-                let (resumed, plans) = r.resume_domain(&dom0);
-                assert!(resumed);
-                for plan in plans {
-                    let pair = plan.socket_pair();
-                    r.finish_direct_attachment(plan, pair);
-                }
+                assert!(r.resume_domain(&dom0));
                 assert!(!r.is_domain_paused(&dom0));
             }
         }));

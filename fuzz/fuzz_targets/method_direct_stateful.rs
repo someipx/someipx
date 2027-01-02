@@ -13,11 +13,10 @@ use someipx_protocol::call::{
     SessionCallAdmission, TerminalKind, validate_reply_header,
 };
 use someipx_protocol::direct::{
-    DEFAULT_MAX_DIRECT_GRANTS, DIRECT_ATTACH_FD_HOLD_MICROS, DirectAckStatus, DirectCallerSlot,
-    DirectCandidate, DirectClaimDecision, DirectClaimedReplyDecision, DirectDetachCode,
-    DirectFinishDecision, DirectGrantCoordinator, DirectGrantKey, DirectGrantMember,
-    DirectPairOutcome, DirectProposalInput, DirectProviderCore, DirectRecheckFacts,
-    DirectResourceRef, DirectRevokeScope, DirectSubmitCore,
+    DEFAULT_MAX_DIRECT_GRANTS, DIRECT_ATTACH_FD_HOLD_MICROS, DirectCallerSlot, DirectCandidate,
+    DirectDetachCode, DirectGrantCoordinator, DirectGrantKey, DirectGrantMember,
+    DirectProposalInput, DirectProviderCore, DirectReplyDecision, DirectResourceRef,
+    DirectRevokeScope, DirectSubmitCore,
 };
 use someipx_protocol::id::{DomainServiceKey, HandleId, ServiceKey, SessionId};
 use someipx_protocol::outbound::{
@@ -101,18 +100,15 @@ fuzz_target!(|data: &[u8]| {
     let mut cids = ClientIdLedger::new();
     let mut active_cid = cids.allocate_at(0x0100, 0x010f, now).ok();
     let mut coord = DirectGrantCoordinator::new(0, 4, DEFAULT_MAX_DIRECT_GRANTS);
-    let mut submit = DirectSubmitCore::new(1024, 128, 64);
+    let mut submit = DirectSubmitCore::new(1024, 128);
     let mut provider = DirectProviderCore::new();
 
     let mut next_tok = 1u64;
     let mut next_op = 1u64;
-    let mut auth_gen = 1u64;
     let mut central_tokens: Vec<(u64, SessionId, u64)> = Vec::new();
     let mut outbound_keys: Vec<(OutboundPendingKey, u64, FineMonoTime)> = Vec::new();
-    let mut planned_grants: Vec<(DirectGrantKey, u64, u64)> = Vec::new();
-    let mut active_grants: Vec<(DirectGrantKey, u64)> = Vec::new();
-    let mut direct_calls: Vec<(u64, u64)> = Vec::new();
-    let mut direct_acks: Vec<(u64, u64)> = Vec::new();
+    let mut active_grants: Vec<DirectGrantKey> = Vec::new();
+    let mut direct_calls: Vec<u64> = Vec::new();
     let mut central_completions: BTreeMap<u64, u32> = BTreeMap::new();
     let mut direct_completions: BTreeMap<u64, u32> = BTreeMap::new();
 
@@ -120,7 +116,7 @@ fuzz_target!(|data: &[u8]| {
         if c.is_empty() {
             break;
         }
-        let op = c.u8() % 14;
+        let op = c.u8() % 11;
         let fine_now = FineMonoTime::from_nanos(
             u128::from(now.as_micros()) * 1_000 + (fine_offset_ns % 1_000),
         );
@@ -377,244 +373,150 @@ fuzz_target!(|data: &[u8]| {
                 active_cid = cids.allocate_at(0x0100, 0x010f, now).ok();
             }
             6 => {
-                // Direct grant propose.
+                // Direct grant 1-step propose & attach (with occasional delivery failure rollback).
                 let m = 1 + u16::from(c.u8() % 3);
-                let outcome = coord.propose_for_token(DirectProposalInput {
-                    issuer_boot: 1,
-                    auth_gen,
-                    platform_supports_direct: true,
-                    stopping: false,
-                    domain_offline: false,
-                    local_available: true,
-                    method_paused: false,
-                    caller: SessionId(1),
-                    provider: SessionId(2),
-                    caller_is_local_alive: true,
-                    provider_is_sole_local_alive: true,
-                    both_have_peer_identity: true,
-                    service: svc(0x3000),
-                    minor: 0,
-                    token_resource: res(1, 10),
-                    provider_resource: res(2, 20),
-                    candidates: vec![DirectCandidate {
-                        member: DirectGrantMember::Method {
-                            id: m,
-                            fire_and_forget: m == 2,
-                        },
-                        policy_allowed: c.u8() & 7 != 0,
-                    }],
-                });
+                let outcome = coord.propose_for_token(
+                    DirectProposalInput {
+                        issuer_boot: 1,
+                        platform_supports_direct: true,
+                        stopping: false,
+                        domain_offline: false,
+                        local_available: true,
+                        method_paused: false,
+                        caller: SessionId(1),
+                        provider: SessionId(2),
+                        caller_is_local_alive: true,
+                        provider_is_sole_local_alive: true,
+                        both_have_peer_identity: true,
+                        service: svc(0x3000),
+                        minor: 0,
+                        token_resource: res(1, 10),
+                        provider_resource: res(2, 20),
+                        candidates: vec![DirectCandidate {
+                            member: DirectGrantMember::Method {
+                                id: m,
+                                fire_and_forget: m == 2,
+                            },
+                            policy_allowed: c.u8() & 7 != 0,
+                        }],
+                    },
+                    now,
+                    MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS),
+                );
                 for action in outcome.revocations {
                     if let someipx_protocol::direct::DirectCoordAction::NotifyDetach {
-                        key,
-                        generation,
-                        ..
+                        key, ..
                     } = action
                     {
-                        active_grants.retain(|&(k, g)| !(k == key && g == generation));
-                        if submit.generation() == Some(generation) {
-                            let (_, calls, _) = submit.fail_all();
+                        active_grants.retain(|&k| k != key);
+                        if submit.grant_key() == Some(key) {
+                            let (_, calls) = submit.fail_all();
                             for id in calls {
                                 *direct_completions.entry(id).or_insert(0) += 1;
-                                direct_calls.retain(|(op, _)| *op != id);
+                                direct_calls.retain(|&op| op != id);
                             }
                             let _ = provider.fail_all(false);
-                            submit = DirectSubmitCore::new(1024, 128, 64);
+                            submit = DirectSubmitCore::new(1024, 128);
                             provider = DirectProviderCore::new();
                         }
                     }
                 }
-                for p in outcome.plans {
-                    planned_grants.push((p.key, p.generation, p.auth_gen));
-                }
-            }
-            7 => {
-                // Direct grant finish_attachment (with Created / Failed / stale auth_gen).
-                if !planned_grants.is_empty() {
-                    let idx = c.choose(planned_grants.len());
-                    let (key, grant_gen, plan_auth) = planned_grants.swap_remove(idx);
-                    let outcome = if c.u8() & 3 == 0 {
-                        DirectPairOutcome::Failed
-                    } else {
-                        DirectPairOutcome::Created
-                    };
-                    let recheck = DirectRecheckFacts {
-                        stopping: false,
-                        current_auth_gen: auth_gen,
-                        method_paused: false,
-                        domain_offline: false,
-                        caller_alive: true,
-                        provider_alive: true,
-                        local_available: true,
-                        sole_provider_valid: true,
-                        token_valid: true,
-                        scope_valid: c.u8() & 7 != 0,
-                    };
-                    let dec = coord.finish_attachment(
-                        key,
-                        grant_gen,
-                        plan_auth,
-                        recheck,
-                        outcome,
-                        now,
-                        MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS),
-                    );
-                    if let DirectFinishDecision::Deliver { .. } = dec {
-                        if c.u8() & 7 == 0 {
-                            // Partial delivery rollback after first peer!
-                            let _ =
-                                coord.on_attach_delivery_failed(key, grant_gen, Some(SessionId(2)));
-                        } else if !submit.is_closed() && submit.generation().is_none() {
-                            submit.install_grant(
-                                grant_gen,
-                                Some(DirectCallerSlot {
-                                    key,
-                                    token_handle: HandleId(10),
-                                    methods: BTreeSet::from([1, 2, 3]),
-                                    fire_and_forget: BTreeSet::from([2]),
-                                    active: true,
-                                }),
-                            );
-                            provider.install_slot(grant_gen, key, BTreeSet::from([1, 2, 3]));
-                            active_grants.push((key, grant_gen));
-                        }
+                for issued in outcome.issued {
+                    if c.u8() & 7 == 0 {
+                        let _ = coord.on_attach_delivery_failed(issued.key, Some(SessionId(2)));
+                    } else if !submit.is_closed() && submit.grant_key().is_none() {
+                        submit.install_grant(
+                            issued.key,
+                            Some(DirectCallerSlot {
+                                key: issued.key,
+                                token_handle: HandleId(10),
+                                methods: BTreeSet::from([1, 2, 3]),
+                                fire_and_forget: BTreeSet::from([2]),
+                                active: true,
+                            }),
+                        );
+                        provider.install_slot(issued.key, BTreeSet::from([1, 2, 3]));
+                        active_grants.push(issued.key);
                     }
                 }
             }
-            8 => {
+            7 => {
                 // DirectAttachAck (valid, duplicate, or wrong peer) or 1:1 Direct revoke/close.
                 if !active_grants.is_empty() {
                     let idx = c.choose(active_grants.len());
-                    let (key, grant_gen) = active_grants[idx];
+                    let key = active_grants[idx];
                     match c.u8() % 4 {
                         0 => {
                             let peer_sess = SessionId(1 + u64::from(c.u8() % 3));
-                            let _ = coord.handle_attach_ack(peer_sess, key, grant_gen);
+                            let _ = coord.handle_attach_ack(peer_sess, key);
                         }
                         1 => {
-                            let _ = provider.close_peer_detached(grant_gen);
-                            if submit.generation() == Some(grant_gen) {
+                            let _ = provider.close_peer_detached();
+                            if submit.grant_key() == Some(key) {
                                 for id in submit.deactivate_caller_slot() {
                                     *direct_completions.entry(id).or_insert(0) += 1;
-                                    direct_calls.retain(|(op, _)| *op != id);
+                                    direct_calls.retain(|&op| op != id);
                                 }
                             }
                         }
                         _ => {
                             active_grants.swap_remove(idx);
                             let _ = coord.revoke_scope(
-                                DirectRevokeScope::Grant {
-                                    key,
-                                    generation: grant_gen,
-                                },
+                                DirectRevokeScope::Grant { key },
                                 DirectDetachCode::Cancelled,
                             );
-                            if submit.generation() == Some(grant_gen) {
-                                let (_, calls, _) = submit.fail_all();
+                            if submit.grant_key() == Some(key) {
+                                let (_, calls) = submit.fail_all();
                                 for id in calls {
                                     *direct_completions.entry(id).or_insert(0) += 1;
-                                    direct_calls.retain(|(op, _)| *op != id);
+                                    direct_calls.retain(|&op| op != id);
                                 }
                                 let _ = provider.fail_all(false);
-                                submit = DirectSubmitCore::new(1024, 128, 64);
+                                submit = DirectSubmitCore::new(1024, 128);
                                 provider = DirectProviderCore::new();
                             }
                         }
                     }
                 }
             }
-            9 => {
-                // Direct call admit / mark_sent / claim / reply / cancel.
+            8 => {
+                // Direct call admit / mark_sent / resolve_reply / cancel / expire.
                 if !active_grants.is_empty() && c.u8() & 1 == 0 {
                     let idx = c.choose(active_grants.len());
-                    let (key, grant_gen) = active_grants[idx];
+                    let key = active_grants[idx];
                     let op_id = next_op;
                     next_op += 1;
                     let dl = now.saturating_add(MonoDuration::from_micros(300));
-                    if submit
-                        .admit_call(op_id, key, grant_gen, dl, c.u8() & 1 == 0)
-                        .is_ok()
-                    {
+                    if submit.admit_call(op_id, key, dl, c.u8() & 1 == 0).is_ok() {
                         if c.u8() & 3 != 0 {
-                            submit.mark_call_sent(op_id, grant_gen);
+                            submit.mark_call_sent(op_id);
                         }
-                        direct_calls.push((op_id, grant_gen));
+                        direct_calls.push(op_id);
                         direct_completions.insert(op_id, 0);
                     }
                 } else if !direct_calls.is_empty() {
                     let idx = c.choose(direct_calls.len());
-                    let (op_id, grant_gen) = direct_calls[idx];
+                    let op_id = direct_calls[idx];
                     match c.u8() % 4 {
                         0 => {
-                            if let DirectClaimDecision::Claimed { .. } =
-                                submit.claim_reply_waiter(grant_gen, op_id)
-                            {
-                                // Sometimes interleave timeout/cancel/EOF while claimed!
-                                match c.u8() % 4 {
-                                    0 => {
-                                        if submit.expire_call(op_id, now).is_some() {
-                                            *direct_completions.entry(op_id).or_insert(0) += 1;
-                                            direct_calls.swap_remove(idx);
-                                        }
-                                        let eval = submit.complete_claimed_reply(
-                                            grant_gen,
-                                            op_id,
-                                            message_type::RESPONSE,
-                                            return_code::OK,
-                                            false,
-                                            now,
-                                        );
-                                        assert!(matches!(
-                                            eval,
-                                            DirectClaimedReplyDecision::AlreadyTerminated { .. }
-                                        ));
-                                        assert_eq!(
-                                            submit.abort_claimed_reply(grant_gen, op_id, now),
-                                            None
-                                        );
-                                    }
-                                    1 => {
-                                        if submit
-                                            .abort_claimed_reply(grant_gen, op_id, now)
-                                            .is_some()
-                                        {
-                                            *direct_completions.entry(op_id).or_insert(0) += 1;
-                                            direct_calls.swap_remove(idx);
-                                        }
-                                    }
-                                    _ => {
-                                        let mt = if c.u8() & 1 == 0 {
-                                            message_type::RESPONSE
-                                        } else {
-                                            message_type::ERROR
-                                        };
-                                        let rc = c.u8() % 4;
-                                        let eval = submit.complete_claimed_reply(
-                                            grant_gen,
-                                            op_id,
-                                            mt,
-                                            rc,
-                                            c.u8() & 3 == 0,
-                                            now,
-                                        );
-                                        assert_eq!(
-                                            submit.abort_claimed_reply(grant_gen, op_id, now),
-                                            None
-                                        );
-                                        if !matches!(
-                                            eval,
-                                            DirectClaimedReplyDecision::AlreadyTerminated { .. }
-                                        ) {
-                                            *direct_completions.entry(op_id).or_insert(0) += 1;
-                                            direct_calls.swap_remove(idx);
-                                        }
-                                    }
-                                }
+                            let mt = if c.u8() & 1 == 0 {
+                                message_type::RESPONSE
+                            } else {
+                                message_type::ERROR
+                            };
+                            let rc = c.u8() % 4;
+                            let eval = submit.resolve_reply(op_id, mt, rc, c.u8() & 3 == 0, now);
+                            if !matches!(
+                                eval,
+                                DirectReplyDecision::Early | DirectReplyDecision::Missing
+                            ) {
+                                *direct_completions.entry(op_id).or_insert(0) += 1;
+                                direct_calls.swap_remove(idx);
                             }
                         }
                         1 => {
-                            if submit.cancel_call(op_id, now).is_some() {
-                                provider.record_cancel(grant_gen, op_id);
+                            if submit.cancel_call(op_id, now) {
+                                provider.record_cancel(op_id);
                                 *direct_completions.entry(op_id).or_insert(0) += 1;
                                 direct_calls.swap_remove(idx);
                             }
@@ -626,49 +528,16 @@ fuzz_target!(|data: &[u8]| {
                             }
                         }
                         _ => {
-                            submit.mark_call_sent(op_id, grant_gen);
+                            submit.mark_call_sent(op_id);
                         }
                     }
                 }
             }
-            10 => {
-                // Direct deferred ReplyAck admit / sent / ack / drop.
-                if !active_grants.is_empty() && c.u8() & 1 == 0 {
-                    let idx = c.choose(active_grants.len());
-                    let (_, grant_gen) = active_grants[idx];
-                    let op_id = next_op;
-                    next_op += 1;
-                    if submit.admit_ack(op_id, grant_gen).is_ok() {
-                        if c.u8() & 1 == 0 {
-                            submit.mark_ack_sent(op_id, grant_gen);
-                        }
-                        direct_acks.push((op_id, grant_gen));
-                    }
-                } else if !direct_acks.is_empty() {
-                    let idx = c.choose(direct_acks.len());
-                    let (op_id, grant_gen) = direct_acks.swap_remove(idx);
-                    if c.u8() & 1 == 0 {
-                        let st = match c.u8() % 4 {
-                            0 => DirectAckStatus::Accepted,
-                            1 => DirectAckStatus::StaleHandle,
-                            2 => DirectAckStatus::ResourceExhausted,
-                            _ => DirectAckStatus::Rejected,
-                        };
-                        let _ = submit.on_reply_ack(grant_gen, op_id, st);
-                    } else {
-                        let _ = submit.remove_ack(op_id);
-                    }
-                }
-            }
-            11 => {
-                // Bump auth_gen to test stale-plan invalidation.
-                auth_gen = auth_gen.saturating_add(1);
-            }
-            12 => {
-                // Provider admit_request + final_admit checks.
+            9 => {
+                // Provider admit_request + final_admit + can_send_reply checks.
                 if !active_grants.is_empty() {
                     let idx = c.choose(active_grants.len());
-                    let (key, grant_gen) = active_grants[idx];
+                    let key = active_grants[idx];
                     let ff = c.u8() & 1 == 0;
                     let m = 1 + u16::from(c.u8() % 4);
                     let op_id = 1 + u64::from(c.u8());
@@ -677,10 +546,8 @@ fuzz_target!(|data: &[u8]| {
                         1 => Some(true),
                         _ => None,
                     };
-                    let _ =
-                        provider.admit_request(grant_gen, op_id, m, ff, exp, c.u8() & 3 == 0, true);
+                    let _ = provider.admit_request(op_id, m, ff, exp, c.u8() & 3 == 0, true);
                     let _ = provider.final_admit(
-                        grant_gen,
                         key,
                         op_id,
                         m,
@@ -689,6 +556,7 @@ fuzz_target!(|data: &[u8]| {
                         c.u8() & 1 == 0,
                         true,
                     );
+                    let _ = provider.can_send_reply(key, op_id);
                 }
             }
             _ => {
@@ -757,7 +625,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = sdk_wait.disconnect();
     let _ = outbound.on_transport_failed(FineMonoTime::from_mono_time(now));
     let _ = coord.revoke_scope(DirectRevokeScope::All, DirectDetachCode::Disconnected);
-    let (_, rem_calls, _) = submit.fail_all();
+    let (_, rem_calls) = submit.fail_all();
     for id in rem_calls {
         *direct_completions.entry(id).or_insert(0) += 1;
     }
@@ -796,10 +664,9 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(coord.unacked_fd_count(), 0);
     assert_eq!(submit.pending_bytes(), 0);
     assert!(submit.is_empty());
-    let (rem_key, rem_calls, rem_acks) = submit.fail_all();
+    let (rem_key, rem_calls) = submit.fail_all();
     assert!(rem_key.is_none());
     assert!(rem_calls.is_empty());
-    assert!(rem_acks.is_empty());
     assert!(provider.is_empty());
     central.check_invariants().unwrap();
     coord.check_invariants().unwrap();

@@ -327,7 +327,7 @@ impl SdMachine {
             .outbound
             .iter_mut()
             .rev()
-            .find(|packet| packet.target == source && packet.in_flight.is_none())
+            .find(|packet| packet.target == source && packet.reply)
             .expect("accepted ACK is queued");
         pending
             .registrations
@@ -496,14 +496,15 @@ impl SdMachine {
     ) -> Result<(), SdError> {
         let usable = rejection.is_none();
         self.cancel_queued_subscription(key, group, counter, source);
+        let rejected_attempt = rejection.map(|_| self.alloc_attempt_id());
         if let Some(s) = self.wanted.get_mut(&(key, group)) {
             s.awaiting_ack = false;
             s.pre_ack_eligible = false;
             s.initial_requested = false;
             s.next_retry = None;
-            if rejection.is_some() {
+            if let Some(next_attempt) = rejected_attempt {
                 s.sent_once = false;
-                s.attempt = s.attempt.next();
+                s.attempt = next_attempt;
             }
             s.lease = if usable {
                 Lease::from_ttl(now, ttl)?
@@ -521,20 +522,18 @@ impl SdMachine {
             } else {
                 None
             };
-            let generation = s.generation;
             let attempt = s.attempt;
             if ttl > 0 && usable && endpoint_event {
                 self.emit(SdEvent::MulticastEndpoint {
                     key,
                     group,
-                    generation,
+                    attempt,
                     endpoint: multicast_endpoint,
                 })?;
             }
             self.emit(SdEvent::Subscription {
                 key,
                 group,
-                generation,
                 attempt,
                 state,
             })?;

@@ -31,7 +31,7 @@ pub struct DaemonContext {
     host: Arc<HostMonitor>,
     endpoints: Arc<EndpointPool>,
     #[cfg(unix)]
-    ipc_conn_rejections: someipx_observability::resource::RejectionTracker,
+    ipc_conn_rejections: someipx_observability::resource::KindRejectionTracker,
     worker_reports: Mutex<BTreeMap<usize, serde_json::Value>>,
     #[cfg(unix)]
     routers: Mutex<Option<Vec<tokio::sync::mpsc::Sender<crate::execution::Incoming>>>>,
@@ -65,7 +65,9 @@ impl DaemonContext {
             host,
             endpoints,
             #[cfg(unix)]
-            ipc_conn_rejections: someipx_observability::resource::RejectionTracker::new(),
+            ipc_conn_rejections: someipx_observability::resource::KindRejectionTracker::new(
+                someipx_observability::resource::ResourceKind::DaemonIpcConnections,
+            ),
             worker_reports: Mutex::new(BTreeMap::new()),
             #[cfg(unix)]
             routers: Mutex::new(None),
@@ -120,7 +122,9 @@ impl DaemonContext {
     }
 
     #[cfg(unix)]
-    pub(crate) fn ipc_conn_rejections(&self) -> &someipx_observability::resource::RejectionTracker {
+    pub(crate) fn ipc_conn_rejections(
+        &self,
+    ) -> &someipx_observability::resource::KindRejectionTracker {
         &self.ipc_conn_rejections
     }
 
@@ -217,6 +221,7 @@ pub struct WorkerContext {
     daemon: Arc<DaemonContext>,
     outbound: OutboundRegistry,
     gateway: GatewayRegistry,
+    udp_recv_batch: RefCell<Option<someipx_transport::datagram::UdpRecvBatch>>,
     telemetry: WorkerTelemetry,
     #[cfg(unix)]
     next_udp_receiver: Cell<usize>,
@@ -231,6 +236,7 @@ impl WorkerContext {
             daemon,
             outbound: OutboundRegistry::default(),
             gateway: GatewayRegistry::default(),
+            udp_recv_batch: RefCell::new(None),
             telemetry: WorkerTelemetry::default(),
             #[cfg(unix)]
             next_udp_receiver: Cell::new(0),
@@ -254,6 +260,7 @@ impl WorkerContext {
             daemon,
             outbound: OutboundRegistry::default(),
             gateway: GatewayRegistry::default(),
+            udp_recv_batch: RefCell::new(None),
             telemetry: WorkerTelemetry::default(),
             next_udp_receiver: Cell::new(0),
             latency_probe: Some(probe),
@@ -315,6 +322,24 @@ impl WorkerContext {
 
     pub(crate) fn gateway(&self) -> &GatewayRegistry {
         &self.gateway
+    }
+
+    pub(crate) fn udp_recv_batch_cell(
+        &self,
+    ) -> &RefCell<Option<someipx_transport::datagram::UdpRecvBatch>> {
+        &self.udp_recv_batch
+    }
+
+    /// Borrow the per-worker shared [`UdpRecvBatch`] for one synchronous
+    /// receive/decode step. Using a closure guarantees the `RefMut` is never
+    /// held across an `.await`.
+    pub(crate) fn with_udp_recv_batch<R>(
+        &self,
+        f: impl FnOnce(&mut someipx_transport::datagram::UdpRecvBatch) -> R,
+    ) -> R {
+        let mut slot = self.udp_recv_batch.borrow_mut();
+        let batch = slot.get_or_insert_with(someipx_transport::datagram::UdpRecvBatch::new);
+        f(batch)
     }
 
     /// Counts actual decoded network work on the reactor executing it, not scheduler submissions.

@@ -126,7 +126,8 @@ fn queued_network_publication_cannot_cross_a_provider_period() {
             .test_sole_shard()
             .registry
             .provider_periods()
-            .is_empty()
+            .next()
+            .is_none()
     );
     public_reply(
         &runtime,
@@ -334,7 +335,11 @@ fn cooperative_publication_epochs_follow_each_owner_not_the_whole_service() {
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].payload.as_slice(), &[7]);
     assert_eq!(
-        runtime.test_sole_shard().registry.provider_periods().len(),
+        runtime
+            .test_sole_shard()
+            .registry
+            .provider_periods()
+            .count(),
         1
     );
 }

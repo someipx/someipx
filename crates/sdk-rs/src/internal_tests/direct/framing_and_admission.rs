@@ -17,14 +17,13 @@ fn direct_pending_records_allow_over_1024_and_enforce_byte_bound() {
                 op,
                 PendingDirectCall {
                     key: test_grant_key(1),
-                    generation: 1,
                     deadline,
                     deliver: DirectDeliver::TestHook(Box::new(|_, _| {})),
                     e2e_check: None,
                 },
             )
             .unwrap();
-        assert!(submit.core.mark_call_sent(op, 1));
+        assert!(submit.core.mark_call_sent(op));
     }
     assert_eq!(submit.pending_deliveries.len(), 2048);
     assert_eq!(
@@ -39,14 +38,13 @@ fn direct_pending_records_allow_over_1024_and_enforce_byte_bound() {
                 op,
                 PendingDirectCall {
                     key: test_grant_key(1),
-                    generation: 1,
                     deadline,
                     deliver: DirectDeliver::TestHook(Box::new(|_, _| {})),
                     e2e_check: None,
                 },
             )
             .unwrap();
-        assert!(submit.core.mark_call_sent(op, 1));
+        assert!(submit.core.mark_call_sent(op));
     }
     assert_eq!(
         submit.can_admit(DIRECT_PENDING_REQUEST_WEIGHT),
@@ -60,12 +58,11 @@ fn direct_pending_records_allow_over_1024_and_enforce_byte_bound() {
     assert!(submit.can_admit(DIRECT_PENDING_REQUEST_WEIGHT).is_ok());
     let drained = submit.drain_all();
     assert_eq!(drained.calls.len(), max_calls - 1);
-    assert!(drained.acks.is_empty());
     assert_eq!(submit.core.pending_bytes(), 0);
 }
 
 #[test]
-fn early_reply_is_ignored_without_consuming_waiter_even_when_delayed() {
+fn early_reply_is_ignored_without_consuming_waiter() {
     let manager = Arc::new(DirectManager::new(
         "caller".into(),
         Session {
@@ -76,7 +73,7 @@ fn early_reply_is_ignored_without_consuming_waiter_even_when_delayed() {
         test_pools(),
     ));
     let _enter = manager.pools.io.handle().unwrap().enter();
-    let (conn, mut peer, _app) = make_pair_on_reactor(
+    let (conn, _peer, _app) = make_pair_on_reactor(
         &manager,
         DirectRole::Caller,
         Session {
@@ -94,7 +91,6 @@ fn early_reply_is_ignored_without_consuming_waiter_even_when_delayed() {
             op_id,
             PendingDirectCall {
                 key: test_grant_key(10),
-                generation: 5,
                 deadline: Instant::now() + Duration::from_secs(5),
                 deliver: DirectDeliver::TestHook(Box::new(move |id, result| {
                     tx.send((id, result)).unwrap();
@@ -103,60 +99,32 @@ fn early_reply_is_ignored_without_consuming_waiter_even_when_delayed() {
             },
         )
         .unwrap();
-    // Capture `sent` at header receive time while write has not finished yet.
-    let early_mark = conn.claim_reply_waiter(5, op_id);
-    assert!(matches!(early_mark, ClaimedReply::Early));
-    // Even if full write finishes before the early reply is processed, the
-    // receive-time mark ensures the early reply is ignored without consuming waiter.
-    assert!(conn.submit.lock().core.mark_call_sent(op_id, 5));
+    // Reply arriving before `mark_call_sent` (`PR-029`) must be ignored without
+    // consuming the pending waiter.
     conn.handle_reply(
-        5,
         op_id,
         message_type::RESPONSE,
         return_code::OK,
-        FLAG_CONFIRM,
         None,
         None,
         Payload::from(vec![42]),
         None,
         1,
-        early_mark,
     );
     assert!(rx.try_recv().is_err(), "early reply must not complete call");
     assert!(conn.submit.lock().pending_deliveries.contains_key(&op_id));
 
-    let (ack_tx, ack_rx) = mpsc::channel();
-    manager.pools.io.handle().unwrap().spawn(async move {
-        let msg = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
-        ack_tx.send(msg).unwrap();
-    });
-    match ack_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-        DirectMessage::ReplyAck {
-            generation,
-            operation_id,
-            status,
-        } => {
-            assert_eq!((generation, operation_id), (5, op_id));
-            assert_eq!(status, ReplyAckStatus::Rejected);
-        }
-        other => panic!("expected ReplyAck::Rejected, got {other:?}"),
-    }
-
     // Legitimate reply received after `sent == true` completes the original waiter.
-    let normal_mark = conn.claim_reply_waiter(5, op_id);
-    assert!(matches!(normal_mark, ClaimedReply::Waiter(_)));
+    assert!(conn.submit.lock().core.mark_call_sent(op_id));
     conn.handle_reply(
-        5,
         op_id,
         message_type::RESPONSE,
         return_code::OK,
-        0,
         None,
         None,
         Payload::from(b"real-pong".to_vec()),
         None,
         9,
-        normal_mark,
     );
     let (actual_id, res) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(actual_id, op_id);
@@ -187,7 +155,6 @@ fn idle_write_completes_sync_and_fast_normal_reply_succeeds() {
     );
     manager.install_test_caller_grant(
         test_grant_key(11),
-        1,
         test_service(),
         vec![1],
         10,
@@ -199,7 +166,6 @@ fn idle_write_completes_sync_and_fast_normal_reply_succeeds() {
             conn.submit.lock(),
             test_grant_key(11),
             1,
-            1,
             None,
             Payload::from(b"ping".to_vec()),
             Instant::now() + Duration::from_secs(2),
@@ -209,10 +175,12 @@ fn idle_write_completes_sync_and_fast_normal_reply_succeeds() {
             DirectDeliver::TestHook(Box::new(move |id, res| tx.send((id, res)).unwrap())),
         )
         .unwrap();
+    assert_eq!(conn.outstanding.load(Ordering::Acquire), 0);
+    assert_eq!(conn.send_budget.available_permits(), DIRECT_LANE_BYTES);
     assert!(conn.submit.lock().pending_deliveries.contains_key(&op_id));
     let (req_tx, req_rx) = mpsc::channel();
     manager.pools.io.handle().unwrap().spawn(async move {
-        let req = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
+        let req = read_direct_frame_test(&mut peer, MAX_FRAME).await.unwrap();
         req_tx.send(req).unwrap();
     });
     match req_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
@@ -231,20 +199,15 @@ fn idle_write_completes_sync_and_fast_normal_reply_succeeds() {
         }
         other => panic!("expected Request, got {other:?}"),
     }
-    let mark = conn.claim_reply_waiter(1, op_id);
-    assert!(matches!(mark, ClaimedReply::Waiter(_)));
     conn.handle_reply(
-        1,
         op_id,
         message_type::RESPONSE,
         return_code::OK,
-        0,
         None,
         None,
         Payload::from(b"pong".to_vec()),
         None,
         4,
-        mark,
     );
     let (id, res) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(id, op_id);
@@ -275,7 +238,6 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
     );
     manager.install_test_caller_grant(
         test_grant_key(12),
-        1,
         test_service(),
         vec![1],
         20,
@@ -289,7 +251,6 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
         .submit_request(
             conn.submit.lock(),
             test_grant_key(12),
-            1,
             1,
             None,
             Payload::from(large_payload),
@@ -306,7 +267,6 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
             conn.submit.lock(),
             test_grant_key(12),
             1,
-            1,
             None,
             Payload::from(b"after".to_vec()),
             Instant::now() + Duration::from_secs(5),
@@ -317,8 +277,8 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
         )
         .unwrap();
     manager.pools.io.handle().unwrap().spawn(async move {
-        let first = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
-        let second = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
+        let first = read_direct_frame_test(&mut peer, MAX_FRAME).await.unwrap();
+        let second = read_direct_frame_test(&mut peer, MAX_FRAME).await.unwrap();
         done_tx.send((first, second)).unwrap();
     });
     let (first, second) = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -350,35 +310,25 @@ fn partial_write_preserves_frame_order_and_marks_sent_on_completion() {
     }
     assert!(conn.submit.lock().pending_deliveries.contains_key(&op1));
     assert!(conn.submit.lock().pending_deliveries.contains_key(&op2));
-    let c1 = conn.claim_reply_waiter(1, op1);
-    assert!(matches!(c1, ClaimedReply::Waiter(_)));
     conn.handle_reply(
-        1,
         op1,
         message_type::RESPONSE,
         0,
-        0,
         None,
         None,
         Payload::new(),
         None,
         0,
-        c1,
     );
-    let c2 = conn.claim_reply_waiter(1, op2);
-    assert!(matches!(c2, ClaimedReply::Waiter(_)));
     conn.handle_reply(
-        1,
         op2,
         message_type::RESPONSE,
         0,
-        0,
         None,
         None,
         Payload::new(),
         None,
         0,
-        c2,
     );
     assert!(rx1.recv_timeout(Duration::from_secs(1)).unwrap().1.is_ok());
     assert!(rx2.recv_timeout(Duration::from_secs(1)).unwrap().1.is_ok());
@@ -403,13 +353,15 @@ fn zero_byte_queued_expired_request_is_dropped_without_writing() {
         "caller".into(),
         1,
         1,
-        Session {
-            boot: 1,
-            id: 2,
-            generation: 1,
-        },
-        "provider".into(),
-        DirectRole::Caller,
+        default_test_grant(
+            DirectRole::Caller,
+            Session {
+                boot: 1,
+                id: 2,
+                generation: 1,
+            },
+            "provider",
+        ),
         Arc::new(a.into()),
         manager.rejections.clone(),
         Arc::new(AtomicBool::new(true)),
@@ -424,7 +376,7 @@ fn zero_byte_queued_expired_request_is_dropped_without_writing() {
     };
     let mut head_buf = [0u8; 64];
     let head_len =
-        encode_direct_request_head(1, op_id, 1, 0, expired_ld, None, 0, &mut head_buf).unwrap();
+        encode_direct_request_head(op_id, 1, 0, expired_ld, None, 0, &mut head_buf).unwrap();
     let permit = conn
         .send_budget
         .clone()
@@ -436,7 +388,6 @@ fn zero_byte_queued_expired_request_is_dropped_without_writing() {
             op_id,
             PendingDirectCall {
                 key: test_grant_key(19),
-                generation: 1,
                 deadline: Instant::now() - Duration::from_millis(10),
                 deliver: DirectDeliver::TestHook(Box::new(move |id, res| {
                     tx.send((id, res)).unwrap();
@@ -448,7 +399,6 @@ fn zero_byte_queued_expired_request_is_dropped_without_writing() {
     conn.send_queue
         .try_send(DirectQueued {
             op: QueuedOp::Request(op_id),
-            generation: 1,
             deadline: Some(expired_ld),
             written: 0,
             head: DirectHead(head_buf, head_len),
@@ -513,8 +463,7 @@ fn cancel_before_request_duplicate_and_expired_requests_prevent_execution() {
         book.open_local_offer(test_service());
         book.requests.insert((test_service(), 1), (1, handler));
     }
-    conn.provider.lock().install_slot(
-        2,
+    conn.provider.as_deref().unwrap().lock().install_slot(
         test_grant_key(20),
         test_service(),
         &[1].into_iter().collect(),
@@ -527,11 +476,10 @@ fn cancel_before_request_duplicate_and_expired_requests_prevent_execution() {
             .unwrap()
             .saturating_sub(1_000_000),
     };
-    conn.handle_cancel(2, cancelled_op);
+    conn.handle_cancel(cancelled_op);
     conn.handle_request(
         false,
         &app,
-        2,
         cancelled_op,
         1,
         valid_ld,
@@ -543,7 +491,6 @@ fn cancel_before_request_duplicate_and_expired_requests_prevent_execution() {
     conn.handle_request(
         false,
         &app,
-        2,
         DIRECT_OP_BIT | 99,
         1,
         expired_ld,
@@ -556,7 +503,6 @@ fn cancel_before_request_duplicate_and_expired_requests_prevent_execution() {
     conn.handle_request(
         false,
         &app,
-        2,
         normal_op,
         1,
         valid_ld,
@@ -568,7 +514,6 @@ fn cancel_before_request_duplicate_and_expired_requests_prevent_execution() {
     conn.handle_request(
         false,
         &app,
-        2,
         normal_op,
         1,
         valid_ld,
@@ -622,7 +567,6 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
     );
     manager.install_test_caller_grant(
         test_grant_key(30),
-        1,
         test_service(),
         vec![1],
         100,
@@ -630,7 +574,6 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
     );
     manager.install_test_caller_grant(
         test_grant_key(31),
-        2,
         test_service(),
         vec![2],
         101,
@@ -647,7 +590,6 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
                 op_id,
                 PendingDirectCall {
                     key: test_grant_key(30),
-                    generation: 1,
                     deadline: Instant::now() + Duration::from_secs(5),
                     deliver: DirectDeliver::TestHook(Box::new(move |id, res| {
                         tx.send((id, res)).unwrap();
@@ -656,24 +598,20 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
                 },
             )
             .unwrap();
-        submit.core.mark_call_sent(op_id, 1);
+        submit.core.mark_call_sent(op_id);
     }
     let c1 = conn.clone();
     let c2 = conn.clone();
     let t1 = std::thread::spawn(move || {
-        let claimed = c1.claim_reply_waiter(1, op_id);
         c1.handle_reply(
-            1,
             op_id,
             message_type::RESPONSE,
-            0,
             0,
             None,
             None,
             Payload::from(b"win".to_vec()),
             None,
             3,
-            claimed,
         );
     });
     let t2 = std::thread::spawn(move || {
@@ -691,7 +629,7 @@ fn single_outcome_race_delivers_once_and_disconnect_revokes_all() {
 }
 
 #[test]
-fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
+fn direct_reply_enforces_result_byte_budget_and_recovers() {
     let manager = Arc::new(DirectManager::new(
         "caller".into(),
         Session {
@@ -702,7 +640,7 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
         test_pools(),
     ));
     let _enter = manager.pools.io.handle().unwrap().enter();
-    let (conn, mut peer, _app) = make_pair_on_reactor(
+    let (conn, _peer, _app) = make_pair_on_reactor(
         &manager,
         DirectRole::Caller,
         Session {
@@ -731,7 +669,6 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
                 op1,
                 PendingDirectCall {
                     key: test_grant_key(61),
-                    generation: 1,
                     deadline: Instant::now() + Duration::from_secs(5),
                     deliver: DirectDeliver::Result(DirectResultCommitter {
                         pool: pool.clone(),
@@ -744,21 +681,17 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
                 },
             )
             .unwrap();
-        submit.core.mark_call_sent(op1, 1);
+        submit.core.mark_call_sent(op1);
     }
-    let claimed1 = conn.claim_reply_waiter(1, op1);
     conn.handle_reply(
-        1,
         op1,
         message_type::RESPONSE,
         return_code::OK,
-        FLAG_CONFIRM,
         None,
         None,
         Payload::from(vec![1u8; 1024 * 1024]),
         None,
         1024 * 1024,
-        claimed1,
     );
     let outcome1 = rx1.blocking_recv().unwrap().result.outcome;
     assert!(matches!(
@@ -766,22 +699,8 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
         RequestOutcome::Failed(e) if e.code == ErrorCode::ResourceExhausted
     ));
     assert!(manager.rejections().has_active());
-    let (ack_tx, ack_rx) = mpsc::channel();
-    manager.pools.io.handle().unwrap().spawn(async move {
-        let a1 = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
-        ack_tx.send((a1, peer)).unwrap();
-    });
-    let (a1, mut peer) = ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(matches!(
-        a1,
-        DirectMessage::ReplyAck {
-            operation_id,
-            status: ReplyAckStatus::ResourceExhausted,
-            ..
-        } if operation_id == op1
-    ));
 
-    // Release held bytes; next reply commits Ok, sends Accepted, and clears rejection.
+    // Release held bytes; next reply commits Ok and clears rejection.
     drop(held);
     let res2 = pool.reserve(256).unwrap();
     let (tx2, rx2) = tokio::sync::oneshot::channel();
@@ -793,7 +712,6 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
                 op2,
                 PendingDirectCall {
                     key: test_grant_key(61),
-                    generation: 1,
                     deadline: Instant::now() + Duration::from_secs(5),
                     deliver: DirectDeliver::Result(DirectResultCommitter {
                         pool,
@@ -806,38 +724,21 @@ fn deferred_reply_reserves_result_bytes_before_ack_accepted() {
                 },
             )
             .unwrap();
-        submit.core.mark_call_sent(op2, 1);
+        submit.core.mark_call_sent(op2);
     }
-    let claimed2 = conn.claim_reply_waiter(1, op2);
     conn.handle_reply(
-        1,
         op2,
         message_type::RESPONSE,
         return_code::OK,
-        FLAG_CONFIRM,
         None,
         None,
         Payload::from(vec![2u8; 1024]),
         None,
         1024,
-        claimed2,
     );
     assert!(matches!(
         rx2.blocking_recv().unwrap().result.outcome,
         RequestOutcome::Response(r) if r.payload.len() == 1024
-    ));
-    let (ack2_tx, ack2_rx) = mpsc::channel();
-    manager.pools.io.handle().unwrap().spawn(async move {
-        let a2 = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
-        ack2_tx.send(a2).unwrap();
-    });
-    assert!(matches!(
-        ack2_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        DirectMessage::ReplyAck {
-            operation_id,
-            status: ReplyAckStatus::Accepted,
-            ..
-        } if operation_id == op2
     ));
     assert!(!manager.rejections().has_active());
 }

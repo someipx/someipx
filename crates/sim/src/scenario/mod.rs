@@ -535,10 +535,9 @@ pub enum SimAction {
     /// Update effective eventgroup mapping on ECU-B (testing late/replaced/removed effective config).
     UpdateEffectiveGroups {
         /// `0` = default {evA->[1], evB->[1,2], fieldN->[1], evC->[2]},
-        /// `1` = add group 3 to evA (budget expansion test),
+        /// `1` = add group 3 to evA (expansion test),
         /// `2` = remove group 2 from evB (shrink test).
         mode: u8,
-        reject_budget: bool,
     },
     /// Read the cached Field value via Field Getter (verifying exact committed value).
     FieldGet {

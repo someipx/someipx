@@ -593,14 +593,20 @@ impl SimNode {
 
     fn flush_to(&mut self, out: &mut Vec<(SocketAddr, Vec<u8>, u64, Value)>) {
         let now = self.now();
-        while let Some(attempt) = self.machine.prepare_transmit(now).unwrap() {
-            let target = attempt.target;
-            let bytes = attempt.bytes.clone();
-            let commit = self
+        loop {
+            let mut captured = None;
+            let Some(commit) = self
                 .machine
-                .complete_transmit(attempt.id, TransmitOutcome::Sent, now)
-                .unwrap();
+                .flush_next(now, |target, bytes| {
+                    captured = Some((target, bytes.to_vec()));
+                    TransmitOutcome::Sent
+                })
+                .unwrap()
+            else {
+                break;
+            };
             assert_eq!(commit, TransmitCommit::Sent);
+            let (target, bytes) = captured.unwrap();
             out.push((target, bytes, self.clock_ms(), resources(&self.machine, now)));
         }
     }

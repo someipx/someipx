@@ -290,6 +290,7 @@ impl BoundedQueue {
             stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let was_empty = s.priority.is_empty() && s.normal.is_empty();
         if priority {
             s.priority.push_back(bytes);
         } else {
@@ -299,7 +300,9 @@ impl BoundedQueue {
         stats.queued.fetch_add(1, Ordering::Relaxed);
         stats.accepted.fetch_add(1, Ordering::Relaxed);
         drop(s);
-        self.notify.notify_one();
+        if was_empty {
+            self.notify.notify_one();
+        }
     }
 
     fn push_barrier(&self, tx: mpsc::Sender<bool>) -> Result<(), Option<mpsc::Sender<bool>>> {
@@ -310,10 +313,13 @@ impl BoundedQueue {
         if s.normal.len() >= self.normal_cap {
             return Err(Some(tx));
         }
+        let was_empty = s.priority.is_empty() && s.normal.is_empty();
         s.normal.push_back(Message::Barrier(tx));
         self.normal_len.store(s.normal.len(), Ordering::Relaxed);
         drop(s);
-        self.notify.notify_one();
+        if was_empty {
+            self.notify.notify_one();
+        }
         Ok(())
     }
 
@@ -432,6 +438,10 @@ impl Logger {
             self.stats.filtered.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.emit_accepted(level, target, args);
+    }
+
+    fn emit_accepted(&self, level: Level, target: &str, args: fmt::Arguments<'_>) {
         if self.queue.normal_full_or_closed() {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -531,7 +541,7 @@ fn run_worker(
                 totals.2
             ));
         }
-        let mut line = Vec::new();
+        let mut line = Vec::with_capacity(256);
         if format
             .write(&mut line, Level::Warn, "logging.loss", &text, false)
             .and_then(|()| sink.write(&line))
@@ -610,6 +620,8 @@ struct Dispatch {
     format: LineFormat,
     backend: RwLock<Arc<Backend>>,
     owns_log_facade: AtomicBool,
+    rust_log_bridge: AtomicBool,
+    filtered: AtomicU64,
 }
 
 static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
@@ -621,6 +633,8 @@ fn dispatch() -> &'static Dispatch {
         format: LineFormat::new(),
         backend: RwLock::new(Arc::new(Backend::Console)),
         owns_log_facade: AtomicBool::new(false),
+        rust_log_bridge: AtomicBool::new(false),
+        filtered: AtomicU64::new(0),
     })
 }
 
@@ -633,10 +647,10 @@ fn backend() -> Arc<Backend> {
 }
 
 fn swap_backend(next: Backend) {
-    *dispatch()
-        .backend
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    let d = dispatch();
+    let is_bridge = matches!(next, Backend::RustLogFacade);
+    *d.backend.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    d.rust_log_bridge.store(is_bridge, Ordering::Release);
 }
 
 fn run_guarded(f: impl FnOnce()) {
@@ -664,13 +678,14 @@ static FACADE_ADAPTER: FacadeAdapter = FacadeAdapter;
 
 fn emit_inner(level: Level, target: &str, args: fmt::Arguments<'_>, priority: bool) {
     let d = dispatch();
+    if !priority && !d.filter.enabled(level, target) {
+        d.filtered.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     match &*backend() {
         Backend::Async(logger) if priority => logger.emit_priority(level, target, args),
-        Backend::Async(logger) => logger.emit(level, target, args),
+        Backend::Async(logger) => logger.emit_accepted(level, target, args),
         Backend::Console => {
-            if !priority && !d.filter.enabled(level, target) {
-                return;
-            }
             if let Ok((line, _)) = d
                 .format
                 .format_args(level, target, args, DEFAULT_MAX_TEXT_BYTES)
@@ -680,9 +695,6 @@ fn emit_inner(level: Level, target: &str, args: fmt::Arguments<'_>, priority: bo
             }
         }
         Backend::External(handler) => {
-            if !priority && !d.filter.enabled(level, target) {
-                return;
-            }
             run_guarded(|| {
                 with_sanitized(level, target, args, DEFAULT_MAX_TEXT_BYTES, |rec| {
                     handler(rec)
@@ -690,9 +702,6 @@ fn emit_inner(level: Level, target: &str, args: fmt::Arguments<'_>, priority: bo
             });
         }
         Backend::RustLogFacade => {
-            if !priority && !d.filter.enabled(level, target) {
-                return;
-            }
             run_guarded(|| {
                 with_sanitized(level, target, args, DEFAULT_MAX_TEXT_BYTES, |rec| {
                     if rec.truncated {
@@ -707,15 +716,15 @@ fn emit_inner(level: Level, target: &str, args: fmt::Arguments<'_>, priority: bo
 }
 
 pub fn enabled(level: Level, target: &str) -> bool {
-    match &*backend() {
-        Backend::Async(logger) => logger.enabled_for(level, target),
-        Backend::RustLogFacade => {
-            dispatch().filter.enabled(level, target)
-                && log::logger()
-                    .enabled(&log::Metadata::builder().level(level).target(target).build())
-        }
-        Backend::Console | Backend::External(_) => dispatch().filter.enabled(level, target),
+    let d = dispatch();
+    if !d.filter.enabled(level, target) {
+        return false;
     }
+    if d.rust_log_bridge.load(Ordering::Acquire) {
+        return log::logger()
+            .enabled(&log::Metadata::builder().level(level).target(target).build());
+    }
+    true
 }
 
 pub fn emit(level: Level, target: &str, args: fmt::Arguments<'_>) {
@@ -743,10 +752,7 @@ pub fn trace(target: &str, args: fmt::Arguments<'_>) {
 pub fn set_filter(filter: FilterConfig) -> io::Result<()> {
     filter.validate()?;
     let d = dispatch();
-    let max = d.filter.update(filter.clone());
-    if let Backend::Async(logger) = &*backend() {
-        let _ = logger.set_filter(filter);
-    }
+    let max = d.filter.update(filter);
     if d.owns_log_facade.load(Ordering::Acquire) {
         log::set_max_level(max);
     }
@@ -760,10 +766,7 @@ pub fn set_filter_spec(spec: &str) -> io::Result<()> {
     set_filter(FilterConfig::parse_spec(spec)?)
 }
 pub fn filter_snapshot() -> FilterSnapshot {
-    match &*backend() {
-        Backend::Async(logger) => logger.filter_snapshot(),
-        _ => dispatch().filter.snapshot(),
-    }
+    dispatch().filter.snapshot()
 }
 
 pub fn set_external_handler(handler: LogHandler) {
@@ -792,12 +795,14 @@ pub fn set_file_sink(path: &Path, max_bytes: u64, keep_files: u8) -> io::Result<
     }
     let sink = FileSink::open(path, max_bytes, keep_files)?;
     let defaults = Config::default();
+    let d = dispatch();
     let logger = Logger::with_filter(
-        Arc::clone(&dispatch().filter),
+        Arc::clone(&d.filter),
         defaults.capacity,
         defaults.max_text_bytes,
         Box::new(sink),
     )?;
+    d.filtered.store(0, Ordering::Relaxed);
     swap_backend(Backend::Async(logger));
     Ok(())
 }
@@ -820,22 +825,28 @@ pub fn install_log_facade() -> io::Result<()> {
 }
 
 /// Install an async `Logger` as the active backend and bind the Rust `log` facade.
-pub fn install_global(logger: Logger) -> io::Result<()> {
+pub fn install_global(mut logger: Logger) -> io::Result<()> {
     let filter_cfg = logger.filter.clone_config();
     install_log_facade()?;
-    let max = dispatch().filter.update(filter_cfg);
+    let d = dispatch();
+    let max = d.filter.update(filter_cfg);
+    logger.filter = Arc::clone(&d.filter);
+    d.filtered.store(0, Ordering::Relaxed);
     swap_backend(Backend::Async(logger));
     log::set_max_level(max);
     Ok(())
 }
 
 /// Swap the active backend to an async `Logger` (assuming the facade is already bound
-/// or used directly via `emit`), syncing the process-wide filter and max level.
-pub fn set_async_logger(logger: Logger) {
+/// or used directly via `emit`), sharing the single process-wide `DynamicFilter`.
+pub fn set_async_logger(mut logger: Logger) {
     let filter_cfg = logger.filter.clone_config();
-    let max = dispatch().filter.update(filter_cfg);
+    let d = dispatch();
+    let max = d.filter.update(filter_cfg);
+    logger.filter = Arc::clone(&d.filter);
+    d.filtered.store(0, Ordering::Relaxed);
     swap_backend(Backend::Async(logger));
-    if dispatch().owns_log_facade.load(Ordering::Acquire) {
+    if d.owns_log_facade.load(Ordering::Acquire) {
         log::set_max_level(max);
     }
 }
@@ -858,8 +869,13 @@ pub fn flush(timeout: Duration) -> bool {
 }
 
 pub fn stats() -> Option<Stats> {
+    let d = dispatch();
     match &*backend() {
-        Backend::Async(logger) => Some(logger.stats()),
+        Backend::Async(logger) => {
+            let mut stats = logger.stats();
+            stats.filtered += d.filtered.load(Ordering::Relaxed);
+            Some(stats)
+        }
         _ => None,
     }
 }

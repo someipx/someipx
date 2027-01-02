@@ -1,44 +1,54 @@
 use super::*;
 
 #[test]
-fn publication_protected_share_reclaims_only_borrowed_work() {
+fn publication_per_domain_cap_isolates_sibling_domains_and_admits_single_oversized_head() {
     const M: usize = 1024 * 1024;
-    for late in [false, true] {
-        for (a_len, b_len, reclaim) in [
-            (6 * M - 1, 2 * M, false),
-            (6 * M, 2 * M, false),
-            (6 * M + 1, 2 * M, true),
-            (7 * M, M + 1, true),
-            (8 * M, 64, true),
-        ] {
-            let r = Runtime::new(123);
-            let (a, arx, ea) = publisher(&r, "a", 0x9001);
-            let other = (!late).then(|| publisher(&r, "b", 0x9002));
-            publish_bytes(&r, &a, 3, ea, a_len);
-            assert_eq!(r.test_sole_shard().network_publications.bytes, a_len);
-            assert_eq!(a.0.session_quota.memory_used(), a_len);
-            let (b, brx, eb) = other.unwrap_or_else(|| publisher(&r, "b", 0x9002));
-            publish_bytes(&r, &b, 3, eb, b_len);
-            assert_eq!(gaps(&arx), u64::from(reclaim));
-            assert_eq!(gaps(&brx), 0);
-            let kept = if reclaim { 0 } else { a_len };
-            assert_eq!(r.test_sole_shard().network_publications.bytes, kept + b_len);
-            assert_eq!(a.0.session_quota.memory_used(), kept);
-            let (batch, more) = r.take_network_publications("b", 1, 63);
-            assert!(!more);
-            assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].payload.len(), b_len);
-            assert_eq!(b.0.session_quota.memory_used(), b_len);
-            drop(batch);
-            assert_eq!(b.0.session_quota.memory_used(), 0);
-            let (batch, more) = r.take_network_publications("a", 1, 1);
-            assert!(!more);
-            assert_eq!(batch.len(), usize::from(!reclaim));
-            assert_eq!(r.global.calls_quota.leased(), 0);
-            drop(batch);
-            assert_eq!(a.0.session_quota.memory_used(), 0);
-        }
-    }
+    // Domain A fills up to its 6 MiB fixed per-domain cap; subsequent items on A
+    // drop cleanly with Event::Gap while leaving 2 MiB headroom for sibling domain B.
+    let r = Runtime::new(123);
+    let (a, arx, ea) = publisher(&r, "a", 0x9001);
+    let (b, brx, eb) = publisher(&r, "b", 0x9002);
+    publish_bytes(&r, &a, 3, ea, 3 * M);
+    publish_bytes(&r, &a, 4, ea, 3 * M);
+    publish_bytes(&r, &a, 5, ea, 1); // exceeds 6 MiB per-domain cap -> dropped
+    assert_eq!(gaps(&arx), 1);
+    assert_eq!(r.test_sole_shard().network_publications.bytes, 6 * M);
+    assert_eq!(a.0.session_quota.memory_used(), 6 * M);
+
+    // Sibling domain B still gets its full 2 MiB share inside the 8 MiB shard cap.
+    publish_bytes(&r, &b, 3, eb, 2 * M);
+    assert_eq!(gaps(&brx), 0);
+    assert_eq!(r.test_sole_shard().network_publications.bytes, 8 * M);
+    assert_eq!(b.0.session_quota.memory_used(), 2 * M);
+
+    let (batch_b, more_b) = r.take_network_publications("b", 1, 63);
+    assert!(!more_b);
+    assert_eq!(batch_b.len(), 1);
+    assert_eq!(batch_b[0].payload.len(), 2 * M);
+    drop(batch_b);
+    assert_eq!(b.0.session_quota.memory_used(), 0);
+
+    let (batch_a, more_a) = r.take_network_publications("a", 2, 8 * M);
+    assert!(!more_a);
+    assert_eq!(batch_a.len(), 2);
+    assert_eq!(r.global.calls_quota.leased(), 0);
+    drop(batch_a);
+    assert_eq!(a.0.session_quota.memory_used(), 0);
+
+    // An empty domain queue still admits a single oversized payload (> 6 MiB, <= 8 MiB).
+    publish_bytes(&r, &a, 6, ea, 7 * M);
+    assert_eq!(gaps(&arx), 0);
+    assert_eq!(r.test_sole_shard().network_publications.bytes, 7 * M);
+    // A second item on that same domain is rejected because domain cap is exceeded.
+    publish_bytes(&r, &a, 7, ea, 64);
+    assert_eq!(gaps(&arx), 1);
+    let (batch_big, more_big) = r.take_network_publications("a", 1, 1);
+    assert!(!more_big);
+    assert_eq!(batch_big.len(), 1);
+    assert_eq!(batch_big[0].payload.len(), 7 * M);
+    drop(batch_big);
+    assert_eq!(a.0.session_quota.memory_used(), 0);
+    assert_eq!(r.global.calls_quota.leased(), 0);
 }
 
 #[test]
@@ -110,26 +120,19 @@ fn publication_global_rejection_recovers_on_drain_without_rr() {
 }
 
 #[test]
-fn publication_reclaim_coalesces_gaps_and_preserves_fifo() {
+fn publication_overflow_preserves_fifo_and_reports_gaps() {
     const M: usize = 1024 * 1024;
     let r = Runtime::new(123);
     let (a, arx, ea) = publisher(&r, "a", 0x9001);
     publish_bytes(&r, &a, 3, ea, 2 * M);
     publish_bytes(&r, &a, 4, ea, 4 * M);
-    for i in 0..130 {
+    // Domain A is now at its 6 MiB fixed cap; additional publications drop cleanly.
+    for i in 0..8 {
         publish_bytes(&r, &a, 5 + i, ea, 1);
     }
-    assert_eq!(gaps(&arx), 0);
+    assert_eq!(gaps(&arx), 8);
     let (b, brx, eb) = publisher(&r, "b", 0x9002);
     publish_bytes(&r, &b, 3, eb, 2 * M);
-    // A single reclaim must not fill a previously empty 128-slot event lane.
-    let dropped: Vec<_> = std::iter::from_fn(|| arx.try_recv().ok())
-        .filter_map(|msg| match msg {
-            ServerMessage::Event(Event::Gap { dropped }) => Some(dropped),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(dropped, vec![130]);
     assert_eq!(gaps(&brx), 0);
     assert_eq!(a.0.session_quota.memory_used(), 6 * M);
     assert_eq!(r.test_sole_shard().network_publications.bytes, 8 * M);
@@ -253,7 +256,7 @@ fn full_owner_queue_preserves_close_ack_and_rejects_stale_work() {
         r.shutdown();
         let view = r.inspect();
         assert_eq!(view.active_sessions, 0);
-        assert_eq!(view.registry_quota.total_shard_used_bytes, 0);
+        assert_eq!(view.registrations_used, 0);
         assert_eq!(view.calls_quota.total_shard_used_bytes, 0);
     }
 }

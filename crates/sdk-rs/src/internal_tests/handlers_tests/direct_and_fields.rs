@@ -5,8 +5,8 @@ use someipx_ipc::{Reply, Request, ServerMessage, Session};
 use std::{os::unix::net::UnixListener, sync::mpsc};
 
 #[test]
-fn direct_inline_reply_skips_confirm_and_sends_once() {
-    let (sender, mut peer, conn, _manager) = direct_sender(5, 11, Duration::from_millis(200));
+fn direct_inline_reply_sends_once() {
+    let (sender, mut peer, conn, _manager) = direct_sender(11, Duration::from_millis(200));
     invoke(
         &|request: ApplicationRequest| {
             MethodResponse::response(ReturnCode::from(0x22), request.payload)
@@ -16,19 +16,16 @@ fn direct_inline_reply_skips_confirm_and_sends_once() {
     );
     match read_direct_reply(&conn, &mut peer) {
         someipx_ipc::direct::DirectMessage::Reply {
-            generation,
             operation_id,
             message_type: mt,
             return_code: rc,
-            flags,
             failure_cause,
             payload,
             ..
         } => {
-            assert_eq!((generation, operation_id), (5, 11));
+            assert_eq!(operation_id, 11);
             assert_eq!(mt, message_type::RESPONSE);
             assert_eq!(rc, 0x22);
-            assert_eq!(flags & someipx_ipc::direct::FLAG_CONFIRM, 0);
             assert_eq!(failure_cause, None);
             assert_eq!(payload.as_slice(), &[42]);
         }
@@ -38,101 +35,128 @@ fn direct_inline_reply_skips_confirm_and_sends_once() {
     match peer.try_read(&mut extra) {
         Ok(0) => {}
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        other => panic!("expected no bytes or clean EOF after fail_all, got {other:?}"),
+        other => panic!("expected no bytes or clean EOF, got {other:?}"),
     }
 }
 
 #[test]
-fn direct_deferred_reply_waits_for_ack_and_maps_status() {
-    use someipx_ipc::direct::{FLAG_CONFIRM, ReplyAckStatus};
-    let cases = [
-        (Some(ReplyAckStatus::Accepted), Ok(())),
-        (
-            Some(ReplyAckStatus::StaleHandle),
-            Err(ErrorCode::StaleHandle),
-        ),
-        (
-            Some(ReplyAckStatus::ResourceExhausted),
-            Err(ErrorCode::ResourceExhausted),
-        ),
-        (
-            Some(ReplyAckStatus::Rejected),
-            Err(ErrorCode::InvalidMessage),
-        ),
-        (None, Err(ErrorCode::Timeout)),
-    ];
-    for (ack_status, expected) in cases {
-        for asynchronous in [false, true] {
-            let timeout = if ack_status.is_some() {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_millis(50)
-            };
-            let (mut sender, peer, conn, _manager) = direct_sender(7, 19, timeout);
-            // Wait for the actual reply frame before delivering the test ack
-            // so thread scheduling cannot fire the ack before pending_acks
-            // registration (mirrors real peer wire causality).
-            let (ack_handle, mut direct_peer) = if let Some(status) = ack_status {
-                let ack_conn = conn.clone();
-                let mut peer = peer;
-                (
-                    Some(std::thread::spawn(move || {
-                        let frame = read_direct_reply(&ack_conn, &mut peer);
-                        ack_conn.deliver_reply_ack_for_test(7, 19, status);
-                        (peer, frame)
-                    })),
-                    None,
-                )
-            } else {
-                (None, Some(peer))
-            };
-            let response = MethodResponse::error(ReturnCode::NotReady, vec![9]);
-            let actual = if asynchronous {
-                block_on(sender.respond(response))
-            } else {
-                sender.respond_blocking(response)
-            };
-            match &expected {
-                Ok(()) => actual.unwrap(),
-                Err(code) => assert_eq!(actual.unwrap_err().code, *code),
+fn direct_deferred_reply_checks_local_state_and_sends_without_ack() {
+    for asynchronous in [false, true] {
+        // 1) Normal deferred reply sends immediately with zero reverse ACK round-trip.
+        let (mut sender, mut peer, conn, _manager) = direct_sender(19, Duration::from_secs(2));
+        let response = MethodResponse::error(ReturnCode::NotReady, vec![9]);
+        let res = if asynchronous {
+            block_on(sender.respond(response))
+        } else {
+            sender.respond_blocking(response)
+        };
+        res.unwrap();
+        assert!(!sender.expects_response());
+        match read_direct_reply(&conn, &mut peer) {
+            someipx_ipc::direct::DirectMessage::Reply {
+                operation_id,
+                message_type: mt,
+                return_code: rc,
+                payload,
+                ..
+            } => {
+                assert_eq!(operation_id, 19);
+                assert_eq!(mt, message_type::ERROR);
+                assert_eq!(rc, return_code::NOT_READY);
+                assert_eq!(payload.as_slice(), &[9]);
             }
-            assert!(!sender.expects_response());
-            let (peer, frame) = if let Some(handle) = ack_handle {
-                handle.join().unwrap()
-            } else {
-                let mut peer = direct_peer.take().unwrap();
-                let frame = read_direct_reply(&conn, &mut peer);
-                (peer, frame)
-            };
-            match frame {
-                someipx_ipc::direct::DirectMessage::Reply {
-                    flags,
-                    message_type: mt,
-                    return_code: rc,
-                    payload,
-                    ..
-                } => {
-                    assert_ne!(flags & FLAG_CONFIRM, 0);
-                    assert_eq!(mt, message_type::ERROR);
-                    assert_eq!(rc, return_code::NOT_READY);
-                    assert_eq!(payload.as_slice(), &[9]);
-                }
-                other => panic!("unexpected direct frame: {other:?}"),
-            }
-            drop(sender);
-            let mut extra = [0u8; 1];
-            assert_eq!(
-                peer.try_read(&mut extra).unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
+            other => panic!("unexpected direct frame: {other:?}"),
         }
+        drop(sender);
+        let mut extra = [0u8; 1];
+        assert_eq!(
+            peer.try_read(&mut extra).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // 2) Locally cancelled request -> StaleHandle without writing bytes.
+        let (mut sender, peer, conn, _manager) = direct_sender(20, Duration::from_secs(2));
+        conn.cancel_for_test(20);
+        let response = MethodResponse::response(ReturnCode::Ok, vec![1]);
+        let err_res = if asynchronous {
+            block_on(sender.respond(response))
+        } else {
+            sender.respond_blocking(response)
+        };
+        assert_eq!(err_res.unwrap_err().code, ErrorCode::StaleHandle);
+        assert!(!sender.expects_response());
+        drop(sender);
+        assert_eq!(
+            peer.try_read(&mut extra).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // 3) Locally expired deadline -> StaleHandle without writing bytes.
+        let (mut sender, peer, _conn, _manager) = direct_sender(21, Duration::from_secs(2));
+        if let Some(ReplyTarget::Direct(target)) = sender.target.as_mut() {
+            let now = someipx_ipc::LocalDeadline::from_timeout(Duration::from_secs(1)).unwrap();
+            target.set_deadline_for_test(someipx_ipc::LocalDeadline {
+                kind: now.kind,
+                deadline_ns: now.deadline_ns.saturating_sub(5_000_000_000),
+            });
+        }
+        let response = MethodResponse::response(ReturnCode::Ok, vec![2]);
+        let err_res = if asynchronous {
+            block_on(sender.respond(response))
+        } else {
+            sender.respond_blocking(response)
+        };
+        assert_eq!(err_res.unwrap_err().code, ErrorCode::StaleHandle);
+        assert!(!sender.expects_response());
+        drop(sender);
+        assert_eq!(
+            peer.try_read(&mut extra).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // 4) Send-lane ResourceExhausted leaves sender retryable, then retry succeeds.
+        let (mut sender, mut peer, conn, _manager) = direct_sender(22, Duration::from_secs(2));
+        let held = match sender.target.as_ref() {
+            Some(ReplyTarget::Direct(t)) => {
+                t.reserve_send_budget_for_test(someipx_ipc::IPC_QUEUE_BYTES as u32)
+            }
+            _ => unreachable!(),
+        };
+        let response = MethodResponse::response(ReturnCode::Ok, vec![3]);
+        let err_res = if asynchronous {
+            block_on(sender.respond(response))
+        } else {
+            sender.respond_blocking(response)
+        };
+        assert_eq!(err_res.unwrap_err().code, ErrorCode::ResourceExhausted);
+        assert!(
+            sender.expects_response(),
+            "ResourceExhausted must leave ResponseSender retryable"
+        );
+        drop(held);
+        let retry = MethodResponse::response(ReturnCode::Ok, vec![4]);
+        let ok_res = if asynchronous {
+            block_on(sender.respond(retry))
+        } else {
+            sender.respond_blocking(retry)
+        };
+        ok_res.unwrap();
+        assert!(!sender.expects_response());
+        assert!(matches!(
+            read_direct_reply(&conn, &mut peer),
+            someipx_ipc::direct::DirectMessage::Reply {
+                operation_id: 22,
+                payload,
+                ..
+            } if payload.as_slice() == [4]
+        ));
     }
 }
 
 #[test]
 fn direct_unanswered_and_panicking_callbacks_send_not_ok_with_cause() {
     for panic in [false, true] {
-        let (sender, mut peer, conn, _manager) = direct_sender(9, 23, Duration::from_millis(100));
+        let (sender, mut peer, conn, _manager) = direct_sender(23, Duration::from_millis(100));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             invoke(
                 &|_: ApplicationRequest| {
@@ -149,14 +173,12 @@ fn direct_unanswered_and_panicking_callbacks_send_not_ok_with_cause() {
             someipx_ipc::direct::DirectMessage::Reply {
                 message_type: mt,
                 return_code: rc,
-                flags,
                 failure_cause,
                 payload,
                 ..
             } => {
                 assert_eq!(mt, message_type::RESPONSE);
                 assert_eq!(rc, return_code::NOT_OK);
-                assert_eq!(flags & someipx_ipc::direct::FLAG_CONFIRM, 0);
                 assert!(payload.is_empty());
                 assert_eq!(
                     failure_cause,
@@ -175,7 +197,7 @@ fn direct_unanswered_and_panicking_callbacks_send_not_ok_with_cause() {
 #[test]
 fn direct_reply_capacity_falls_back_to_not_ready_and_fails_only_direct_conn() {
     // Large reply exceeds remaining send budget while small NOT_READY fits.
-    let (sender, mut peer, conn, _manager) = direct_sender(2, 31, Duration::from_millis(100));
+    let (sender, mut peer, conn, _manager) = direct_sender(31, Duration::from_millis(100));
     let Some(ReplyTarget::Direct(target)) = &sender.target else {
         panic!("expected direct reply target");
     };
@@ -186,14 +208,12 @@ fn direct_reply_capacity_falls_back_to_not_ready_and_fails_only_direct_conn() {
         someipx_ipc::direct::DirectMessage::Reply {
             message_type: mt,
             return_code: rc,
-            flags,
             failure_cause,
             payload,
             ..
         } => {
             assert_eq!(mt, message_type::ERROR);
             assert_eq!(rc, return_code::NOT_READY);
-            assert_eq!(flags & someipx_ipc::direct::FLAG_CONFIRM, 0);
             assert_eq!(
                 failure_cause,
                 Some(someipx_ipc::SdkReplyFailure::ReplyCapacity as u8)
@@ -208,7 +228,7 @@ fn direct_reply_capacity_falls_back_to_not_ready_and_fails_only_direct_conn() {
     // When even NOT_READY cannot fit, only the direct connection fails;
     // the daemon control session remains connected.
     let (client, _commands, server) = peer_commands(true, 0);
-    let (sender, peer, conn, _manager) = direct_sender(2, 32, Duration::from_millis(100));
+    let (sender, peer, conn, _manager) = direct_sender(32, Duration::from_millis(100));
     let Some(ReplyTarget::Direct(target)) = &sender.target else {
         panic!("expected direct reply target");
     };
@@ -353,7 +373,11 @@ fn field_serial_prevents_concurrent_counter_and_cache_regression() {
         std::collections::HashMap::from([(svc, iface.clone())]),
         Duration::from_secs(2),
     );
-    let (reg_id, bind_id) = inner.e2e.lock().register_field(svc, accessors, 7, None);
+    let (reg_id, bind_id) = inner
+        .book
+        .lock()
+        .fields
+        .register(svc, accessors, 7, None, None);
     let info = super::super::super::e2e::FieldReplyInfo {
         service: svc,
         accessors,
@@ -375,9 +399,10 @@ fn field_serial_prevents_concurrent_counter_and_cache_regression() {
         threads.push(std::thread::spawn(move || {
             for i in 0u8..25 {
                 let ct = inner
-                    .e2e
+                    .book
                     .lock()
-                    .begin_field_commit(svc, accessors, reg_id, bind_id, 7)
+                    .fields
+                    .begin_commit(svc, accessors, reg_id, bind_id, 7)
                     .unwrap();
                 if commit_field_update(
                     &inner,
@@ -414,17 +439,26 @@ fn field_serial_prevents_concurrent_counter_and_cache_regression() {
     }
     // Out-of-order cache updates never regress the cached value.
     {
-        let mut e2e = inner.e2e.lock();
-        let older = e2e
-            .begin_field_commit(svc, accessors, reg_id, bind_id, 7)
+        let mut book = inner.book.lock();
+        let older = book
+            .fields
+            .begin_commit(svc, accessors, reg_id, bind_id, 7)
             .unwrap();
-        let newer = e2e
-            .begin_field_commit(svc, accessors, reg_id, bind_id, 7)
+        let newer = book
+            .fields
+            .begin_commit(svc, accessors, reg_id, bind_id, 7)
             .unwrap();
-        assert!(e2e.confirm_field_value(newer, Payload::from([20u8].as_slice())));
-        assert!(!e2e.confirm_field_value(older, Payload::from([19u8].as_slice())));
+        assert!(
+            book.fields
+                .confirm_value(newer, Payload::from([20u8].as_slice()))
+        );
+        assert!(
+            !book
+                .fields
+                .confirm_value(older, Payload::from([19u8].as_slice()))
+        );
         assert_eq!(
-            e2e.get_field_value(svc, accessors).unwrap().as_slice(),
+            book.fields.get_value(svc, accessors).unwrap().as_slice(),
             &[20]
         );
     }
@@ -510,11 +544,13 @@ fn late_setter_reply_stale_handle_does_not_pollute_cache_or_emit_update_field() 
         std::collections::HashMap::from([(svc, iface.clone())]),
         Duration::from_secs(2),
     );
-    let (reg_id, bind_id) =
-        inner
-            .e2e
-            .lock()
-            .register_field(svc, accessors, 9, Some(Payload::from([19u8].as_slice())));
+    let (reg_id, bind_id) = inner.book.lock().fields.register(
+        svc,
+        accessors,
+        9,
+        Some(Payload::from([19u8].as_slice())),
+        None,
+    );
 
     let make_sender = |token: u64| ResponseSender {
         reply_protection: None,
@@ -554,9 +590,10 @@ fn late_setter_reply_stale_handle_does_not_pollute_cache_or_emit_update_field() 
     ));
     assert_eq!(
         inner
-            .e2e
+            .book
             .lock()
-            .get_field_value(svc, accessors)
+            .fields
+            .get_value(svc, accessors)
             .unwrap()
             .as_slice(),
         &[19]
@@ -578,9 +615,10 @@ fn late_setter_reply_stale_handle_does_not_pollute_cache_or_emit_update_field() 
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(
         inner
-            .e2e
+            .book
             .lock()
-            .get_field_value(svc, accessors)
+            .fields
+            .get_value(svc, accessors)
             .unwrap()
             .as_slice(),
         &[19]
@@ -611,9 +649,10 @@ fn late_setter_reply_stale_handle_does_not_pollute_cache_or_emit_update_field() 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         if inner
-            .e2e
+            .book
             .lock()
-            .get_field_value(svc, accessors)
+            .fields
+            .get_value(svc, accessors)
             .unwrap()
             .as_slice()
             == [88]
@@ -624,9 +663,10 @@ fn late_setter_reply_stale_handle_does_not_pollute_cache_or_emit_update_field() 
     }
     assert_eq!(
         inner
-            .e2e
+            .book
             .lock()
-            .get_field_value(svc, accessors)
+            .fields
+            .get_value(svc, accessors)
             .unwrap()
             .as_slice(),
         &[88]
@@ -667,7 +707,11 @@ fn superseded_e2e_setter_commit_skips_stale_update_field() {
         std::collections::HashMap::from([(svc, iface.clone())]),
         Duration::from_secs(2),
     );
-    let (reg_id, bind_id) = inner.e2e.lock().register_field(svc, accessors, 11, None);
+    let (reg_id, bind_id) = inner
+        .book
+        .lock()
+        .fields
+        .register(svc, accessors, 11, None, None);
     let info = super::super::super::e2e::FieldReplyInfo {
         service: svc,
         accessors,
@@ -679,21 +723,24 @@ fn superseded_e2e_setter_commit_skips_stale_update_field() {
         is_e2e_field: true,
     };
     let older_setter_token = inner
-        .e2e
+        .book
         .lock()
-        .begin_field_commit(svc, accessors, reg_id, bind_id, 11)
+        .fields
+        .begin_commit(svc, accessors, reg_id, bind_id, 11)
         .unwrap();
     // A subsequent publish_field commits a newer value before the setter ack runs.
     let newer_token = inner
-        .e2e
+        .book
         .lock()
-        .begin_field_commit(svc, accessors, reg_id, bind_id, 11)
+        .fields
+        .begin_commit(svc, accessors, reg_id, bind_id, 11)
         .unwrap();
-    inner.e2e.lock().record_field_submitted(newer_token);
+    inner.book.lock().fields.record_submitted(newer_token);
     inner
-        .e2e
+        .book
         .lock()
-        .confirm_field_value(newer_token, Payload::from([99u8].as_slice()));
+        .fields
+        .confirm_value(newer_token, Payload::from([99u8].as_slice()));
 
     // The delayed setter commit must skip UpdateField and leave the newer cache intact.
     commit_field_update(
@@ -707,17 +754,22 @@ fn superseded_e2e_setter_commit_skips_stale_update_field() {
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
     assert_eq!(
         inner
-            .e2e
+            .book
             .lock()
-            .get_field_value(svc, accessors)
+            .fields
+            .get_value(svc, accessors)
             .unwrap()
             .as_slice(),
         &[99]
     );
     // Unregistering and re-registering the Field with a new daemon handle (initial: None)
     // must prevent an old completion from rebinding to the new handle or polluting its cache!
-    inner.e2e.lock().unregister_field(svc, accessors);
-    let (reg_id_2, bind_id_2) = inner.e2e.lock().register_field(svc, accessors, 22, None);
+    inner.book.lock().fields.unregister(svc, accessors);
+    let (reg_id_2, bind_id_2) = inner
+        .book
+        .lock()
+        .fields
+        .register(svc, accessors, 22, None, None);
     assert_ne!(reg_id_2, reg_id);
     let stale_from_reg1 = someipx_protocol::field::FieldCommitToken {
         key: older_setter_token.key,
@@ -735,24 +787,27 @@ fn superseded_e2e_setter_commit_skips_stale_update_field() {
         Duration::from_secs(2),
     );
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert!(inner.e2e.lock().get_field_value(svc, accessors).is_none());
+    assert!(inner.book.lock().fields.get_value(svc, accessors).is_none());
 
     // Reconnect handle rebinding keeps reg_id_2 and advances binding_id even if
     // the restarted daemon reuses the EXACT SAME numeric handle 22!
     let pre_reconnect = inner
-        .e2e
+        .book
         .lock()
-        .begin_field_commit(svc, accessors, reg_id_2, bind_id_2, 22)
+        .fields
+        .begin_commit(svc, accessors, reg_id_2, bind_id_2, 22)
         .unwrap();
     let _detached = inner
-        .e2e
+        .book
         .lock()
-        .detach_field_handle(svc, accessors, reg_id_2)
+        .fields
+        .detach_handle(svc, accessors, reg_id_2)
         .unwrap();
     let bind_id_same_handle = inner
-        .e2e
+        .book
         .lock()
-        .rebind_field_handle(svc, accessors, reg_id_2, 22)
+        .fields
+        .rebind_handle(svc, accessors, reg_id_2, 22)
         .unwrap();
     assert_ne!(bind_id_same_handle, bind_id_2);
     commit_field_update(
@@ -764,18 +819,20 @@ fn superseded_e2e_setter_commit_skips_stale_update_field() {
         Duration::from_secs(2),
     );
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert!(inner.e2e.lock().get_field_value(svc, accessors).is_none());
+    assert!(inner.book.lock().fields.get_value(svc, accessors).is_none());
 
     // Reconnect with a different numeric handle 33 also advances binding_id and accepts fresh token.
     let bind_id_3 = inner
-        .e2e
+        .book
         .lock()
-        .rebind_field_handle(svc, accessors, reg_id_2, 33)
+        .fields
+        .rebind_handle(svc, accessors, reg_id_2, 33)
         .unwrap();
     let fresh_token = inner
-        .e2e
+        .book
         .lock()
-        .begin_field_commit(svc, accessors, reg_id_2, bind_id_3, 33)
+        .fields
+        .begin_commit(svc, accessors, reg_id_2, bind_id_3, 33)
         .unwrap();
     commit_field_update(
         &inner,

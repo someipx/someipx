@@ -128,7 +128,8 @@ pub fn start(
             ),
         > = BTreeMap::new();
         while !*shutdown.borrow() {
-            let domains = configs.borrow_mut().effective().domains.clone();
+            let effective = configs.borrow().effective().clone();
+            let domains = &effective.domains;
             let remove: Vec<_> = workers
                 .iter()
                 .filter(|(name, (old, generation, _, task))| {
@@ -149,10 +150,10 @@ pub fn start(
                 }
             }
             for (name, domain) in domains {
-                if workers.contains_key(&name) || runtime.is_domain_paused(&name) {
+                if workers.contains_key(name) || runtime.is_domain_paused(name) {
                     continue;
                 }
-                let Some(network_generation) = ctx.host().generation(&domain) else {
+                let Some(network_generation) = ctx.host().generation(domain) else {
                     continue;
                 };
                 let (stop, worker_stop) = tokio::sync::watch::channel(false);
@@ -191,7 +192,10 @@ pub fn start(
                     )
                     .await
                 });
-                workers.insert(name, (domain, network_generation, stop, join));
+                workers.insert(
+                    name.clone(),
+                    (domain.clone(), network_generation, stop, join),
+                );
             }
             tokio::select! {
                 _ = shutdown.changed() => break,

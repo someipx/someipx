@@ -19,10 +19,9 @@ for source in (ROOT/'crates').rglob('*.rs'):
     text = source.read_text()
     for symbol in ['AttachV2','WireFrame::Legacy','connect_v1','register_field_legacy']:
         if symbol in text: errors.append(f'{source.relative_to(ROOT)}: historical fork {symbol}')
-for name in ['application.rs', 'application_unsupported.rs']:
-    source = ROOT/'crates/sdk-c/src'/name
-    if re.search(r'#\[repr\(C\)\]|pub const SX_|pub type \w+\s*=\s*unsafe extern \"C\" fn', source.read_text()):
-        errors.append(f'{source.relative_to(ROOT)}: C data layouts and callback types belong in abi.rs')
+source = ROOT/'crates/sdk-c/src/application.rs'
+if re.search(r'#\[repr\(C\)\]|pub const SX_|pub type \w+\s*=\s*unsafe extern \"C\" fn', source.read_text()):
+    errors.append(f'{source.relative_to(ROOT)}: C data layouts and callback types belong in abi.rs')
 for base in ['crates', 'examples', 'tests']:
     for source in (ROOT/base).rglob('*'):
         if source.suffix not in {'.rs','.c','.h','.py'}: continue

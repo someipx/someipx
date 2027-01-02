@@ -594,12 +594,8 @@ pub(crate) fn apply_cipher_policy(context: &mut SslContextBuilder) -> io::Result
     context.set_cipher_list(CIPHER_LIST).map_err(crypto)
 }
 
-pub(crate) fn tls_client_context(
-    trust: &TrustMaterial,
-    identity: Option<&IdentityMaterial>,
-) -> io::Result<openssl::ssl::SslContext> {
-    use openssl::ssl::{SslContext, SslMethod, SslMode, SslOptions, SslVerifyMode, SslVersion};
-    let mut context = SslContext::builder(SslMethod::tls_client()).map_err(crypto)?;
+fn apply_tls_defaults(context: &mut SslContextBuilder) -> io::Result<()> {
+    use openssl::ssl::{SslMode, SslOptions, SslVersion};
     context
         .set_min_proto_version(Some(SslVersion::TLS1_2))
         .map_err(crypto)?;
@@ -613,7 +609,33 @@ pub(crate) fn tls_client_context(
     context.set_mode(
         SslMode::AUTO_RETRY | SslMode::ACCEPT_MOVING_WRITE_BUFFER | SslMode::ENABLE_PARTIAL_WRITE,
     );
-    apply_cipher_policy(&mut context)?;
+    apply_cipher_policy(context)
+}
+
+/// Build a TLS 1.2+ server acceptor sharing the unified cipher and mode policy
+/// with TLS clients and DTLS contexts.
+pub fn tls_acceptor(
+    identity: &IdentityMaterial,
+    client_auth: Option<ServerAuthPolicy<'_>>,
+) -> io::Result<openssl::ssl::SslAcceptor> {
+    use openssl::ssl::{SslAcceptor, SslMethod};
+    let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls_server())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    apply_tls_defaults(&mut acceptor)?;
+    install_identity(&mut acceptor, identity)?;
+    if let Some(policy) = client_auth {
+        install_server_client_auth(&mut acceptor, &policy)?;
+    }
+    Ok(acceptor.build())
+}
+
+pub(crate) fn tls_client_context(
+    trust: &TrustMaterial,
+    identity: Option<&IdentityMaterial>,
+) -> io::Result<openssl::ssl::SslContext> {
+    use openssl::ssl::{SslContext, SslMethod, SslVerifyMode};
+    let mut context = SslContext::builder(SslMethod::tls_client()).map_err(crypto)?;
+    apply_tls_defaults(&mut context)?;
     install_trust(&mut context, trust)?;
     if let Some(identity) = identity {
         install_identity(&mut context, identity)?;
@@ -846,5 +868,46 @@ mod tests {
                 .to_string()
                 .contains("4 MiB")
         );
+    }
+    #[test]
+    fn tls_acceptor_and_client_apply_unified_cipher_policy() {
+        unsafe extern "C" {
+            fn SSL_get_cipher_list(s: *const ffi::SSL, n: libc::c_int) -> *const libc::c_char;
+        }
+        let (cert, key) = pem();
+        let trust = TrustMaterial::from_pem(&cert, None).unwrap();
+        let id =
+            IdentityMaterial::from_pem(&cert, &key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        let client_ctx = tls_client_context(&trust, None).unwrap();
+        let server_acceptor = tls_acceptor(&id, None).unwrap();
+        for ctx in [client_ctx.as_ref(), server_acceptor.context()] {
+            let ssl = openssl::ssl::Ssl::new(ctx).unwrap();
+            let mut ciphers = Vec::new();
+            let mut idx = 0;
+            loop {
+                let raw = unsafe { SSL_get_cipher_list(ssl.as_ptr(), idx) };
+                if raw.is_null() {
+                    break;
+                }
+                ciphers.push(
+                    unsafe { std::ffi::CStr::from_ptr(raw) }
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                idx += 1;
+            }
+            assert!(!ciphers.is_empty(), "TLS cipher list must not be empty");
+            for name in &ciphers {
+                for forbidden in [
+                    "NULL", "ADH", "AECDH", "MD5", "3DES", "DES-", "RC4", "IDEA", "SEED", "DSS",
+                    "SRP", "PSK",
+                ] {
+                    assert!(
+                        !name.contains(forbidden),
+                        "disallowed cipher {name} present in TLS context"
+                    );
+                }
+            }
+        }
     }
 }

@@ -495,8 +495,8 @@ impl SdMachine {
         if !self.remote.contains_key(&key)
             && !self
                 .finds
-                .iter()
-                .any(|q| Self::initial_offer_matches(*q, key, minor))
+                .keys()
+                .any(|q| Self::initial_offer_matches(q.as_tuple(), key, minor))
         {
             return Ok(());
         }
@@ -559,13 +559,14 @@ impl SdMachine {
             let previous = &self.wanted[&(key, group)];
             let (counter, peer) = (previous.counter, previous.peer);
             self.cancel_queued_subscription(key, group, counter, peer);
+            let next_attempt = self.alloc_attempt_id();
             let s = self.wanted.get_mut(&(key, group)).unwrap();
             // PRS_SOMEIPSD_00449: every Offer renews requested groups.
             // PRS_SOMEIPSD_00577: a unicast-triggered attempt does not
             // cause a Stop pair on the first following multicast Offer.
             let initial = s.awaiting_ack
                 && (s.initial_requested || (s.sent_once && multicast && s.monitor_ack));
-            s.attempt = s.attempt.next();
+            s.attempt = next_attempt;
             s.monitor_ack = multicast;
             s.peer = source;
             s.awaiting_ack = true;

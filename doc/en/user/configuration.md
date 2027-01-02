@@ -394,7 +394,7 @@ max_session_pending_calls = 4096       # Per-local-session pending centralized c
 
 When a session hits `max_session_pending_calls`, new centralized calls return `ResourceExhausted`; `max_session_memory_bytes` is shared across that session's pending centralized calls, queued publications, and retained Field values. Sibling applications keep their own session limits while sharing the global `centralized_memory_bytes` pool. Use `someipxctl config check` to inspect the merged `[runtime]` settings offline. After an application disconnects, any still-referenced publication batch or shared Field slice holds its session credit until its final reference drops.
 
-When multiple domains share a shard and one domain borrows idle publication queue space for large messages, a sibling domain arriving within its protected allowance can reclaim tail entries from the borrower and trigger the affected publisher's SDK data-loss callback.
+When multiple domains share a shard, each domain is bounded by its own fixed publication backlog cap (2,048 entries and 6 MiB, allowing one oversized item up to 8 MiB when that domain's queue is empty) in addition to the shard ceiling; exceeding either ceiling returns `ResourceExhausted` directly without borrowing from or evicting sibling domains.
 
 ### 6. SDK Thread Pool Sizing: `[sdk]`
 

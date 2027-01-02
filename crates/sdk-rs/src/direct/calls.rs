@@ -1,4 +1,4 @@
-//! Caller RR/FF submission, one-way local event fan-out, and pending call/ACK types.
+//! Caller RR/FF submission, one-way local event fan-out, and pending call types.
 
 use super::*;
 
@@ -86,14 +86,13 @@ impl DirectResultCommitter {
         );
     }
 
-    /// Commit an immutable response using a result-byte permit that was ALREADY
-    /// reserved before the atomic termination decision, so commit cannot fail.
+    /// Commit an immutable response using a reserved result-byte permit.
     pub(super) fn commit_reserved(
         self,
         op_id: u64,
         response: MethodResponse,
         e2e: Option<super::super::E2eStatus>,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: BudgetPermit,
     ) {
         self.completion.deliver(
             MethodResult {
@@ -160,7 +159,7 @@ impl DirectDeliver {
         op_id: u64,
         response: MethodResponse,
         e2e: Option<super::super::E2eStatus>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: Option<BudgetPermit>,
     ) {
         match self {
             Self::Result(c) => c.commit_reserved(
@@ -198,7 +197,6 @@ pub(super) type DirectE2eCheck = Box<(Arc<Inner>, ServiceId, super::super::e2e::
 
 pub(super) struct PendingDirectCall {
     pub(super) key: GrantKey,
-    pub(super) generation: u64,
     pub(super) deadline: Instant,
     pub(super) e2e_check: Option<DirectE2eCheck>,
     pub(super) deliver: DirectDeliver,
@@ -221,177 +219,13 @@ impl PendingDirectCall {
     }
 }
 
-pub(super) struct ClaimedWaiter {
-    conn: Arc<DirectConnection>,
-    generation: u64,
-    op_id: u64,
-}
-
-impl Drop for ClaimedWaiter {
-    fn drop(&mut self) {
-        self.conn.abort_claimed_reply(self.generation, self.op_id);
-    }
-}
-
-pub(super) enum ClaimedReply {
-    Waiter(ClaimedWaiter),
-    Early,
-    Missing,
-}
-
-struct AckState {
-    result: Option<Result<(), Error>>,
-    waker: Option<Waker>,
-}
-
-pub(super) struct AckCompletion {
-    state: Mutex<AckState>,
-    changed: Condvar,
-}
-
-impl AckCompletion {
-    pub(super) fn new() -> Self {
-        Self {
-            state: Mutex::new(AckState {
-                result: None,
-                waker: None,
-            }),
-            changed: Condvar::new(),
-        }
-    }
-
-    pub(super) fn finish(&self, result: Result<(), Error>) {
-        let waker = {
-            let mut s = self.state.lock();
-            if s.result.is_some() {
-                return;
-            }
-            s.result = Some(result);
-            s.waker.take()
-        };
-        self.changed.notify_all();
-        if let Some(w) = waker {
-            w.wake();
-        }
-    }
-}
-
-/// Completion handle for a deferred direct `ResponseSender::respond` / `respond_blocking`.
-/// Dropping it before completion removes its pending acknowledgement entry.
-pub(in crate::engine::application) struct DirectReplyAck {
-    operation_id: u64,
-    completion: Arc<AckCompletion>,
-    conn: Weak<DirectConnection>,
-    done: bool,
-}
-
-impl DirectReplyAck {
-    pub(super) fn new(
-        operation_id: u64,
-        completion: Arc<AckCompletion>,
-        conn: Weak<DirectConnection>,
-    ) -> Self {
-        Self {
-            operation_id,
-            completion,
-            conn,
-            done: false,
-        }
-    }
-
-    pub(in crate::engine::application) fn wait(mut self, deadline: Duration) -> Result<(), Error> {
-        let end = Instant::now().checked_add(deadline).ok_or_else(|| {
-            err(
-                ErrorCode::Timeout,
-                "reply acknowledgement deadline elapsed; delivery may have occurred",
-            )
-        })?;
-        let mut s = self.completion.state.lock();
-        loop {
-            if let Some(result) = s.result.take() {
-                self.done = true;
-                return result;
-            }
-            let remaining = end.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(err(
-                    ErrorCode::Timeout,
-                    "reply acknowledgement deadline elapsed; delivery may have occurred",
-                ));
-            }
-            self.completion.changed.wait_for(&mut s, remaining);
-        }
-    }
-}
-
-impl Future for DirectReplyAck {
-    type Output = Result<(), Error>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let ready = {
-            let mut s = self.completion.state.lock();
-            if let Some(result) = s.result.take() {
-                Some(result)
-            } else {
-                s.waker = Some(cx.waker().clone());
-                None
-            }
-        };
-        if let Some(result) = ready {
-            self.done = true;
-            Poll::Ready(result)
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
-impl Drop for DirectReplyAck {
-    fn drop(&mut self) {
-        if !self.done
-            && let Some(conn) = self.conn.upgrade()
-        {
-            conn.remove_pending_ack(self.operation_id);
-        }
-    }
-}
-
 impl DirectConnection {
-    fn remove_pending_ack(&self, op_id: u64) {
-        self.submit.lock().remove_ack(op_id);
-    }
-
-    /// Receive-time check & transition of a sent waiter from `Waiting` to
-    /// `Claimed` at `Reply` header decode time, before reading payload bytes.
-    /// The call remains in `pending_calls` and `pending_deliveries` with its
-    /// deadline timer intact so timeout, hard revocation, cancellation, and
-    /// disconnect retain full termination authority until [`Self::handle_reply`]
-    /// atomically commits an outcome.
-    #[inline]
-    pub(super) fn claim_reply_waiter(
-        self: &Arc<Self>,
-        generation: u64,
-        op_id: u64,
-    ) -> ClaimedReply {
-        let mut submit = self.submit.lock();
-        match submit.core.claim_reply_waiter(generation, op_id) {
-            DirectClaimDecision::Early => ClaimedReply::Early,
-            DirectClaimDecision::Missing => ClaimedReply::Missing,
-            DirectClaimDecision::Claimed { .. } => ClaimedReply::Waiter(ClaimedWaiter {
-                conn: Arc::clone(self),
-                generation,
-                op_id,
-            }),
-        }
-    }
-
     /// Submit one caller RR request on the O(1) direct fast path.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_request(
         self: &Arc<Self>,
         mut submit: parking_lot::MutexGuard<'_, DirectSubmit>,
         key: GrantKey,
-        generation: u64,
         method: u16,
         wire_prefix: Option<[u8; 8]>,
         payload: Payload,
@@ -430,7 +264,6 @@ impl DirectConnection {
         })?;
         let mut head_buf = [0u8; 64];
         let head_len = encode_direct_request_head(
-            generation,
             op_id,
             method,
             0,
@@ -446,7 +279,6 @@ impl DirectConnection {
                 op_id,
                 PendingDirectCall {
                     key,
-                    generation,
                     deadline,
                     e2e_check,
                     deliver,
@@ -463,7 +295,6 @@ impl DirectConnection {
             head,
             payload,
             QueuedOp::Request(op_id),
-            generation,
             Some(local_deadline),
             check_expired,
             "submit_request",
@@ -471,7 +302,7 @@ impl DirectConnection {
         match send_res {
             Ok(completed_sync) => {
                 if completed_sync {
-                    submit.core.mark_call_sent(op_id, generation);
+                    submit.core.mark_call_sent(op_id);
                 }
                 if let Some(client) = submit.client.upgrade() {
                     client.add_direct_deadline(deadline, op_id, Arc::downgrade(self));
@@ -499,19 +330,20 @@ impl DirectConnection {
         let removed = {
             let mut submit = self.submit.lock();
             let now = submit.mono_now();
-            submit.core.cancel_call(op_id, now).and_then(|generation| {
-                let call = submit.pending_deliveries.remove(&op_id)?;
-                if let Some(client) = submit.client.upgrade() {
-                    client.remove_direct_deadline(call.deadline, op_id);
-                }
-                Some((generation, call))
-            })
+            if submit.core.cancel_call(op_id, now) {
+                submit.pending_deliveries.remove(&op_id).inspect(|call| {
+                    if let Some(client) = submit.client.upgrade() {
+                        client.remove_direct_deadline(call.deadline, op_id);
+                    }
+                })
+            } else {
+                None
+            }
         };
-        let Some((generation, call)) = removed else {
+        let Some(call) = removed else {
             return Err(err(ErrorCode::StaleHandle, "request is not pending"));
         };
         let _ = self.send_control(&DirectMessage::Cancel {
-            generation,
             operation_id: op_id,
             deadline_elapsed: false,
         });
@@ -529,7 +361,6 @@ impl DirectConnection {
     fn send_one_way(
         self: &Arc<Self>,
         submit: parking_lot::MutexGuard<'_, DirectSubmit>,
-        generation: u64,
         member: u16,
         wire_prefix: Option<[u8; 8]>,
         payload: Payload,
@@ -538,7 +369,6 @@ impl DirectConnection {
     ) -> Result<u64, Error> {
         let (id, _) = self.send_one_way_with_committer(
             submit,
-            generation,
             member,
             wire_prefix,
             payload,
@@ -553,7 +383,6 @@ impl DirectConnection {
     fn send_one_way_with_committer(
         self: &Arc<Self>,
         mut submit: parking_lot::MutexGuard<'_, DirectSubmit>,
-        generation: u64,
         member: u16,
         wire_prefix: Option<[u8; 8]>,
         payload: Payload,
@@ -567,14 +396,9 @@ impl DirectConnection {
             MethodCompletion,
         )>,
     ) -> Result<(u64, Option<DirectSentCommitter>), Error> {
-        let Some(grant) = submit
-            .grant
-            .as_ref()
-            .filter(|g| g.generation == generation)
-            .cloned()
-        else {
+        if submit.core.is_closed() || self.closed.load(Ordering::Acquire) {
             return Err(Self::disconnected_err());
-        };
+        }
         let id = next_direct_op_id().map_err(|used| {
             self.record_rejection(
                 ResourceKind::DirectOperationId,
@@ -588,7 +412,6 @@ impl DirectConnection {
         })?;
         let mut head = [0; 64];
         let len = encode_direct_request_head(
-            grant.generation,
             id,
             member,
             FLAG_ONE_WAY,
@@ -615,7 +438,6 @@ impl DirectConnection {
             payload,
             QueuedOp::None,
             committer,
-            grant.generation,
             Some(deadline),
             check_expired,
             "send_one_way",
@@ -639,12 +461,10 @@ fn check_route_before_e2e(route: &CallerRoute, method: u16) -> Result<bool, Erro
     if route.conn.closed.load(Ordering::Acquire) {
         return Ok(false);
     }
-    match submit.core.check_caller_route(
-        route.generation,
-        to_proto_grant_key(route.key),
-        method,
-        false,
-    ) {
+    match submit
+        .core
+        .check_caller_route(to_proto_grant_key(route.key), method, false)
+    {
         DirectRouteDecision::Admit { .. } => Ok(true),
         DirectRouteDecision::FallbackCentralized => Ok(false),
         DirectRouteDecision::RejectClosedAfterE2e | DirectRouteDecision::RejectInactive => {
@@ -668,12 +488,10 @@ fn validate_route_for_submit(
         }
         return Ok(None);
     }
-    match submit.core.check_caller_route(
-        route.generation,
-        to_proto_grant_key(route.key),
-        method,
-        has_e2e,
-    ) {
+    match submit
+        .core
+        .check_caller_route(to_proto_grant_key(route.key), method, has_e2e)
+    {
         DirectRouteDecision::Admit { is_ff } => Ok(Some(is_ff)),
         DirectRouteDecision::FallbackCentralized => Ok(None),
         DirectRouteDecision::RejectClosedAfterE2e => Err(err(
@@ -799,7 +617,6 @@ impl DirectManager {
                 .conn
                 .send_one_way_with_committer(
                     submit,
-                    route.generation,
                     method,
                     wire_prefix,
                     protected_payload,
@@ -820,7 +637,6 @@ impl DirectManager {
             .submit_request(
                 submit,
                 route.key,
-                route.generation,
                 method,
                 wire_prefix,
                 protected_payload,
@@ -861,6 +677,10 @@ impl DirectManager {
         Err(err(ErrorCode::StaleHandle, "request is not pending"))
     }
 
+    /// Publish directly to active local direct event subscribers.
+    /// Returns `(delivered_subscriptions, skip_remaining, first_error)` where
+    /// `skip_remaining` is `true` only when the daemon confirmed zero non-direct
+    /// subscribers AND every active direct route succeeded without truncation.
     pub(in crate::engine::application) fn publish_local(
         &self,
         service: ServiceId,
@@ -868,23 +688,22 @@ impl DirectManager {
         wire_prefix: Option<[u8; 8]>,
         payload: &Payload,
         timeout: Duration,
-    ) -> Result<(Vec<u64>, Option<Error>), Error> {
-        let (routes, total_matching) = {
+    ) -> Result<(Vec<u64>, bool, Option<Error>), Error> {
+        let (routes, total_matching, direct_only) = {
             let state = self.state.lock();
             if !state.daemon_online {
                 return Err(DirectConnection::disconnected_err());
             }
+            let direct_only = state.direct_only_events.contains(&(service, event));
             let matching = state
                 .grants
-                .iter()
-                .filter(|(_, g)| {
+                .values()
+                .filter(|g| {
                     g.role == DirectRole::Provider
                         && g.service == service
                         && g.methods.contains(&event)
                 })
-                .filter_map(|((_, generation), g)| {
-                    Some((g.subscription?, *generation, g.conn.clone()))
-                });
+                .filter_map(|g| Some((g.subscription?, g.conn.clone())));
             let mut routes = Vec::new();
             let mut total = 0usize;
             for item in matching {
@@ -893,7 +712,7 @@ impl DirectManager {
                     routes.push(item);
                 }
             }
-            (routes, total)
+            (routes, total, direct_only)
         };
         if total_matching > routes.len() {
             static FANOUT_CAP_RATE: someipx_observability::RateLimiter =
@@ -912,16 +731,16 @@ impl DirectManager {
             }
         }
         if routes.is_empty() {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), false, None));
         }
         let deadline = LocalDeadline::from_timeout(timeout)
             .ok_or_else(|| err(ErrorCode::Unsupported, "local clock unavailable"))?;
-        let mut delivered = Vec::with_capacity(routes.len());
+        let route_count = routes.len();
+        let mut delivered = Vec::with_capacity(route_count);
         let mut failure = None;
-        for (handle, generation, conn) in routes {
+        for (handle, conn) in routes {
             match conn.send_one_way(
                 conn.submit.lock(),
-                generation,
                 event,
                 wire_prefix,
                 payload.clone(),
@@ -932,7 +751,7 @@ impl DirectManager {
                 // A departing or revoked direct subscriber may close its peer
                 // socket (`EPIPE`/`ECONNRESET` -> `ErrorCode::Transport`, which
                 // `send_one_way` already detached via `fail_all`) before the
-                // local reader thread or daemon `DirectDetach` marks the grant
+                // EOF watcher or daemon `DirectDetach` marks the grant
                 // `Disconnected`. Leave `handle` out of `delivered` so remaining
                 // subscribers (including centralized fallback) still receive the
                 // publication without failing the provider's `publish_event`.
@@ -950,6 +769,11 @@ impl DirectManager {
                 }
             }
         }
-        Ok((delivered, failure))
+        let skip_remaining = direct_only
+            && total_matching <= route_count
+            && !delivered.is_empty()
+            && delivered.len() == route_count
+            && failure.is_none();
+        Ok((delivered, skip_remaining, failure))
     }
 }

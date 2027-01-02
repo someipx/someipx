@@ -4,7 +4,7 @@
 use super::{DiscoveryDriver, DriverSync, NoopSync, SdSocket, duration_to_mono, mono_to_duration};
 use crate::Error;
 use crate::datagram::Datagram;
-use someipx_protocol::sd::{SdDatagram, TransmitErrorKind, TransmitOutcome};
+use someipx_protocol::sd::{SdDatagram, TransmitCommit, TransmitErrorKind, TransmitOutcome};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -32,45 +32,32 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         let mut first_error: Option<Error> = None;
         for _ in 0..FLUSH_BATCH_LIMIT {
             let now = self.now();
-            let Some(attempt) = self.machine.prepare_transmit(now)? else {
+            let mut send_error = None;
+            let Some(commit) = self.machine.flush_next(now, |target, bytes| {
+                match self.socket.send_to(bytes, target) {
+                    Ok(()) => TransmitOutcome::Sent,
+                    Err(Error::Timeout) => TransmitOutcome::WouldBlock,
+                    Err(Error::Io(io_err)) if io_err.kind() == io::ErrorKind::WouldBlock => {
+                        TransmitOutcome::WouldBlock
+                    }
+                    Err(error) => {
+                        let kind = match &error {
+                            Error::Io(io_err) => classify_io_error(io_err),
+                            _ => TransmitErrorKind::Other,
+                        };
+                        send_error = Some(error);
+                        TransmitOutcome::Failed(kind)
+                    }
+                }
+            })?
+            else {
                 break;
             };
-            match self.socket.send_to(&attempt.bytes, attempt.target) {
-                Ok(()) => {
-                    let _ = self.machine.complete_transmit(
-                        attempt.id,
-                        TransmitOutcome::Sent,
-                        self.now(),
-                    )?;
-                }
-                Err(Error::Timeout) => {
-                    let _ = self.machine.complete_transmit(
-                        attempt.id,
-                        TransmitOutcome::WouldBlock,
-                        self.now(),
-                    )?;
-                    break;
-                }
-                Err(Error::Io(io_err)) if io_err.kind() == io::ErrorKind::WouldBlock => {
-                    let _ = self.machine.complete_transmit(
-                        attempt.id,
-                        TransmitOutcome::WouldBlock,
-                        self.now(),
-                    )?;
-                    break;
-                }
-                Err(error) => {
-                    let kind = match &error {
-                        Error::Io(io_err) => classify_io_error(io_err),
-                        _ => TransmitErrorKind::Other,
-                    };
-                    let _ = self.machine.complete_transmit(
-                        attempt.id,
-                        TransmitOutcome::Failed(kind),
-                        self.now(),
-                    )?;
-                    first_error.get_or_insert(error);
-                }
+            if let Some(error) = send_error {
+                first_error.get_or_insert(error);
+            }
+            if commit == TransmitCommit::Deferred {
+                break;
             }
         }
         self.sync_handles();
@@ -126,11 +113,7 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         self.poll_with(timeout, &mut NoopSync)
     }
 
-    pub fn poll_with(
-        &mut self,
-        timeout: Duration,
-        sync: &mut impl DriverSync,
-    ) -> Result<(), Error> {
+    fn poll_with(&mut self, timeout: Duration, sync: &mut impl DriverSync) -> Result<(), Error> {
         self.flush_outbound_with(sync)?;
         let timer_error = self
             .machine

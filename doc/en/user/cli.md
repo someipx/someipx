@@ -186,7 +186,7 @@ The `status` snapshot reflects the daemon's current node state:
 | `connections.metrics` | Lifetime transport counters, notably `tp_timeouts` (reassembly timeouts), `tp_session_superseded` (same client/method overwritten by a newer Session ID), `tp_resource_rejections` (reassembly budget rejections), and `tp_invalid_segments` |
 | `connections.recent_tp_failures` | Up to 64 recent TP reassembly failures (timestamp, connection ID, peer, service, method, Session ID, reason) |
 | `capacity` | Capacity limits and current utilization across internal queues |
-| `capacity.registry_bytes_used` / `capacity.centralized_calls_bytes_used` | Used registration bytes and shared bytes for pending centralized calls and queued publications. Shards may also hold reusable lease space. |
+| `capacity.registrations_used` / `capacity.centralized_calls_bytes_used` | Current registered handle count and shared bytes for pending centralized calls and queued publications. Shards may also hold reusable lease space. |
 | `objects.applications[].retained_field_bytes` | Current Field values including 128 B per value. This is part of `centralized_memory_bytes` for that application. A shared slice may keep an older value charged after replacement. |
 | `diagnostics.domains` | Physical interface, IP, ports, and online/offline state per domain |
 | `diagnostics.services` | Readiness, version, and owning applications of locally provided services |

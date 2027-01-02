@@ -363,7 +363,7 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
         &proxy_rx,
     );
     assert!(r.used_services().iter().all(|(key, _)| key != &service()));
-    assert_eq!(r.test_sole_shard().registry.service_interests().len(), 1);
+    assert_eq!(r.test_sole_shard().registry.service_interests().count(), 1);
     assert!(!r.available(&service()));
     assert!(!r.ready(&service()));
     // No manager/Bridge snapshot occurs between the old last interest and
@@ -450,7 +450,13 @@ fn remote_interest_periods_keep_live_work_and_reject_old_proxies_between_snapsho
     r.disconnect(&b);
     r.disconnect(&subscriber);
     assert!(r.used_services().is_empty());
-    assert!(r.test_sole_shard().registry.service_interests().is_empty());
+    assert!(
+        r.test_sole_shard()
+            .registry
+            .service_interests()
+            .next()
+            .is_none()
+    );
 }
 #[test]
 fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion() {
@@ -522,7 +528,13 @@ fn remote_interest_period_ends_on_transport_failure_timeout_and_send_completion(
         }
         assert!(!r.request_pending(token));
         assert!(r.used_services().is_empty());
-        assert!(r.test_sole_shard().registry.service_interests().is_empty());
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .service_interests()
+                .next()
+                .is_none()
+        );
         assert!(!r.available(&service()));
     }
 }

@@ -1,4 +1,19 @@
 //! CRC update tables in the bit order used by each profile.
+const fn reflected_table32(poly: u32) -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut x = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            x = (x >> 1) ^ if x & 1 != 0 { poly } else { 0 };
+            j += 1;
+        }
+        table[i] = x;
+        i += 1;
+    }
+    table
+}
 const fn reflected_table(poly: u64) -> [u64; 256] {
     let mut table = [0; 256];
     let mut i = 0;
@@ -46,8 +61,44 @@ const fn slices(poly: u64) -> [[u64; 256]; 8] {
     }
     tables
 }
-static P4: [[u64; 256]; 8] = slices(0xf4acfb13u32.reverse_bits() as u64);
+const fn slices32(poly: u32) -> [[u32; 256]; 8] {
+    let mut tables = [[0; 256]; 8];
+    tables[0] = reflected_table32(poly);
+    let mut n = 1;
+    while n < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let c = tables[n - 1][i];
+            tables[n][i] = (c >> 8) ^ tables[0][c as u8 as usize];
+            i += 1;
+        }
+        n += 1;
+    }
+    tables
+}
+static P4: [[u32; 256]; 8] = slices32(0xf4acfb13u32.reverse_bits());
 static P7: [[u64; 256]; 8] = slices(0x42f0e1eba9ea3693u64.reverse_bits());
+fn reflected32(parts: &[&[u8]], table: &[[u32; 256]; 8], mut c: u32) -> u32 {
+    for part in parts {
+        let (blocks, tail) = part.as_chunks::<8>();
+        for block in blocks {
+            let lo =
+                (u32::from_le_bytes([block[0], block[1], block[2], block[3]]) ^ c).to_le_bytes();
+            c = table[7][lo[0] as usize]
+                ^ table[6][lo[1] as usize]
+                ^ table[5][lo[2] as usize]
+                ^ table[4][lo[3] as usize]
+                ^ table[3][block[4] as usize]
+                ^ table[2][block[5] as usize]
+                ^ table[1][block[6] as usize]
+                ^ table[0][block[7] as usize];
+        }
+        for &byte in tail {
+            c = (c >> 8) ^ table[0][(c as u8 ^ byte) as usize];
+        }
+    }
+    c
+}
 fn reflected(parts: &[&[u8]], table: &[[u64; 256]; 8], mut c: u64) -> u64 {
     for part in parts {
         let (blocks, tail) = part.as_chunks::<8>();
@@ -72,7 +123,7 @@ const CCITT: [u16; 256] = forward_table(0x1021, 8);
 const J1850: [u16; 256] = forward_table(0x1d, 0);
 const H2F: [u16; 256] = forward_table(0x2f, 0);
 pub(super) fn crc32(parts: &[&[u8]]) -> u64 {
-    u64::from(u32::MAX) ^ reflected(parts, &P4, u64::from(u32::MAX))
+    u64::from(!reflected32(parts, &P4, u32::MAX))
 }
 pub(super) fn crc64(parts: &[&[u8]]) -> u64 {
     !reflected(parts, &P7, u64::MAX)
@@ -97,6 +148,7 @@ mod tests {
     use super::*;
     #[test]
     fn sliced_crc_matches_bitwise_reference_across_scatter_boundaries() {
+        assert_eq!(std::mem::size_of_val(&P4), 8 * 1024);
         let data: Vec<u8> = (0..151).map(|n| (n * 193 + 17) as u8).collect();
         for (poly, mask, f) in [
             (

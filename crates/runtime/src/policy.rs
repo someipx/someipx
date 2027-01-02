@@ -82,7 +82,6 @@ pub struct DirectGrantContext<'a> {
 /// Snapshot of an active direct grant passed to revocation predicates.
 pub struct DirectGrantInfo<'a> {
     pub key: GrantKey,
-    pub generation: u64,
     pub caller_session: Session,
     pub caller_application: &'a str,
     pub caller_identity: Option<&'a someipx_ipc::local_auth::PeerIdentity>,

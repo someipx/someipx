@@ -215,10 +215,10 @@ fn cooperative_offer_and_distinct_lifecycles_follow_protocol_invariants() {
     reg.disconnect_session(a, &empty, &empty, &mut actions);
     reg.disconnect_session(b, &empty, &empty, &mut actions);
     reg.disconnect_session(consumer, &empty, &empty, &mut actions);
-    assert!(reg.local_offers().is_empty());
-    assert!(reg.provider_periods().is_empty());
-    assert!(reg.service_incarnations().is_empty());
-    assert!(reg.service_interests().is_empty());
+    assert!(reg.local_offers().next().is_none());
+    assert!(reg.provider_periods().next().is_none());
+    assert!(reg.service_incarnations().next().is_none());
+    assert!(reg.service_interests().next().is_none());
     assert!(reg.registrations().is_empty());
     assert!(reg.access_tokens().is_empty());
     assert!(reg.access_children().is_empty());
@@ -372,7 +372,7 @@ fn last_unsubscribe_and_immediate_resubscribe_advances_subscription_period_while
         &mut actions,
     )
     .unwrap();
-    let interest_p1 = reg.service_interests()[&service];
+    let interest_p1 = reg.service_interest(&service).unwrap();
 
     // Subscribe event 0x8001 (group 1) -> SubscriptionPeriod SP1 + GroupDemandPeriod GP1.
     let g = reg.resolve_subscription_groups(sub, &service, &BTreeSet::from([0x8001]));
@@ -396,7 +396,7 @@ fn last_unsubscribe_and_immediate_resubscribe_advances_subscription_period_while
     // SubscriptionPeriod AND EventgroupDemandPeriod cleared immediately!
     reg.release(sub, HandleId(2), &empty, &empty, &mut actions)
         .unwrap();
-    assert_eq!(reg.service_interests().get(&service), Some(&interest_p1));
+    assert_eq!(reg.service_interest(&service), Some(interest_p1));
     assert_eq!(reg.service_subscription_period(&service), None);
     assert_eq!(reg.eventgroup_demand_period(&service, 1), None);
     assert_eq!(reg.eventgroup_demand_count(&service, 1), 0);
@@ -417,7 +417,7 @@ fn last_unsubscribe_and_immediate_resubscribe_advances_subscription_period_while
     .unwrap();
     let sp2 = reg.service_subscription_period(&service).unwrap();
     let gp2 = reg.eventgroup_demand_period(&service, 1).unwrap();
-    assert_eq!(reg.service_interests().get(&service), Some(&interest_p1));
+    assert_eq!(reg.service_interest(&service), Some(interest_p1));
     assert_ne!(sp2, sp1);
     assert_ne!(gp2, gp1);
 }

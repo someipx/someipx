@@ -279,12 +279,11 @@ fn run_stage3_seeded_simulation(seed: u64, steps: usize) -> Vec<String> {
                                 &mut c_actions,
                             );
                             if let Some(&dp1) = demand_periods.get(&1) {
-                                let gen1 = SdSubscriptionGeneration(dp1.raw());
-                                let att1 = someipx_protocol::id::SdSubscriptionAttempt(1);
+                                let att1 = SdAttemptId(dp1.raw());
                                 ledger.bind_dynamic_group(
                                     1,
                                     dp1,
-                                    gen1,
+                                    att1,
                                     Some(someipx_protocol::sd::SdSubscriptionAttemptState {
                                         attempt: att1,
                                         pre_ack_eligible: true,
@@ -299,7 +298,6 @@ fn run_stage3_seeded_simulation(seed: u64, steps: usize) -> Vec<String> {
                                 ledger.on_sd_subscription_state(
                                     &members,
                                     1,
-                                    gen1,
                                     att1,
                                     sd_state,
                                     &live_set,
@@ -443,16 +441,17 @@ fn run_stage3_seeded_simulation(seed: u64, steps: usize) -> Vec<String> {
     assert!(reg.registrations().is_empty());
     assert!(reg.access_tokens().is_empty());
     assert!(reg.access_children().is_empty());
-    assert!(reg.local_offers().is_empty());
-    assert!(reg.provider_periods().is_empty());
-    assert!(reg.service_interests().is_empty());
-    assert!(reg.service_incarnations().is_empty());
+    assert!(reg.local_offers().next().is_none());
+    assert!(reg.provider_periods().next().is_none());
+    assert!(reg.service_interests().next().is_none());
+    assert!(reg.service_incarnations().next().is_none());
     assert!(reg.local_subscription_periods().is_empty());
-    assert!(reg.found().is_empty());
-    assert!(reg.discovery_map().is_empty());
-    assert!(reg.transport_ready_map().is_empty());
-    assert!(reg.offline_domains().is_empty());
-    assert!(reg.paused_domains().is_empty());
+    assert_eq!(reg.found_len(), 0);
+    assert!(reg.found().next().is_none());
+    assert!(reg.discovery_entries().next().is_none());
+    assert!(reg.transport_ready_entries().next().is_none());
+    assert!(reg.offline_domains().next().is_none());
+    assert!(reg.paused_domains().next().is_none());
 
     trace
 }

@@ -1,14 +1,12 @@
 //! Consumer-side service discovery lanes, method calls, path queries, and subscriptions.
 use super::super::{Client, Command, Error, ErrorCode, Payload, Reply, SubscriptionState};
 use super::{
-    Application, ControlState, E2eStatus, EventNotification, EventPathStatus, EventRoute, Inner,
-    MethodCompletion, MethodPathStatus, MethodResponse, MethodResult, MethodRoute,
-    RETIRED_SUBSCRIPTIONS, RequestId, RequestOutcome, ResponseKind, ResultHandler, ReturnCode,
-    ServiceId, ServiceToken, ServiceWatch, Subscription, SubscriptionHandler, SubscriptionStatus,
-    UnavailableReason, cleanup_handle, direct, e2e, err, key, local_cause, resource_result,
-    validate_event_id, validate_method_id,
+    Application, CallbackGuard, ControlState, E2eStatus, EventNotification, EventPathStatus,
+    EventRoute, Inner, MethodCompletion, MethodPathStatus, MethodResponse, MethodResult,
+    MethodRoute, RequestId, RequestOutcome, ResponseKind, ReturnCode, ServiceId, ServiceToken,
+    Subscription, SubscriptionHandler, SubscriptionStatus, UnavailableReason, cleanup_handle,
+    direct, e2e, err, local_cause, resource_result, validate_event_id, validate_method_id,
 };
-use parking_lot::Mutex;
 use someipx_ipc::ResourceCause;
 use someipx_observability as app_log;
 use someipx_observability::resource::ResourceKind;
@@ -19,8 +17,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-type CentralizedE2ePrep = e2e::PreparedRequest;
 
 impl Application {
     fn validate_path_token(&self, token: &ServiceToken) -> Result<(), UnavailableReason> {
@@ -145,112 +141,8 @@ impl Application {
         }
     }
 
-    /// Register continuous discovery without waiting for any service or daemon response.
-    /// Available callbacks carry a fresh, daemon-validated token for that availability epoch.
-    pub(super) fn start_discovery_lane(&self, service: ServiceId) -> Result<u64, Error> {
-        let (service, interface) = self.interface(service)?;
-        let service_key = key(service, interface);
-        static WATCH_IDS: AtomicU64 = AtomicU64::new(1);
-        let serial = WATCH_IDS.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut book = self.inner.book.lock();
-            if book.watches.contains_key(&service) {
-                return Err(err(
-                    ErrorCode::Conflict,
-                    "service discovery already registered",
-                ));
-            }
-            book.watches.insert(
-                service,
-                ServiceWatch {
-                    serial,
-                    key: service_key.clone(),
-                    find: None,
-                    usage: None,
-                    reported: None,
-                    desired: None,
-                    revision: 0,
-                    wake: 0,
-                    token: None,
-                },
-            );
-        }
-        let client = self.inner.client();
-        let find = match client.submit(Command::Find {
-            domain: service_key.domain.clone(),
-            service_id: service.service_id,
-            instance_id: Some(service.instance_id),
-            major: Some(service_key.major),
-            minor: None,
-        }) {
-            Ok(op) => op,
-            Err(e) => {
-                self.inner.book.lock().watches.remove(&service);
-                return Err(e);
-            }
-        };
-        let usage = client.submit(Command::Use {
-            service: service_key,
-        });
-        let weak = Arc::downgrade(&self.inner);
-        let find_client = client.clone();
-        let timeout = self.inner.control_timeout;
-        self.inner.pools.io.handle()?.spawn(async move {
-            let result = resource_result(find, find_client.clone(), timeout).await;
-            if let Some(inner) = weak.upgrade() {
-                inner.watch_handle(service, serial, true, result)
-            } else if let Ok(Reply::Handle { handle }) = result {
-                cleanup_handle(&find_client, handle);
-            }
-        });
-        match usage {
-            Ok(operation) => {
-                let weak = Arc::downgrade(&self.inner);
-                let usage_client = client.clone();
-                let timeout = self.inner.control_timeout;
-                self.inner.pools.io.handle()?.spawn(async move {
-                    let result = resource_result(operation, usage_client.clone(), timeout).await;
-                    if let Some(inner) = weak.upgrade() {
-                        inner.watch_handle(service, serial, false, result)
-                    } else if let Ok(Reply::Handle { handle }) = result {
-                        cleanup_handle(&usage_client, handle);
-                    }
-                });
-                Ok(serial)
-            }
-            Err(e) => {
-                self.stop_discovery_lane(service)?;
-                Err(e)
-            }
-        }
-    }
-
-    /// Stop discovery and invalidate/release its automatically issued token and subscriptions.
-    pub(super) fn stop_discovery_lane(&self, service: ServiceId) -> Result<(), Error> {
-        let watch = self
-            .inner
-            .book
-            .lock()
-            .watches
-            .remove(&service)
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::StaleHandle,
-                    "service discovery is not registered",
-                )
-            })?;
-        if let Some(token) = watch.token {
-            self.inner.retire_token(&token);
-        }
-        let client = self.inner.client();
-        for handle in [watch.find, watch.usage].into_iter().flatten() {
-            cleanup_handle(&client, handle);
-        }
-        Ok(())
-    }
-
     pub fn release_service(&self, token: &ServiceToken) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         if token.0.owner != self.inner.identity {
             return Err(err(ErrorCode::NotOwner, "token owner"));
         }
@@ -368,16 +260,11 @@ impl Application {
         on_result: Option<impl FnOnce(MethodResult) + Send + 'static>,
     ) -> Result<RequestId, Error> {
         self.submit_method(token, method, payload, timeout, context, || {
-            let handler: ResultHandler = if let Some(on_result) = on_result {
-                let completion = Mutex::new(Some(on_result));
-                Arc::new(move |result| {
-                    let callback = completion.lock().take();
-                    if let Some(callback) = callback {
-                        callback(result);
-                    }
-                })
+            if let Some(on_result) = on_result {
+                Ok(MethodCompletion::OneShot(Box::new(on_result)))
             } else {
-                self.inner
+                let handler = self
+                    .inner
                     .book
                     .lock()
                     .results
@@ -388,9 +275,9 @@ impl Application {
                             ErrorCode::InvalidMessage,
                             "call needs a completion or an explicitly registered result handler",
                         )
-                    })?
-            };
-            Ok(MethodCompletion::Callback(handler))
+                    })?;
+                Ok(MethodCompletion::Callback(handler))
+            }
         })
         .inspect_err(|e| self.log_call_rejection(token, method, e))
     }
@@ -469,39 +356,6 @@ impl Application {
         )
     }
 
-    fn prepare_centralized_request_e2e(
-        &self,
-        token: &ServiceToken,
-        service: ServiceId,
-        method: u16,
-        payload: Payload,
-    ) -> Result<CentralizedE2ePrep, Error> {
-        let interface = &self.inner.interfaces[&token.0.interface];
-        let is_ff = interface
-            .methods
-            .iter()
-            .any(|m| m.id == method && m.fire_and_forget);
-        let e2e_cfg = self.inner.e2e_configs.get(&(service, method));
-        let tx_stream = e2e_cfg
-            .map(|cfg| {
-                e2e::prepare_tx_stream(
-                    &self.inner.e2e,
-                    service,
-                    cfg,
-                    &interface.domain,
-                    method,
-                    false,
-                )
-            })
-            .transpose()?;
-        let mut tx_guard = tx_stream.as_ref().map(|tx| tx.lock());
-        if let (Some(cfg), Some(guard)) = (e2e_cfg, tx_guard.as_mut()) {
-            guard.prepare_request(token.0.handle, service, cfg, method, is_ff, payload)
-        } else {
-            Ok((None, payload, None))
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn submit_method_centralized(
         &self,
@@ -516,21 +370,57 @@ impl Application {
         if self.inner.control_offline() {
             return Err(err(ErrorCode::Disconnected, "daemon control disconnected"));
         }
-        self.token(token)?;
+        let interface = self.token(token)?;
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| err(ErrorCode::InvalidMessage, "deadline too large"))?;
         let timeout_ms = u64::try_from(timeout.as_millis())
             .map_err(|_| err(ErrorCode::InvalidMessage, "deadline too large"))?;
-        let _book = self.inner.book.lock();
-        if !token.0.alive.load(Ordering::Acquire) {
-            return Err(err(ErrorCode::StaleHandle, "service token was released"));
-        }
-        let accepted_work = token.0.callbacks.acquire();
+        // Skip Book lock and CallbackGuard (and its SeqCst drop fence) when
+        // `MethodCompletion::Awaited` has no user callback to drain. For callback
+        // completions, drop `Book` immediately after acquiring the guard so
+        // E2E CRC and IPC submission never hold the global Book lock.
+        let accepted_work = if completion.needs_callback_guard() {
+            let _book = self.inner.book.lock();
+            if !token.0.alive.load(Ordering::Acquire) {
+                return Err(err(ErrorCode::StaleHandle, "service token was released"));
+            }
+            token.0.callbacks.acquire()
+        } else {
+            if !token.0.alive.load(Ordering::Acquire) {
+                return Err(err(ErrorCode::StaleHandle, "service token was released"));
+            }
+            CallbackGuard::noop()
+        };
         let pool = self.inner.pools.results.clone();
         let reservation = pool.reserve(256)?;
+        let e2e_cfg = self.inner.e2e_configs.get(&(service, method));
+        let tx_stream = e2e_cfg
+            .map(|cfg| {
+                e2e::prepare_tx_stream(
+                    &self.inner.e2e,
+                    service,
+                    cfg,
+                    &interface.domain,
+                    method,
+                    false,
+                )
+            })
+            .transpose()?;
+        // Hold ONLY the per-(service, method) TX stream guard across E2E
+        // protection and `client.submit_method` so TX E2E counter order matches
+        // IPC FIFO order without holding global `Mutex<Book>`.
+        let mut tx_guard = tx_stream.as_ref().map(|tx| tx.lock());
         let (wire_prefix, protected_payload, reply_check) =
-            self.prepare_centralized_request_e2e(token, service, method, payload)?;
+            if let (Some(cfg), Some(guard)) = (e2e_cfg, tx_guard.as_mut()) {
+                let is_ff = interface
+                    .methods
+                    .iter()
+                    .any(|m| m.id == method && m.fire_and_forget);
+                guard.prepare_request(token.0.handle, service, cfg, method, is_ff, payload)?
+            } else {
+                (None, payload, None)
+            };
         let timeout_check = reply_check.clone();
         let timeout_inner = self.inner.clone();
         let on_timeout = timeout_check.map(|check| -> Box<dyn FnOnce() -> E2eStatus + Send> {
@@ -540,7 +430,7 @@ impl Application {
         let client = self.inner.client();
         let report_client = client.clone();
         let session = client.session();
-        client.submit_method(
+        let submitted = client.submit_method(
             Command::CallWithToken {
                 handle: token.0.handle,
                 method,
@@ -583,7 +473,9 @@ impl Application {
                     accepted_work,
                 );
             }),
-        )
+        );
+        drop(tx_guard);
+        submitted
     }
 
     pub fn cancel(&self, request: RequestId) -> Result<(), Error> {
@@ -738,10 +630,7 @@ impl Application {
         book.subscription_reported.remove(&handle);
         book.subscriptions.remove(&handle);
         book.early_notifications.remove(&handle);
-        book.retired_subscriptions.push_back(handle);
-        if book.retired_subscriptions.len() > RETIRED_SUBSCRIPTIONS {
-            book.retired_subscriptions.pop_front();
-        }
+        book.retired_subscriptions.insert(handle);
         drop(book);
         self.inner.e2e.lock().release_subscription(handle);
         if handle != 0 {
@@ -751,7 +640,7 @@ impl Application {
     }
 
     pub fn unsubscribe(&self, token: &ServiceToken, event: u16) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         validate_event_id(event)?;
         self.token(token)?;
         let handle = self
@@ -893,8 +782,7 @@ fn finish_subscription_creation(
                 return;
             }
             book.subscription_creations.remove(&(owner, event));
-            book.retired_subscriptions
-                .retain(|&retired| retired != handle);
+            book.retired_subscriptions.remove(handle);
             book.event_subscriptions.insert((owner, event), handle);
             book.subscriptions
                 .entry(handle)

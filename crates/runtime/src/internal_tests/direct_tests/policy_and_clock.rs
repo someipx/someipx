@@ -236,10 +236,7 @@ fn selective_authorizer_grants_only_allowed_members_and_revokes_on_policy_change
 
     // Re-allow, establish again, then revoke selectively via revoke_direct_grants.
     allow_m1.store(true, Ordering::SeqCst);
-    for plan in r.maybe_propose_direct_for_service(&service) {
-        let pair = plan.socket_pair();
-        r.finish_direct_attachment(plan, pair);
-    }
+    r.maybe_propose_direct_for_service(&service);
     assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
     let grant2_key = from_proto_grant_key(*r.test_sole_shard().direct.iter().next().unwrap().0);
     let _ = drain_events(&mut prx);
@@ -325,13 +322,7 @@ fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
         1
     );
 
-    let (resumed, plans) = r.resume_domain(&service.domain);
-    assert!(resumed);
-    assert_eq!(plans.len(), 1);
-    for plan in plans {
-        let pair = plan.socket_pair();
-        r.finish_direct_attachment(plan, pair);
-    }
+    assert!(r.resume_domain(&service.domain));
     assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
     assert_eq!(
         drain_events(&mut prx)
@@ -346,53 +337,6 @@ fn domain_pause_revokes_and_resume_reproposes_local_direct_grants() {
             .filter(|e| matches!(e, Event::DirectAttach { .. }))
             .count(),
         1
-    );
-}
-
-#[test]
-fn finish_direct_attachment_drops_grant_when_authorizer_gen_advances_before_shard_scan() {
-    struct DenyDirect;
-    impl crate::Authorizer for DenyDirect {
-        fn authorize(&self, _: &Command, _: &crate::AuthorizationContext<'_>) -> Result<(), Error> {
-            Ok(())
-        }
-    }
-
-    let (r, _provider, mut prx, _caller, mut crx, _, _) = setup_direct_runtime();
-    let service = sample_service();
-    assert!(r.pause_domain(&service.domain));
-    let _ = drain_events(&mut prx);
-    let _ = drain_events(&mut crx);
-
-    let (resumed, plans) = r.resume_domain(&service.domain);
-    assert!(resumed);
-    assert_eq!(plans.len(), 1);
-    let pairs: Vec<_> = plans.iter().map(DirectAttachment::socket_pair).collect();
-
-    // Simulate `set_authorizer` having published a stricter policy and bumped
-    // `authorizer_gen` before its sequential shard scan reaches this shard.
-    *r.global.authorizer.write() = Some(std::sync::Arc::new(DenyDirect));
-    r.global
-        .authorizer_gen
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
-
-    for (plan, pair) in plans.into_iter().zip(pairs) {
-        r.finish_direct_attachment(plan, pair);
-    }
-
-    assert!(r.test_sole_shard().direct.grant_count() == 0);
-    assert!(
-        !drain_events(&mut prx)
-            .iter()
-            .any(|e| matches!(e, Event::DirectAttach { .. })),
-        "provider must not receive DirectAttach after authorizer generation advanced"
-    );
-    assert!(
-        !drain_events(&mut crx)
-            .iter()
-            .any(|e| matches!(e, Event::DirectAttach { .. })),
-        "caller must not receive DirectAttach after authorizer generation advanced"
     );
 }
 
@@ -420,7 +364,7 @@ fn virtual_clock_and_field_completion_drive_direct_grants_and_inspect_invariants
         130,
         crate::RuntimeConfig {
             worker_count: 2,
-            registry_quota_bytes: 16 * 1024,
+            max_registrations: 256,
             calls_quota_bytes: 16 * 1024,
             quota_chunk_bytes: 2048,
             clock: Some(Arc::new(move || {
@@ -566,8 +510,8 @@ fn virtual_clock_and_field_completion_drive_direct_grants_and_inspect_invariants
     );
     assert_eq!(snap.orphan_in_flight_ops, 0);
     assert_eq!(
-        snap.registry_quota.total_shard_used_bytes,
-        snap.registry_quota.exact_live_charged_bytes
+        snap.registrations_used,
+        snap.shards.iter().map(|s| s.resource_count).sum::<usize>()
     );
 
     // Advance virtual clock past `DIRECT_ATTACH_FD_HOLD` (5000 ms) without sleeping.
@@ -586,8 +530,7 @@ fn virtual_clock_and_field_completion_drive_direct_grants_and_inspect_invariants
     r.disconnect(&prov);
     let drained = r.inspect();
     assert_eq!(drained.active_sessions, 0);
-    assert_eq!(drained.registry_quota.global_leased_bytes, 0);
-    assert_eq!(drained.registry_quota.total_shard_used_bytes, 0);
+    assert_eq!(drained.registrations_used, 0);
     assert_eq!(drained.calls_quota.global_leased_bytes, 0);
     assert_eq!(drained.calls_quota.total_shard_used_bytes, 0);
 }

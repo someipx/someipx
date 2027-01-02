@@ -175,7 +175,7 @@ impl IntegratedWorld {
             central_calls: CentralizedCallTable::new(),
             adm_local: SessionCallAdmission::new(),
             direct_coord: DirectGrantCoordinator::new(0, 4, 64),
-            direct_submit: DirectSubmitCore::new(64 * 1024, 128, 64),
+            direct_submit: DirectSubmitCore::new(64 * 1024, 128),
             direct_provider: DirectProviderCore::new(),
             tp_budget,
             tp_reassembler,

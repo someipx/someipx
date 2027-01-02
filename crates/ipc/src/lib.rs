@@ -92,9 +92,6 @@ mod binary;
 pub use binary::*;
 mod frame_burst;
 pub use frame_burst::FrameBurst;
-fn response_type() -> u8 {
-    0x80
-}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Session {
     pub boot: u64,
@@ -166,13 +163,14 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct Request {
     pub id: u64,
     pub session: Option<Session>,
     pub command: Command,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DiscoveryQuery {
     pub domain: String,
     pub service_id: u16,
@@ -181,8 +179,8 @@ pub struct DiscoveryQuery {
     pub minor: Option<u32>,
 }
 /// Provider's observation when the daemon asks about a timed-out invocation.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
 #[repr(u8)]
 pub enum CallbackState {
     NotTracked,
@@ -205,7 +203,8 @@ pub enum SdkReplyFailure {
 }
 
 /// Role of an application participating in a direct peer-to-peer RR grant.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Serialize))]
 #[repr(u8)]
 pub enum DirectRole {
     Caller = 0,
@@ -213,7 +212,8 @@ pub enum DirectRole {
 }
 
 /// Stable identifier for a direct grant issued by one daemon boot.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct GrantKey {
     pub issuer_boot: u64,
     pub grant_id: u64,
@@ -222,7 +222,8 @@ pub struct GrantKey {
 /// Identifies a daemon-issued control handle within one specific daemon boot and session.
 /// Handles from an earlier boot or session must never be used to look up, deduplicate,
 /// or release resources belonging to a newer session.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct ControlResourceRef {
     pub session: Session,
     pub handle: Handle,
@@ -231,14 +232,15 @@ pub struct ControlResourceRef {
 /// Explicit reason why a control link, direct grant, or application ended.
 /// Separates transient control disconnect from graceful shutdown, explicit revoke,
 /// data-link failure, service stop, ownership loss, and application exit.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TerminationReason {
     ControlDisconnect = 0,
     GracefulShutdown = 1,
 }
 /// Kernel-verified identity of the remote peer in a direct grant.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct DirectPeerRef {
     pub session: Session,
     pub application: String,
@@ -247,10 +249,10 @@ pub struct DirectPeerRef {
 /// Control-plane authorization grant for direct peer-to-peer methods or a scoped event subscription.
 /// Each grant owns one dedicated Unix `socketpair` for its entire lifetime (no cross-generation reuse).
 /// Contains no lease TTL or expiry; remains valid until revoked, released, or closed.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct DirectGrant {
     pub key: GrantKey,
-    pub generation: u64,
     pub role: DirectRole,
     pub service: ServiceKey,
     pub minor: u32,
@@ -262,7 +264,8 @@ pub struct DirectGrant {
     pub peer: DirectPeerRef,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Serialize))]
 pub enum Command {
     Attach {
         name: String,
@@ -304,7 +307,6 @@ pub enum Command {
         setter: Option<u16>,
         notifier: Option<u16>,
         initial: Option<Payload>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_wire_prefix: Option<[u8; 8]>,
     },
     Subscribe {
@@ -315,20 +317,17 @@ pub enum Command {
         handle: Handle,
         delivered: Vec<Handle>,
         payload: Payload,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     Publish {
         handle: Handle,
         payload: Payload,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     UpdateField {
         handle: Handle,
         payload: Payload,
         notify: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     Call {
@@ -337,22 +336,17 @@ pub enum Command {
         payload: Payload,
         timeout_ms: u64,
         fire_and_forget: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     Reply {
         /// Explicit ResponseSender operations await acceptance; implicit callbacks do not.
         confirm: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         sdk_failure: Option<SdkReplyFailure>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         timing: Option<ReplyTiming>,
         token: u64,
-        #[serde(default = "response_type")]
         message_type: u8,
         return_code: u8,
         payload: Payload,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     Cancel {
@@ -369,7 +363,6 @@ pub enum Command {
         method: u16,
         payload: Payload,
         timeout_ms: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     SubscribeWithToken {
@@ -380,7 +373,6 @@ pub enum Command {
         service_id: u16,
         method: u16,
         seconds: u16,
-        #[serde(default)]
         include_direct: bool,
     },
     CallbackObservation {
@@ -390,11 +382,9 @@ pub enum Command {
     RequireServiceTokens,
     DirectAttachAck {
         key: GrantKey,
-        generation: u64,
     },
     DirectDetach {
         key: GrantKey,
-        generation: u64,
         reason: Error,
     },
     ReloadSecurity,
@@ -416,7 +406,7 @@ pub enum Command {
     },
     Snapshot,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub enum Reply {
     BindRequired {
         session: Session,
@@ -432,11 +422,9 @@ pub enum Reply {
     },
     Accepted,
     Response {
-        #[serde(default = "response_type")]
         message_type: u8,
         return_code: u8,
         payload: Payload,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     Snapshot {
@@ -499,7 +487,8 @@ impl RequestContext {
 pub type DirectEndpoint = std::sync::Arc<std::os::fd::OwnedFd>;
 #[cfg(not(unix))]
 pub type DirectEndpoint = ();
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Serialize))]
 pub enum Event {
     InspectCallback {
         token: u64,
@@ -520,25 +509,21 @@ pub enum Event {
         state: SubscriptionState,
     },
     Notification {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         subscription: Option<Handle>,
         service: ServiceKey,
         event: u16,
         payload: Payload,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     Invocation {
         /// Present only for a sampled invocation. The SDK stamps receipt after decoding.
         timing_ns: Option<u64>,
-        #[serde(default)]
         context: Box<RequestContext>,
         token: u64,
         service: ServiceKey,
         method: u16,
         payload: Payload,
         fire_and_forget: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wire_prefix: Option<[u8; 8]>,
     },
     Gap {
@@ -549,98 +534,20 @@ pub enum Event {
     },
     DirectAttach {
         grant: Box<DirectGrant>,
-        #[serde(skip)]
+        #[cfg_attr(test, serde(skip))]
         endpoint: Option<DirectEndpoint>,
     },
     DirectDetach {
         key: GrantKey,
-        generation: u64,
         reason: Error,
     },
-}
-impl std::fmt::Debug for Event {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InspectCallback { token } => f
-                .debug_struct("InspectCallback")
-                .field("token", token)
-                .finish(),
-            Self::Discovered {
-                service,
-                minor,
-                available,
-            } => f
-                .debug_struct("Discovered")
-                .field("service", service)
-                .field("minor", minor)
-                .field("available", available)
-                .finish(),
-            Self::Service {
-                service,
-                minor,
-                discovered,
-                transport_ready,
-            } => f
-                .debug_struct("Service")
-                .field("service", service)
-                .field("minor", minor)
-                .field("discovered", discovered)
-                .field("transport_ready", transport_ready)
-                .finish(),
-            Self::Subscription { handle, state } => f
-                .debug_struct("Subscription")
-                .field("handle", handle)
-                .field("state", state)
-                .finish(),
-            Self::Notification {
-                subscription,
-                service,
-                event,
-                payload,
-                wire_prefix,
-            } => f
-                .debug_struct("Notification")
-                .field("subscription", subscription)
-                .field("service", service)
-                .field("event", event)
-                .field("payload", payload)
-                .field("wire_prefix", wire_prefix)
-                .finish(),
-            Self::Invocation {
-                timing_ns,
-                context,
-                token,
-                service,
-                method,
-                payload,
-                fire_and_forget,
-                wire_prefix,
-            } => f
-                .debug_struct("Invocation")
-                .field("timing_ns", timing_ns)
-                .field("context", context)
-                .field("token", token)
-                .field("service", service)
-                .field("method", method)
-                .field("payload", payload)
-                .field("fire_and_forget", fire_and_forget)
-                .field("wire_prefix", wire_prefix)
-                .finish(),
-            Self::Gap { dropped } => f.debug_struct("Gap").field("dropped", dropped).finish(),
-            Self::Closed { reason } => f.debug_struct("Closed").field("reason", reason).finish(),
-            Self::DirectAttach { grant, .. } => f.debug_tuple("DirectAttach").field(grant).finish(),
-            Self::DirectDetach {
-                key,
-                generation,
-                reason,
-            } => f
-                .debug_struct("DirectDetach")
-                .field("key", key)
-                .field("generation", generation)
-                .field("reason", reason)
-                .finish(),
-        }
-    }
+    /// Notifies a provider whether any non-direct subscriber (centralized local
+    /// or network/static) currently requires daemon fanout for `(service, event)`.
+    DirectEventFanout {
+        service: ServiceKey,
+        event: u16,
+        has_non_direct: bool,
+    },
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[repr(u8)]
@@ -654,7 +561,8 @@ pub enum SubscriptionState {
     Recovering = 6,
     Closed = 7,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Serialize))]
 pub enum ServerMessage {
     Result {
         id: u64,

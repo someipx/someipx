@@ -176,19 +176,27 @@ impl Future for Operation {
 }
 
 impl Operation {
-    pub fn wait(self, deadline: Duration) -> Result<Reply, Error> {
-        let end = Instant::now().checked_add(deadline).ok_or_else(timeout)?;
+    /// Block until completion or `deadline`. Returns `Some(result)` if completed,
+    /// or `None` if `deadline` elapsed (keeping the `Operation` registered so the
+    /// caller can hand it to an async orphan reaper).
+    pub(super) fn wait_borrowed(&mut self, deadline: Duration) -> Option<Result<Reply, Error>> {
+        let end = Instant::now().checked_add(deadline)?;
         let mut s = self.completion.state.lock();
         loop {
             if let Some(result) = s.result.take() {
-                return result;
+                return Some(result);
             }
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(timeout());
+                return None;
             }
             self.completion.changed.wait_for(&mut s, remaining);
         }
+    }
+
+    pub fn wait(mut self, deadline: Duration) -> Result<Reply, Error> {
+        self.wait_borrowed(deadline)
+            .unwrap_or_else(|| Err(timeout()))
     }
 
     #[cfg(all(test, unix))]
@@ -206,7 +214,7 @@ mod reactor {
 
 #[path = "../methods.rs"]
 mod methods;
-use methods::Submission;
+use methods::{DirectDeadlines, Submission};
 
 struct Queued {
     written: usize,
@@ -224,14 +232,54 @@ impl Queued {
     }
 }
 
-/// The submit lock serializes producers. This count also covers the writer's
-/// current frame, so removing a job from the channel cannot allow overtaking.
+/// Per-lane write serialization lock keeps `try_write_vectored` and channel
+/// enqueue ordered without blocking incoming reply handling or timers under
+/// `Inner::submit`. `outstanding` covers the writer's active frame so removing
+/// a job from the channel cannot allow overtaking.
 struct SendLane {
+    write_lock: Mutex<()>,
     queue: tokio::sync::mpsc::Sender<Queued>,
     stream: std::sync::Weak<local_transport::Output>,
     outstanding: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     io_thread: Arc<std::sync::OnceLock<std::thread::ThreadId>>,
+}
+
+struct SendSlot<'a> {
+    slot: tokio::sync::mpsc::Permit<'a, Queued>,
+    lane: &'a SendLane,
+    _guard: parking_lot::MutexGuard<'a, ()>,
+}
+
+impl SendSlot<'_> {
+    fn send(self, mut job: Queued, try_direct: bool) -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+        if try_direct && self.lane.outstanding.load(Ordering::Acquire) == 0 {
+            job.start_write();
+            let parts = slices(&job.frame);
+            let active = if job.frame.payload.is_empty() {
+                &parts[..1]
+            } else {
+                &parts[..]
+            };
+            match self
+                .lane
+                .stream
+                .upgrade()
+                .ok_or_else(disconnected)?
+                .try_write_vectored(active)
+            {
+                Ok(0) => return Err(io_error(std::io::ErrorKind::WriteZero.into())),
+                Ok(n) if n == job.frame.wire_len() => return Ok(()),
+                Ok(n) => job.written = n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        self.lane.outstanding.fetch_add(1, Ordering::Release);
+        self.slot.send(job);
+        Ok(())
+    }
 }
 
 fn slices(frame: &EncodedFrame) -> [std::io::IoSlice<'_>; 2] {
@@ -284,6 +332,7 @@ impl SendLane {
         let stream = Arc::new(stream.into());
         (
             Self {
+                write_lock: Mutex::new(()),
                 queue,
                 stream: Arc::downgrade(&stream),
                 outstanding: Arc::new(0.into()),
@@ -295,40 +344,26 @@ impl SendLane {
         )
     }
 
-    // Called with the submit lock held. Reserve a continuation slot before
-    // touching the stream; a short write can never strand a partial IPC frame.
-    fn send(&self, mut job: Queued, try_direct: bool) -> Result<(), Error> {
-        use std::sync::atomic::Ordering;
+    // Reserve a continuation slot under this lane's write lock before registering
+    // or touching the stream; a short write can never strand a partial IPC frame.
+    fn reserve_write(&self) -> Result<SendSlot<'_>, Error> {
+        let guard = self.write_lock.lock();
         let slot = self.queue.try_reserve().map_err(|e| match e {
             tokio::sync::mpsc::error::TrySendError::Full(_) => {
                 resource_error(ResourceCause::ItemsExhausted, "SDK lane queue full")
             }
             tokio::sync::mpsc::error::TrySendError::Closed(_) => disconnected(),
         })?;
-        if try_direct && self.outstanding.load(Ordering::Acquire) == 0 {
-            job.start_write();
-            let parts = slices(&job.frame);
-            let active = if job.frame.payload.is_empty() {
-                &parts[..1]
-            } else {
-                &parts[..]
-            };
-            match self
-                .stream
-                .upgrade()
-                .ok_or_else(disconnected)?
-                .try_write_vectored(active)
-            {
-                Ok(0) => return Err(io_error(std::io::ErrorKind::WriteZero.into())),
-                Ok(n) if n == job.frame.wire_len() => return Ok(()),
-                Ok(n) => job.written = n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                Err(e) => return Err(io_error(e)),
-            }
-        }
-        self.outstanding.fetch_add(1, Ordering::Release);
-        slot.send(job);
-        Ok(())
+        Ok(SendSlot {
+            slot,
+            lane: self,
+            _guard: guard,
+        })
+    }
+
+    #[cfg(test)]
+    fn send(&self, job: Queued, try_direct: bool) -> Result<(), Error> {
+        self.reserve_write()?.send(job, try_direct)
     }
 }
 
@@ -342,6 +377,7 @@ struct Inner {
     // Installed before Application publishes its first method registration.
     application: std::sync::OnceLock<std::sync::Weak<application::Inner>>,
     submit: Mutex<Submission>,
+    direct_deadlines: Mutex<DirectDeadlines>,
     earlier_deadline: tokio::sync::Notify,
     control: SendLane,
     data: SendLane,
@@ -413,7 +449,11 @@ impl Inner {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        if let Some(app) = self.application.get().and_then(std::sync::Weak::upgrade) {
+            app.note_client_failed(self);
+        }
         let _ = self.stop.send(true);
+        self.direct_deadlines.lock().clear();
         let pending = self.submit.lock().disconnect();
         for (id, c) in pending {
             c.finish_disconnected(id, disconnected());

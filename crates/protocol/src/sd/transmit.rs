@@ -1,16 +1,27 @@
 use super::SdMachine;
 use super::timing::OfferTrigger;
 use super::types::{
-    MAX_ACK_REPLY_BYTES, Peer, PendingPacket, REPLY_BYTES_CAPACITY, REPLY_ENTRIES_CAPACITY,
-    SEND_RETRY_BACKOFF, SdDiagnostic, SdError, SdEvent, SentTimer, SubscriptionClose,
-    SubscriptionState, TransmitAttempt, TransmitCommit, TransmitErrorKind, TransmitOutcome,
+    FindSchedule, MAX_ACK_REPLY_BYTES, Peer, PendingPacket, REPLY_BYTES_CAPACITY,
+    REPLY_ENTRIES_CAPACITY, SEND_RETRY_BACKOFF, SdDiagnostic, SdError, SdEvent, SentTimer,
+    SubscriptionClose, SubscriptionState, TransmitCommit, TransmitErrorKind, TransmitOutcome,
 };
-use crate::id::{ServiceKey, TransmitId};
+use crate::id::ServiceKey;
 use crate::time::{MonoDuration, MonoTime};
 use someipx_wire::Error as WireError;
 use someipx_wire::sd::{Entry, MAX_PAYLOAD_BYTES, OptionValue, Packet, entry_type};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+
+fn packet_reply_bytes(packet: &Packet) -> usize {
+    someipx_wire::protocol::HEADER_BYTES
+        + 12
+        + packet.entries.len() * someipx_wire::sd::ENTRY_BYTES
+        + packet
+            .options
+            .iter()
+            .map(|option| 3 + option.data.len())
+            .sum::<usize>()
+}
 
 impl SdMachine {
     pub(super) fn admit_peer(&mut self, target: SocketAddr) -> bool {
@@ -41,7 +52,7 @@ impl SdMachine {
         reply: bool,
     ) -> Result<(), SdError> {
         if reply {
-            let usage = self.reply_usage();
+            let usage = self.reply_usage;
             if entries.len() > REPLY_ENTRIES_CAPACITY.saturating_sub(usage.entries)
                 || entries.len() * MAX_ACK_REPLY_BYTES
                     > REPLY_BYTES_CAPACITY.saturating_sub(usage.bytes)
@@ -49,19 +60,31 @@ impl SdMachine {
                 return Err(SdError::ResourceExhausted);
             }
         }
-        // Only the newest non-in-flight packet for this peer can absorb work,
-        // preserving FIFO and avoiding mutating an already-encoded wire attempt.
+        // Only the newest packet for this peer can absorb work, preserving FIFO.
         // Normal and reply packets have independent bounds.
         if let Some(pending) = self.outbound.iter_mut().rev().find(|p| p.target == target)
-            && pending.in_flight.is_none()
             && pending.reply == reply
-            && pending
+        {
+            let entries_before = pending.packet.entries.len();
+            let options_before = pending.packet.options.len();
+            if pending
                 .packet
                 .try_append(&entries, &options, MAX_PAYLOAD_BYTES)?
-        {
-            return Ok(());
+            {
+                if reply {
+                    let added_entries = pending.packet.entries.len() - entries_before;
+                    let added_option_bytes: usize = pending.packet.options[options_before..]
+                        .iter()
+                        .map(|option| 3 + option.data.len())
+                        .sum();
+                    self.reply_usage.entries += added_entries;
+                    self.reply_usage.bytes +=
+                        added_entries * someipx_wire::sd::ENTRY_BYTES + added_option_bytes;
+                }
+                return Ok(());
+            }
         }
-        let normal_packets = self.outbound.iter().filter(|packet| !packet.reply).count();
+        let normal_packets = self.outbound.len() - self.reply_usage.packets;
         if !reply && normal_packets >= self.max_objects {
             return Err(SdError::ResourceExhausted);
         }
@@ -77,10 +100,14 @@ impl SdMachine {
         if !target.ip().is_multicast() && !self.admit_peer(target) {
             return Err(SdError::ResourceExhausted);
         }
+        if reply {
+            self.reply_usage.packets += 1;
+            self.reply_usage.entries += packet.entries.len();
+            self.reply_usage.bytes += packet_reply_bytes(&packet);
+        }
         self.outbound.push_back(PendingPacket {
             target,
             reply,
-            in_flight: None,
             packet,
             after_send: Vec::new(),
             timers: Vec::new(),
@@ -94,8 +121,8 @@ impl SdMachine {
             .outbound
             .iter_mut()
             .rev()
-            .find(|packet| packet.target == target && packet.in_flight.is_none())
-            .expect("queued timer entry exists on non-in-flight packet");
+            .find(|packet| packet.target == target && !packet.reply)
+            .expect("queued timer entry exists on normal packet");
         pending
             .timers
             .push((pending.packet.entries.len() - 1, action));
@@ -104,7 +131,11 @@ impl SdMachine {
     pub(super) fn prune_empty_outbound(&mut self) {
         let events = &mut self.events;
         self.outbound.retain_mut(|pending| {
-            if pending.in_flight.is_none() && pending.packet.entries.is_empty() {
+            if pending.packet.entries.is_empty() {
+                debug_assert!(
+                    !pending.reply,
+                    "reply packet must not be emptied by pruning"
+                );
                 events.extend(pending.after_send.drain(..));
                 false
             } else {
@@ -166,7 +197,7 @@ impl SdMachine {
 
     pub(super) fn cancel_scheduled_offer(&mut self, key: ServiceKey, generation: u64) {
         for pending in &mut self.outbound {
-            if pending.in_flight.is_some() {
+            if pending.reply {
                 continue;
             }
             let cancelled: Vec<_> = pending
@@ -220,25 +251,24 @@ impl SdMachine {
                         self.provider_subscription_revision.wrapping_add(1);
                 }
             }
-            SentTimer::StopSubscribe(key, group, counter, generation) => {
+            SentTimer::StopSubscribe(key, group, counter, attempt) => {
                 let finalize = self.wanted.get_mut(&(key, group)).and_then(|wanted| {
-                    if wanted.generation == generation
+                    if wanted.attempt == attempt
                         && wanted.counter == counter
                         && wanted.closing == Some(SubscriptionClose::Queued)
                     {
                         wanted.closing = Some(SubscriptionClose::Sent);
-                        Some((wanted.closing_notify, wanted.attempt))
+                        Some(wanted.closing_notify)
                     } else {
                         None
                     }
                 });
-                if let Some((notify, attempt)) = finalize
+                if let Some(notify) = finalize
                     && (!notify
                         || self
                             .emit(SdEvent::Subscription {
                                 key,
                                 group,
-                                generation,
                                 attempt,
                                 state: SubscriptionState::Closed,
                             })
@@ -247,9 +277,8 @@ impl SdMachine {
                     self.wanted.remove(&(key, group));
                 }
             }
-            SentTimer::Subscribe(key, group, counter, generation, attempt, retry) => {
+            SentTimer::Subscribe(key, group, counter, attempt, retry) => {
                 if let Some(wanted) = self.wanted.get_mut(&(key, group))
-                    && wanted.generation == generation
                     && wanted.attempt == attempt
                     && wanted.counter == counter
                     && wanted.awaiting_ack
@@ -264,20 +293,21 @@ impl SdMachine {
                     wanted.next_retry = Some(now.saturating_add(delay));
                 }
             }
-            SentTimer::Find(query, find_gen, (_, sent, base_ms, repetitions)) => {
+            SentTimer::Find(query, schedule) => {
                 if self.find_timing.is_some()
-                    && self.finds.contains(&query)
-                    && self.active_find_generation.get(&query) == Some(&find_gen)
+                    && let Some(state) = self.finds.get_mut(&query)
+                    && state.active
                 {
-                    if sent < repetitions {
-                        let delay_ms = base_ms.saturating_mul(1u64 << sent);
+                    if schedule.sent < schedule.repetitions {
+                        let delay_ms = schedule.base_ms.saturating_mul(1u64 << schedule.sent);
                         let delay = MonoDuration::saturating_from_millis(delay_ms);
-                        self.find_schedule.insert(
-                            query,
-                            (now.saturating_add(delay), sent + 1, base_ms, repetitions),
-                        );
+                        state.schedule = Some(FindSchedule {
+                            deadline: now.saturating_add(delay),
+                            sent: schedule.sent + 1,
+                            ..schedule
+                        });
                     } else {
-                        self.active_find_generation.remove(&query);
+                        state.active = false;
                     }
                 }
             }
@@ -297,9 +327,9 @@ impl SdMachine {
                     offer.schedule.send_failed(retry_at);
                 }
             }
-            SentTimer::StopSubscribe(key, group, counter, generation) => {
+            SentTimer::StopSubscribe(key, group, counter, attempt) => {
                 if let Some(wanted) = self.wanted.get_mut(&(key, group))
-                    && wanted.generation == generation
+                    && wanted.attempt == attempt
                     && wanted.counter == counter
                     && wanted.closing == Some(SubscriptionClose::Queued)
                 {
@@ -307,9 +337,8 @@ impl SdMachine {
                     wanted.next_retry = Some(retry_at);
                 }
             }
-            SentTimer::Subscribe(key, group, counter, generation, attempt, _) => {
+            SentTimer::Subscribe(key, group, counter, attempt, _) => {
                 if let Some(wanted) = self.wanted.get_mut(&(key, group))
-                    && wanted.generation == generation
                     && wanted.attempt == attempt
                     && wanted.counter == counter
                     && wanted.awaiting_ack
@@ -318,103 +347,34 @@ impl SdMachine {
                     wanted.next_retry = Some(retry_at);
                 }
             }
-            SentTimer::Find(query, find_gen, (_, sent, base_ms, repetitions))
+            SentTimer::Find(query, schedule)
                 if self.find_timing.is_some()
-                    && self.finds.contains(&query)
-                    && self.active_find_generation.get(&query) == Some(&find_gen) =>
+                    && self.finds.get(&query).is_some_and(|state| state.active) =>
             {
-                self.find_schedule
-                    .insert(query, (retry_at, sent, base_ms, repetitions));
+                if let Some(state) = self.finds.get_mut(&query) {
+                    state.schedule = Some(FindSchedule {
+                        deadline: retry_at,
+                        ..schedule
+                    });
+                }
             }
             _ => {}
         }
     }
 
     fn next_send_index(&self, now: MonoTime) -> Option<usize> {
-        let mut seen_multicast = false;
-        let mut seen_unicast = BTreeSet::new();
         self.outbound.iter().position(|packet| {
-            if packet.target.ip().is_multicast() {
-                if seen_multicast {
-                    return false;
-                }
-                seen_multicast = true;
-                self.multicast_session.in_flight.is_none()
-                    && self.multicast_session.retry_at.is_none_or(|at| now >= at)
+            let session = if packet.target.ip().is_multicast() {
+                &self.multicast_session
             } else {
-                if !seen_unicast.insert(packet.target) {
-                    return false;
-                }
-                let session = &self.peers[&packet.target].send;
-                session.in_flight.is_none() && session.retry_at.is_none_or(|at| now >= at)
-            }
+                &self.peers[&packet.target].send
+            };
+            session.retry_at.is_none_or(|at| now >= at)
         })
     }
 
     pub fn has_ready_transmit(&self, now: MonoTime) -> bool {
         self.next_send_index(now).is_some()
-    }
-
-    fn strip_cancelled_entries(&self, pending: &mut PendingPacket) {
-        if pending.reply {
-            return;
-        }
-        let offered = &self.offered;
-        let finds = &self.finds;
-        let active_find_generation = &self.active_find_generation;
-        let find_enabled = self.find_timing.is_some();
-        let wanted = &self.wanted;
-        // Identify paired StopSubscribe entries belonging to cancelled Subscribe timers.
-        let mut cancelled_indices = BTreeSet::new();
-        for (idx, timer) in &pending.timers {
-            match timer {
-                SentTimer::Offer(key, generation, _) => {
-                    if offered
-                        .get(key)
-                        .is_none_or(|o| o.withdrawing || o.generation != *generation)
-                    {
-                        cancelled_indices.insert(*idx);
-                    }
-                }
-                SentTimer::Find(query, find_gen, _) => {
-                    if !find_enabled
-                        || !finds.contains(query)
-                        || active_find_generation.get(query) != Some(find_gen)
-                    {
-                        cancelled_indices.insert(*idx);
-                    }
-                }
-                SentTimer::Subscribe(key, group, counter, generation, attempt, _) => {
-                    let active = wanted.get(&(*key, *group)).is_some_and(|w| {
-                        w.generation == *generation
-                            && w.attempt == *attempt
-                            && w.counter == *counter
-                            && w.awaiting_ack
-                            && w.closing.is_none()
-                    });
-                    if !active {
-                        cancelled_indices.insert(*idx);
-                        if *idx > 0 {
-                            let prev = &pending.packet.entries[*idx - 1];
-                            if prev.kind == entry_type::SUBSCRIBE_EVENTGROUP
-                                && prev.ttl == 0
-                                && prev.service == key.service
-                                && prev.instance == key.instance
-                                && prev.major == key.major
-                                && prev.group() == *group
-                                && prev.counter() == *counter
-                            {
-                                cancelled_indices.insert(*idx - 1);
-                            }
-                        }
-                    }
-                }
-                SentTimer::StopOffer(..) | SentTimer::StopSubscribe(..) => {}
-            }
-        }
-        if !cancelled_indices.is_empty() {
-            pending.retain_entries(|index, _| !cancelled_indices.contains(&index));
-        }
     }
 
     fn dedup_coalesced_find_offers(pending: &mut PendingPacket) {
@@ -513,103 +473,45 @@ impl SdMachine {
         }
     }
 
-    /// Prepare the next eligible outbound datagram for immediate nonblocking transmission.
+    /// Encode and synchronously flush the next eligible outbound SD datagram.
     ///
-    /// At most one unconfirmed transmit attempt is permitted per Session sequence
-    /// (multicast or per unicast peer). Reply ACKs are revalidated against exact
-    /// registration generation, lease at `now`, UDP readiness, and captured
-    /// transport association generations immediately before encoding.
-    pub fn prepare_transmit(&mut self, now: MonoTime) -> Result<Option<TransmitAttempt>, SdError> {
-        loop {
-            let Some(index) = self.next_send_index(now) else {
-                return Ok(None);
-            };
-            if let Some(pending) = self.outbound.get_mut(index) {
-                Self::dedup_coalesced_find_offers(pending);
-            }
-            // Strip any entries invalidated while previously blocked/in-flight.
-            {
-                let mut pending = self.outbound.remove(index).unwrap();
-                self.strip_cancelled_entries(&mut pending);
-                if pending.packet.entries.is_empty() {
-                    self.events.extend(pending.after_send.drain(..));
-                    continue;
-                }
-                self.outbound.insert(index, pending);
-            }
-            self.revalidate_queued_ack_replies(index, now);
-            return self.encode_outbound_packet(index).map(Some);
-        }
-    }
-
-    fn encode_outbound_packet(&mut self, index: usize) -> Result<TransmitAttempt, SdError> {
-        let pending = self.outbound.get_mut(index).unwrap();
-        let target = pending.target;
-        let reply = pending.reply;
-        let session = if target.ip().is_multicast() {
-            self.multicast_session
-        } else {
-            self.peers[&target].send
-        };
-        let mut packet = pending.packet.clone();
-        packet.reboot = session.reboot;
-        let bytes = packet.encode(session.next)?.encode()?;
-        let id = TransmitId::new(self.next_transmit_id);
-        self.next_transmit_id = self
-            .next_transmit_id
-            .checked_add(1)
-            .expect("TransmitId overflow");
-        pending.in_flight = Some(id);
-        if target.ip().is_multicast() {
-            self.multicast_session.in_flight = Some(id);
-        } else {
-            self.peers.get_mut(&target).unwrap().send.in_flight = Some(id);
-        }
-        Ok(TransmitAttempt {
-            id,
-            target,
-            reply,
-            session_id: session.next,
-            reboot: session.reboot,
-            bytes,
-        })
-    }
-
-    /// Commit the actual transport write result for a prepared [`TransmitAttempt`].
-    ///
-    /// Duplicate or obsolete [`TransmitId`] completions are safely ignored without
-    /// advancing Session IDs, mutating timers, or re-emitting events.
-    pub fn complete_transmit(
+    /// Reply ACKs are revalidated against exact registration generation, lease
+    /// at `now`, UDP readiness, and captured transport association generations
+    /// immediately before encoding. Session ID and Reboot Flag advance ONLY on
+    /// [`TransmitOutcome::Sent`]; `WouldBlock` and send errors preserve packet
+    /// order and Session IDs (PRS_SOMEIPSD_00157/00158/00255).
+    pub fn flush_next(
         &mut self,
-        id: TransmitId,
-        outcome: TransmitOutcome,
         now: MonoTime,
-    ) -> Result<TransmitCommit, SdError> {
-        let Some(index) = self
-            .outbound
-            .iter()
-            .position(|pending| pending.in_flight == Some(id))
-        else {
-            return Ok(TransmitCommit::IgnoredStale);
+        send: impl FnOnce(SocketAddr, &[u8]) -> TransmitOutcome,
+    ) -> Result<Option<TransmitCommit>, SdError> {
+        let Some(index) = self.next_send_index(now) else {
+            return Ok(None);
         };
-        let target = self.outbound[index].target;
-        let is_reply = self.outbound[index].reply;
-        self.outbound[index].in_flight = None;
-        if target.ip().is_multicast() {
-            debug_assert_eq!(self.multicast_session.in_flight, Some(id));
-            self.multicast_session.in_flight = None;
-        } else {
-            let send = &mut self.peers.get_mut(&target).unwrap().send;
-            debug_assert_eq!(send.in_flight, Some(id));
-            send.in_flight = None;
+        if let Some(pending) = self.outbound.get_mut(index) {
+            debug_assert!(!pending.packet.entries.is_empty());
+            Self::dedup_coalesced_find_offers(pending);
         }
-
-        match outcome {
-            TransmitOutcome::WouldBlock => Ok(TransmitCommit::Deferred),
-            TransmitOutcome::Sent => self.commit_sent_transmit(index, target, now),
-            TransmitOutcome::Failed(kind) => {
-                Ok(self.commit_failed_transmit(index, target, is_reply, kind, now))
-            }
+        self.revalidate_queued_ack_replies(index, now);
+        let (target, is_reply, bytes) = {
+            let pending = self.outbound.get_mut(index).unwrap();
+            let target = pending.target;
+            let is_reply = pending.reply;
+            let session = if target.ip().is_multicast() {
+                self.multicast_session
+            } else {
+                self.peers[&target].send
+            };
+            pending.packet.reboot = session.reboot;
+            let bytes = pending.packet.encode(session.next)?.encode()?;
+            (target, is_reply, bytes)
+        };
+        match send(target, &bytes) {
+            TransmitOutcome::WouldBlock => Ok(Some(TransmitCommit::Deferred)),
+            TransmitOutcome::Sent => self.commit_sent_transmit(index, target, now).map(Some),
+            TransmitOutcome::Failed(kind) => Ok(Some(
+                self.commit_failed_transmit(index, target, is_reply, kind, now),
+            )),
         }
     }
 
@@ -627,6 +529,11 @@ impl SdMachine {
             self.peers.get_mut(&target).unwrap().send.sent();
         }
         let sent = self.outbound.remove(index).unwrap();
+        if sent.reply {
+            self.reply_usage.packets -= 1;
+            self.reply_usage.entries -= sent.packet.entries.len();
+            self.reply_usage.bytes -= packet_reply_bytes(&sent.packet);
+        }
         for (_, timer) in sent.timers {
             self.timer_sent(timer, now);
         }
@@ -649,7 +556,7 @@ impl SdMachine {
                                 )
                         })
                 else {
-                    // Registration ended while the ACK was in-flight;
+                    // Registration ended before the ACK could be delivered;
                     // never revive it or trigger stale initial values.
                     continue;
                 };

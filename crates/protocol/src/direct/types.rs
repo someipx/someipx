@@ -1,7 +1,7 @@
 use crate::id::{DomainServiceKey, HandleId, SessionId};
 use std::collections::BTreeSet;
 
-/// Default per-shard ceiling on concurrent planned + active direct grants.
+/// Default per-shard ceiling on concurrent active direct grants.
 pub const DEFAULT_MAX_DIRECT_GRANTS: usize = 4096;
 
 /// Default retention limit for unacknowledged SCM_RIGHTS endpoint copies (5 s).
@@ -108,27 +108,10 @@ impl DirectGrantScope {
     }
 }
 
-/// Lifecycle phase of one 1:1 grant entry inside [`super::DirectGrantCoordinator`].
-///
-/// ```text
-/// Planned -> Active -> Revoked (removed)
-///    \-------------------^
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirectGrantPhase {
-    /// Proposed under shard lock; dedicated `socketpair` creation is in flight unlocked.
-    Planned,
-    /// Re-verified and committed with its dedicated `socketpair`.
-    Active,
-}
-
-/// Authoritative protocol record for one 1:1 direct grant in a domain shard.
+/// Authoritative protocol record for one active 1:1 direct grant in a domain shard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectGrantRecord {
     pub key: DirectGrantKey,
-    pub generation: u64,
-    pub auth_gen: u64,
-    pub phase: DirectGrantPhase,
     pub caller: SessionId,
     pub provider: SessionId,
     pub service: DomainServiceKey,
@@ -136,13 +119,7 @@ pub struct DirectGrantRecord {
     pub scope: DirectGrantScope,
     pub provider_resource: DirectResourceRef,
     pub token_resource: DirectResourceRef,
-}
-
-impl DirectGrantRecord {
-    #[inline]
-    pub const fn is_active(&self) -> bool {
-        matches!(self.phase, DirectGrantPhase::Active)
-    }
+    pub provider_acked: bool,
 }
 
 /// One candidate member evaluated externally against `Authorizer::authorize_direct`.
@@ -157,7 +134,6 @@ pub struct DirectCandidate {
 #[derive(Clone, Debug)]
 pub struct DirectProposalInput {
     pub issuer_boot: u64,
-    pub auth_gen: u64,
     pub platform_supports_direct: bool,
     pub stopping: bool,
     pub domain_offline: bool,
@@ -175,60 +151,25 @@ pub struct DirectProposalInput {
     pub candidates: Vec<DirectCandidate>,
 }
 
-/// One planned 1:1 grant emitted by [`super::DirectGrantCoordinator::propose_for_token`].
-/// Every plan allocates its own dedicated `socketpair`.
+/// One active 1:1 grant issued by [`super::DirectGrantCoordinator::propose_for_token`].
+/// Runtime creates one dedicated `socketpair` and delivers `DirectAttach` in
+/// exact `[first_role, second_role]` order, calling `on_attach_delivery_failed`
+/// to roll back cleanly if `socketpair` creation or peer delivery fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirectGrantPlan {
+pub struct DirectIssuedGrant {
     pub key: DirectGrantKey,
-    pub generation: u64,
-    pub auth_gen: u64,
     pub scope: DirectGrantScope,
+    pub first_role: DirectPeerRole,
+    pub second_role: DirectPeerRole,
 }
 
 /// Result of [`super::DirectGrantCoordinator::propose_for_token`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DirectProposalOutcome {
-    pub plans: Vec<DirectGrantPlan>,
+    pub issued: Vec<DirectIssuedGrant>,
     /// Superseded grants revoked because the token's authorized method set or a
     /// subscription's authorized event set changed.
     pub revocations: Vec<DirectCoordAction>,
-}
-
-/// Re-verification snapshot collected under shard lock after unlocked socketpair creation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirectRecheckFacts {
-    pub stopping: bool,
-    pub current_auth_gen: u64,
-    pub method_paused: bool,
-    pub domain_offline: bool,
-    pub caller_alive: bool,
-    pub provider_alive: bool,
-    pub local_available: bool,
-    pub sole_provider_valid: bool,
-    pub token_valid: bool,
-    pub scope_valid: bool,
-}
-
-/// Outcome of the unlocked dedicated `socketpair` creation step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirectPairOutcome {
-    Created,
-    Failed,
-}
-
-/// Result of [`super::DirectGrantCoordinator::finish_attachment`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DirectFinishDecision {
-    /// Plan was revoked, superseded, failed revalidation, or `socketpair` creation failed.
-    Aborted,
-    /// Grant committed to `Active`; deliver `DirectAttach` with its dedicated FD
-    /// in exact `[first_role, second_role]` order.
-    Deliver {
-        key: DirectGrantKey,
-        generation: u64,
-        first_role: DirectPeerRole,
-        second_role: DirectPeerRole,
-    },
 }
 
 /// Result of [`super::DirectGrantCoordinator::handle_attach_ack`].
@@ -242,7 +183,6 @@ pub struct DirectAckRelease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectExpiredFd {
     pub key: DirectGrantKey,
-    pub generation: u64,
     pub provider_unacked: bool,
     pub caller_unacked: bool,
 }
@@ -255,10 +195,9 @@ pub enum DirectDetachCode {
     Disconnected,
 }
 
-/// Error returned when a peer attempts to close a grant it does not own.
+/// Error returned when a peer attempts to close a grant it does not participate in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectDetachAuthError {
-    GenerationMismatch,
     NotParticipant,
 }
 
@@ -266,10 +205,7 @@ pub enum DirectDetachAuthError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectRevokeScope<'a> {
     All,
-    Grant {
-        key: DirectGrantKey,
-        generation: u64,
-    },
+    Grant(DirectGrantKey),
     Domain(&'a str),
     /// Revoke method grants for one service ID (`trace --include-direct`), preserving events.
     ServiceMethodsOnly {
@@ -296,7 +232,7 @@ pub enum DirectRevokeScope<'a> {
     },
     SessionDisconnect(SessionId),
     /// Explicit pre-evaluated grant list (used for external `Authorizer` / caller predicate).
-    ExplicitKeys(Vec<(DirectGrantKey, u64)>),
+    ExplicitKeys(Vec<DirectGrantKey>),
 }
 
 /// Deterministic action emitted by [`super::DirectGrantCoordinator`] for execution by Runtime.
@@ -304,11 +240,10 @@ pub enum DirectRevokeScope<'a> {
 pub enum DirectCoordAction {
     /// Remove endpoint metadata and drop any held daemon FD copies for `key`.
     DropEndpoints { key: DirectGrantKey },
-    /// Deliver `Event::DirectDetach` to `target` (only for `Active` grants).
+    /// Deliver `Event::DirectDetach` to `target`.
     NotifyDetach {
         target: SessionId,
         key: DirectGrantKey,
-        generation: u64,
         code: DirectDetachCode,
     },
 }

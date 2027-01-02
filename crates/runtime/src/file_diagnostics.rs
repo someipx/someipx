@@ -1,15 +1,21 @@
 //! Metadata allowed in ordinary device logs. Never format a whole IPC command or event.
-use super::*;
+use crate::global::AppRole;
+use crate::metrics::Metric;
+use crate::routing::CallSite;
+use someipx_ipc::*;
+use std::borrow::Cow;
 use std::fmt::{self, Display, Write as _};
+use std::net::SocketAddr;
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
-pub(super) struct DispatchProgress {
+pub(crate) struct DispatchProgress {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) sdk_failure: Option<someipx_ipc::SdkReplyFailure>,
-    pub(super) handler_session: Option<u64>,
-    pub(super) handler_handle: Option<u64>,
-    pub(super) last_confirmed: &'static str,
+    pub(crate) sdk_failure: Option<SdkReplyFailure>,
+    pub(crate) handler_session: Option<u64>,
+    pub(crate) handler_handle: Option<u64>,
+    pub(crate) last_confirmed: &'static str,
 }
+
 impl Default for DispatchProgress {
     fn default() -> Self {
         Self {
@@ -20,8 +26,9 @@ impl Default for DispatchProgress {
         }
     }
 }
+
 impl DispatchProgress {
-    pub(super) fn selected(app: u64, handle: u64) -> Self {
+    pub(crate) fn selected(app: u64, handle: u64) -> Self {
         Self {
             sdk_failure: None,
             handler_session: Some(app),
@@ -70,6 +77,63 @@ pub(crate) fn app_role_str(role: AppRole) -> &'static str {
         AppRole::RemoteProxy => "remote_proxy",
         AppRole::NetworkIngress => "network_ingress",
     }
+}
+
+fn sdk_failure_str(failure: SdkReplyFailure) -> &'static str {
+    match failure {
+        SdkReplyFailure::HandlerMissing => "handler_missing",
+        SdkReplyFailure::CallbackCapacity => "callback_capacity",
+        SdkReplyFailure::Unanswered => "unanswered",
+        SdkReplyFailure::CallbackUnwinding => "callback_unwinding",
+        SdkReplyFailure::ReplyCapacity => "reply_capacity",
+        SdkReplyFailure::InvalidCallbackReply => "invalid_callback_reply",
+    }
+}
+
+/// Concise structured reason classification for runtime errors in diagnostic logs
+/// and `recent_failures`. Avoids mirroring every error prose string.
+pub(crate) fn error_reason(e: &Error) -> Option<&'static str> {
+    match e.message.as_str() {
+        "no method handler" => return Some("no_handler"),
+        "invalid or owned method" => return Some("method_already_owned"),
+        "SDK wait deadline elapsed" => return Some("caller_deadline"),
+        "handler disconnected; execution may have occurred" => {
+            return Some("handler_disconnected");
+        }
+        "deadline elapsed; execution may have occurred" => return Some("deadline_elapsed"),
+        "network domain paused; remote execution may have occurred" => {
+            return Some("domain_paused");
+        }
+        _ => {}
+    }
+    if e.message.contains("wire_prefix") || e.message.contains("E2E") {
+        return Some("e2e_prefix_error");
+    }
+    if let Some(cause) = e.resource_cause {
+        return Some(match cause {
+            ResourceCause::ItemsExhausted => "items_exhausted",
+            ResourceCause::BytesExhausted => "bytes_exhausted",
+            ResourceCause::SingleItemTooLarge => "single_item_too_large",
+            ResourceCause::IdSpaceExhausted => "id_space_exhausted",
+            ResourceCause::AllocFailed => "alloc_failed",
+        });
+    }
+    Some(match e.code {
+        ErrorCode::Timeout => "timeout",
+        ErrorCode::Cancelled => "cancelled",
+        ErrorCode::Disconnected => "disconnected",
+        ErrorCode::Unavailable => "service_unavailable",
+        ErrorCode::Conflict => "conflict",
+        ErrorCode::NotOwner => "not_owner",
+        ErrorCode::StaleHandle => "stale_handle",
+        ErrorCode::AlreadyReleased => "already_released",
+        ErrorCode::InvalidConfig => "invalid_config",
+        ErrorCode::InvalidMessage => "invalid_message",
+        ErrorCode::ResourceExhausted => "resource_exhausted",
+        ErrorCode::Unsupported => "unsupported",
+        ErrorCode::Transport => "transport",
+        ErrorCode::Internal => "internal",
+    })
 }
 
 fn fmt_opt_u16_hex(f: &mut fmt::Formatter<'_>, name: &str, v: Option<u16>) -> fmt::Result {
@@ -181,10 +245,11 @@ pub(crate) fn log_registration_change(
         FmtReg(kind)
     );
 }
-/// Keep only the identities needed if the command fails, never its payload.
+
+/// Keep only the identities needed if a non-call command fails, never its payload.
 /// Preserve numeric fields even for a rejected oversized domain.
 #[derive(Default)]
-pub(super) struct CommandIdentity {
+pub(crate) struct CommandIdentity {
     service: Option<ServiceKey>,
     domain: Option<String>,
     member: Option<u16>,
@@ -193,8 +258,9 @@ pub(super) struct CommandIdentity {
     operation: Option<u64>,
     grant_id: Option<u64>,
 }
+
 impl CommandIdentity {
-    pub(super) fn of(c: &Command) -> Self {
+    pub(crate) fn of(c: &Command) -> Self {
         let mut m = Self::default();
         let key = match c {
             Command::RegisterMethod {
@@ -275,7 +341,7 @@ impl CommandIdentity {
         m
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.service.is_none()
             && self.domain.is_none()
             && self.member.is_none()
@@ -285,6 +351,7 @@ impl CommandIdentity {
             && self.grant_id.is_none()
     }
 }
+
 impl Display for CommandIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut sep = "";
@@ -325,7 +392,8 @@ impl Display for CommandIdentity {
         Ok(())
     }
 }
-pub(super) fn event_identity(e: &Event) -> String {
+
+pub(crate) fn event_identity(e: &Event) -> String {
     match e {
         Event::Notification {
             service,
@@ -356,230 +424,336 @@ pub(super) fn event_identity(e: &Event) -> String {
         Event::Closed { reason } => format!("kind=session_closed error={:?}", reason.code),
         Event::Invocation { token, .. } => format!("kind=invocation trace_id={token}"),
         Event::DirectAttach { grant, .. } => format!(
-            "kind=direct_attach grant_boot={} grant_id={} generation={}",
-            grant.key.issuer_boot, grant.key.grant_id, grant.generation
+            "kind=direct_attach grant_boot={} grant_id={}",
+            grant.key.issuer_boot, grant.key.grant_id
         ),
-        Event::DirectDetach {
-            key, generation, ..
-        } => format!(
-            "kind=direct_revoke grant_boot={} grant_id={} generation={generation}",
+        Event::DirectDetach { key, .. } => format!(
+            "kind=direct_revoke grant_boot={} grant_id={}",
             key.issuer_boot, key.grant_id
         ),
+        Event::DirectEventFanout {
+            service,
+            event,
+            has_non_direct,
+        } => format!(
+            "kind=direct_event_fanout {} event=0x{event:04x} has_non_direct={has_non_direct}",
+            FmtService(service)
+        ),
     }
 }
 
-fn push_kv_str(out: &mut String, key: &str, val: &str) {
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct RegisteredHandlerInfo {
+    pub(crate) handle: u64,
+    pub(crate) session: u64,
+    pub(crate) providing: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct CallFailureDetails {
+    pub(crate) app: u64,
+    pub(crate) operation: u64,
+    pub(crate) stage: &'static str,
+    pub(crate) error: Option<ErrorCode>,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) return_code: Option<u8>,
+    pub(crate) call: CallSite,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) registered_handler: Option<RegisteredHandlerInfo>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct AbandonedCallDetails {
+    pub(crate) app: u64,
+    pub(crate) operation: u64,
+    pub(crate) stage: &'static str,
+    pub(crate) reason: &'static str,
+    pub(crate) call: CallSite,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct UndeliveredFailureDetails {
+    pub(crate) app: u64,
+    pub(crate) operation: u64,
+    pub(crate) stage: &'static str,
+    pub(crate) error: ErrorCode,
+    pub(crate) attempted_stage: &'static str,
+    pub(crate) result_error: Option<ErrorCode>,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) return_code: Option<u8>,
+    pub(crate) call: Option<CallSite>,
+}
+
+/// Typed subscription-path failure recorded into `recent_failures` and device logs.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SubscriptionFailure {
+    pub service: ServiceKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<SocketAddr>,
+    pub stage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Cow<'static, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Cow<'static, str>>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum FailureDetails {
+    Call(CallFailureDetails),
+    AbandonedCall(AbandonedCallDetails),
+    Undelivered(UndeliveredFailureDetails),
+    Subscription(SubscriptionFailure),
+}
+
+impl FailureDetails {
+    #[inline]
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Call(_) => "call_failures",
+            Self::AbandonedCall(_) => "abandoned_calls",
+            Self::Undelivered(_) => "undelivered_failures",
+            Self::Subscription(_) => "subscription_failures",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn metric(&self) -> Metric {
+        match self {
+            Self::Call(_) => Metric::CallFailures,
+            Self::AbandonedCall(_) => Metric::AbandonedCalls,
+            Self::Undelivered(_) => Metric::UndeliveredFailures,
+            Self::Subscription(_) => Metric::SubscriptionFailures,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rate_slot(&self) -> usize {
+        match self {
+            Self::Call(_) => 0,
+            Self::Subscription(_) => 1,
+            Self::Undelivered(_) => 2,
+            Self::AbandonedCall(_) => 3,
+        }
+    }
+}
+
+/// Typed failure entry stored directly in `GlobalState.recent_failures`.
+/// Implements both `Serialize` (for `Snapshot`) and `Display` (exact flat
+/// `key=value` device log output) with zero intermediate `serde_json::Value`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct FailureRecord {
+    pub(crate) unix_millis: u128,
+    pub(crate) boot: u64,
+    pub(crate) kind: &'static str,
+    pub(crate) details: FailureDetails,
+}
+
+fn fmt_kv_str(f: &mut fmt::Formatter<'_>, key: &str, val: &str) -> fmt::Result {
     if val.is_empty() {
-        return;
+        return Ok(());
     }
-    let _ = write!(out, " {key}=");
+    write!(f, " {key}=")?;
     for ch in val.chars() {
-        out.push(if ch.is_whitespace() { '_' } else { ch });
+        f.write_char(if ch.is_whitespace() { '_' } else { ch })?;
     }
+    Ok(())
 }
 
-fn push_service_json(out: &mut String, v: &serde_json::Value) {
-    let Some(obj) = v.as_object() else { return };
-    if let Some(domain) = obj.get("domain").and_then(|x| x.as_str()) {
-        push_kv_str(out, "domain", domain);
-    }
-    if let Some(svc) = obj.get("service_id").and_then(|x| x.as_u64()) {
-        let _ = write!(out, " svc=0x{svc:04x}");
-    }
-    if let Some(inst) = obj.get("instance_id").and_then(|x| x.as_u64()) {
-        let _ = write!(out, " inst=0x{inst:04x}");
-    }
-    if let Some(major) = obj.get("major").and_then(|x| x.as_u64()) {
-        let _ = write!(out, " major={major}");
-    }
-}
-
-fn push_network_origin(out: &mut String, prefix: &str, v: &serde_json::Value) {
-    let Some(obj) = v
-        .get("Network")
-        .and_then(|x| x.as_object())
-        .or_else(|| v.as_object())
+fn fmt_network_origin(
+    f: &mut fmt::Formatter<'_>,
+    prefix: &str,
+    origin: &RequestOrigin,
+) -> fmt::Result {
+    let RequestOrigin::Network {
+        peer,
+        transport,
+        client_id,
+        session_id,
+    } = origin
     else {
-        return;
+        return Ok(());
     };
-    if let Some(peer) = obj.get("peer").and_then(|x| x.as_str()) {
-        let key = if prefix.is_empty() {
-            "peer"
-        } else {
-            "origin_peer"
-        };
-        push_kv_str(out, key, peer);
-    }
-    if let Some(transport) = obj.get("transport").and_then(|x| x.as_str()) {
-        let key = if prefix.is_empty() {
-            "transport"
-        } else {
-            "origin_transport"
-        };
-        push_kv_str(out, key, transport);
-    }
-    if let Some(cli) = obj.get("client_id").and_then(|x| x.as_u64()) {
-        let _ = write!(out, " {prefix}cli=0x{cli:04x}");
-    }
-    if let Some(ses) = obj.get("session_id").and_then(|x| x.as_u64()) {
-        let _ = write!(out, " {prefix}ses=0x{ses:04x}");
-    }
+    let peer_key = if prefix.is_empty() {
+        "peer"
+    } else {
+        "origin_peer"
+    };
+    let transport_key = if prefix.is_empty() {
+        "transport"
+    } else {
+        "origin_transport"
+    };
+    write!(
+        f,
+        " {peer_key}={peer} {transport_key}={transport:?} {prefix}cli=0x{client_id:04x} {prefix}ses=0x{session_id:04x}"
+    )
 }
 
-fn push_flat_fields(
-    out: &mut String,
-    prefix: Option<&str>,
-    obj: &serde_json::Map<String, serde_json::Value>,
-) {
-    for (k, v) in obj {
-        if v.is_null() {
-            continue;
-        }
-        match (prefix, k.as_str()) {
-            (None, "service") => push_service_json(out, v),
-            (None, "call") => {
-                if let Some(call) = v.as_object() {
-                    if let Some(svc) = call.get("service") {
-                        push_service_json(out, svc);
-                    }
-                    if let Some(method) = call.get("method").and_then(|x| x.as_u64()) {
-                        let _ = write!(out, " method=0x{method:04x}");
-                    }
-                    if let Some(handle) = call.get("handle").and_then(|x| x.as_u64()) {
-                        let _ = write!(out, " handle={handle}");
-                    }
-                    if let Some(trace_id) = call.get("trace_id").and_then(|x| x.as_u64()) {
-                        let _ = write!(out, " trace_id={trace_id}");
-                    }
-                    if let Some(s) = call.get("handler_session").and_then(|x| x.as_u64()) {
-                        let _ = write!(out, " handler_session={s}");
-                    }
-                    if let Some(h) = call.get("handler_handle").and_then(|x| x.as_u64()) {
-                        let _ = write!(out, " handler_handle={h}");
-                    }
-                    if let Some(lc) = call.get("last_confirmed").and_then(|x| x.as_str()) {
-                        push_kv_str(out, "last_confirmed", lc);
-                    }
-                    if let Some(sf) = call.get("sdk_failure").and_then(|x| x.as_str()) {
-                        push_kv_str(out, "sdk_failure", sf);
-                    }
-                    let has_outbound_net = call
-                        .get("outbound")
-                        .and_then(|o| o.get("Network").or(Some(o)))
-                        .and_then(|o| o.as_object())
-                        .is_some_and(|o| {
-                            o.contains_key("client_id")
-                                || o.contains_key("session_id")
-                                || o.contains_key("peer")
-                        });
-                    if let Some(outbound) = call.get("outbound")
-                        && has_outbound_net
-                    {
-                        push_network_origin(out, "", outbound);
-                    }
-                    if let Some(origin) = call.get("origin")
-                        && origin.get("Network").is_some()
-                    {
-                        let pfx = if has_outbound_net { "origin_" } else { "" };
-                        push_network_origin(out, pfx, origin);
-                    }
+fn fmt_call_site(f: &mut fmt::Formatter<'_>, call: &CallSite) -> fmt::Result {
+    if let Some(svc) = &call.service {
+        write!(f, " {}", FmtService(svc))?;
+    }
+    write!(f, " method=0x{:04x}", call.method)?;
+    if let Some(handle) = call.handle {
+        write!(f, " handle={handle}")?;
+    }
+    write!(f, " trace_id={}", call.trace_id)?;
+    if let Some(s) = call.progress.handler_session {
+        write!(f, " handler_session={s}")?;
+    }
+    if let Some(h) = call.progress.handler_handle {
+        write!(f, " handler_handle={h}")?;
+    }
+    fmt_kv_str(f, "last_confirmed", call.progress.last_confirmed)?;
+    if let Some(sf) = call.progress.sdk_failure {
+        fmt_kv_str(f, "sdk_failure", sdk_failure_str(sf))?;
+    }
+    let has_outbound_net = matches!(call.outbound, Some(RequestOrigin::Network { .. }));
+    if let Some(outbound) = &call.outbound
+        && has_outbound_net
+    {
+        fmt_network_origin(f, "", outbound)?;
+    }
+    if matches!(call.origin, RequestOrigin::Network { .. }) {
+        let pfx = if has_outbound_net { "origin_" } else { "" };
+        fmt_network_origin(f, pfx, &call.origin)?;
+    }
+    Ok(())
+}
+
+impl Display for FailureRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "boot={} kind={}", self.boot, self.kind)?;
+        match &self.details {
+            FailureDetails::Call(d) => {
+                write!(f, " app={} operation={}", d.app, d.operation)?;
+                fmt_kv_str(f, "stage", d.stage)?;
+                if let Some(err) = &d.error {
+                    write!(f, " error={err:?}")?;
+                }
+                if let Some(reason) = d.reason {
+                    fmt_kv_str(f, "reason", reason)?;
+                }
+                if let Some(rc) = d.return_code {
+                    write!(f, " rc=0x{rc:02x}")?;
+                }
+                fmt_call_site(f, &d.call)?;
+                if let Some(reg) = &d.registered_handler {
+                    write!(
+                        f,
+                        " registered_handle={} registered_session={} registered_providing={}",
+                        reg.handle, reg.session, reg.providing
+                    )?;
                 }
             }
-            (None, "registered_handler") => {
-                if let Some(reg) = v.as_object() {
-                    push_flat_fields(out, Some("registered"), reg);
+            FailureDetails::AbandonedCall(d) => {
+                write!(f, " app={} operation={}", d.app, d.operation)?;
+                fmt_kv_str(f, "stage", d.stage)?;
+                fmt_kv_str(f, "reason", d.reason)?;
+                fmt_call_site(f, &d.call)?;
+            }
+            FailureDetails::Undelivered(d) => {
+                write!(
+                    f,
+                    " app={} operation={} error={:?}",
+                    d.app, d.operation, d.error
+                )?;
+                fmt_kv_str(f, "stage", d.stage)?;
+                fmt_kv_str(f, "attempted_stage", d.attempted_stage)?;
+                if let Some(err) = &d.result_error {
+                    write!(f, " result_error={err:?}")?;
+                }
+                if let Some(reason) = d.reason {
+                    fmt_kv_str(f, "reason", reason)?;
+                }
+                if let Some(rc) = d.return_code {
+                    write!(f, " rc=0x{rc:02x}")?;
+                }
+                if let Some(call) = &d.call {
+                    fmt_call_site(f, call)?;
                 }
             }
-            (None, "method") => {
-                if let Some(id) = v.as_u64() {
-                    let _ = write!(out, " method=0x{id:04x}");
+            FailureDetails::Subscription(d) => {
+                write!(f, " {}", FmtService(&d.service))?;
+                if let Some(g) = d.group {
+                    write!(f, " eg=0x{g:04x}")?;
                 }
-            }
-            (None, "event") => {
-                if let Some(id) = v.as_u64() {
-                    let _ = write!(out, " event=0x{id:04x}");
+                if let Some(ev) = d.event {
+                    write!(f, " event=0x{ev:04x}")?;
                 }
-            }
-            (None, "group") => {
-                if let Some(id) = v.as_u64() {
-                    let _ = write!(out, " eg=0x{id:04x}");
+                if let Some(peer) = d.peer {
+                    write!(f, " peer={peer}")?;
                 }
-            }
-            (None, "return_code") => {
-                if let Some(rc) = v.as_u64() {
-                    let _ = write!(out, " rc=0x{rc:02x}");
+                if let Some(endpoint) = d.endpoint {
+                    write!(f, " endpoint={endpoint}")?;
                 }
-            }
-            (None, "client_id") => {
-                if let Some(id) = v.as_u64() {
-                    let _ = write!(out, " cli=0x{id:04x}");
+                fmt_kv_str(f, "stage", d.stage)?;
+                if let Some(err) = &d.error {
+                    fmt_kv_str(f, "error", err)?;
                 }
-            }
-            (None, "session_id") => {
-                if let Some(id) = v.as_u64() {
-                    let _ = write!(out, " ses=0x{id:04x}");
-                }
-            }
-            _ => {
-                let full_key: std::borrow::Cow<'_, str> = match prefix {
-                    Some(p) => std::borrow::Cow::Owned(format!("{p}_{k}")),
-                    None => std::borrow::Cow::Borrowed(k),
-                };
-                match v {
-                    serde_json::Value::String(s) => push_kv_str(out, &full_key, s),
-                    serde_json::Value::Number(n) => {
-                        let _ = write!(out, " {full_key}={n}");
-                    }
-                    serde_json::Value::Bool(b) => {
-                        let _ = write!(out, " {full_key}={b}");
-                    }
-                    _ => {}
+                if let Some(reason) = &d.reason {
+                    fmt_kv_str(f, "reason", reason)?;
                 }
             }
         }
+        Ok(())
     }
-}
-
-/// Format a structured failure event as flat `key=value` text for device logs
-/// while keeping the rich JSON copy in `recent_failures` for snapshots.
-pub(crate) fn fmt_failure_kv(boot: u64, kind: &str, details: &serde_json::Value) -> String {
-    let mut out = format!("boot={boot} kind={kind}");
-    if let Some(obj) = details.as_object() {
-        push_flat_fields(&mut out, None, obj);
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
 
     #[test]
-    fn fmt_failure_kv_extracts_externally_tagged_network_origins() {
-        let outbound = someipx_ipc::RequestOrigin::Network {
+    fn failure_record_display_extracts_network_origins_and_serializes_cleanly() {
+        let outbound = RequestOrigin::Network {
             peer: "127.0.0.1:30509".parse::<SocketAddr>().unwrap(),
-            transport: someipx_ipc::RequestTransport::Udp,
+            transport: RequestTransport::Udp,
             client_id: 0x0102,
             session_id: 0x0045,
         };
-        let inbound = someipx_ipc::RequestOrigin::Network {
+        let inbound = RequestOrigin::Network {
             peer: "127.0.0.1:40001".parse::<SocketAddr>().unwrap(),
-            transport: someipx_ipc::RequestTransport::Tcp,
+            transport: RequestTransport::Tcp,
             client_id: 0x0304,
             session_id: 0x0009,
         };
-        let details = serde_json::json!({
-            "app": 7,
-            "operation": 99,
-            "call": {
-                "service": { "domain": "veh", "service_id": 0x1234, "instance_id": 1, "major": 1 },
-                "method": 0x000a,
-                "origin": inbound,
-                "outbound": outbound,
-            }
-        });
-        let formatted = fmt_failure_kv(42, "call_failures", &details);
+        let record = FailureRecord {
+            unix_millis: 1_000,
+            boot: 42,
+            kind: "call_failures",
+            details: FailureDetails::Call(CallFailureDetails {
+                app: 7,
+                operation: 99,
+                stage: "await_reply",
+                error: Some(ErrorCode::Timeout),
+                reason: Some("deadline_elapsed"),
+                return_code: None,
+                call: CallSite {
+                    progress: DispatchProgress::default(),
+                    service: Some(ServiceKey {
+                        domain: "veh".into(),
+                        service_id: 0x1234,
+                        instance_id: 1,
+                        major: 1,
+                    }),
+                    method: 0x000a,
+                    handle: None,
+                    trace_id: 11,
+                    origin: inbound,
+                    outbound: Some(outbound),
+                },
+                registered_handler: None,
+            }),
+        };
+        let formatted = record.to_string();
         assert!(formatted.contains("peer=127.0.0.1:30509"), "{formatted}");
         assert!(formatted.contains("cli=0x0102"), "{formatted}");
         assert!(formatted.contains("ses=0x0045"), "{formatted}");
@@ -589,6 +763,12 @@ mod tests {
         );
         assert!(formatted.contains("origin_cli=0x0304"), "{formatted}");
         assert!(formatted.contains("origin_ses=0x0009"), "{formatted}");
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["kind"], "call_failures");
+        assert_eq!(
+            json["details"]["call"]["outbound"]["Network"]["client_id"],
+            0x0102
+        );
     }
 
     #[test]
@@ -625,36 +805,43 @@ mod tests {
     }
 
     #[test]
-    fn call_reason_maps_active_error_messages() {
-        for (msg, expected) in [
+    fn error_reason_classifies_diagnostic_errors_without_large_string_table() {
+        for (err, expected) in [
             (
-                "deadline elapsed; execution may have occurred",
+                Error::new(ErrorCode::Unavailable, "no method handler"),
+                "no_handler",
+            ),
+            (
+                Error::new(ErrorCode::Conflict, "invalid or owned method"),
+                "method_already_owned",
+            ),
+            (
+                Error::new(
+                    ErrorCode::Timeout,
+                    "deadline elapsed; execution may have occurred",
+                ),
                 "deadline_elapsed",
             ),
             (
-                "network domain paused; remote execution may have occurred",
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "network domain paused; remote execution may have occurred",
+                ),
                 "domain_paused",
             ),
             (
-                "per-session pending centralized call limit",
-                "session_pending_limit",
+                Error::resource_exhausted(
+                    ResourceCause::ItemsExhausted,
+                    "per-session pending centralized call limit",
+                ),
+                "items_exhausted",
             ),
             (
-                "service token required for this session",
-                "service_token_required",
+                Error::new(ErrorCode::InvalidMessage, "E2E wire_prefix mismatch"),
+                "e2e_prefix_error",
             ),
-            (
-                "local transport failed: outbound payload quota exceeded",
-                "outbound_payload_quota",
-            ),
-            ("E2E wire_prefix mismatch", "e2e_prefix_error"),
         ] {
-            let err = Error::new(ErrorCode::Timeout, msg);
-            assert_eq!(
-                Runtime::call_reason(&err),
-                Some(expected),
-                "unexpected call_reason for {msg:?}"
-            );
+            assert_eq!(error_reason(&err), Some(expected));
         }
     }
 }

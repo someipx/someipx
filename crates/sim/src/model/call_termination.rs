@@ -1,14 +1,13 @@
-//! Model 1: Call Termination (1 RR slot, Replier send->claim->prepare->commit->consume,
-//! Canceller/Timeout, Disconnector, Old-Gen Probe).
+//! Model 1: Call Termination (1 RR slot, Replier early-probe/send->resolve->consume,
+//! Canceller/Timeout, Disconnector).
 
 use super::{ModelReport, ModelViolation, TerminalKindReport, run_bfs_prefix};
 use someipx_protocol::call::{
-    CallMode, CallSlotState, E2eTimeoutEffect, ReplyKind, SendGate, SendProgress, TerminalKind,
-    TerminationState,
+    CallEventReject, CallMode, CallSlotState, E2eTimeoutEffect, ReplyKind, SendGate, SendProgress,
+    TerminalKind, TerminationState,
 };
 use someipx_protocol::direct::{
-    DirectCallerSlot, DirectClaimDecision, DirectClaimedReplyDecision, DirectGrantKey,
-    DirectSubmitCore,
+    DirectCallerSlot, DirectGrantKey, DirectReplyDecision, DirectSubmitCore,
 };
 use someipx_protocol::id::HandleId;
 use someipx_protocol::time::{FineMonoTime, MonoTime};
@@ -17,15 +16,13 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CallStep {
+    EarlyReplyProbe,
     SendDone,
-    ClaimReply,
-    PrepareResult,
-    CommitReply,
+    ResolveReply,
     AppConsume,
     Cancel,
     Timeout,
     Disconnect,
-    OldGenProbe,
     Advance19,
     Advance20,
 }
@@ -33,9 +30,7 @@ enum CallStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ReplierPc {
     NotSent,
-    SentWaitingClaim,
-    ClaimedPrePrepare,
-    PreparedPreCommit,
+    SentWaitingReply,
     CommittedWaitingConsume,
     Done,
 }
@@ -61,7 +56,7 @@ struct CallTermWorld {
     replier: ReplierPc,
     canceller: ActorPc,
     disconnector: ActorPc,
-    old_gen_probe: ActorPc,
+    early_probe: ActorPc,
     slot: CallSlotState,
     direct: DirectSubmitCore,
     winner: RecordedWinner,
@@ -79,7 +74,7 @@ struct CallTermKey {
     replier: ReplierPc,
     canceller: ActorPc,
     disconnector: ActorPc,
-    old_gen_probe: ActorPc,
+    early_probe: ActorPc,
     slot_term: u8,
     direct_empty: bool,
     winner: RecordedWinner,
@@ -93,9 +88,9 @@ struct CallTermKey {
 
 impl CallTermWorld {
     fn new(deadline_us: u64, grant_key: DirectGrantKey) -> Self {
-        let mut direct = DirectSubmitCore::new(4096, 16, 16);
+        let mut direct = DirectSubmitCore::new(4096, 16);
         assert!(direct.install_grant(
-            2,
+            grant_key,
             Some(DirectCallerSlot {
                 key: grant_key,
                 token_handle: HandleId(1),
@@ -106,7 +101,7 @@ impl CallTermWorld {
         ));
         assert!(
             direct
-                .admit_call(10, grant_key, 2, MonoTime::from_micros(deadline_us), true)
+                .admit_call(10, grant_key, MonoTime::from_micros(deadline_us), true)
                 .is_ok()
         );
         Self {
@@ -115,7 +110,7 @@ impl CallTermWorld {
             replier: ReplierPc::NotSent,
             canceller: ActorPc::Ready,
             disconnector: ActorPc::Ready,
-            old_gen_probe: ActorPc::Ready,
+            early_probe: ActorPc::Ready,
             slot: CallSlotState::new(
                 CallMode::RequestResponse,
                 SendGate::RequireComplete,
@@ -137,29 +132,33 @@ impl CallTermWorld {
         let now = MonoTime::from_micros(self.now_us);
         let fine_now = FineMonoTime::from_mono_time(now);
         match step {
+            CallStep::EarlyReplyProbe => {
+                self.early_probe = ActorPc::Done;
+                let slot_early = matches!(
+                    self.slot.decide_reply(ReplyKind::Response, None, fine_now),
+                    Err(CallEventReject::BeforeSendCompleted)
+                );
+                let dir_early = matches!(
+                    self.direct.resolve_reply(
+                        10,
+                        message_type::RESPONSE,
+                        return_code::OK,
+                        false,
+                        now
+                    ),
+                    DirectReplyDecision::Early
+                );
+                if slot_early != dir_early {
+                    self.layer_mismatch = Some("early_reply_disagreement");
+                }
+            }
             CallStep::SendDone => {
-                self.replier = ReplierPc::SentWaitingClaim;
+                self.replier = ReplierPc::SentWaitingReply;
                 self.slot
                     .record_send_progress(SendProgress::Complete(Some(fine_now)));
-                self.direct.mark_call_sent(10, 2);
+                self.direct.mark_call_sent(10);
             }
-            CallStep::ClaimReply => {
-                let slot_ok = self.slot.claim_for_reply(Some(fine_now)).is_ok();
-                let dir_ok = matches!(
-                    self.direct.claim_reply_waiter(2, 10),
-                    DirectClaimDecision::Claimed { .. }
-                );
-                if slot_ok != dir_ok {
-                    self.layer_mismatch = Some("claim_disagreement");
-                }
-                self.replier = if slot_ok && dir_ok {
-                    ReplierPc::ClaimedPrePrepare
-                } else {
-                    ReplierPc::Done
-                };
-            }
-            CallStep::PrepareResult => self.apply_prepare_result(now),
-            CallStep::CommitReply => self.apply_commit_reply(now, fine_now, inject_bug),
+            CallStep::ResolveReply => self.apply_resolve_reply(now, fine_now, inject_bug),
             CallStep::AppConsume => {
                 // Application observes committed response; must NEVER be rolled back!
                 if self.winner != RecordedWinner::ReplyOk {
@@ -174,7 +173,7 @@ impl CallTermWorld {
                     .slot
                     .decide_terminal(TerminalKind::Cancelled, fine_now, false)
                     .is_ok();
-                let dir_ok = self.direct.cancel_call(10, now).is_some();
+                let dir_ok = self.direct.cancel_call(10, now);
                 if slot_ok != dir_ok {
                     self.layer_mismatch = Some("cancel_layer_disagreement");
                 }
@@ -208,7 +207,7 @@ impl CallTermWorld {
                     .slot
                     .decide_terminal(TerminalKind::Disconnected, fine_now, false)
                     .is_ok();
-                let (_, calls, _) = self.direct.fail_all();
+                let (_, calls) = self.direct.fail_all();
                 if slot_ok != !calls.is_empty() {
                     self.layer_mismatch = Some("disconnect_layer_disagreement");
                 }
@@ -218,76 +217,24 @@ impl CallTermWorld {
                     self.terminal_count = self.terminal_count.saturating_add(1);
                 }
             }
-            CallStep::OldGenProbe => {
-                self.old_gen_probe = ActorPc::Done;
-                if matches!(
-                    self.direct.claim_reply_waiter(1, 10),
-                    DirectClaimDecision::Claimed { .. }
-                ) {
-                    self.committed_preserved = false;
-                }
-            }
             CallStep::Advance19 => self.now_us = 19,
             CallStep::Advance20 => self.now_us = 20,
         }
     }
 
-    fn apply_prepare_result(&mut self, now: MonoTime) {
-        // Non-removing pre-check while Claimed (models unlocked E2E verify & result
-        // byte reservation outside submit lock; cancel/timeout/disconnect remain active!).
-        let insp = self.direct.inspect_claimed_reply(
-            2,
-            10,
-            message_type::RESPONSE,
-            return_code::OK,
-            false,
-            now,
-        );
-        match insp {
-            DirectClaimedReplyDecision::ReadyToCommit { .. }
-            | DirectClaimedReplyDecision::Expired { .. } => {
-                self.replier = ReplierPc::PreparedPreCommit;
-            }
-            DirectClaimedReplyDecision::AlreadyTerminated { .. } => {
-                if self.winner == RecordedWinner::None {
-                    self.layer_mismatch = Some("prepare_already_terminated_without_winner");
-                }
-                self.replier = ReplierPc::PreparedPreCommit;
-            }
-            DirectClaimedReplyDecision::BodyRejected { .. } => {
-                self.layer_mismatch = Some("unexpected_body_rejection");
-                self.replier = ReplierPc::Done;
-            }
-            DirectClaimedReplyDecision::InvalidHeader { .. } => {
-                self.layer_mismatch = Some("unexpected_invalid_header");
-                self.replier = ReplierPc::Done;
-            }
-        }
-    }
-
-    fn apply_commit_reply(&mut self, now: MonoTime, fine_now: FineMonoTime, inject_bug: bool) {
-        let slot_res = self
-            .slot
-            .finish_claimed_reply(Ok(ReplyKind::Response), fine_now);
-        let dir_res = self.direct.complete_claimed_reply(
-            2,
-            10,
-            message_type::RESPONSE,
-            return_code::OK,
-            false,
-            now,
-        );
+    fn apply_resolve_reply(&mut self, now: MonoTime, fine_now: FineMonoTime, inject_bug: bool) {
+        let slot_res = self.slot.decide_reply(ReplyKind::Response, None, fine_now);
+        let dir_res =
+            self.direct
+                .resolve_reply(10, message_type::RESPONSE, return_code::OK, false, now);
         match (slot_res, dir_res) {
-            (
-                Ok((TerminalKind::Response(_), _)),
-                DirectClaimedReplyDecision::ReadyToCommit { .. },
-            ) => {
+            (Ok((TerminalKind::Response(_), _)), DirectReplyDecision::ReadyToCommit { .. }) => {
                 self.winner = RecordedWinner::ReplyOk;
                 self.winner_time_us = Some(self.now_us);
                 self.terminal_count = self.terminal_count.saturating_add(1);
                 self.replier = ReplierPc::CommittedWaitingConsume;
             }
-            (Ok((TerminalKind::Timeout, e2e)), DirectClaimedReplyDecision::Expired { .. }) => {
+            (Ok((TerminalKind::Timeout, e2e)), DirectReplyDecision::Expired { .. }) => {
                 self.winner = RecordedWinner::Timeout;
                 self.winner_time_us = Some(self.now_us);
                 self.terminal_count = self.terminal_count.saturating_add(1);
@@ -296,7 +243,7 @@ impl CallTermWorld {
                 }
                 self.replier = ReplierPc::Done;
             }
-            (Err(_), DirectClaimedReplyDecision::AlreadyTerminated { .. }) => {
+            (Err(CallEventReject::AlreadyDecided), DirectReplyDecision::Missing) => {
                 if inject_bug && self.winner != RecordedWinner::None {
                     self.winner = RecordedWinner::ReplyOk;
                     self.terminal_count = self.terminal_count.saturating_add(1);
@@ -304,7 +251,7 @@ impl CallTermWorld {
                 self.replier = ReplierPc::Done;
             }
             _ => {
-                self.layer_mismatch = Some("commit_layer_disagreement");
+                self.layer_mismatch = Some("resolve_layer_disagreement");
                 self.replier = ReplierPc::Done;
             }
         }
@@ -316,11 +263,10 @@ impl CallTermWorld {
             replier: self.replier,
             canceller: self.canceller,
             disconnector: self.disconnector,
-            old_gen_probe: self.old_gen_probe,
+            early_probe: self.early_probe,
             slot_term: match self.slot.termination {
                 TerminationState::Waiting => 0,
-                TerminationState::Claimed => 1,
-                TerminationState::Decided(_) => 2,
+                TerminationState::Decided(_) => 1,
             },
             direct_empty: self.direct.is_empty(),
             winner: self.winner,
@@ -335,16 +281,16 @@ impl CallTermWorld {
 
     fn enabled(&self) -> Vec<(CallStep, String)> {
         let mut out = Vec::new();
+        if self.early_probe == ActorPc::Ready && self.replier == ReplierPc::NotSent {
+            out.push((
+                CallStep::EarlyReplyProbe,
+                "replier:early_reply_probe".to_owned(),
+            ));
+        }
         match self.replier {
             ReplierPc::NotSent => out.push((CallStep::SendDone, "replier:send_done".to_owned())),
-            ReplierPc::SentWaitingClaim => {
-                out.push((CallStep::ClaimReply, "replier:claim".to_owned()));
-            }
-            ReplierPc::ClaimedPrePrepare => {
-                out.push((CallStep::PrepareResult, "replier:prepare".to_owned()));
-            }
-            ReplierPc::PreparedPreCommit => {
-                out.push((CallStep::CommitReply, "replier:commit".to_owned()));
+            ReplierPc::SentWaitingReply => {
+                out.push((CallStep::ResolveReply, "replier:resolve".to_owned()));
             }
             ReplierPc::CommittedWaitingConsume => {
                 out.push((CallStep::AppConsume, "replier:app_consume".to_owned()));
@@ -359,9 +305,6 @@ impl CallTermWorld {
         }
         if self.disconnector == ActorPc::Ready {
             out.push((CallStep::Disconnect, "disconnector:hard_revoke".to_owned()));
-        }
-        if self.old_gen_probe == ActorPc::Ready {
-            out.push((CallStep::OldGenProbe, "old_gen:reply_probe".to_owned()));
         }
         if self.now_us == 10 {
             out.push((CallStep::Advance19, "clock:19us".to_owned()));
@@ -378,31 +321,22 @@ fn classify_call_transition(
     after: &CallTermWorld,
 ) -> Result<Option<&'static str>, &'static str> {
     Ok(match step {
-        CallStep::ClaimReply => Some(if after.replier == ReplierPc::ClaimedPrePrepare {
-            "reply_claimed"
-        } else {
-            "reply_claim_rejected"
-        }),
-        CallStep::PrepareResult => Some("result_prepared"),
-        CallStep::CommitReply => Some(
+        CallStep::EarlyReplyProbe => Some("early_reply_ignored"),
+        CallStep::ResolveReply => Some(
             if after.winner == RecordedWinner::ReplyOk && before.winner == RecordedWinner::None {
                 "winner_reply_ok"
             } else if after.winner == RecordedWinner::Timeout
                 && before.winner == RecordedWinner::None
             {
-                "winner_timeout_at_commit"
+                "winner_timeout_at_reply"
             } else {
-                "late_commit_after_terminal"
+                "late_reply_after_terminal"
             },
         ),
         CallStep::AppConsume => Some("app_consumed_reply"),
         CallStep::Cancel => Some(
             if after.winner == RecordedWinner::Cancelled && before.winner == RecordedWinner::None {
-                if before.slot.termination == TerminationState::Claimed {
-                    "winner_cancel_post_claim"
-                } else {
-                    "winner_cancel_pre_claim"
-                }
+                "winner_cancel"
             } else {
                 "cancel_after_terminal"
             },
@@ -417,16 +351,11 @@ fn classify_call_transition(
         CallStep::Disconnect => Some(
             if after.winner == RecordedWinner::Disconnected && before.winner == RecordedWinner::None
             {
-                if before.slot.termination == TerminationState::Claimed {
-                    "winner_disconnect_post_claim"
-                } else {
-                    "winner_disconnect_pre_claim"
-                }
+                "winner_disconnect"
             } else {
                 "disconnect_after_terminal"
             },
         ),
-        CallStep::OldGenProbe => Some("old_gen_probed"),
         _ => None,
     })
 }
@@ -455,8 +384,8 @@ fn check_call_state(
     if !w.committed_preserved {
         return Err(ModelViolation {
             model: "CallTermination",
-            property: "committed_result_and_old_gen_isolation",
-            detail: "committed result overwritten or stale gen=1 claimed active waiter".to_owned(),
+            property: "committed_result_preserved",
+            detail: "committed result overwritten".to_owned(),
             schedule: path.to_vec(),
         });
     }
@@ -510,10 +439,10 @@ fn check_call_state(
     Ok(TerminalKindReport::QuiescentOk)
 }
 
-/// Exhaustively check call termination across pre-claim, post-claim, result
-/// preparation (`inspect_claimed_reply`), commit, application consumption,
-/// deadline equality (`now == deadline`), cancel, disconnect, and stale-gen
-/// probe using real `CallSlotState` and `DirectSubmitCore`.
+/// Exhaustively check single-lock call termination across early-reply gating
+/// (`PR-029`), reply resolution, application consumption, deadline equality
+/// (`now == deadline`), cancel, and disconnect using real `CallSlotState` and
+/// `DirectSubmitCore`.
 pub fn check_call_termination_model(inject_bug: bool) -> Result<ModelReport, ModelViolation> {
     let deadline_us = 20u64;
     let grant_key = DirectGrantKey {
@@ -531,16 +460,14 @@ pub fn check_call_termination_model(inject_bug: bool) -> Result<ModelReport, Mod
 
     run_bfs_prefix(
         "CallTermination",
-        "1 RR slot (gen=2), replier(send->claim->prepare->commit->consume), cancel/timeout, disconnect, old-gen(gen=1) probe; t in {10,19,20}us; max_depth=14".to_owned(),
+        "1 RR slot, replier(early_probe/send->resolve->consume), cancel/timeout, disconnect; t in {10,19,20}us; max_depth=12".to_owned(),
         vec![
+            ("replier:early_reply_probe", "CallSlotState::decide_reply + DirectSubmitCore::resolve_reply before send_done (PR-029)"),
             ("replier:send_done", "CallSlotState::record_send_progress + DirectSubmitCore::mark_call_sent"),
-            ("replier:claim", "CallSlotState::claim_for_reply + DirectSubmitCore::claim_reply_waiter"),
-            ("replier:prepare", "DirectSubmitCore::inspect_claimed_reply (unlocked E2E & result budget stage)"),
-            ("replier:commit", "CallSlotState::finish_claimed_reply + DirectSubmitCore::complete_claimed_reply"),
+            ("replier:resolve", "CallSlotState::decide_reply + DirectSubmitCore::resolve_reply (PR-030)"),
             ("replier:app_consume", "Application waiter consumes committed result slot (no rollback)"),
             ("canceller:cancel/timeout", "CallSlotState::decide_terminal + DirectSubmitCore::cancel_call/expire_call"),
-            ("disconnector:disconnect", "CallSlotState::decide_terminal(Disconnected) + DirectSubmitCore::detach_grant"),
-            ("old_gen_probe", "DirectSubmitCore::claim_reply_waiter(gen=1)"),
+            ("disconnector:disconnect", "CallSlotState::decide_terminal(Disconnected) + DirectSubmitCore::fail_all"),
         ],
         vec![
             "No new calls submitted after initial slot admission",
@@ -551,7 +478,7 @@ pub fn check_call_termination_model(inject_bug: bool) -> Result<ModelReport, Mod
             "Hardware memory ordering beyond single-mutex linearization of DirectSubmitCore",
             "Multi-call ByteBudget contention (covered in integrated_simulation and someipx-sdk)",
         ],
-        14,
+        12,
         65_536,
         false,
         replay,

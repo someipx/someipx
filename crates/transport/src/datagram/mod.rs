@@ -30,6 +30,8 @@ pub struct DatagramSocket {
     interface: u32,
     #[cfg(unix)]
     next_multicast: std::cell::Cell<bool>,
+    #[cfg(unix)]
+    recv_scratch: std::cell::RefCell<Vec<u8>>,
 }
 
 impl DatagramSocket {
@@ -80,6 +82,8 @@ impl DatagramSocket {
             interface,
             #[cfg(unix)]
             next_multicast: std::cell::Cell::new(false),
+            #[cfg(unix)]
+            recv_scratch: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -100,6 +104,8 @@ impl DatagramSocket {
             interface: self.interface,
             #[cfg(unix)]
             next_multicast: std::cell::Cell::new(false),
+            #[cfg(unix)]
+            recv_scratch: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -116,6 +122,8 @@ impl DatagramSocket {
             interface: self.interface,
             #[cfg(unix)]
             next_multicast: std::cell::Cell::new(false),
+            #[cfg(unix)]
+            recv_scratch: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -273,12 +281,15 @@ impl DatagramSocket {
     #[cfg(unix)]
     fn receive_raw(&self, socket: &UdpSocket) -> Result<Datagram, Error> {
         use std::os::fd::AsRawFd;
-        let mut bytes = vec![0u8; 65535];
+        let mut scratch = self.recv_scratch.borrow_mut();
+        if scratch.len() < 65535 {
+            scratch.resize(65535, 0);
+        }
         let mut source: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut control = [0usize; 32];
         let mut iov = libc::iovec {
-            iov_base: bytes.as_mut_ptr().cast(),
-            iov_len: bytes.len(),
+            iov_base: scratch.as_mut_ptr().cast(),
+            iov_len: scratch.len(),
         };
         let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
         header.msg_name = (&mut source as *mut libc::sockaddr_storage).cast();
@@ -294,7 +305,7 @@ impl DatagramSocket {
         if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return Err(Error::Wire(someipx_wire::Error::Truncated));
         }
-        bytes.truncate(n as usize);
+        let bytes = scratch[..n as usize].to_vec();
         let source = decode_source_addr(&source)?;
         let (destination, interface) = extract_ancillary_metadata(&header);
         Ok(Datagram {

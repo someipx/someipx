@@ -380,7 +380,7 @@ pub(super) enum WorldEvent {
     DirectReplyDeliver {
         ecu_a_boot: u64,
         op_label: u32,
-        grant_gen: u64,
+        grant_id: u64,
         direct_op: u64,
         payload: Vec<u8>,
         return_code: u8,

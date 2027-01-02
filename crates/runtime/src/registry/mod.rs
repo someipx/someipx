@@ -1,4 +1,4 @@
-//! Execution-layer registration, authorization, quota leasing, and action
+//! Execution-layer registration, authorization, count-based admission, and action
 //! application bridging `DomainShard` to the authoritative
 //! [`someipx_protocol::service::ServiceRegistry`].
 
@@ -6,14 +6,25 @@ mod actions;
 mod shard_ops;
 
 use crate::global::{AppRole, GlobalState, SessionRecord};
-use crate::shard::HandleMeta;
 use someipx_ipc::*;
 use someipx_protocol::id::{DomainServiceKey, RemoteInterestPeriod, ServiceKey as ProtoServiceKey};
 use someipx_protocol::service::{
-    DeclaredServiceContract, DiscoveryQuery as ProtoDiscoveryQuery, FieldSpec, RegistrationKind,
-    ServiceError, SessionRole, SubscriptionStatus,
+    DeclaredServiceContract, DiscoveryQuery as ProtoDiscoveryQuery, FieldSpec, ServiceError,
+    ServiceRef, SessionRole, SubscriptionStatus,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+#[inline]
+pub(crate) fn as_service_ref(s: &ServiceKey) -> ServiceRef<'_> {
+    ServiceRef::new(
+        &s.domain,
+        ProtoServiceKey {
+            service: s.service_id,
+            instance: s.instance_id,
+            major: s.major,
+        },
+    )
+}
 
 #[inline]
 pub(crate) fn to_proto_service(s: &ServiceKey) -> DomainServiceKey {
@@ -31,6 +42,16 @@ pub(crate) fn to_proto_service(s: &ServiceKey) -> DomainServiceKey {
 pub(crate) fn from_proto_service(s: &DomainServiceKey) -> ServiceKey {
     ServiceKey {
         domain: s.domain.clone(),
+        service_id: s.service.service,
+        instance_id: s.service.instance,
+        major: s.service.major,
+    }
+}
+
+#[inline]
+pub(crate) fn from_proto_service_ref(s: ServiceRef<'_>) -> ServiceKey {
+    ServiceKey {
+        domain: s.domain.to_owned(),
         service_id: s.service.service,
         instance_id: s.service.instance,
         major: s.service.major,
@@ -143,153 +164,6 @@ pub(crate) fn map_service_error(err: ServiceError) -> Error {
     }
 }
 
-/// Conservative per-group heap charge for `RegistrationKind::Subscribe.groups` (`BTreeSet<u16>`).
-pub(crate) const SUBSCRIBE_GROUP_ENTRY_BYTES: usize = 16;
-
-/// Conservative per-service overhead for the shared `ServiceRegistry` Eventgroup
-/// demand table (`DomainServiceKey` + outer `BTreeMap` node overhead).
-pub(crate) const GROUP_DEMAND_SERVICE_OVERHEAD: usize =
-    std::mem::size_of::<DomainServiceKey>() + 64;
-
-/// Conservative per-group entry charge for the shared `ServiceRegistry`
-/// Eventgroup demand table (`BTreeMap<u16, GroupDemandEntry>` at worst-case BTree fill).
-pub(crate) const GROUP_DEMAND_ENTRY_BYTES: usize = 64;
-
-/// Linear, non-`Copy` registration quota reservation produced by
-/// [`crate::shard::DomainShard::prepare_handle_allocation`] and consumed exactly once by
-/// either [`crate::shard::DomainShard::commit_handle_allocation`] or
-/// [`crate::shard::DomainShard::abort_handle_allocation`].
-#[must_use]
-#[derive(Debug)]
-pub(crate) struct PreparedHandle {
-    pub(super) handle: u64,
-    pub(super) handle_bytes: usize,
-    pub(super) index_delta: usize,
-    pub(super) consumed: bool,
-}
-
-impl PreparedHandle {
-    #[inline]
-    pub(crate) fn handle(&self) -> u64 {
-        self.handle
-    }
-
-    #[inline]
-    pub(super) fn consume(mut self) -> (u64, usize, usize) {
-        self.consumed = true;
-        (self.handle, self.handle_bytes, self.index_delta)
-    }
-}
-
-impl Drop for PreparedHandle {
-    fn drop(&mut self) {
-        debug_assert!(
-            self.consumed || std::thread::panicking(),
-            "PreparedHandle {} dropped without commit_handle_allocation or abort_handle_allocation",
-            self.handle
-        );
-    }
-}
-
-#[inline]
-pub(crate) fn checked_group_demand_bytes_for_counts(
-    services: usize,
-    domain_bytes: usize,
-    group_entries: usize,
-) -> Option<usize> {
-    let svc_bytes = services.checked_mul(GROUP_DEMAND_SERVICE_OVERHEAD)?;
-    let entry_bytes = group_entries.checked_mul(GROUP_DEMAND_ENTRY_BYTES)?;
-    svc_bytes
-        .checked_add(domain_bytes)?
-        .checked_add(entry_bytes)
-}
-
-#[inline]
-pub(crate) fn group_demand_bytes_for_counts(
-    services: usize,
-    domain_bytes: usize,
-    group_entries: usize,
-) -> usize {
-    checked_group_demand_bytes_for_counts(services, domain_bytes, group_entries)
-        .unwrap_or(usize::MAX)
-}
-
-#[inline]
-pub(crate) fn group_demand_index_bytes(
-    registry: &someipx_protocol::service::ServiceRegistry,
-) -> usize {
-    let (services, domain_bytes, group_entries) = registry.group_demand_footprint();
-    group_demand_bytes_for_counts(services, domain_bytes, group_entries)
-}
-
-/// Checked per-handle metadata charge covering the actual stored
-/// `RegistrationKind` buffer (`domain.capacity()`), per-handle secondary index
-/// copies stored by `ServiceRegistry::register` (`String::clone()` => exact
-/// `domain.len()`), and bounded fixed map/node overhead (`128 B`).
-/// Shared per-service Eventgroup demand index storage is charged separately via
-/// `DomainShard::group_demand_charged_bytes`.
-pub(crate) fn checked_registration_metadata_bytes(
-    kind: &RegistrationKind,
-    is_access_token: bool,
-) -> Option<usize> {
-    let dynamic = match kind {
-        RegistrationKind::Find(query) => query.domain.capacity(),
-        RegistrationKind::Provide(service) => {
-            // `registrations[h]` + at most one `(owner, service)` entry in `provider_periods`.
-            service
-                .domain
-                .capacity()
-                .checked_add(service.domain.len())?
-        }
-        RegistrationKind::Use(service) => {
-            let base = service.domain.capacity();
-            if is_access_token {
-                // `AcquireService` also stores `AccessTokenState` in `access_tokens[h]`.
-                base.checked_add(std::mem::size_of::<
-                    someipx_protocol::service::AccessTokenState,
-                >())?
-                .checked_add(service.domain.len())?
-            } else {
-                base
-            }
-        }
-        RegistrationKind::Method { service, .. } | RegistrationKind::Event { service, .. } => {
-            // `registrations[h]` + per-handle `method_owners` / `event_owners` key clone.
-            service
-                .domain
-                .capacity()
-                .checked_add(service.domain.len())?
-        }
-        RegistrationKind::Field { service, spec, .. } => {
-            // `registrations[h]` + `field_owners` + up to 2 `method_owners` + up to 1 `event_owners`.
-            let secondary_copies = 1usize
-                + usize::from(spec.getter.is_some())
-                + usize::from(spec.setter.is_some())
-                + usize::from(spec.notifier.is_some());
-            let secondary = secondary_copies.checked_mul(service.domain.len())?;
-            service.domain.capacity().checked_add(secondary)?
-        }
-        RegistrationKind::Subscribe {
-            service,
-            events,
-            groups,
-            ..
-        } => {
-            let event_bytes = events.len().checked_mul(std::mem::size_of::<u16>())?;
-            let group_bytes = groups.len().checked_mul(SUBSCRIBE_GROUP_ENTRY_BYTES)?;
-            service
-                .domain
-                .capacity()
-                .checked_add(event_bytes)?
-                .checked_add(group_bytes)?
-        }
-    };
-    std::mem::size_of::<HandleMeta>()
-        .checked_add(std::mem::size_of::<RegistrationKind>())?
-        .checked_add(128)?
-        .checked_add(dynamic)
-}
-
 pub(crate) fn extract_session_role(session: &SessionRecord) -> SessionRole {
     match session.role {
         AppRole::Local => SessionRole::Local,
@@ -384,6 +258,9 @@ pub(crate) fn session_member_e2e<'a>(
     id: u16,
     consumer: bool,
 ) -> Option<&'a someipx_config::E2eConfig> {
+    if !app.has_any_e2e {
+        return None;
+    }
     let doc = app.config.as_deref()?;
     let contract = doc
         .remote_services
@@ -407,6 +284,9 @@ pub(crate) fn session_field_has_e2e(
     setter: Option<u16>,
     notifier: Option<u16>,
 ) -> bool {
+    if !owner.has_any_e2e {
+        return false;
+    }
     [getter, setter, notifier]
         .into_iter()
         .flatten()

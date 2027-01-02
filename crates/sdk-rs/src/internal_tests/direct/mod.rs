@@ -3,8 +3,9 @@ static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 use super::super::{Application, CallbackTracker, Config, ControlState, RequestHandler};
 use super::*;
 use crate::engine::test_support::Peer;
-use someipx_ipc::direct::read_direct_frame_async;
-use someipx_ipc::{GrantKey, MAX_FRAME, Reply, ServerMessage};
+use someipx_ipc::{
+    ControlResourceRef, DirectPeerRef, GrantKey, MAX_FRAME, Reply, ServerMessage, ServiceKey,
+};
 use std::sync::mpsc;
 
 fn test_service() -> ServiceId {
@@ -44,11 +45,56 @@ fn test_pools() -> Arc<super::super::SdkPools> {
     .unwrap()
 }
 
-fn make_pair_on_reactor(
+async fn read_direct_frame_test(
+    stream: &mut tokio::net::UnixStream,
+    max: usize,
+) -> io::Result<DirectMessage> {
+    let buffers = ReceiveBuffers::new(max);
+    let frame = read_direct_frame_budgeted(stream, &buffers, max).await?;
+    Ok(frame.message)
+}
+
+fn default_test_grant(role: DirectRole, peer_session: Session, peer_app: &str) -> DirectGrant {
+    let owner_session = Session {
+        boot: 1,
+        id: 1,
+        generation: 1,
+    };
+    let (provider_session, caller_session) = match role {
+        DirectRole::Provider => (owner_session, peer_session),
+        DirectRole::Caller => (peer_session, owner_session),
+    };
+    DirectGrant {
+        key: test_grant_key(1),
+        role,
+        service: ServiceKey {
+            domain: "local".into(),
+            service_id: 0x1234,
+            instance_id: 1,
+            major: 1,
+        },
+        minor: 0,
+        methods: vec![1, 2, 4],
+        fire_and_forget: vec![2, 4],
+        subscription: None,
+        provider_resource: ControlResourceRef {
+            session: provider_session,
+            handle: 10,
+        },
+        token_resource: ControlResourceRef {
+            session: caller_session,
+            handle: 20,
+        },
+        peer: DirectPeerRef {
+            session: peer_session,
+            application: peer_app.into(),
+        },
+    }
+}
+
+fn make_pair_with_grant_on_reactor(
     manager: &Arc<DirectManager>,
-    role: DirectRole,
-    peer_session: Session,
-    peer_app: &str,
+    grant: DirectGrant,
 ) -> (Arc<DirectConnection>, tokio::net::UnixStream, Arc<Inner>) {
     let _enter = manager.pools.io.handle().unwrap().enter();
     let (a, b) = tokio::net::UnixStream::pair().unwrap();
@@ -57,9 +103,7 @@ fn make_pair_on_reactor(
         "test-app".into(),
         1,
         1,
-        peer_session,
-        peer_app.into(),
-        role,
+        grant,
         Arc::new(a.into()),
         manager.rejections.clone(),
         Arc::new(AtomicBool::new(true)),
@@ -109,6 +153,15 @@ fn make_pair_on_reactor(
     (conn, b, app)
 }
 
+fn make_pair_on_reactor(
+    manager: &Arc<DirectManager>,
+    role: DirectRole,
+    peer_session: Session,
+    peer_app: &str,
+) -> (Arc<DirectConnection>, tokio::net::UnixStream, Arc<Inner>) {
+    make_pair_with_grant_on_reactor(manager, default_test_grant(role, peer_session, peer_app))
+}
+
 /// Run the production reader and writer to observe peer replies and EOF.
 fn make_live_pair_on_reactor(
     manager: &Arc<DirectManager>,
@@ -128,9 +181,7 @@ fn make_live_pair_on_reactor(
         "test-app".into(),
         1,
         1,
-        peer_session,
-        peer_app.into(),
-        role,
+        default_test_grant(role, peer_session, peer_app),
         Arc::new(output),
         manager.rejections.clone(),
         Arc::new(AtomicBool::new(true)),
@@ -140,7 +191,6 @@ fn make_live_pair_on_reactor(
 }
 
 mod batch_ff;
-mod bounded_drain_and_retry;
 mod claimed_reply;
 mod e2e_and_post_eof;
 mod fire_and_forget;

@@ -12,8 +12,8 @@ mod seeded_simulation;
 use someipx_protocol::field::{FieldCommitToken, ProviderFieldKey, ProviderFieldTracker};
 use someipx_protocol::id::{
     DomainServiceKey, HandleId, LocalOfferPeriod, ProvidePeriod, ProviderRegistration,
-    ProviderTransport, PublicationOrigin, RemoteInterestPeriod, SdSubscriptionGeneration,
-    ServiceKey, SessionId, SubscriptionPeriod,
+    ProviderTransport, PublicationOrigin, RemoteInterestPeriod, SdAttemptId, ServiceKey, SessionId,
+    SubscriptionPeriod,
 };
 use someipx_protocol::offer::{
     DesiredNetworkOffer, NetworkOfferAction, NetworkOfferSpec, NetworkOfferTimingSpec,

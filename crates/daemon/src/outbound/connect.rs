@@ -8,9 +8,9 @@ use super::{
     ClientId, Connection, Definition, Shared, SharedMembers, allocate_client_id, failure, remaining,
 };
 use someipx_config::Transport;
-#[cfg(unix)]
-use std::rc::Weak;
 use std::{io, rc::Rc, time::Duration};
+#[cfg(unix)]
+use std::{rc::Weak, sync::Weak as SyncWeak};
 use tokio::time::Instant;
 
 async fn connect_udp(
@@ -18,6 +18,7 @@ async fn connect_udp(
     #[cfg_attr(not(unix), allow(unused_variables))] deadline: Instant,
     diagnostic: someipx_runtime::connections::Connection,
     members: SharedMembers,
+    #[cfg_attr(not(unix), allow(unused_variables))] has_notifications: bool,
 ) -> io::Result<Connection> {
     let raw = if d.local.port() != 0 {
         d.ctx.endpoints().static_receiver(d.local)?
@@ -44,12 +45,29 @@ async fn connect_udp(
             .filter_map(Weak::upgrade)
             .filter(|a| a.definition.transport == Transport::Udp)
             .count();
-        if workers > 1 && active_udp > 1 {
+        // Scope UDP receive offloading strictly to associations that carry UDP
+        // notifications/events so pure RR-only associations stay on the domain
+        // reactor for minimum round-trip latency.
+        let carries_udp_events = has_notifications
+            || d.interface
+                .events
+                .iter()
+                .any(|event| event.transport == Transport::Udp)
+            || members
+                .read()
+                .iter()
+                .filter_map(SyncWeak::upgrade)
+                .any(|s| {
+                    s.events
+                        .iter()
+                        .any(|event| event.transport == Transport::Udp)
+                });
+        if workers > 1 && active_udp > 1 && carries_udp_events {
             let slot = d.ctx.next_udp_receiver_slot();
             // Keep the first outbound UDP association local for single-service
-            // RR latency and spread additional UDP/TP receivers across peer
-            // workers so high-fanout reception does not contend with domain IPC
-            // writers.
+            // RR latency and spread additional event-carrying UDP/TP receivers
+            // across peer workers so high-fanout reception does not contend
+            // with domain IPC writers.
             let target_worker = (d.ctx.worker_index() + 1 + (slot % (workers - 1))) % workers;
             Some((d.ctx.daemon().as_ref(), target_worker, deadline))
         } else {
@@ -57,6 +75,7 @@ async fn connect_udp(
         }
     };
     datagram(
+        d.ctx.clone(),
         raw,
         d.budget,
         members,
@@ -171,10 +190,11 @@ async fn connect_work(
     deadline: Instant,
     diagnostic: someipx_runtime::connections::Connection,
     members: SharedMembers,
+    has_notifications: bool,
     client_id: Rc<ClientId>,
 ) -> io::Result<Connection> {
     match d.transport {
-        Transport::Udp => connect_udp(d, deadline, diagnostic, members).await,
+        Transport::Udp => connect_udp(d, deadline, diagnostic, members, has_notifications).await,
         Transport::Tcp => connect_tcp(d, deadline, diagnostic, client_id).await,
         Transport::Tls => connect_tls(d, deadline, diagnostic, client_id).await,
         Transport::Dtls => {
@@ -227,11 +247,13 @@ pub(super) async fn connect(
         diagnostic.handshaking();
     }
     *shared.diagnostic.borrow_mut() = Some(diagnostic.clone());
+    let has_notifications = !shared.notifications.borrow().is_empty();
     let result = connect_work(
         d,
         deadline,
         diagnostic.clone(),
         shared.members.clone(),
+        has_notifications,
         client_id,
     )
     .await

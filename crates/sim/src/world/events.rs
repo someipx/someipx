@@ -8,7 +8,7 @@ use super::types::{
 use crate::oracle::{OracleCallOutcome, OracleTpKey, OracleViolation};
 use crate::scenario::{EventKind, NodeId, SimTransport};
 use someipx_protocol::call::{ReplyKind, SdkReplyInput};
-use someipx_protocol::direct::{DirectClaimDecision, DirectClaimedReplyDecision};
+use someipx_protocol::direct::DirectReplyDecision;
 use someipx_protocol::field::ProviderFieldKey;
 use someipx_protocol::id::{AssociationGeneration, AssociationKey, HandleId, ProviderTransport};
 use someipx_protocol::outbound::{OutboundFfSentDecision, OutboundPendingKey};
@@ -17,6 +17,7 @@ use someipx_protocol::service::FieldSetterCommit;
 use someipx_protocol::time::{FineMonoTime, MonoDuration, MonoTime};
 use someipx_wire::TcpDecoder;
 use someipx_wire::protocol::{message_type, return_code};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 impl IntegratedWorld {
@@ -154,12 +155,12 @@ impl IntegratedWorld {
             WorldEvent::DirectReplyDeliver {
                 ecu_a_boot,
                 op_label,
-                grant_gen,
+                grant_id,
                 direct_op,
                 payload,
                 return_code: rc,
             } => self.handle_direct_reply_deliver(
-                now, ecu_a_boot, op_label, grant_gen, direct_op, payload, rc,
+                now, ecu_a_boot, op_label, grant_id, direct_op, payload, rc,
             ),
             WorldEvent::SimRaceReply {
                 ecu_a_boot,
@@ -192,14 +193,15 @@ impl IntegratedWorld {
             NodeId::EcuA => {
                 // Ensure TCP provider association is registered on ECU-A when ECU-B's TCP is ready.
                 if self.ecu_a.tcp_ready && self.ecu_b.tcp_ready {
-                    self.ecu_a.sd.set_provider_association(
-                        AssociationKey {
-                            service: main_wire_key(),
-                            peer: SocketAddr::new(ECU_B_SD.ip(), self.tcp_local_port),
-                            transport: ProviderTransport::Tcp,
-                        },
-                        Some(AssociationGeneration(self.tcp_conn_gen)),
-                    );
+                    let assoc_key = AssociationKey {
+                        service: main_wire_key(),
+                        peer: SocketAddr::new(ECU_B_SD.ip(), self.tcp_local_port),
+                        transport: ProviderTransport::Tcp,
+                    };
+                    self.ecu_a.sd.sync_provider_associations(BTreeMap::from([(
+                        assoc_key,
+                        AssociationGeneration(self.tcp_conn_gen),
+                    )]));
                 }
                 let parsed = self.ecu_a.sd.parse_datagram(&dg);
                 for item in parsed.into_iter().flatten() {
@@ -661,7 +663,7 @@ impl IntegratedWorld {
         now: MonoTime,
         ecu_a_boot: u64,
         op_label: u32,
-        grant_gen: u64,
+        grant_id: u64,
         direct_op: u64,
         payload: Vec<u8>,
         rc: u8,
@@ -670,11 +672,12 @@ impl IntegratedWorld {
         if ecu_a_boot != self.ecu_a.boot {
             return Ok(());
         }
-        let claim = self
+        if self
             .ecu_a
             .direct_submit
-            .claim_reply_waiter(grant_gen, direct_op);
-        if !matches!(claim, DirectClaimDecision::Claimed { .. }) {
+            .caller_grant_key()
+            .is_none_or(|k| k.grant_id != grant_id)
+        {
             return Ok(());
         }
         let msg_type = if rc == 0 {
@@ -682,14 +685,11 @@ impl IntegratedWorld {
         } else {
             message_type::ERROR
         };
-        let complete = self
+        let decision = self
             .ecu_a
             .direct_submit
-            .complete_claimed_reply(grant_gen, direct_op, msg_type, rc, false, now);
-        self.ecu_a
-            .direct_submit
-            .abort_claimed_reply(grant_gen, direct_op, now);
-        if matches!(complete, DirectClaimedReplyDecision::ReadyToCommit { .. }) {
+            .resolve_reply(direct_op, msg_type, rc, false, now);
+        if matches!(decision, DirectReplyDecision::ReadyToCommit { .. }) {
             self.direct_ops.remove(&op_label);
             self.direct_calls_completed += 1;
             let out = if rc == 0 {

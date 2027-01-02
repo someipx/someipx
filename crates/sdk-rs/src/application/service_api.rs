@@ -1,11 +1,10 @@
 //! Provider-side service registration, offer lifecycle, publications, and fields.
-use super::super::{Client, Command, Error, ErrorCode, Payload, ServiceKey, disconnected};
+use super::super::{Client, Command, Error, ErrorCode, Payload, Reply, ServiceKey};
 use super::{
-    Application, ApplicationRequest, FieldAccessors, FieldBinding, HandlerResult, Inner, Method,
-    OfferBinding, Publish, RequestHandler, ServiceId, Setter, cleanup_handle, e2e, err, handlers,
-    key, local_cause, validate_method_id,
+    Application, ApplicationRequest, FieldAccessors, HandlerResult, Inner, Method, OfferBinding,
+    Publish, RequestHandler, ServiceId, Setter, cleanup_handle, e2e, err, handlers, key,
+    local_cause, resource_result, validate_method_id,
 };
-use parking_lot::Mutex;
 use someipx_config::ServiceContract;
 use std::sync::Arc;
 
@@ -114,7 +113,7 @@ impl Application {
         if !self.is_connected() {
             return Err(err(ErrorCode::Disconnected, "daemon control offline"));
         }
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         let (service, interface) = self.interface(service)?;
         let service_key = key(service, interface);
         let methods = Self::collect_ordinary_methods(interface, selector)?;
@@ -247,7 +246,7 @@ impl Application {
         service: ServiceId,
         method: impl Into<Method>,
     ) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         let (service, _) = self.interface(service)?;
         let selector = method.into();
         if let Method::Exact(method) = selector {
@@ -289,7 +288,7 @@ impl Application {
     }
 
     pub fn offer_service(&self, service: ServiceId) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         let (service, interface) = self.interface(service)?;
         let service_key = key(service, interface);
         let pending_generation = {
@@ -338,7 +337,7 @@ impl Application {
     }
 
     pub fn stop_offer_service(&self, service: ServiceId) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         let (service, _) = self.interface(service)?;
         let (offer, handles) = {
             let mut book = self.inner.book.lock();
@@ -408,54 +407,19 @@ impl Application {
     pub(super) fn reserve_publication(&self) -> Result<Publish, Error> {
         let pools = &self.inner.pools;
         let reservation = pools.results.reserve(256)?;
-        Ok(Publish::new(
-            reservation,
-            pools.results.clone(),
-            pools.io.clone(),
-        ))
+        Ok(Publish::new(reservation, pools.results.clone()))
     }
 
-    pub(super) fn queue_publication(
-        &self,
-        publish: Publish,
-        bytes: usize,
-        action: impl FnOnce(&Application) -> Result<(), Error> + Send + 'static,
-    ) -> Result<Publish, Error> {
-        let budget = self.inner.pools.business.reserve_incoming(bytes + 256)?;
-        let app = self.clone();
-        let results = self.inner.pools.results.clone();
-        let completion = publish.completion.clone();
-        let outcome = Arc::new(Mutex::new(None));
-        let write_outcome = outcome.clone();
-        let accepted = self.inner.pools.business.enqueue_with_after(
-            Arc::as_ptr(&self.inner) as usize,
-            budget,
-            move || {
-                *write_outcome.lock() = Some(action(&app));
-            },
-            move || {
-                let result = outcome.lock().take().unwrap_or_else(|| {
-                    Err(err(ErrorCode::Internal, "publication action panicked"))
-                });
-                Publish::finish(completion, &results, result);
-            },
-        );
-        if !accepted {
-            return Err(disconnected());
-        }
-        Ok(publish)
-    }
-
-    pub(super) fn publish_in_generation(
+    pub(super) async fn publish_in_generation_async(
         &self,
         client: Arc<Client>,
         service: ServiceId,
         event: u16,
-        payload: Payload,
+        wire_prefix: Option<[u8; 8]>,
+        protected_payload: Payload,
         expected: OfferBinding,
-        pre_protected: Option<(Option<[u8; 8]>, Payload)>,
     ) -> Result<(), Error> {
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_async().await;
         if client.is_closed() || !Arc::ptr_eq(&self.inner.client(), &client) {
             return Err(err(
                 ErrorCode::StaleHandle,
@@ -463,27 +427,31 @@ impl Application {
             ));
         }
         let (service, interface) = self.interface(service)?;
-        let book = self.inner.book.lock();
-        if book.offers.get(&service) != Some(&expected) {
-            return Err(err(
-                ErrorCode::StaleHandle,
-                "publication incarnation changed",
-            ));
-        }
-        let existing = book.publications.get(&(service, event)).copied();
-        drop(book);
+        let service_key = key(service, interface);
+        let existing = {
+            let book = self.inner.book.lock();
+            if book.offers.get(&service) != Some(&expected) {
+                return Err(err(
+                    ErrorCode::StaleHandle,
+                    "publication incarnation changed",
+                ));
+            }
+            book.publications.get(&(service, event)).copied()
+        };
         let handle = if let Some(handle) = existing {
             handle
         } else {
-            let handle = self.handle_on(
-                &client,
-                Command::RegisterEvent {
-                    service: key(service, interface),
-                    event,
-                },
-            )?;
+            let op = client.submit(Command::RegisterEvent {
+                service: service_key,
+                event,
+            })?;
+            let reply = resource_result(op, client.clone(), self.inner.control_timeout).await?;
+            let Reply::Handle { handle } = reply else {
+                return Err(err(ErrorCode::InvalidMessage, "expected resource handle"));
+            };
             let mut book = self.inner.book.lock();
-            if client.is_closed()
+            if !self.is_connected()
+                || client.is_closed()
                 || !Arc::ptr_eq(&self.inner.client(), &client)
                 || book.offers.get(&service) != Some(&expected)
             {
@@ -497,15 +465,6 @@ impl Application {
             book.publications.insert((service, event), handle);
             handle
         };
-        let (wire_prefix, protected_payload) = match pre_protected {
-            Some(pair) => pair,
-            None => match self.inner.e2e_configs.get(&(service, event)) {
-                Some(cfg) => {
-                    e2e::prepare_notification(&self.inner.e2e, service, cfg, event, payload)?
-                }
-                None => (None, payload),
-            },
-        };
         if client.is_closed() || !Arc::ptr_eq(&self.inner.client(), &client) {
             return Err(err(
                 ErrorCode::StaleHandle,
@@ -513,13 +472,19 @@ impl Application {
             ));
         }
         if !self.publish_direct(service, event, wire_prefix, &protected_payload, handle)? {
-            client
-                .submit(Command::Publish {
-                    handle,
-                    payload: protected_payload,
-                    wire_prefix,
-                })?
-                .wait(self.inner.control_timeout)?;
+            let op = client.submit(Command::Publish {
+                handle,
+                payload: protected_payload,
+                wire_prefix,
+            })?;
+            tokio::time::timeout(self.inner.control_timeout, op)
+                .await
+                .map_err(|_| {
+                    err(
+                        ErrorCode::Timeout,
+                        "local wait expired; execution may have occurred",
+                    )
+                })??;
         }
         Ok(())
     }
@@ -534,7 +499,7 @@ impl Application {
         payload: &Payload,
         handle: u64,
     ) -> Result<bool, Error> {
-        let (delivered, failure) = self.inner.direct.publish_local(
+        let (delivered, skip_remaining, failure) = self.inner.direct.publish_local(
             service,
             event,
             wire_prefix,
@@ -544,18 +509,20 @@ impl Application {
         if delivered.is_empty() {
             return failure.map_or(Ok(false), Err);
         }
-        // Remaining fan-out (remote and non-direct subscribers) is best-effort
-        // without a synchronous ACK wait so it never blocks local direct delivery.
-        // Daemon rejections are counted and logged on both sides.
-        self.inner.client().enqueue(
-            Command::PublishRemaining {
-                handle,
-                payload: payload.clone(),
-                delivered,
-                wire_prefix,
-            },
-            None,
-        )?;
+        if !skip_remaining {
+            // Remaining fan-out (remote and non-direct subscribers) is best-effort
+            // without a synchronous ACK wait so it never blocks local direct delivery.
+            // Daemon rejections are counted and logged on both sides.
+            self.inner.client().enqueue(
+                Command::PublishRemaining {
+                    handle,
+                    payload: payload.clone(),
+                    delivered,
+                    wire_prefix,
+                },
+                None,
+            )?;
+        }
         failure.map_or(Ok(true), Err)
     }
 
@@ -568,7 +535,7 @@ impl Application {
     ) -> Result<(), Error> {
         accessors.validate()?;
         let setter = setter.map(|setter| setter.0);
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         let (service, interface) = self.interface(service)?;
         let field_id = self.inner.field_index(service, accessors)?;
         if accessors.setter.is_some() != setter.is_some() {
@@ -577,13 +544,7 @@ impl Application {
                 "configured setter requires a handler",
             ));
         }
-        if self
-            .inner
-            .book
-            .lock()
-            .fields
-            .contains_key(&(service, accessors))
-        {
+        if self.inner.book.lock().fields.contains(service, accessors) {
             return Err(err(ErrorCode::Conflict, "field already registered"));
         }
         let (initial_for_daemon, initial_wire_prefix) =
@@ -598,31 +559,11 @@ impl Application {
             initial: initial_for_daemon,
             initial_wire_prefix,
         })?;
-        let (reg_id, binding_id) = self
-            .inner
-            .e2e
+        self.inner
+            .book
             .lock()
-            .register_field(service, accessors, handle, initial);
-        let mut book = self.inner.book.lock();
-        book.fields.insert(
-            (service, accessors),
-            FieldBinding {
-                reg_id,
-                binding_id,
-                handle,
-            },
-        );
-        book.local_fields.insert((service, accessors), reg_id);
-        if let Some(getter) = accessors.getter {
-            book.field_getters.insert((service, getter), accessors);
-        }
-        if let (Some(method), Some(setter)) = (accessors.setter, setter) {
-            book.requests.insert((service, method), (handle, setter));
-            book.field_setters.insert(
-                (service, method),
-                (accessors, reg_id, binding_id, handle, accessors.notifier),
-            );
-        }
+            .fields
+            .register(service, accessors, handle, initial, setter);
         Ok(())
     }
 
@@ -632,53 +573,30 @@ impl Application {
         accessors: FieldAccessors,
     ) -> Result<(), Error> {
         accessors.validate()?;
-        let _administration = self.inner.administration.lock();
+        let _administration = self.inner.administration.lock_sync();
         let (service, _) = self.interface(service)?;
-        let (handle, has_local) = {
+        let handle = {
             let book = self.inner.book.lock();
-            let handle = book.fields.get(&(service, accessors)).map(|b| b.handle);
-            let has_local = book.local_fields.contains_key(&(service, accessors));
-            if handle.is_none() && !has_local {
+            let Some((handle, setter_busy)) = book.fields.unregister_info(service, accessors)
+            else {
                 return Err(err(ErrorCode::StaleHandle, "field is not registered"));
-            }
-            if let Some(method) = accessors.setter
-                && book
-                    .requests
-                    .get(&(service, method))
-                    .is_some_and(|(_, h)| Arc::strong_count(h) > 1)
-            {
+            };
+            if setter_busy {
                 return Err(err(ErrorCode::Conflict, "field setter is busy"));
             }
-            (handle, has_local)
+            handle
         };
-        if has_local {
-            self.inner.direct.revoke_provider_service(service);
-            self.inner.e2e.lock().release_server_service(service);
-        }
+        self.inner.direct.revoke_provider_service(service);
+        self.inner.e2e.lock().release_server_service(service);
         let online = self.is_connected();
         if online && let Some(handle) = handle {
             self.release_handle(handle)?;
         }
         let mut book = self.inner.book.lock();
-        if let Some(method) = accessors.setter
-            && book
-                .requests
-                .get(&(service, method))
-                .is_some_and(|(_, handler)| Arc::strong_count(handler) > 1)
-        {
+        if book.fields.is_setter_busy(service, accessors) {
             return Err(err(ErrorCode::Conflict, "field setter is busy"));
         }
-        book.fields.remove(&(service, accessors));
-        book.local_fields.remove(&(service, accessors));
-        if let Some(getter) = accessors.getter {
-            book.field_getters.remove(&(service, getter));
-        }
-        if let Some(method) = accessors.setter {
-            book.requests.remove(&(service, method));
-            book.field_setters.remove(&(service, method));
-        }
-        drop(book);
-        self.inner.e2e.lock().unregister_field(service, accessors);
+        book.fields.unregister(service, accessors);
         Ok(())
     }
 }

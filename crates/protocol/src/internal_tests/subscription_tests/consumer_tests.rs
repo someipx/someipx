@@ -1,8 +1,8 @@
 use super::super::*;
 use super::mixed_members;
 use crate::id::{
-    EventgroupDemandPeriod, HandleId, ProviderTransport, RemoteInterestPeriod,
-    SdSubscriptionAttempt, SdSubscriptionGeneration, SubscriptionPeriod,
+    EventgroupDemandPeriod, HandleId, ProviderTransport, RemoteInterestPeriod, SdAttemptId,
+    SubscriptionPeriod,
 };
 use crate::sd::{
     SdSubscriptionAttemptState, SubscriptionRejection, SubscriptionState as SdSubscriptionState,
@@ -72,9 +72,9 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(10),
+        SdAttemptId(10),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(10),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -82,9 +82,9 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     ledger.bind_dynamic_group(
         2,
         EventgroupDemandPeriod(2),
-        SdSubscriptionGeneration(11),
+        SdAttemptId(11),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(11),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -92,8 +92,7 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     assert!(ledger.on_sd_subscription_state(
         &members,
         2,
-        SdSubscriptionGeneration(11),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(11),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -125,8 +124,7 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     assert!(!ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(10),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(10),
         SdSubscriptionState::Closed,
         &live_v2,
         &mut actions,
@@ -143,9 +141,9 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(3),
-        SdSubscriptionGeneration(12),
+        SdAttemptId(12),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(12),
             pre_ack_eligible: false,
         }),
         &mut actions,
@@ -162,9 +160,9 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     actions.clear();
     ledger.sync_group_attempt(
         1,
-        SdSubscriptionGeneration(12),
+        SdAttemptId(12),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(12),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -187,8 +185,7 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     assert!(!ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(10),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(10),
         SdSubscriptionState::Active,
         &live_v2,
         &mut actions,
@@ -200,8 +197,7 @@ fn stale_closed_and_gap_samples_are_rejected_while_post_send_pre_ack_initial_is_
     assert!(ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(12),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(12),
         SdSubscriptionState::Active,
         &live_v2,
         &mut actions,
@@ -253,9 +249,9 @@ fn consumer_ledger_rejects_pending_overflow_and_recovers_on_fresh_sample() {
     ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(1),
+        SdAttemptId(1),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(1),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -291,8 +287,7 @@ fn consumer_ledger_rejects_pending_overflow_and_recovers_on_fresh_sample() {
     assert!(ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(1),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(1),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -349,9 +344,9 @@ fn consumer_ledger_multicast_failure_rejects_group_without_dropping_other_active
     ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(1),
+        SdAttemptId(1),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(1),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -359,9 +354,9 @@ fn consumer_ledger_multicast_failure_rejects_group_without_dropping_other_active
     ledger.bind_dynamic_group(
         2,
         EventgroupDemandPeriod(2),
-        SdSubscriptionGeneration(2),
+        SdAttemptId(2),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(2),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -369,8 +364,7 @@ fn consumer_ledger_multicast_failure_rejects_group_without_dropping_other_active
     assert!(ledger.on_sd_subscription_state(
         &members,
         2,
-        SdSubscriptionGeneration(2),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(2),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -385,8 +379,7 @@ fn consumer_ledger_multicast_failure_rejects_group_without_dropping_other_active
     assert!(ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(1),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(1),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -406,8 +399,7 @@ fn consumer_ledger_multicast_failure_rejects_group_without_dropping_other_active
     assert!(ledger.on_sd_subscription_state(
         &members,
         2,
-        SdSubscriptionGeneration(2),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(2),
         SdSubscriptionState::Rejected(SubscriptionRejection::PeerNack),
         &live,
         &mut actions,

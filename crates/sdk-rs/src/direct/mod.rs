@@ -59,8 +59,15 @@ mod stub {
         pub(in crate::engine::application) fn handle_direct_revoke(
             &self,
             _key: GrantKey,
-            _generation: u64,
             _reason: Error,
+        ) {
+        }
+
+        pub(in crate::engine::application) fn handle_event_fanout(
+            &self,
+            _service: ServiceId,
+            _event: u16,
+            _has_non_direct: bool,
         ) {
         }
 
@@ -117,8 +124,8 @@ mod stub {
             _wire_prefix: Option<[u8; 8]>,
             _payload: &Payload,
             _timeout: Duration,
-        ) -> Result<(Vec<u64>, Option<Error>), Error> {
-            Ok((Vec::new(), None))
+        ) -> Result<(Vec<u64>, bool, Option<Error>), Error> {
+            Ok((Vec::new(), false, None))
         }
     }
 }
@@ -135,15 +142,15 @@ use super::super::{
 };
 #[cfg(unix)]
 use super::{
-    ApplicationRequest, CALLBACK_PAYLOAD_OVERHEAD, CallbackGuard, CallbackReservation,
-    CallbackTracker, Callbacks, IncomingLimit, Inner, MethodCompletion, MethodResponse,
-    MethodResult, RequestOutcome, ResponseKind, ResponseSender, ReturnCode, ServiceId, err,
-    handlers::ReplyTarget,
+    ApplicationRequest, BudgetPermit, CALLBACK_PAYLOAD_OVERHEAD, CallbackGuard,
+    CallbackReservation, CallbackTracker, Callbacks, IncomingLimit, Inner, MethodCompletion,
+    MethodResponse, MethodResult, RequestOutcome, ResponseKind, ResponseSender, ReturnCode,
+    ServiceId, err, handlers::ReplyTarget,
 };
 #[cfg(unix)]
 use someipx_ipc::direct::{
-    DirectHead, DirectMessage, FLAG_CONFIRM, FLAG_ONE_WAY, ReplyAckStatus, encode_direct_frame,
-    encode_direct_reply_head, encode_direct_request_head, read_direct_frame_budgeted,
+    DirectHead, DirectMessage, FLAG_ONE_WAY, encode_direct_frame, encode_direct_reply_head,
+    encode_direct_request_head, read_direct_frame_budgeted,
 };
 #[cfg(unix)]
 use someipx_ipc::protocol::{message_type, return_code};
@@ -157,12 +164,12 @@ use someipx_observability as app_log;
 #[cfg(unix)]
 use someipx_observability::resource::{RejectionTracker, ResourceKind};
 #[cfg(unix)]
-use someipx_protocol::call::{E2eTimeoutEffect, ReplyKind, TerminalKind};
+use someipx_protocol::call::{E2eTimeoutEffect, ReplyKind};
 #[cfg(unix)]
 use someipx_protocol::direct::{
-    DirectAckStatus, DirectCallerSlot, DirectClaimDecision, DirectClaimedReplyDecision,
-    DirectGrantKey, DirectProviderAdmit, DirectProviderCore, DirectProviderFinalAdmit,
-    DirectQueuedWriteCheck, DirectReplyAckDecision, DirectRouteDecision, DirectSubmitCore,
+    DirectCallerSlot, DirectGrantKey, DirectProviderAdmit, DirectProviderCore,
+    DirectProviderFinalAdmit, DirectQueuedWriteCheck, DirectReplyDecision, DirectRouteDecision,
+    DirectSubmitCore,
 };
 #[cfg(unix)]
 use someipx_protocol::id::HandleId;
@@ -173,20 +180,14 @@ use someipx_wire::ByteBudgetRejection;
 #[cfg(unix)]
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
-use std::future::Future;
-#[cfg(unix)]
 use std::io;
 
 #[cfg(unix)]
-use parking_lot::{Condvar, Mutex, RwLock};
-#[cfg(unix)]
-use std::pin::Pin;
+use parking_lot::{Mutex, RwLock};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Weak};
-#[cfg(unix)]
-use std::task::{Context, Poll, Waker};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
@@ -198,20 +199,7 @@ const DIRECT_LANE_BYTES: usize = IPC_QUEUE_BYTES;
 const DIRECT_PENDING_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(unix)]
 const DIRECT_PENDING_REQUEST_WEIGHT: usize = 512;
-#[cfg(unix)]
-const DIRECT_PENDING_ACK_WEIGHT: usize = 256;
-/// Maximum deduplicated `Command::DirectDetach` retries buffered per session
-/// when the control lane is temporarily saturated (includes both queued and
-/// currently in-flight batch items so re-enqueue never silently drops admitted
-/// obligations).
-#[cfg(unix)]
-pub(super) const DIRECT_MAX_PENDING_DETACH_RETRIES: usize = 1024;
-/// Upper bound on stored `Error::message` bytes per buffered `DirectDetach` retry.
-#[cfg(unix)]
-pub(super) const DIRECT_DETACH_RETRY_REASON_MAX_BYTES: usize = 256;
-/// Shrink idle retry containers once emptied after a burst above this capacity.
-#[cfg(unix)]
-const DIRECT_DETACH_RETRY_SHRINK_THRESHOLD: usize = 64;
+
 #[cfg(unix)]
 #[inline]
 pub(super) fn to_proto_grant_key(key: GrantKey) -> DirectGrantKey {
@@ -227,28 +215,6 @@ pub(super) fn from_proto_grant_key(key: DirectGrantKey) -> GrantKey {
     GrantKey {
         issuer_boot: key.issuer_boot,
         grant_id: key.grant_id,
-    }
-}
-
-#[cfg(unix)]
-#[inline]
-pub(super) fn to_proto_ack_status(status: ReplyAckStatus) -> DirectAckStatus {
-    match status {
-        ReplyAckStatus::Accepted => DirectAckStatus::Accepted,
-        ReplyAckStatus::StaleHandle => DirectAckStatus::StaleHandle,
-        ReplyAckStatus::ResourceExhausted => DirectAckStatus::ResourceExhausted,
-        ReplyAckStatus::Rejected => DirectAckStatus::Rejected,
-    }
-}
-
-#[cfg(unix)]
-#[inline]
-pub(super) fn from_proto_ack_status(status: DirectAckStatus) -> ReplyAckStatus {
-    match status {
-        DirectAckStatus::Accepted => ReplyAckStatus::Accepted,
-        DirectAckStatus::StaleHandle => ReplyAckStatus::StaleHandle,
-        DirectAckStatus::ResourceExhausted => ReplyAckStatus::ResourceExhausted,
-        DirectAckStatus::Rejected => ReplyAckStatus::Rejected,
     }
 }
 
@@ -291,7 +257,6 @@ fn maybe_recover_direct(tracker: &RejectionTracker, kind: ResourceKind, cause: R
 struct CallerRoute {
     conn: Arc<DirectConnection>,
     key: GrantKey,
-    generation: u64,
 }
 
 #[cfg(unix)]
@@ -326,7 +291,6 @@ pub(super) use reply::DirectReplyTarget;
 struct GrantRecord {
     subscription: Option<u64>,
     role: DirectRole,
-
     service: ServiceId,
     methods: HashSet<u16>,
     token_handle: u64,
@@ -335,17 +299,14 @@ struct GrantRecord {
 
 #[cfg(unix)]
 struct DirectState {
-    grants: HashMap<(GrantKey, u64), GrantRecord>,
-    /// Provider connections whose 1:1 socket already closed on peer EOF while
-    /// admitted FF tasks are still queued/executing (`active_ff > 0`), keyed by
-    /// `(GrantKey, generation)`. Entries are inserted ONLY while `active_ff > 0`
-    /// and reaped automatically by `FfWorkGuard::drop` when the last FF task
-    /// finishes (or immediately on hard revocation / control disconnect).
-    ff_draining_conns: HashMap<(GrantKey, u64), Weak<DirectConnection>>,
+    grants: HashMap<GrantKey, GrantRecord>,
+    /// `(service, event)` pairs whose daemon fanout state is currently confirmed
+    /// to have zero non-direct (centralized local or network/static) subscribers.
+    /// Absent entries fail-safe to sending `Command::PublishRemaining`.
+    direct_only_events: HashSet<(ServiceId, u16)>,
     /// Flipped false on control disconnect / shutdown so queued FF tasks whose
     /// peer socket already closed still observe control-plane revocation.
     session_authority_gate: Arc<AtomicBool>,
-
     daemon_client: Option<Arc<Client>>,
     daemon_online: bool,
     owner_app: String,
@@ -359,7 +320,7 @@ impl Default for DirectState {
     fn default() -> Self {
         Self {
             grants: HashMap::new(),
-            ff_draining_conns: HashMap::new(),
+            direct_only_events: HashSet::new(),
             session_authority_gate: Arc::new(AtomicBool::new(true)),
             daemon_client: None,
             daemon_online: false,
@@ -389,164 +350,10 @@ impl DirectState {
 }
 
 #[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DetachEnqueueOutcome {
-    Enqueued { spawn_task: bool },
-    Deduplicated,
-    QueueFull,
-}
-
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DetachBatchFinish {
-    Idle,
-    Continue { reset_backoff: bool },
-}
-
-/// Bounded, deduplicated per-session queue of `Command::DirectDetach` retries
-/// after transient control-lane `ResourceExhausted`. Pumped by at most one
-/// background I/O task and cleared immediately on control disconnect or
-/// session rebind.
-///
-/// Tracks `in_flight` keys alongside `pending` so total distinct obligations
-/// never exceed `DIRECT_MAX_PENDING_DETACH_RETRIES` and failed items from an
-/// active batch can always be re-enqueued without silent loss.
-#[cfg(unix)]
-#[derive(Default)]
-pub(super) struct DetachRetryState {
-    pub(super) session_gen: u64,
-    pub(super) pending: HashMap<(GrantKey, u64), (Arc<Client>, Error)>,
-    pub(super) in_flight: HashSet<(GrantKey, u64)>,
-    pub(super) task_running: bool,
-}
-
-#[cfg(unix)]
-pub(super) type DetachRetryEntry = ((GrantKey, u64), (Arc<Client>, Error));
-
-#[cfg(unix)]
-impl DetachRetryState {
-    pub(super) fn distinct_obligations(&self) -> usize {
-        let in_flight_only = self
-            .in_flight
-            .iter()
-            .filter(|k| !self.pending.contains_key(*k))
-            .count();
-        self.pending.len() + in_flight_only
-    }
-
-    fn truncate_reason(mut reason: Error) -> Error {
-        if reason.message.len() > DIRECT_DETACH_RETRY_REASON_MAX_BYTES {
-            let mut end = DIRECT_DETACH_RETRY_REASON_MAX_BYTES;
-            while end > 0 && !reason.message.is_char_boundary(end) {
-                end -= 1;
-            }
-            reason.message.truncate(end);
-        }
-        if reason.message.capacity() > DIRECT_DETACH_RETRY_REASON_MAX_BYTES {
-            reason.message.shrink_to_fit();
-        }
-        reason
-    }
-
-    fn maybe_shrink_idle(&mut self) {
-        if self.pending.is_empty() && self.in_flight.is_empty() {
-            if self.pending.capacity() > DIRECT_DETACH_RETRY_SHRINK_THRESHOLD {
-                self.pending.shrink_to_fit();
-            }
-            if self.in_flight.capacity() > DIRECT_DETACH_RETRY_SHRINK_THRESHOLD {
-                self.in_flight.shrink_to_fit();
-            }
-        }
-    }
-
-    pub(super) fn clear_for_session_change(&mut self) {
-        self.session_gen = self.session_gen.wrapping_add(1);
-        self.pending.clear();
-        self.in_flight.clear();
-        self.maybe_shrink_idle();
-    }
-
-    pub(super) fn enqueue_retry(
-        &mut self,
-        key: GrantKey,
-        generation: u64,
-        client: Arc<Client>,
-        reason: Error,
-    ) -> DetachEnqueueOutcome {
-        let kg = (key, generation);
-        let already_accounted = self.pending.contains_key(&kg) || self.in_flight.contains(&kg);
-        if !already_accounted && self.distinct_obligations() >= DIRECT_MAX_PENDING_DETACH_RETRIES {
-            return DetachEnqueueOutcome::QueueFull;
-        }
-        let reason = Self::truncate_reason(reason);
-        let was_in_pending = self.pending.insert(kg, (client, reason)).is_some();
-        if !self.task_running {
-            self.task_running = true;
-            DetachEnqueueOutcome::Enqueued { spawn_task: true }
-        } else if was_in_pending || self.in_flight.contains(&kg) {
-            DetachEnqueueOutcome::Deduplicated
-        } else {
-            DetachEnqueueOutcome::Enqueued { spawn_task: false }
-        }
-    }
-
-    pub(super) fn take_batch(&mut self) -> Option<(u64, Vec<DetachRetryEntry>)> {
-        if self.pending.is_empty() {
-            self.task_running = false;
-            self.maybe_shrink_idle();
-            return None;
-        }
-        let batch: Vec<_> = self.pending.drain().collect();
-        for &(kg, _) in &batch {
-            self.in_flight.insert(kg);
-        }
-        Some((self.session_gen, batch))
-    }
-
-    pub(super) fn finish_batch(
-        &mut self,
-        batch_gen: u64,
-        attempted_keys: &[(GrantKey, u64)],
-        requeue: Vec<DetachRetryEntry>,
-    ) -> DetachBatchFinish {
-        if self.session_gen == batch_gen {
-            for kg in attempted_keys {
-                self.in_flight.remove(kg);
-            }
-            for (kg, entry) in requeue {
-                // Every key in `requeue` held a reserved slot in `in_flight`, so
-                // re-inserting preserves `distinct_obligations <= DIRECT_MAX_PENDING_DETACH_RETRIES`
-                // without silently dropping any admitted obligation.
-                self.pending.entry(kg).or_insert(entry);
-            }
-            if self.pending.is_empty() {
-                self.task_running = false;
-                self.maybe_shrink_idle();
-                DetachBatchFinish::Idle
-            } else {
-                DetachBatchFinish::Continue {
-                    reset_backoff: false,
-                }
-            }
-        } else if self.pending.is_empty() {
-            self.task_running = false;
-            self.maybe_shrink_idle();
-            DetachBatchFinish::Idle
-        } else {
-            DetachBatchFinish::Continue {
-                reset_backoff: true,
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
 pub(super) struct DirectManager {
     routes: RwLock<HashMap<(u64, u16), CallerRoute>>,
     event_routes: RwLock<HashMap<(u64, u64, u16), CallerRoute>>,
     state: Mutex<DirectState>,
-    detach_retries: Arc<Mutex<DetachRetryState>>,
-    detach_retry_notify: Arc<tokio::sync::Notify>,
     rejections: Arc<RejectionTracker>,
     pub(super) pools: Arc<super::SdkPools>,
 }
@@ -569,32 +376,29 @@ impl DirectManager {
                 owner_session: session.id,
                 owner_generation: session.generation,
                 daemon_online: true,
-
                 ..Default::default()
             }),
-            detach_retries: Arc::new(Mutex::new(DetachRetryState::default())),
-            detach_retry_notify: Arc::new(tokio::sync::Notify::new()),
             rejections: Arc::new(RejectionTracker::new()),
             pools,
         }
     }
 
     pub(super) fn bind_app(&self, client: Arc<Client>) {
-        {
-            let mut state = self.state.lock();
-            state.session_authority_gate.store(false, Ordering::Release);
-            state.session_authority_gate = Arc::new(AtomicBool::new(true));
-            state.owner_boot = client.session().boot;
-            state.owner_session = client.session().id;
-            state.owner_generation = client.session().generation;
-            state.daemon_client = Some(client);
-            state.daemon_online = true;
-        }
-        self.clear_detach_retries();
+        let mut state = self.state.lock();
+        state.session_authority_gate.store(false, Ordering::Release);
+        state.session_authority_gate = Arc::new(AtomicBool::new(true));
+        state.direct_only_events.clear();
+        state.owner_boot = client.session().boot;
+        state.owner_session = client.session().id;
+        state.owner_generation = client.session().generation;
+        state.daemon_client = Some(client);
+        state.daemon_online = true;
     }
+
     pub(super) fn route_status(&self, token_handle: u64, method: u16) -> bool {
         self.routes.read().contains_key(&(token_handle, method))
     }
+
     pub(super) fn event_route_status(
         &self,
         token_handle: u64,
@@ -609,11 +413,9 @@ impl DirectManager {
 
 #[cfg(all(test, unix))]
 impl DirectManager {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn install_test_caller_grant(
         &self,
         key: GrantKey,
-        generation: u64,
         service: ServiceId,
         methods: Vec<u16>,
         token_handle: u64,
@@ -623,13 +425,12 @@ impl DirectManager {
         let route = CallerRoute {
             conn: conn.clone(),
             key,
-            generation,
         };
         {
             let mut state = self.state.lock();
             let mut submit = conn.submit.lock();
             submit.core.install_grant(
-                generation,
+                to_proto_grant_key(key),
                 Some(DirectCallerSlot {
                     key: to_proto_grant_key(key),
                     token_handle: HandleId(token_handle),
@@ -640,7 +441,7 @@ impl DirectManager {
             );
             drop(submit);
             state.grants.insert(
-                (key, generation),
+                key,
                 GrantRecord {
                     subscription: None,
                     role: DirectRole::Caller,
@@ -688,7 +489,6 @@ impl DirectManager {
 #[cfg(all(test, unix))]
 impl DirectReplyTarget {
     pub(super) fn for_test(
-        generation: u64,
         operation_id: u64,
     ) -> (
         Self,
@@ -700,13 +500,49 @@ impl DirectReplyTarget {
         let io = pools.io.handle().unwrap();
         let _enter = io.enter();
         let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let owner_sess = Session {
+            boot: 1,
+            id: 1,
+            generation: 1,
+        };
+        let peer_sess = Session {
+            boot: 1,
+            id: 2,
+            generation: 1,
+        };
+        let key = GrantKey {
+            issuer_boot: 1,
+            grant_id: 1,
+        };
+        let grant = DirectGrant {
+            key,
+            role: DirectRole::Provider,
+            service: someipx_ipc::ServiceKey {
+                domain: "local".into(),
+                service_id: 0x1234,
+                instance_id: 1,
+                major: 1,
+            },
+            minor: 0,
+            methods: vec![1],
+            fire_and_forget: vec![],
+            subscription: None,
+            provider_resource: someipx_ipc::ControlResourceRef {
+                session: owner_sess,
+                handle: 10,
+            },
+            token_resource: someipx_ipc::ControlResourceRef {
+                session: peer_sess,
+                handle: 20,
+            },
+            peer: someipx_ipc::DirectPeerRef {
+                session: peer_sess,
+                application: "caller-test".into(),
+            },
+        };
         let manager = Arc::new(DirectManager::new(
             "provider-test".into(),
-            Session {
-                boot: 1,
-                id: 1,
-                generation: 1,
-            },
+            owner_sess,
             pools,
         ));
         let (conn, rx) = DirectConnection::new(
@@ -714,17 +550,27 @@ impl DirectReplyTarget {
             "provider-test".into(),
             1,
             1,
-            Session {
-                boot: 1,
-                id: 2,
-                generation: 1,
-            },
-            "caller-test".into(),
-            DirectRole::Provider,
+            grant,
             Arc::new(a.into()),
             manager.rejections.clone(),
             Arc::new(AtomicBool::new(true)),
         );
+        conn.submit
+            .lock()
+            .core
+            .install_grant(to_proto_grant_key(key), None);
+        if let Some(provider) = &conn.provider {
+            provider.lock().install_slot(
+                key,
+                ServiceId {
+                    service_id: 0x1234,
+                    instance_id: 1,
+                    major: 1,
+                    minor: 0,
+                },
+                &[1].into_iter().collect(),
+            );
+        }
         let writer_conn = conn.clone();
         let writer_out = conn.output.clone();
         let mut stop = conn.stop.subscribe();
@@ -750,8 +596,10 @@ impl DirectReplyTarget {
         });
         let target = Self {
             conn: conn.clone(),
-            generation,
+            key,
             operation_id,
+            deadline: LocalDeadline::from_timeout(Duration::from_secs(60))
+                .expect("local clock available"),
         };
         (target, b, conn, manager)
     }
@@ -766,6 +614,10 @@ impl DirectReplyTarget {
             .try_acquire_many_owned(bytes)
             .unwrap()
     }
+
+    pub(super) fn set_deadline_for_test(&mut self, deadline: LocalDeadline) {
+        self.deadline = deadline;
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -773,17 +625,13 @@ impl DirectConnection {
     pub(in crate::engine::application) fn io_handle_for_test(&self) -> tokio::runtime::Handle {
         self.manager.upgrade().unwrap().pools.io.handle().unwrap()
     }
+
     pub(super) fn is_closed_for_test(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub(super) fn deliver_reply_ack_for_test(
-        &self,
-        generation: u64,
-        op_id: u64,
-        status: ReplyAckStatus,
-    ) {
-        self.handle_reply_ack(generation, op_id, status);
+    pub(super) fn cancel_for_test(&self, op_id: u64) {
+        self.handle_cancel(op_id);
     }
 }
 

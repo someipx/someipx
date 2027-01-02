@@ -23,7 +23,7 @@ async fn tcp_short_reads_rearm_and_shutdown_interrupts_a_partial_frame() {
             tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
         let mut client = client.unwrap();
         let (stream, peer) = server.unwrap();
-        let reader = Reader::Tcp(Rc::new(stream), peer);
+        let reader = Reader::tcp(Rc::new(stream), peer);
         let service: EffectiveProvidedService = serde_json::from_value(serde_json::json!({
             "domain":"short", "service_id":4660, "instance_id":1, "major":1
         }))
@@ -174,7 +174,8 @@ async fn tp_separation_spaces_consecutive_segments_and_honors_binding_invalidati
         datagram_budget: 36,
     };
     let message = notification(vec![0x5a; 64]); // 4 TP segments of 16 bytes each
-    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
+    let binding = Binding::from_fn(|| true);
+    let (writer, queue) = Writer::channel(binding.clone());
     encode_send(
         &writer,
         &message,
@@ -186,14 +187,14 @@ async fn tp_separation_spaces_consecutive_segments_and_honors_binding_invalidati
         WriteScope::Protocol,
     )
     .unwrap();
+    let active = writer.active.clone();
+    drop(writer);
     let output = RecordedDatagrams {
         messages: RefCell::new(Vec::new()),
         limit: 16,
     };
     let start = tokio::time::Instant::now();
-    write_datagram_job(&output, &mut queue.recv().await.unwrap(), &mut Vec::new())
-        .await
-        .unwrap();
+    datagram_writer(&output, queue, active, binding, false).await;
     let elapsed = start.elapsed();
     assert_eq!(output.messages.borrow().len(), 4);
     assert!(
@@ -605,12 +606,9 @@ async fn pending_datagram_write_multi_participant_survival_and_tp_dtls_semantics
             let target = rx_sock.local_addr().unwrap();
 
             let make_participant = |flag: &LivenessFlag, fail_count: &Rc<Cell<usize>>| {
-                let flag_valid = flag.clone();
-                let fail_count = Rc::clone(fail_count);
-                NotificationFailure {
-                    valid: Rc::new(move || flag_valid.is_alive()),
-                    fail: Rc::new(move || fail_count.set(fail_count.get() + 1)),
-                    signals: vec![flag.notifier()],
+                NotificationParticipant::Test {
+                    flag: Some(flag.clone()),
+                    fail_count: Rc::clone(fail_count),
                 }
             };
 
@@ -812,40 +810,4 @@ async fn pending_datagram_write_multi_participant_survival_and_tp_dtls_semantics
             assert_eq!(writer.queued_bytes_for_test(), 0);
         })
         .await;
-}
-
-#[tokio::test]
-async fn writer_history_domain_byte_limit_wakes_retiring_connection() {
-    let (writer, _rx) = Writer::channel_for_test();
-    let key = (
-        ServiceKey {
-            domain: "x".repeat(MAX_SUPERSEDED_DOMAIN_BYTES),
-            service_id: 1,
-            instance_id: 1,
-            major: 1,
-        },
-        "127.0.0.1:30501".parse().unwrap(),
-        Transport::Tcp,
-    );
-    let signal = writer.active.notifier();
-    let retired = signal.notified();
-    writer.superseded.borrow_mut().mark_superseded(&key);
-    writer.superseded.borrow_mut().mark_superseded(&key);
-    assert!(writer.ready());
-    assert_eq!(writer.superseded_len_for_test(), 1);
-    let mut next = key;
-    next.0.domain = "a".to_owned();
-    writer.superseded.borrow_mut().mark_superseded(&next);
-    assert!(!writer.ready());
-    tokio::time::timeout(std::time::Duration::from_secs(1), retired)
-        .await
-        .unwrap();
-    assert_eq!(
-        writer.superseded_storage_for_test().1,
-        MAX_SUPERSEDED_DOMAIN_BYTES
-    );
-    eprintln!(
-        "superseded key size={}",
-        std::mem::size_of::<SupersededKey>()
-    );
 }

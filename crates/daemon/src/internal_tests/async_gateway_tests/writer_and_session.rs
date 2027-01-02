@@ -139,7 +139,7 @@ async fn idle_tcp_reply_preserves_order_and_enqueues_partial_tail() {
     local
         .run_until(async move {
             let drain = tokio::task::spawn_local(stream_writer(
-                RcTcpWrite(writer_stream),
+                RcTcpStream(writer_stream),
                 queue,
                 write_active,
                 false,
@@ -279,7 +279,11 @@ async fn udp_async_send_failures_log_only_metadata_without_readiness_error_storm
         let (writer, queue) = Writer::channel(Binding::from_fn(|| true));
         writer
             .send(
-                vec![b"private-payload-must-not-be-logged".to_vec()],
+                vec![
+                    notification(b"private-payload-must-not-be-logged".to_vec())
+                        .encode()
+                        .unwrap(),
+                ],
                 target,
                 WriteScope::Protocol,
             )
@@ -446,6 +450,8 @@ async fn udp_send_failure_is_registration_scoped_and_keeps_other_targets_writabl
         let sent = output.sent.borrow();
         let expected_targets = if expected == 1 {
             vec![same_target, other_target]
+        } else if kind == io::ErrorKind::Interrupted {
+            vec![same_target, same_target, same_target, other_target]
         } else {
             vec![same_target, same_target, other_target]
         };
@@ -484,14 +490,7 @@ async fn multicast_keeps_live_static_participant_after_dynamic_registration_expi
         Duration::ZERO,
         WriteScope::Publication(
             validity,
-            vec![
-                counted_failure(&expired),
-                NotificationFailure {
-                    valid: Rc::new(|| true),
-                    fail: Rc::new(|| {}),
-                    signals: Vec::new(),
-                },
-            ],
+            vec![counted_failure(&expired), NotificationParticipant::Static],
         ),
     )
     .unwrap();

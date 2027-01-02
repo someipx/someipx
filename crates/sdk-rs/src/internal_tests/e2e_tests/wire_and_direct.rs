@@ -435,7 +435,6 @@ fn direct_socketpair_carries_e2e_rr_ff_and_detects_tampering() {
         )
         .unwrap();
         let req_msg = DirectMessage::Request {
-            generation: 1,
             operation_id: 42,
             method: 1,
             flags: if prefix.is_some() {
@@ -448,8 +447,8 @@ fn direct_socketpair_carries_e2e_rr_ff_and_detects_tampering() {
             payload: wire_req,
         };
         let (head, payload_bytes) = encode_direct_frame(&req_msg, 64 * 1024).unwrap();
-        // Header = 16B outer + 28B request base (+8B only when Ordinary Profile).
-        assert_eq!(head.as_slice().len(), if is_method { 44 } else { 52 });
+        // Header = 16B outer + 20B request base (+8B only when Ordinary Profile).
+        assert_eq!(head.as_slice().len(), if is_method { 36 } else { 44 });
         tx_sock.write_all(head.as_slice()).unwrap();
         tx_sock.write_all(&payload_bytes).unwrap();
 
@@ -490,7 +489,6 @@ fn direct_socketpair_carries_e2e_rr_ff_and_detects_tampering() {
             .unwrap()
             .protect(MethodResponse::response(crate::ReturnCode::Ok, delivered));
         let rep_msg = DirectMessage::Reply {
-            generation: 1,
             operation_id: 42,
             flags: if reply.wire_prefix.is_some() {
                 FLAG_WIRE_PREFIX
@@ -546,7 +544,6 @@ fn direct_socketpair_carries_e2e_rr_ff_and_detects_tampering() {
         .unwrap();
         assert!(ff_check.is_none());
         let ff_msg = DirectMessage::Request {
-            generation: 1,
             operation_id: 43,
             method: 2,
             flags: FLAG_ONE_WAY

@@ -30,11 +30,9 @@ def check_resource_bounds(snapshot):
     capacity = snapshot['capacity']
     assert snapshot['applications'] <= capacity['sessions_total_including_internal']
     assert capacity['centralized_calls_bytes_used'] <= capacity['centralized_calls_bytes_limit']
-    assert capacity['registry_bytes_used'] <= capacity['registry_bytes_limit']
+    assert capacity['registrations_used'] <= capacity['registrations_limit']
     c = snapshot['connections']
-    assert max(c['tracked_metadata_bytes'], c['fault_metadata_bytes']) <= c['metadata_budget_bytes']
     m = c['metrics']
-    assert m['omitted_registrations'] == 0
     assert m['registered_objects'] - m['released_objects'] == c['active_count']
 
 

@@ -1,8 +1,8 @@
 use super::super::*;
 use crate::id::{
     EventgroupDemandPeriod, HandleId, LocalOfferPeriod, ProvidePeriod, ProviderRegistration,
-    ProviderTransport, PublicationOrigin, RemoteInterestPeriod, SdSubscriptionAttempt,
-    SdSubscriptionGeneration, ServiceKey, SubscriptionPeriod,
+    ProviderTransport, PublicationOrigin, RemoteInterestPeriod, SdAttemptId, ServiceKey,
+    SubscriptionPeriod,
 };
 use crate::sd::{
     SdSubscriptionAttemptState, SubscriptionRejection, SubscriptionState as SdSubscriptionState,
@@ -111,9 +111,9 @@ fn pending_sample_is_bound_to_admission_consumers_and_never_reaches_successors_o
     ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(10),
+        SdAttemptId(10),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(10),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -151,8 +151,7 @@ fn pending_sample_is_bound_to_admission_consumers_and_never_reaches_successors_o
     assert!(ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(10),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(10),
         SdSubscriptionState::Active,
         &live_2,
         &mut actions,
@@ -182,9 +181,9 @@ fn pending_sample_is_bound_to_admission_consumers_and_never_reaches_successors_o
     ledger2.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(20),
+        SdAttemptId(20),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(20),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -192,9 +191,9 @@ fn pending_sample_is_bound_to_admission_consumers_and_never_reaches_successors_o
     ledger2.bind_dynamic_group(
         2,
         EventgroupDemandPeriod(2),
-        SdSubscriptionGeneration(21),
+        SdAttemptId(21),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(21),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -208,8 +207,7 @@ fn pending_sample_is_bound_to_admission_consumers_and_never_reaches_successors_o
     ledger2.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(20),
-        SdSubscriptionAttempt(2),
+        SdAttemptId(22),
         SdSubscriptionState::Rejected(SubscriptionRejection::PeerNack),
         &live_a,
         &mut actions,
@@ -223,8 +221,7 @@ fn pending_sample_is_bound_to_admission_consumers_and_never_reaches_successors_o
     ledger2.on_sd_subscription_state(
         &members,
         2,
-        SdSubscriptionGeneration(21),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(21),
         SdSubscriptionState::Active,
         &live_b,
         &mut actions,
@@ -275,13 +272,13 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
         &live,
         &mut actions,
     );
-    // Bind G1 (gen=10, attempt=1, pre_ack_eligible=true) and G2 (gen=20, attempt=1, pre_ack_eligible=true).
+    // Bind G1 (attempt=10, pre_ack_eligible=true) and G2 (attempt=20, pre_ack_eligible=true).
     ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(10),
+        SdAttemptId(10),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(10),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -289,28 +286,28 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
     ledger.bind_dynamic_group(
         2,
         EventgroupDemandPeriod(2),
-        SdSubscriptionGeneration(20),
+        SdAttemptId(20),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(20),
             pre_ack_eligible: true,
         }),
         &mut actions,
     );
 
-    // Path A: Both 0x8001 (G1 only) and 0x8002 (G1 & G2) are admitted on attempt 1.
+    // Path A: Both 0x8001 (G1 only) and 0x8002 (G1 & G2) are admitted on attempt 10/20.
     actions.clear();
     ledger.on_notification(MonoTime::ZERO, &members[0], 5, &consumers, &mut actions);
     ledger.on_notification(MonoTime::ZERO, &members[1], 5, &consumers, &mut actions);
     assert_eq!(ledger.pending_sample_count(), 2);
 
-    // New Offer replaces G1 attempt 1 -> attempt 2 (pre_ack_eligible=false).
+    // New Offer replaces G1 attempt 10 -> attempt 11 (pre_ack_eligible=false).
     // sync_group_attempt MUST drop 0x8001 immediately while preserving 0x8002 (still covered by G2)!
     actions.clear();
     ledger.sync_group_attempt(
         1,
-        SdSubscriptionGeneration(10),
+        SdAttemptId(10),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(2),
+            attempt: SdAttemptId(11),
             pre_ack_eligible: false,
         }),
         &mut actions,
@@ -323,17 +320,17 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
     );
     assert_eq!(ledger.pending_sample_count(), 1);
 
-    // Sample before attempt 2 completes wire send -> dropped.
+    // Sample before attempt 11 completes wire send -> dropped.
     actions.clear();
     ledger.on_notification(MonoTime::ZERO, &members[0], 5, &consumers, &mut actions);
     assert!(actions.is_empty());
 
-    // Attempt 2 completes wire send -> VALID sample admitted and flushed on attempt 2 ACK!
+    // Attempt 11 completes wire send -> VALID sample admitted and flushed on attempt 11 ACK!
     ledger.sync_group_attempt(
         1,
-        SdSubscriptionGeneration(10),
+        SdAttemptId(10),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(2),
+            attempt: SdAttemptId(11),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -348,8 +345,7 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
     assert!(ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(10),
-        SdSubscriptionAttempt(2),
+        SdAttemptId(11),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -361,13 +357,12 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
             ..
         }
     )));
-    // 0x8002 was NOT flushed by G1 attempt 2 ACK, and still flushes on G2 attempt 1 ACK!
+    // 0x8002 was NOT flushed by G1 attempt 11 ACK, and still flushes on G2 attempt 20 ACK!
     actions.clear();
     assert!(ledger.on_sd_subscription_state(
         &members,
         2,
-        SdSubscriptionGeneration(20),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(20),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -380,7 +375,7 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
         }
     )));
 
-    // Path B: Active(attempt=2) arrives BEFORE sync_group_attempt ran after an Offer replacement.
+    // Path B: Active(attempt=31) arrives BEFORE sync_group_attempt ran after an Offer replacement.
     let mut ledger_b =
         ConsumerGroupLedger::new(RemoteInterestPeriod(2), SubscriptionPeriod(2), false, 65536);
     ledger_b.sync_groups_and_events(
@@ -394,9 +389,9 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
     ledger_b.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(30),
+        SdAttemptId(30),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(30),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -405,13 +400,12 @@ fn superseded_attempt_pending_sample_is_dropped_and_never_flushed_by_replacement
     ledger_b.on_notification(MonoTime::ZERO, &members[0], 5, &consumers, &mut actions);
     assert_eq!(ledger_b.pending_sample_count(), 1);
 
-    // Replacement attempt 2 ACK arrives directly -> MUST drop attempt 1 sample, NEVER flush it!
+    // Replacement attempt 31 ACK arrives directly -> MUST drop attempt 30 sample, NEVER flush it!
     actions.clear();
     assert!(ledger_b.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(30),
-        SdSubscriptionAttempt(2),
+        SdAttemptId(31),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -468,9 +462,9 @@ fn project_consumers_reactivates_recovered_event_on_existing_multi_event_handle(
     ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(1),
+        SdAttemptId(1),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(1),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -478,9 +472,9 @@ fn project_consumers_reactivates_recovered_event_on_existing_multi_event_handle(
     ledger.bind_dynamic_group(
         2,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(2),
+        SdAttemptId(2),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(2),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -488,8 +482,7 @@ fn project_consumers_reactivates_recovered_event_on_existing_multi_event_handle(
     assert!(ledger.on_sd_subscription_state(
         &members_initial,
         1,
-        SdSubscriptionGeneration(1),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(1),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -497,8 +490,7 @@ fn project_consumers_reactivates_recovered_event_on_existing_multi_event_handle(
     assert!(ledger.on_sd_subscription_state(
         &members_initial,
         2,
-        SdSubscriptionGeneration(2),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(2),
         SdSubscriptionState::Active,
         &live,
         &mut actions,
@@ -566,9 +558,9 @@ fn b1_subscription_cache_32_pending_2mib_static_8mib_dynamic_and_recovery() {
     dyn_ledger.bind_dynamic_group(
         1,
         EventgroupDemandPeriod(1),
-        SdSubscriptionGeneration(1),
+        SdAttemptId(1),
         Some(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(1),
+            attempt: SdAttemptId(1),
             pre_ack_eligible: true,
         }),
         &mut actions,
@@ -627,8 +619,7 @@ fn b1_subscription_cache_32_pending_2mib_static_8mib_dynamic_and_recovery() {
     assert!(dyn_ledger.on_sd_subscription_state(
         &members,
         1,
-        SdSubscriptionGeneration(1),
-        SdSubscriptionAttempt(1),
+        SdAttemptId(1),
         SdSubscriptionState::Active,
         &live,
         &mut actions,

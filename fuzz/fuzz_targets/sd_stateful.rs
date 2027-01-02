@@ -8,9 +8,7 @@
 //! non-eviction, outbound `Session ID` monotonicity, and exact TTL cleanup.
 
 use libfuzzer_sys::fuzz_target;
-use someipx_protocol::id::{
-    AssociationGeneration, AssociationKey, ProviderTransport, ServiceKey, TransmitId,
-};
+use someipx_protocol::id::{AssociationGeneration, AssociationKey, ProviderTransport, ServiceKey};
 use someipx_protocol::sd::{
     DelaySampler, FindTiming, OfferConfig, OfferTiming, SdDatagram, SdError, SdEvent, SdMachine,
     TransmitCommit, TransmitErrorKind, TransmitOutcome,
@@ -118,17 +116,17 @@ fn flush_and_verify_sessions(
     machine: &mut SdMachine,
     now: MonoTime,
     expected_sessions: &mut BTreeMap<SocketAddr, SessionSeq>,
-    last_tx: &mut Option<TransmitId>,
 ) {
-    while let Ok(Some(attempt)) = machine.prepare_transmit(now) {
-        let target = attempt.target;
-        let raw = attempt.bytes;
-        let id = attempt.id;
-        let commit = machine
-            .complete_transmit(id, TransmitOutcome::Sent, now)
-            .unwrap();
+    loop {
+        let mut captured = None;
+        let Ok(Some(commit)) = machine.flush_next(now, |target, bytes| {
+            captured = Some((target, bytes.to_vec()));
+            TransmitOutcome::Sent
+        }) else {
+            break;
+        };
         assert_eq!(commit, TransmitCommit::Sent);
-        *last_tx = Some(id);
+        let (target, raw) = captured.unwrap();
         let msg = Message::decode(&raw, raw.len().max(1400), Default::default())
             .expect("outbound SD datagram must decode");
         let pkt = Packet::decode(&msg, 256, 256).expect("outbound SD packet must decode");
@@ -223,7 +221,7 @@ fuzz_target!(|data: &[u8]| {
     let mut tracked_queries: BTreeSet<(u16, u16, u8, u32)> = BTreeSet::new();
     let mut known_remotes: BTreeSet<ServiceKey> = BTreeSet::new();
     let mut local_offered: BTreeSet<ServiceKey> = BTreeSet::new();
-    let mut last_tx: Option<TransmitId> = None;
+    let mut active_assocs: BTreeMap<AssociationKey, AssociationGeneration> = BTreeMap::new();
     let mut attacker_seq = 5_000u32;
     let mut assoc_gen_seq = 1u64;
 
@@ -254,7 +252,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(machine.has_peer(*addr));
         protected_peers.insert(*addr);
     }
-    flush_and_verify_sessions(&mut machine, clock.now(), &mut expected_outbound, &mut last_tx);
+    flush_and_verify_sessions(&mut machine, clock.now(), &mut expected_outbound);
     while machine.next_event().is_some() {}
 
     let mut cursor = ByteCursor::new(&data[4..]);
@@ -303,10 +301,7 @@ fuzz_target!(|data: &[u8]| {
                 let svc = remote_services[usize::from(cursor.next_u8() % 4)];
                 let q = (svc.service, svc.instance, svc.major, 1u32);
                 if !tracked_queries.contains(&q) {
-                    if machine
-                        .find(now, q.0, q.1, q.2, q.3, &mut sampler)
-                        .is_ok()
-                    {
+                    if machine.find(now, q.0, q.1, q.2, q.3, &mut sampler).is_ok() {
                         tracked_queries.insert(q);
                     }
                 } else if cursor.next_u8() & 1 == 0 {
@@ -576,28 +571,13 @@ fuzz_target!(|data: &[u8]| {
                 deliver_datagram(&mut machine, now, &mut sampler, raw, source, dst);
             }
             10 => {
-                // Exercise blocked/failed/duplicate transmit outcomes directly on SdMachine.
-                if let Ok(Some(attempt)) = machine.prepare_transmit(now) {
-                    let outcome = if cursor.next_u8() & 1 == 0 {
-                        TransmitOutcome::WouldBlock
-                    } else {
-                        TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable)
-                    };
-                    let _ = machine.complete_transmit(attempt.id, outcome, now);
-                    assert_eq!(
-                        machine
-                            .complete_transmit(attempt.id, TransmitOutcome::Sent, now)
-                            .unwrap(),
-                        TransmitCommit::IgnoredStale
-                    );
-                } else if let Some(stale) = last_tx {
-                    assert_eq!(
-                        machine
-                            .complete_transmit(stale, TransmitOutcome::Sent, now)
-                            .unwrap(),
-                        TransmitCommit::IgnoredStale
-                    );
-                }
+                // Exercise blocked/failed transmit outcomes directly on SdMachine.
+                let outcome = if cursor.next_u8() & 1 == 0 {
+                    TransmitOutcome::WouldBlock
+                } else {
+                    TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable)
+                };
+                let _ = machine.flush_next(now, |_, _| outcome);
             }
             11 => {
                 // Exercise explicit association generation + consumer wanted readiness transitions.
@@ -610,10 +590,11 @@ fuzz_target!(|data: &[u8]| {
                 };
                 if cursor.next_u8() & 1 == 0 {
                     assoc_gen_seq += 1;
-                    machine.set_provider_association(key, Some(AssociationGeneration(assoc_gen_seq)));
+                    active_assocs.insert(key, AssociationGeneration(assoc_gen_seq));
                 } else {
-                    machine.set_provider_association(key, None);
+                    active_assocs.remove(&key);
                 }
+                machine.sync_provider_associations(active_assocs.clone());
                 let r_svc = remote_services[usize::from(cursor.next_u8() % 4)];
                 let group = 1 + u16::from(cursor.next_u8() & 1);
                 machine.set_wanted_readiness(r_svc, group, cursor.next_u8() & 1 == 0);
@@ -634,7 +615,7 @@ fuzz_target!(|data: &[u8]| {
             }
             let now = clock.now();
             let _ = machine.tick(now, &mut sampler);
-            flush_and_verify_sessions(&mut machine, now, &mut expected_outbound, &mut last_tx);
+            flush_and_verify_sessions(&mut machine, now, &mut expected_outbound);
             if machine.inspect(now).queued_events == 0 {
                 break;
             }
@@ -672,7 +653,7 @@ fuzz_target!(|data: &[u8]| {
         clock.advance(MonoDuration::saturating_from_millis(20_000_000_000));
         let now = clock.now();
         let _ = machine.tick(now, &mut sampler);
-        flush_and_verify_sessions(&mut machine, now, &mut expected_outbound, &mut last_tx);
+        flush_and_verify_sessions(&mut machine, now, &mut expected_outbound);
         while machine.next_event().is_some() {}
     }
 

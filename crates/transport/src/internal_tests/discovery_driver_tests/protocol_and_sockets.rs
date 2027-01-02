@@ -397,16 +397,13 @@ fn multicast_offer_and_find_use_the_source_sd_port_while_find_reply_is_unicast()
 async fn driver_sync_hook_drains_and_downgrades_queued_ack_on_association_loss() {
     let (mut driver, failures, peer) = fault_driver(32);
     driver.enable_async().unwrap();
-    driver.set_offered_group_specs(
-        key(),
-        BTreeMap::from([(
-            1,
-            OfferedGroupSpec {
-                transports: BTreeSet::from([ProviderTransport::Tcp]),
-                has_udp_field: false,
-            },
-        )]),
-    );
+    driver.sync_offered_group_specs(BTreeMap::from([(
+        (key(), 1),
+        OfferedGroupSpec {
+            transports: BTreeSet::from([ProviderTransport::Tcp]),
+            has_udp_field: false,
+        },
+    )]));
     let assoc_peer: SocketAddr = "127.0.0.1:30501".parse().unwrap();
     let assoc_key = AssociationKey {
         service: key(),
@@ -423,17 +420,21 @@ async fn driver_sync_hook_drains_and_downgrades_queued_ack_on_association_loss()
         fn sync_before_apply(&mut self, machine: &mut SdMachine, message: &DecodedSdMessage) {
             if !message.subscribe_services().is_empty() {
                 self.applied += 1;
-                machine.set_provider_association(
-                    self.assoc_key,
-                    self.alive.then_some(AssociationGeneration(1)),
-                );
+                let assocs = if self.alive {
+                    BTreeMap::from([(self.assoc_key, AssociationGeneration(1))])
+                } else {
+                    BTreeMap::new()
+                };
+                machine.sync_provider_associations(assocs);
             }
         }
         fn sync_before_transmit(&mut self, machine: &mut SdMachine) {
-            machine.set_provider_association(
-                self.assoc_key,
-                self.alive.then_some(AssociationGeneration(1)),
-            );
+            let assocs = if self.alive {
+                BTreeMap::from([(self.assoc_key, AssociationGeneration(1))])
+            } else {
+                BTreeMap::new()
+            };
+            machine.sync_provider_associations(assocs);
         }
     }
 

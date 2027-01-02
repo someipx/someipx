@@ -1,6 +1,6 @@
 use super::super::*;
 use super::*;
-use crate::id::{AssociationGeneration, AssociationKey, ProviderTransport, TransmitId};
+use crate::id::{AssociationGeneration, AssociationKey, ProviderTransport};
 use crate::time::MonoDuration;
 use someipx_wire::sd::{Entry, MAX_TTL, OptionValue, Packet, entry_type};
 use std::collections::{BTreeMap, BTreeSet};
@@ -166,128 +166,93 @@ fn single_session_sequence_would_block_failure_success_duplicate_and_wrap() {
     .unwrap();
     assert_eq!(m.outbound.len(), 2);
 
-    // Prepare #1 (session 65535, reboot=true). While in-flight, second packet for peer_a is blocked!
-    let a1 = m.prepare_transmit(ms(0)).unwrap().unwrap();
+    // WouldBlock preserves Session ID (65535, reboot=true) and obligation.
+    let (a1, c1) = flush_one(&mut m, ms(0), TransmitOutcome::WouldBlock)
+        .unwrap()
+        .unwrap();
     assert_eq!(a1.session_id, u16::MAX);
     assert!(a1.reboot);
-    assert!(
-        m.prepare_transmit(ms(0)).unwrap().is_none(),
-        "at most one unconfirmed write attempt per Session sequence"
-    );
-
-    // WouldBlock preserves Session ID and obligation.
-    assert_eq!(
-        m.complete_transmit(a1.id, TransmitOutcome::WouldBlock, ms(0))
-            .unwrap(),
-        TransmitCommit::Deferred
-    );
+    assert_eq!(c1, TransmitCommit::Deferred);
     assert_eq!(m.outbound_session(peer_a()), Some((u16::MAX, true)));
 
     // Hard IO failure backs off reply without consuming Session ID.
-    let a2 = m.prepare_transmit(ms(1)).unwrap().unwrap();
-    assert_ne!(a2.id, a1.id);
+    let (a2, c2) = flush_one(
+        &mut m,
+        ms(1),
+        TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(a2.session_id, u16::MAX);
-    assert_eq!(
-        m.complete_transmit(
-            a2.id,
-            TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable),
-            ms(1)
-        )
-        .unwrap(),
-        TransmitCommit::ReplyBackedOff
-    );
+    assert_eq!(c2, TransmitCommit::ReplyBackedOff);
     assert_eq!(m.outbound_session(peer_a()), Some((u16::MAX, true)));
     // Still in 50ms backoff at t=50ms.
-    assert!(m.prepare_transmit(ms(50)).unwrap().is_none());
+    assert!(
+        m.flush_next(ms(50), |_, _| TransmitOutcome::Sent)
+            .unwrap()
+            .is_none()
+    );
 
     // Succeeds at t=51ms: advances 65535 -> 1 and clears reboot to false!
-    let a3 = m.prepare_transmit(ms(51)).unwrap().unwrap();
+    let (a3, c3) = flush_one(&mut m, ms(51), TransmitOutcome::Sent)
+        .unwrap()
+        .unwrap();
     assert_eq!(a3.session_id, u16::MAX);
     assert!(a3.reboot);
-    assert_eq!(
-        m.complete_transmit(a3.id, TransmitOutcome::Sent, ms(51))
-            .unwrap(),
-        TransmitCommit::Sent
-    );
-    assert_eq!(m.outbound_session(peer_a()), Some((1, false)));
-
-    // Duplicate Sent completion for a3 AND stale Sent completion for a1/a2 MUST be no-ops!
-    for stale in [a1.id, a2.id, a3.id, TransmitId::new(9999)] {
-        assert_eq!(
-            m.complete_transmit(stale, TransmitOutcome::Sent, ms(51))
-                .unwrap(),
-            TransmitCommit::IgnoredStale
-        );
-    }
+    assert_eq!(c3, TransmitCommit::Sent);
     assert_eq!(m.outbound_session(peer_a()), Some((1, false)));
 
     // Second packet now sends with session=1, reboot=false.
-    let b1 = m.prepare_transmit(ms(51)).unwrap().unwrap();
+    let (b1, cb1) = flush_one(&mut m, ms(51), TransmitOutcome::Sent)
+        .unwrap()
+        .unwrap();
     assert_eq!(b1.session_id, 1);
     assert!(!b1.reboot);
-    assert_eq!(
-        m.complete_transmit(b1.id, TransmitOutcome::Sent, ms(51))
-            .unwrap(),
-        TransmitCommit::Sent
-    );
+    assert_eq!(cb1, TransmitCommit::Sent);
     assert_eq!(m.outbound_session(peer_a()), Some((2, false)));
 
-    // 2. Multicast session sequence: WouldBlock, Failed, Sent, Duplicate, and wrap 65535 -> 1!
+    // 2. Multicast session sequence: WouldBlock, Failed, Sent, and wrap 65535 -> 1!
     let mut m2 = make_provided_machine(32);
     m2.multicast_session.next = u16::MAX;
     m2.tick(ms(0), &mut sampler).unwrap();
-    let mc1 = m2.prepare_transmit(ms(0)).unwrap().unwrap();
+    let (mc1, cmc1) = flush_one(&mut m2, ms(0), TransmitOutcome::WouldBlock)
+        .unwrap()
+        .unwrap();
     assert_eq!(mc1.target, mcast_addr());
     assert_eq!(mc1.session_id, u16::MAX);
     assert!(mc1.reboot);
-    assert_eq!(
-        m2.complete_transmit(mc1.id, TransmitOutcome::WouldBlock, ms(0))
-            .unwrap(),
-        TransmitCommit::Deferred
-    );
+    assert_eq!(cmc1, TransmitCommit::Deferred);
     assert_eq!(m2.outbound_session(mcast_addr()), Some((u16::MAX, true)));
 
-    let mc2 = m2.prepare_transmit(ms(1)).unwrap().unwrap();
-    assert_eq!(
-        m2.complete_transmit(
-            mc2.id,
-            TransmitOutcome::Failed(TransmitErrorKind::PermissionDenied),
-            ms(1)
-        )
-        .unwrap(),
-        TransmitCommit::Dropped
-    );
+    let (_, cmc2) = flush_one(
+        &mut m2,
+        ms(1),
+        TransmitOutcome::Failed(TransmitErrorKind::PermissionDenied),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cmc2, TransmitCommit::Dropped);
     assert_eq!(m2.outbound_session(mcast_addr()), Some((u16::MAX, true)));
     assert!(m2.offered[&key()].schedule.in_initial_wait());
 
     // Scheduled Offer retries after 50ms backoff at t=51ms and wraps 65535 -> 1, reboot -> false.
     m2.tick(ms(51), &mut sampler).unwrap();
-    let mc3 = m2.prepare_transmit(ms(51)).unwrap().unwrap();
+    let (mc3, cmc3) = flush_one(&mut m2, ms(51), TransmitOutcome::Sent)
+        .unwrap()
+        .unwrap();
     assert_eq!(mc3.session_id, u16::MAX);
     assert!(mc3.reboot);
-    assert_eq!(
-        m2.complete_transmit(mc3.id, TransmitOutcome::Sent, ms(51))
-            .unwrap(),
-        TransmitCommit::Sent
-    );
-    assert_eq!(m2.outbound_session(mcast_addr()), Some((1, false)));
-    assert_eq!(
-        m2.complete_transmit(mc3.id, TransmitOutcome::Sent, ms(51))
-            .unwrap(),
-        TransmitCommit::IgnoredStale
-    );
+    assert_eq!(cmc3, TransmitCommit::Sent);
     assert_eq!(m2.outbound_session(mcast_addr()), Some((1, false)));
 
     // Next cyclic Offer at 1051ms carries session=1, reboot=false.
     m2.tick(ms(1051), &mut sampler).unwrap();
-    let mc4 = m2.prepare_transmit(ms(1051)).unwrap().unwrap();
+    let (mc4, cmc4) = flush_one(&mut m2, ms(1051), TransmitOutcome::Sent)
+        .unwrap()
+        .unwrap();
     assert_eq!(mc4.session_id, 1);
     assert!(!mc4.reboot);
-    assert_eq!(
-        m2.complete_transmit(mc4.id, TransmitOutcome::Sent, ms(1051))
-            .unwrap(),
-        TransmitCommit::Sent
-    );
+    assert_eq!(cmc4, TransmitCommit::Sent);
     assert_eq!(m2.outbound_session(mcast_addr()), Some((2, false)));
 }
 
@@ -303,39 +268,33 @@ fn peer_a_reply_failure_does_not_block_peer_b_and_preserves_order() {
         .unwrap();
 
     // Peer A's admitted reply fails with NetworkUnreachable -> backed off.
-    let a = m.prepare_transmit(ms(0)).unwrap().unwrap();
+    let (a, ca) = flush_one(
+        &mut m,
+        ms(0),
+        TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(a.target, peer_a());
-    assert_eq!(
-        m.complete_transmit(
-            a.id,
-            TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable),
-            ms(0)
-        )
-        .unwrap(),
-        TransmitCommit::ReplyBackedOff
-    );
+    assert_eq!(ca, TransmitCommit::ReplyBackedOff);
     assert_eq!(m.outbound_session(peer_a()), Some((1, true)));
 
     // Peer B proceeds immediately while peer A is backing off!
-    let b1 = m.prepare_transmit(ms(0)).unwrap().unwrap();
+    let (b1, cb1) = flush_one(&mut m, ms(0), TransmitOutcome::Sent)
+        .unwrap()
+        .unwrap();
     assert_eq!(b1.target, peer_b());
     assert_eq!(b1.session_id, 1);
-    assert_eq!(
-        m.complete_transmit(b1.id, TransmitOutcome::Sent, ms(0))
-            .unwrap(),
-        TransmitCommit::Sent
-    );
+    assert_eq!(cb1, TransmitCommit::Sent);
 
     // Another Subscribe from peer B succeeds with session 2 while A's reply stays owed.
     deliver_packet(&mut m, ms(10), subscribe_pkt(peer_b()), peer_b(), 1, false).unwrap();
-    let b2 = m.prepare_transmit(ms(10)).unwrap().unwrap();
+    let (b2, cb2) = flush_one(&mut m, ms(10), TransmitOutcome::Sent)
+        .unwrap()
+        .unwrap();
     assert_eq!(b2.target, peer_b());
     assert_eq!(b2.session_id, 2);
-    assert_eq!(
-        m.complete_transmit(b2.id, TransmitOutcome::Sent, ms(10))
-            .unwrap(),
-        TransmitCommit::Sent
-    );
+    assert_eq!(cb2, TransmitCommit::Sent);
     assert_eq!(m.status().pending_replies, 1);
 
     // Queue a second reply to A (distinct counter 4) while A is still backed off.
@@ -390,11 +349,10 @@ fn blocked_ack_with_stop_or_expiry_and_resubscribe_never_confirms_replacement_or
         assert!(m.provider_subscription_active(t2, new_reg));
 
         // First attempt hits WouldBlock; second succeeds.
-        let blocked = m.prepare_transmit(t2).unwrap().unwrap();
         assert_eq!(
-            m.complete_transmit(blocked.id, TransmitOutcome::WouldBlock, t2)
+            m.flush_next(t2, |_, _| TransmitOutcome::WouldBlock)
                 .unwrap(),
-            TransmitCommit::Deferred
+            Some(TransmitCommit::Deferred)
         );
         let sent = flush_all(&mut m, t2);
         assert_eq!(sent.len(), 1);
@@ -456,16 +414,13 @@ fn blocked_ack_with_stop_or_expiry_and_resubscribe_never_confirms_replacement_or
 fn association_generation_loss_and_replacement_invalidate_old_registration_and_queued_ack() {
     let mut m = make_provided_machine(32);
     let mut sampler = FixedDelaySampler::min();
-    m.set_offered_group_specs(
-        key(),
-        BTreeMap::from([(
-            1,
-            OfferedGroupSpec {
-                transports: BTreeSet::from([ProviderTransport::Tcp]),
-                has_udp_field: false,
-            },
-        )]),
-    );
+    m.sync_offered_group_specs(BTreeMap::from([(
+        (key(), 1),
+        OfferedGroupSpec {
+            transports: BTreeSet::from([ProviderTransport::Tcp]),
+            has_udp_field: false,
+        },
+    )]));
     let assoc_peer: SocketAddr = "10.10.0.2:30501".parse().unwrap();
     let assoc_key = AssociationKey {
         service: key(),
@@ -483,10 +438,10 @@ fn association_generation_loss_and_replacement_invalidate_old_registration_and_q
     assert!(m.provided.is_empty());
 
     // With association generation 1, Subscribe is ACKed and queued.
-    m.set_provider_association(assoc_key, Some(AssociationGeneration(1)));
+    m.sync_provider_associations(BTreeMap::from([(assoc_key, AssociationGeneration(1))]));
     deliver_packet(&mut m, ms(10), tcp_sub.clone(), peer_a(), 2, false).unwrap();
     // Drop association BEFORE transmit -> queued ACK downgrades to NACK and emits no initial!
-    m.set_provider_association(assoc_key, None);
+    m.sync_provider_associations(BTreeMap::new());
     let tx = flush_all(&mut m, ms(10));
     assert_eq!(tx[0].2.entries[0].ttl, 0);
     assert!(m.next_event().is_none());
@@ -494,7 +449,7 @@ fn association_generation_loss_and_replacement_invalidate_old_registration_and_q
     // Re-establish gen 2, flush ACK, then replace with gen 3 -> old registration ends immediately!
     m.tick(ms(20), &mut sampler).unwrap();
     while m.next_event().is_some() {}
-    m.set_provider_association(assoc_key, Some(AssociationGeneration(2)));
+    m.sync_provider_associations(BTreeMap::from([(assoc_key, AssociationGeneration(2))]));
     deliver_packet(&mut m, ms(20), tcp_sub.clone(), peer_a(), 3, false).unwrap();
     let tx = flush_all(&mut m, ms(20));
     assert_eq!(tx[0].2.entries[0].ttl, 3);
@@ -503,7 +458,7 @@ fn association_generation_loss_and_replacement_invalidate_old_registration_and_q
     m.retry_initial_value(ms(20), old_reg);
 
     // Replace connection with gen 3: old registration is immediately inactive even though gen 3 is ready!
-    m.set_provider_association(assoc_key, Some(AssociationGeneration(3)));
+    m.sync_provider_associations(BTreeMap::from([(assoc_key, AssociationGeneration(3))]));
     assert!(!m.provider_subscription_active(ms(20), old_reg));
     assert!(m.subscribers(ms(20), key(), 1).is_empty());
     m.tick(ms(600), &mut sampler).unwrap();
@@ -528,44 +483,6 @@ fn association_generation_loss_and_replacement_invalidate_old_registration_and_q
     let new_reg = m.provided[&(key(), 1, peer_a(), 3)].registration;
     assert_ne!(old_reg, new_reg);
     assert!(m.provider_subscription_active(ms(600), new_reg));
-}
-
-#[test]
-fn in_flight_ack_completing_after_stop_advances_session_without_reviving_registration() {
-    let mut m = make_provided_machine(32);
-    deliver_packet(&mut m, ms(0), subscribe_pkt(peer_a()), peer_a(), 1, false).unwrap();
-    let old_reg = m.provided[&(key(), 1, peer_a(), 3)].registration;
-
-    // Prepare ACK (now in-flight on wire with session=1).
-    let attempt = m.prepare_transmit(ms(0)).unwrap().unwrap();
-    assert_eq!(attempt.session_id, 1);
-
-    // Before write completion arrives, StopSubscribe retires the registration!
-    let mut stop = subscribe_pkt(peer_a());
-    stop.entries[0].ttl = 0;
-    deliver_packet(&mut m, ms(5), stop, peer_a(), 2, false).unwrap();
-    assert!(!m.provider_subscription_active(ms(5), old_reg));
-
-    // Actual write completes: Session ID MUST advance to 2, but old registration MUST NOT revive
-    // and no Subscribed initial event may be emitted!
-    assert_eq!(
-        m.complete_transmit(attempt.id, TransmitOutcome::Sent, ms(6))
-            .unwrap(),
-        TransmitCommit::Sent
-    );
-    assert_eq!(m.outbound_session(peer_a()), Some((2, true)));
-    assert!(!m.provider_subscription_active(ms(6), old_reg));
-    let events: Vec<_> = std::iter::from_fn(|| m.next_event()).collect();
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, SdEvent::Subscribed { .. }))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, SdEvent::Unsubscribed { .. }))
-    );
 }
 
 #[test]
@@ -628,15 +545,12 @@ fn multi_entry_datagram_reply_capacity_boundary_and_recovery() {
     assert_eq!(m.reply_usage(), usage);
 
     // Hard IO failure retains every reply obligation and byte.
-    let first = m.prepare_transmit(ms(0)).unwrap().unwrap();
     assert_eq!(
-        m.complete_transmit(
-            first.id,
-            TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable),
-            ms(0)
-        )
+        m.flush_next(ms(0), |_, _| {
+            TransmitOutcome::Failed(TransmitErrorKind::NetworkUnreachable)
+        })
         .unwrap(),
-        TransmitCommit::ReplyBackedOff
+        Some(TransmitCommit::ReplyBackedOff)
     );
     assert_eq!(m.reply_usage(), usage);
 

@@ -683,7 +683,7 @@ fn reconnect_restores_fields_getter_setter_notifier_and_latest_value() {
     ));
     assert_eq!(r.e2e.unwrap().profile, ProfileCheckStatus::Ok);
 
-    // Setters work after reconnect (handles in book.field_setters refreshed) and notify.
+    // Setters work after reconnect (handles in book.fields refreshed) and notify.
     let r = call_sync(&c2, &tok2, 3, b"after-setter-plain");
     assert!(matches!(
         &r.outcome,

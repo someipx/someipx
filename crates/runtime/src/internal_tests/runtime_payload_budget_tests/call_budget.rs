@@ -426,7 +426,7 @@ fn a2_call_modes_dynamic_origin_spare_capacity_failures_and_generation_isolation
         rt.disconnect(s);
     }
     assert_eq!(rt.global.calls_quota.leased(), 0);
-    assert_eq!(rt.global.registry_quota.leased(), 0);
+    assert_eq!(rt.global.registrations_used(), 0);
 }
 
 #[test]
@@ -554,7 +554,7 @@ fn a3_response_queue_fallback_preserves_resource_cause_and_double_full_disconnec
         .execute(app.id, 50, Command::Use { service: service() })
         .unwrap();
     while rx.try_recv().is_ok() {}
-    assert!(runtime.test_sole_shard().registry_lease.used() > 0);
+    assert!(runtime.global.registrations_used() > 0);
     // Fill Control lane (capacity = 2) with 2 unrelated results, then send oversize Data response.
     tx.try_send(ServerMessage::Result {
         id: 200,
@@ -597,6 +597,6 @@ fn a3_response_queue_fallback_preserves_resource_cause_and_double_full_disconnec
     assert!(!app.0.is_alive());
     assert_eq!(runtime.snapshot()["applications"], 0);
     assert_eq!(runtime.snapshot()["resources"], 0);
-    assert_eq!(runtime.test_sole_shard().registry_lease.used(), 0);
-    assert_eq!(runtime.global.registry_quota.leased(), 0);
+    assert_eq!(runtime.test_sole_shard().registry.registrations().len(), 0);
+    assert_eq!(runtime.global.registrations_used(), 0);
 }

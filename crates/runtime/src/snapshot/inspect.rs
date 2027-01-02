@@ -25,9 +25,6 @@ pub struct QuotaInspection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardInspection {
     pub shard_id: usize,
-    pub registry_used_bytes: usize,
-    pub registry_reserved_bytes: usize,
-    pub exact_resource_charged_bytes: usize,
     pub calls_used_bytes: usize,
     pub calls_reserved_bytes: usize,
     pub exact_call_charged_bytes: usize,
@@ -55,7 +52,8 @@ pub struct RuntimeInspection {
     pub orphan_in_flight_ops: usize,
     pub retained_field_bytes_total: usize,
     pub discovered_count: usize,
-    pub registry_quota: QuotaInspection,
+    pub registrations_used: usize,
+    pub registrations_limit: usize,
     pub calls_quota: QuotaInspection,
     pub shards: Vec<ShardInspection>,
 }
@@ -71,7 +69,6 @@ fn check_shard_registry(
     shard: &DomainShard,
     shard_id: usize,
     shard_count: usize,
-    expected_group_demand_bytes: usize,
     live_sessions: &HashSet<u64>,
     counts: &mut ShardInvariantCounts,
 ) {
@@ -79,20 +76,11 @@ fn check_shard_registry(
     let mut expected_use_counts: HashMap<DomainServiceKey, usize> = HashMap::new();
     let mut expected_local_interests: HashMap<DomainServiceKey, usize> = HashMap::new();
 
-    if shard.handle_meta.len() != shard.registry.registrations().len() {
-        counts.index_inconsistencies += 1;
-    }
-    if shard.group_demand_charged_bytes != expected_group_demand_bytes {
-        counts.index_inconsistencies += 1;
-    }
     for (&handle, reg) in shard.registry.registrations() {
         if decode_shard_id(handle.raw(), shard_count) != Some(shard_id) {
             counts.index_inconsistencies += 1;
         }
-        let Some(meta) = shard.handle_meta.get(&handle.raw()) else {
-            counts.index_inconsistencies += 1;
-            continue;
-        };
+        let meta = &reg.meta;
         if !meta.owner.is_alive() || !live_sessions.contains(&meta.owner.id()) {
             counts.zombie_session_references += 1;
         }
@@ -129,15 +117,20 @@ fn check_shard_registry(
             counts.index_inconsistencies += 1;
         }
     }
-    for svc in shard.registry.local_offers().keys() {
+    for (svc, _) in shard.registry.local_offers() {
         if !shard.registry.compute_local_available(svc) {
             counts.index_inconsistencies += 1;
         }
     }
-    for (owner_id, svc) in shard.registry.provider_periods().keys() {
+    for (owner_id, svc, _) in shard.registry.provider_periods() {
         if !live_sessions.contains(&owner_id.raw())
             || !shard.registry.registrations().values().any(|r| {
-                r.owner == *owner_id && matches!(&r.kind, RegistrationKind::Provide(k) if k == svc)
+                r.owner == owner_id
+                    && matches!(
+                        &r.kind,
+                        RegistrationKind::Provide(k)
+                            if k.domain == svc.domain && k.service == svc.service
+                    )
             })
         {
             counts.zombie_session_references += 1;
@@ -178,21 +171,16 @@ fn check_shard_calls_and_direct(
     active_shard_calls: &mut HashSet<(u64, u64, u8)>,
     counts: &mut ShardInvariantCounts,
 ) {
-    if shard.calls.len() != shard.call_resources.len()
-        || shard.calls.check_invariants().is_err()
+    if shard.calls.check_invariants().is_err()
         || shard.direct.grant_count() != shard.direct_endpoints.len()
         || shard.direct.check_invariants().is_err()
     {
         counts.index_inconsistencies += 1;
     }
-    for (&token, rec) in shard.calls.iter() {
+    for (&token, rec, res) in shard.calls.iter_entries() {
         if decode_shard_id(token, shard_count) != Some(shard_id) {
             counts.index_inconsistencies += 1;
         }
-        let Some(res) = shard.call_resources.get(&token) else {
-            counts.index_inconsistencies += 1;
-            continue;
-        };
         if !res.caller.is_alive()
             || !live_sessions.contains(&res.caller.id())
             || !res.handler.is_alive()
@@ -277,8 +265,7 @@ fn check_shard_calls_and_direct(
                 })
             }),
         };
-        if !g.is_active()
-            || !ep.caller.is_alive()
+        if !ep.caller.is_alive()
             || !ep.provider.is_alive()
             || shard.domain_effectively_offline(&ep.service.domain)
             || shard.has_other_local_service_owner(ep.provider.id(), &ep.service)
@@ -323,9 +310,6 @@ impl Runtime {
         let mut shards = Vec::with_capacity(shard_count);
         let mut retained_field_bytes_total = 0usize;
         let mut active_shard_calls = HashSet::new();
-        let mut total_reg_reserved = 0usize;
-        let mut total_reg_used = 0usize;
-        let mut total_reg_exact = 0usize;
         let mut total_calls_reserved = 0usize;
         let mut total_calls_used = 0usize;
         let mut total_calls_exact = 0usize;
@@ -333,27 +317,23 @@ impl Runtime {
         for (s, slot) in self.shards.iter().enumerate() {
             let shard = slot.lock();
             retained_field_bytes_total += shard
-                .field_payloads
+                .registry
+                .registrations()
                 .values()
-                .filter_map(|f| f.value.as_ref())
+                .filter_map(|r| {
+                    r.meta
+                        .field_payload
+                        .as_deref()
+                        .and_then(|f| f.value.as_ref())
+                })
                 .map(|p| p.len() + 128)
                 .sum::<usize>();
-            let registry_used_bytes = shard.registry_lease.used();
-            let registry_reserved_bytes = shard.registry_lease.reserved();
-            let expected_group_demand_bytes =
-                crate::registry::group_demand_index_bytes(&shard.registry);
-            let exact_resource_charged_bytes: usize = shard
-                .handle_meta
-                .values()
-                .map(|r| r.charged_bytes)
-                .sum::<usize>()
-                .saturating_add(expected_group_demand_bytes);
             let calls_used_bytes = shard.calls_lease.used();
             let calls_reserved_bytes = shard.calls_lease.reserved();
             let exact_call_charged_bytes: usize = shard
-                .call_resources
-                .values()
-                .map(|c| c.charged_bytes)
+                .calls
+                .iter_entries()
+                .map(|(_, _, meta)| meta.charged_bytes)
                 .sum::<usize>()
                 .saturating_add(
                     shard
@@ -365,9 +345,6 @@ impl Runtime {
                         .sum::<usize>(),
                 );
 
-            total_reg_reserved = total_reg_reserved.saturating_add(registry_reserved_bytes);
-            total_reg_used = total_reg_used.saturating_add(registry_used_bytes);
-            total_reg_exact = total_reg_exact.saturating_add(exact_resource_charged_bytes);
             total_calls_reserved = total_calls_reserved.saturating_add(calls_reserved_bytes);
             total_calls_used = total_calls_used.saturating_add(calls_used_bytes);
             total_calls_exact = total_calls_exact.saturating_add(exact_call_charged_bytes);
@@ -378,14 +355,7 @@ impl Runtime {
                 orphan_direct_grants: 0,
                 index_inconsistencies: 0,
             };
-            check_shard_registry(
-                &shard,
-                s,
-                shard_count,
-                expected_group_demand_bytes,
-                &live_sessions,
-                &mut counts,
-            );
+            check_shard_registry(&shard, s, shard_count, &live_sessions, &mut counts);
             check_shard_calls_and_direct(
                 &shard,
                 s,
@@ -397,9 +367,6 @@ impl Runtime {
 
             shards.push(ShardInspection {
                 shard_id: s,
-                registry_used_bytes,
-                registry_reserved_bytes,
-                exact_resource_charged_bytes,
                 calls_used_bytes,
                 calls_reserved_bytes,
                 exact_call_charged_bytes,
@@ -430,14 +397,8 @@ impl Runtime {
             orphan_in_flight_ops,
             retained_field_bytes_total,
             discovered_count: self.global.discovered_count.load(Ordering::Acquire),
-            registry_quota: QuotaInspection {
-                limit_bytes: self.global.registry_quota.limit(),
-                chunk_bytes: self.global.registry_quota.chunk(),
-                global_leased_bytes: self.global.registry_quota.leased(),
-                total_shard_reserved_bytes: total_reg_reserved,
-                total_shard_used_bytes: total_reg_used,
-                exact_live_charged_bytes: total_reg_exact,
-            },
+            registrations_used: self.global.registrations_used(),
+            registrations_limit: self.global.max_registrations,
             calls_quota: QuotaInspection {
                 limit_bytes: self.global.calls_quota.limit(),
                 chunk_bytes: self.global.calls_quota.chunk(),

@@ -729,13 +729,14 @@ def test_scenario_6(ctx):
         b.cmd('DEFER_COMPLETE_ALL resp 0', 'DEFER_ALL_DONE', timeout=15.0)
         c.cmd(f"RESULT_WAIT {flood['accepted']} 10000", 'RESULT_WAIT_DONE', timeout=12.0)
 
-        # Post-pressure recovery call succeeds.
-        prev_def = int(parse_kv(b.cmd('DEFER_COUNT', 'DEFER_COUNT'))['total'])
+        # Post-pressure recovery call succeeds. Switch to echo and drain any
+        # deferred tail frames from the cancel storm so recovery does not race
+        # a late storm request on DEFER_WAIT(prev_def + 1).
+        b.cmd(f'SET_MODE {SVC_ID} {SVC_INST} {SVC_MAJOR} 1 echo', 'SET_MODE_RESULT')
+        b.cmd('DEFER_COMPLETE_ALL resp 0', 'DEFER_ALL_DONE')
         c.cmd('VERBOSE 1 0', 'VERBOSE_SET')
         c.cmd('RESULT_RESET', 'RESULT_RESET_DONE')
         assert parse_kv(c.cmd(f'CALL {tok} 1 3000 99 ascii:ok', 'CALL_SUBMIT'))['status'] == '0'
-        assert b.cmd(f'DEFER_WAIT {prev_def + 1} 5000', 'DEFER_WAIT_DONE').startswith('DEFER_WAIT_DONE')
-        b.cmd('DEFER_COMPLETE_ALL resp 0', 'DEFER_ALL_DONE')
         ev = parse_kv(c.wait_prefix('RESULT ', timeout=5.0))
         assert ev['ctx'] == '99' and ev['kind'] == '1' and ev['rc'] == '0', ev
         print('PASS scenario 6: >128/>1024 centralized & direct calls, >256/>4096 registrations, CALLBACK_SLOTS bound+diag, oversize frame, cancel storm & recovery')

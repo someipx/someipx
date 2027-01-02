@@ -311,7 +311,7 @@ fn peer_id(seq: u64) -> PeerIdentity {
 }
 
 fn dispatch_cmd(runtime: &Runtime, session: &SessionHandle, id: u64, command: Command) {
-    let plans = runtime.handle(
+    runtime.handle(
         session,
         Request {
             id,
@@ -319,10 +319,6 @@ fn dispatch_cmd(runtime: &Runtime, session: &SessionHandle, id: u64, command: Co
             command,
         },
     );
-    for plan in plans {
-        let pair = plan.socket_pair();
-        runtime.finish_direct_attachment(plan, pair);
-    }
 }
 
 fn drain_and_check_invariants(
@@ -426,15 +422,9 @@ fn drain_and_check_invariants(
 
     let snap = runtime.inspect();
     assert_eq!(snap.orphan_in_flight_ops, 0);
-    assert_eq!(
-        snap.registry_quota.total_shard_used_bytes,
-        snap.registry_quota.exact_live_charged_bytes
-    );
-    assert_eq!(
-        snap.registry_quota.global_leased_bytes,
-        snap.registry_quota.total_shard_reserved_bytes
-    );
-    assert!(snap.registry_quota.global_leased_bytes <= snap.registry_quota.limit_bytes);
+    let total_resources: usize = snap.shards.iter().map(|s| s.resource_count).sum();
+    assert_eq!(snap.registrations_used, total_resources);
+    assert!(snap.registrations_used <= snap.registrations_limit);
     assert_eq!(
         snap.calls_quota.total_shard_used_bytes,
         snap.calls_quota.exact_live_charged_bytes
@@ -446,14 +436,6 @@ fn drain_and_check_invariants(
     assert!(snap.calls_quota.global_leased_bytes <= snap.calls_quota.limit_bytes);
 
     for shard in &snap.shards {
-        assert_eq!(
-            shard.registry_used_bytes,
-            shard.exact_resource_charged_bytes
-        );
-        assert!(shard.registry_used_bytes <= shard.registry_reserved_bytes);
-        if shard.registry_used_bytes == 0 {
-            assert_eq!(shard.registry_reserved_bytes, 0);
-        }
         assert_eq!(shard.calls_used_bytes, shard.exact_call_charged_bytes);
         assert!(shard.calls_used_bytes <= shard.calls_reserved_bytes);
         if shard.calls_used_bytes == 0 {
@@ -473,7 +455,7 @@ fuzz_target!(|data: &[u8]| {
     let c = contracts();
     let worker_count = 1 + usize::from(data[0] % 4);
     let quota_chunk_bytes = 512 * (1 + usize::from(data[1] % 4));
-    let registry_quota_bytes = 1536 + usize::from(u16::from_le_bytes([data[2], data[3]]) % 12_288);
+    let max_registrations = 8 + usize::from(u16::from_le_bytes([data[2], data[3]]) % 256);
     let calls_quota_bytes = 1536 + usize::from(u16::from_le_bytes([data[4], data[5]]) % 12_288);
 
     let base = Instant::now();
@@ -486,10 +468,9 @@ fuzz_target!(|data: &[u8]| {
         RuntimeConfig {
             worker_count,
             max_sessions: 32,
-            registry_quota_bytes,
+            max_registrations,
             calls_quota_bytes,
-            max_session_memory_bytes: (registry_quota_bytes + calls_quota_bytes)
-                .clamp(4096, 64 * 1024),
+            max_session_memory_bytes: (calls_quota_bytes * 2).clamp(4096, 64 * 1024),
             max_session_pending_calls: 64,
             quota_chunk_bytes,
             clock: Some(Arc::new(move || {
@@ -960,16 +941,14 @@ fuzz_target!(|data: &[u8]| {
                 match cursor.choose(5) {
                     0 => {
                         for app in &mut apps {
-                            if let Some((&key, grant)) = app.grants.iter().next() {
-                                let generation = grant.generation;
+                            if let Some(&key) = app.grants.keys().next() {
                                 let id = app.alloc_op();
                                 let cmd = if cursor.next_u8() & 1 == 0 {
-                                    Command::DirectAttachAck { key, generation }
+                                    Command::DirectAttachAck { key }
                                 } else {
                                     app.grants.remove(&key);
                                     Command::DirectDetach {
                                         key,
-                                        generation,
                                         reason: Error::new(ErrorCode::Cancelled, "fuzz detach"),
                                     }
                                 };
@@ -994,13 +973,7 @@ fuzz_target!(|data: &[u8]| {
                     }
                     3 => {
                         let dom = &c.domains[cursor.choose(c.domains.len())];
-                        let (_, plans) = runtime.resume_domain(dom);
-                        for plan in plans {
-                            runtime.finish_direct_attachment(
-                                plan,
-                                Err(std::io::Error::other("fuzz socketpair failure")),
-                            );
-                        }
+                        let _ = runtime.resume_domain(dom);
                     }
                     _ => {
                         runtime.revoke_all_direct_grants("fuzz revoke all");
@@ -1179,11 +1152,7 @@ fuzz_target!(|data: &[u8]| {
                         let _ = runtime.pause_domain(dom);
                     }
                     1 => {
-                        let (_, plans) = runtime.resume_domain(dom);
-                        for plan in plans {
-                            let pair = plan.socket_pair();
-                            runtime.finish_direct_attachment(plan, pair);
-                        }
+                        let _ = runtime.resume_domain(dom);
                     }
                     2 => runtime.set_domain_online(dom, false),
                     _ => runtime.set_domain_online(dom, true),
@@ -1234,11 +1203,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     for dom in &c.domains {
-        let (_, plans) = runtime.resume_domain(dom);
-        for plan in plans {
-            let pair = plan.socket_pair();
-            runtime.finish_direct_attachment(plan, pair);
-        }
+        let _ = runtime.resume_domain(dom);
         runtime.set_domain_online(dom, true);
     }
     for svc in discovered_remotes {
@@ -1267,8 +1232,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(final_snap.orphan_in_flight_ops, 0);
     assert_eq!(final_snap.retained_field_bytes_total, 0);
     assert_eq!(final_snap.discovered_count, 0);
-    assert_eq!(final_snap.registry_quota.global_leased_bytes, 0);
-    assert_eq!(final_snap.registry_quota.total_shard_used_bytes, 0);
+    assert_eq!(final_snap.registrations_used, 0);
     assert_eq!(final_snap.calls_quota.global_leased_bytes, 0);
     assert_eq!(final_snap.calls_quota.total_shard_used_bytes, 0);
     for shard in &final_snap.shards {

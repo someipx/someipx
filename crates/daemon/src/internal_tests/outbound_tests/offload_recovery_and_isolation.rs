@@ -91,7 +91,13 @@ async fn offloaded_udp_error_rebuild_and_session_wrap_rotate_cleanly() {
             // and quarantines the retired socket without reactor registration.
             let wrap_peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let wrap_port = wrap_peer.local_addr().unwrap().port();
-            let wrap_def = definition(&harness.ctx, wrap_port);
+            let mut wrap_def = definition(&harness.ctx, wrap_port);
+            wrap_def.interface.events.push(
+                serde_json::from_value(
+                    serde_json::json!({"id":32769,"transport":"udp","groups":[1]}),
+                )
+                .unwrap(),
+            );
             let wrap_client = client(&harness.ctx, wrap_def, 65535);
             harness
                 .ctx
@@ -237,6 +243,12 @@ async fn offloaded_udp_expired_request_after_registration_does_not_direct_send()
                 let mut def = definition(&ctx, peer_port);
                 def.interface.service_id = if ff { 0x3334 } else { 0x3333 };
                 def.interface.methods[0].fire_and_forget = ff;
+                def.interface.events.push(
+                    serde_json::from_value(
+                        serde_json::json!({"id":32769,"transport":"udp","groups":[1]}),
+                    )
+                    .unwrap(),
+                );
                 let service = Arc::new(def.interface.clone());
                 let association = acquire(def, service).unwrap();
 
@@ -322,8 +334,10 @@ async fn offloaded_udp_expired_request_after_registration_does_not_direct_send()
                 // Verify the established offloaded association still uses direct send for a
                 // subsequent non-expired request.
                 let rx_task = tokio::task::spawn_local(async move {
+                    let udp_batch = RefCell::new(None);
                     datagram_receive_loop(
                         &rx_socket,
+                        &udp_batch,
                         members,
                         tp_timeout_ms,
                         receive_return_code,

@@ -1,19 +1,141 @@
 use super::ServiceRegistry;
 use super::types::{
     AccessTokenState, DisconnectOutcome, DiscoveryQuery, LifetimeKey, MAX_EVENTS_PER_SUBSCRIPTION,
-    Registration, RegistrationKind, ReleaseOutcome, ServiceAction, ServiceError, SessionRole,
-    SubscriptionStatus, TokenEndReason,
+    Registration, RegistrationKind, ReleaseOutcome, ServiceAction, ServiceError, ServiceRef,
+    SessionRole, SubscriptionStatus, TokenEndReason,
 };
 use crate::id::{DomainServiceKey, HandleId, ServiceIncarnation, SessionId};
 use std::collections::BTreeSet;
 
-impl ServiceRegistry {
+impl ServiceRegistry<()> {
     /// Insert a new registration handle into the registry and update derived indices.
     pub fn register(
         &mut self,
         handle: HandleId,
         owner: SessionId,
         kind: RegistrationKind,
+        active_remote_call_services: &BTreeSet<DomainServiceKey>,
+        live_contract_services: &BTreeSet<DomainServiceKey>,
+        actions: &mut Vec<ServiceAction>,
+    ) -> Result<(), ServiceError> {
+        self.register_with_meta(
+            handle,
+            owner,
+            kind,
+            (),
+            active_remote_call_services,
+            live_contract_services,
+            actions,
+        )
+    }
+
+    /// Acquire a new service access token bound to `service`'s current incarnation.
+    pub fn acquire_service_token(
+        &mut self,
+        handle: HandleId,
+        owner: SessionId,
+        service: DomainServiceKey,
+        active_remote_call_services: &BTreeSet<DomainServiceKey>,
+        live_contract_services: &BTreeSet<DomainServiceKey>,
+        actions: &mut Vec<ServiceAction>,
+    ) -> Result<ServiceIncarnation, ServiceError> {
+        self.acquire_service_token_with_meta(
+            handle,
+            owner,
+            service,
+            (),
+            active_remote_call_services,
+            live_contract_services,
+            actions,
+        )
+    }
+
+    /// Register a `Subscribe` handle using the pre-resolved normalized `groups`
+    /// set and emit its initial state and any local Field initial values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_subscription(
+        &mut self,
+        handle: HandleId,
+        owner: SessionId,
+        service: DomainServiceKey,
+        events: BTreeSet<u16>,
+        groups: BTreeSet<u16>,
+        parent_token: Option<HandleId>,
+        active_remote_call_services: &BTreeSet<DomainServiceKey>,
+        live_contract_services: &BTreeSet<DomainServiceKey>,
+        actions: &mut Vec<ServiceAction>,
+    ) -> Result<SubscriptionStatus, ServiceError> {
+        self.register_subscription_with_meta(
+            handle,
+            owner,
+            service,
+            events,
+            groups,
+            parent_token,
+            (),
+            active_remote_call_services,
+            live_contract_services,
+            actions,
+        )
+    }
+
+    /// Register a `Find` query and emit `Discovered` actions for any already-found
+    /// matching services in canonical `DomainServiceKey` order.
+    pub fn register_find(
+        &mut self,
+        handle: HandleId,
+        owner: SessionId,
+        query: DiscoveryQuery,
+        active_remote_call_services: &BTreeSet<DomainServiceKey>,
+        live_contract_services: &BTreeSet<DomainServiceKey>,
+        actions: &mut Vec<ServiceAction>,
+    ) -> Result<(), ServiceError> {
+        self.register_find_with_meta(
+            handle,
+            owner,
+            query,
+            (),
+            active_remote_call_services,
+            live_contract_services,
+            actions,
+        )
+    }
+
+    /// Register a `Provide` declaration, reconcile incarnations/offers, and emit
+    /// service state + subscription transitions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_provide(
+        &mut self,
+        handle: HandleId,
+        owner: SessionId,
+        service: DomainServiceKey,
+        active_remote_call_services: &BTreeSet<DomainServiceKey>,
+        live_contract_services: &BTreeSet<DomainServiceKey>,
+        removed_handles_out: &mut Vec<(HandleId, SessionId, RegistrationKind, &'static str)>,
+        actions: &mut Vec<ServiceAction>,
+    ) -> Result<(), ServiceError> {
+        self.register_provide_with_meta(
+            handle,
+            owner,
+            service,
+            (),
+            active_remote_call_services,
+            live_contract_services,
+            removed_handles_out,
+            actions,
+        )
+    }
+}
+
+impl<H> ServiceRegistry<H> {
+    /// Insert a new registration handle with inline execution metadata `meta`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_meta(
+        &mut self,
+        handle: HandleId,
+        owner: SessionId,
+        kind: RegistrationKind,
+        meta: H,
         active_remote_call_services: &BTreeSet<DomainServiceKey>,
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
@@ -26,7 +148,7 @@ impl ServiceRegistry {
             .or_default()
             .insert(handle);
         self.registrations
-            .insert(handle, Registration { owner, kind });
+            .insert(handle, Registration { owner, kind, meta });
 
         if affects_offer {
             self.refresh_local_offers(actions);
@@ -44,12 +166,18 @@ impl ServiceRegistry {
     fn validate_registration_kind(&self, kind: &RegistrationKind) -> Result<(), ServiceError> {
         match kind {
             RegistrationKind::Method { service, method } => {
-                if self.method_owners.contains_key(&(service.clone(), *method)) {
+                if self
+                    .domain(&service.domain)
+                    .is_some_and(|dt| dt.method_owners.contains_key(&(service.service, *method)))
+                {
                     return Err(ServiceError::MethodConflict);
                 }
             }
             RegistrationKind::Event { service, event } => {
-                if self.event_owners.contains_key(&(service.clone(), *event)) {
+                if self
+                    .domain(&service.domain)
+                    .is_some_and(|dt| dt.event_owners.contains_key(&(service.service, *event)))
+                {
                     return Err(ServiceError::EventConflict);
                 }
             }
@@ -84,41 +212,46 @@ impl ServiceRegistry {
             .is_some_and(|s| matches!(s.role, SessionRole::Local));
         match kind {
             RegistrationKind::Provide(service) => {
-                *self.provider_counts.entry(service.clone()).or_insert(0) += 1;
-                self.providers_by_service
-                    .entry(service.clone())
-                    .or_default()
-                    .entry(owner)
-                    .or_default()
-                    .insert(handle);
-                if !self
-                    .provider_periods
-                    .contains_key(&(owner, service.clone()))
-                {
+                let svc = service.service;
+                let needs_period = {
+                    let dt = self.domain_mut(&service.domain);
+                    *dt.provider_counts.entry(svc).or_insert(0) += 1;
+                    dt.providers_by_service
+                        .entry(svc)
+                        .or_default()
+                        .entry(owner)
+                        .or_default()
+                        .insert(handle);
+                    !dt.provider_periods.contains_key(&(owner, svc))
+                };
+                if needs_period {
                     let period = self.alloc_provide_period();
-                    self.provider_periods
-                        .insert((owner, service.clone()), period);
+                    self.domain_mut(&service.domain)
+                        .provider_periods
+                        .insert((owner, svc), period);
                     actions.push(ServiceAction::LifetimeStarted(LifetimeKey::Provide(period)));
                 }
                 (true, false)
             }
             RegistrationKind::Use(service) => {
-                *self.use_counts.entry(service.clone()).or_insert(0) += 1;
+                let svc = service.service;
+                let dt = self.domain_mut(&service.domain);
+                *dt.use_counts.entry(svc).or_insert(0) += 1;
                 if is_local_owner {
-                    *self
-                        .local_interest_counts
-                        .entry(service.clone())
-                        .or_insert(0) += 1;
+                    *dt.local_interest_counts.entry(svc).or_insert(0) += 1;
                 }
                 (false, true)
             }
             RegistrationKind::Method { service, method } => {
-                self.method_owners
-                    .insert((service.clone(), *method), handle);
+                self.domain_mut(&service.domain)
+                    .method_owners
+                    .insert((service.service, *method), handle);
                 (true, false)
             }
             RegistrationKind::Event { service, event } => {
-                self.event_owners.insert((service.clone(), *event), handle);
+                self.domain_mut(&service.domain)
+                    .event_owners
+                    .insert((service.service, *event), handle);
                 actions.push(ServiceAction::LifetimeStarted(LifetimeKey::Registration(
                     handle,
                 )));
@@ -130,13 +263,14 @@ impl ServiceRegistry {
                 spec,
                 ..
             } => {
-                self.field_owners
-                    .insert((service.clone(), *field_id), handle);
+                let svc = service.service;
+                let dt = self.domain_mut(&service.domain);
+                dt.field_owners.insert((svc, *field_id), handle);
                 for m in spec.getter.into_iter().chain(spec.setter) {
-                    self.method_owners.insert((service.clone(), m), handle);
+                    dt.method_owners.insert((svc, m), handle);
                 }
                 if let Some(n) = spec.notifier {
-                    self.event_owners.insert((service.clone(), n), handle);
+                    dt.event_owners.insert((svc, n), handle);
                 }
                 actions.push(ServiceAction::LifetimeStarted(LifetimeKey::Registration(
                     handle,
@@ -149,29 +283,31 @@ impl ServiceRegistry {
                 groups,
                 parent_token,
             } => {
+                let svc = service.service;
                 if let Some(parent) = *parent_token {
                     self.access_children.insert(handle, parent);
                 }
                 if is_local_owner {
-                    *self
-                        .local_interest_counts
-                        .entry(service.clone())
-                        .or_insert(0) += 1;
-                    let sub_count = self
-                        .local_subscription_counts
-                        .entry(service.clone())
-                        .or_insert(0);
-                    *sub_count += 1;
-                    if *sub_count == 1 && !self.local_available(service) {
+                    let local_avail = self.local_available(service);
+                    let first_sub = {
+                        let dt = self.domain_mut(&service.domain);
+                        *dt.local_interest_counts.entry(svc).or_insert(0) += 1;
+                        let sub_count = dt.local_subscription_counts.entry(svc).or_insert(0);
+                        *sub_count += 1;
+                        *sub_count == 1
+                    };
+                    if first_sub && !local_avail {
                         let period = self.alloc_subscription_period();
-                        self.service_subscription_periods
-                            .insert(service.clone(), period);
+                        self.domain_mut(&service.domain)
+                            .service_subscription_periods
+                            .insert(svc, period);
                     }
                     self.increment_group_demands(service, groups);
                 }
+                let dt = self.domain_mut(&service.domain);
                 for &ev in events {
-                    self.subscribers_by_event
-                        .entry((service.clone(), ev))
+                    dt.subscribers_by_event
+                        .entry((svc, ev))
                         .or_default()
                         .insert(handle);
                 }
@@ -182,11 +318,13 @@ impl ServiceRegistry {
     }
 
     /// Acquire a new service access token bound to `service`'s current incarnation.
-    pub fn acquire_service_token(
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_service_token_with_meta(
         &mut self,
         handle: HandleId,
         owner: SessionId,
         service: DomainServiceKey,
+        meta: H,
         active_remote_call_services: &BTreeSet<DomainServiceKey>,
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
@@ -197,10 +335,11 @@ impl ServiceRegistry {
         let incarnation = self
             .service_incarnation(&service)
             .unwrap_or(ServiceIncarnation(0));
-        self.register(
+        self.register_with_meta(
             handle,
             owner,
             RegistrationKind::Use(service.clone()),
+            meta,
             active_remote_call_services,
             live_contract_services,
             actions,
@@ -217,11 +356,10 @@ impl ServiceRegistry {
         Ok(incarnation)
     }
 
-    /// Register a `Subscribe` handle using the pre-resolved normalized `groups`
-    /// set (matching admission budgeting) and emit its initial state and any
-    /// local Field initial values.
+    /// Register a `Subscribe` handle with inline metadata `meta` and emit its
+    /// initial state and any local Field initial values.
     #[allow(clippy::too_many_arguments)]
-    pub fn register_subscription(
+    pub fn register_subscription_with_meta(
         &mut self,
         handle: HandleId,
         owner: SessionId,
@@ -229,11 +367,12 @@ impl ServiceRegistry {
         events: BTreeSet<u16>,
         groups: BTreeSet<u16>,
         parent_token: Option<HandleId>,
+        meta: H,
         active_remote_call_services: &BTreeSet<DomainServiceKey>,
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
     ) -> Result<SubscriptionStatus, ServiceError> {
-        self.register(
+        self.register_with_meta(
             handle,
             owner,
             RegistrationKind::Subscribe {
@@ -242,6 +381,7 @@ impl ServiceRegistry {
                 groups,
                 parent_token,
             },
+            meta,
             active_remote_call_services,
             live_contract_services,
             actions,
@@ -261,46 +401,53 @@ impl ServiceRegistry {
         Ok(state)
     }
 
-    /// Register a `Find` query and emit `Discovered` actions for any already-found
-    /// matching services in canonical `DomainServiceKey` order.
-    pub fn register_find(
+    /// Register a `Find` query with inline metadata `meta` and emit `Discovered`
+    /// actions for any already-found matching services in canonical order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_find_with_meta(
         &mut self,
         handle: HandleId,
         owner: SessionId,
         query: DiscoveryQuery,
+        meta: H,
         active_remote_call_services: &BTreeSet<DomainServiceKey>,
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
     ) -> Result<(), ServiceError> {
-        self.register(
+        self.register_with_meta(
             handle,
             owner,
             RegistrationKind::Find(query.clone()),
+            meta,
             active_remote_call_services,
             live_contract_services,
             actions,
         )?;
-        for (service, &minor) in &self.found {
-            if query.matches(service, minor) {
-                actions.push(ServiceAction::Discovered {
-                    owner,
-                    service: service.clone(),
-                    minor,
-                    available: true,
-                });
+        if let Some(dt) = self.domain(&query.domain) {
+            for (&svc, &minor) in &dt.found {
+                let sref = ServiceRef::new(&query.domain, svc);
+                if query.matches_ref(sref, minor) {
+                    actions.push(ServiceAction::Discovered {
+                        owner,
+                        service: sref.to_owned(),
+                        minor,
+                        available: true,
+                    });
+                }
             }
         }
         Ok(())
     }
 
-    /// Register a `Provide` declaration, reconcile incarnations/offers, and emit
-    /// service state + subscription transitions.
+    /// Register a `Provide` declaration with inline metadata `meta`, reconcile
+    /// incarnations/offers, and emit service state + subscription transitions.
     #[allow(clippy::too_many_arguments)]
-    pub fn register_provide(
+    pub fn register_provide_with_meta(
         &mut self,
         handle: HandleId,
         owner: SessionId,
         service: DomainServiceKey,
+        meta: H,
         active_remote_call_services: &BTreeSet<DomainServiceKey>,
         live_contract_services: &BTreeSet<DomainServiceKey>,
         removed_handles_out: &mut Vec<(HandleId, SessionId, RegistrationKind, &'static str)>,
@@ -311,12 +458,15 @@ impl ServiceRegistry {
             .get(&owner)
             .is_some_and(|s| matches!(s.role, SessionRole::RemoteProxy { .. }))
         {
-            self.discovery.insert(service.clone(), true);
+            self.domain_mut(&service.domain)
+                .discovery
+                .insert(service.service, true);
         }
-        self.register(
+        self.register_with_meta(
             handle,
             owner,
             RegistrationKind::Provide(service.clone()),
+            meta,
             active_remote_call_services,
             live_contract_services,
             actions,
@@ -335,7 +485,7 @@ impl ServiceRegistry {
         &mut self,
         handle: HandleId,
         actions: &mut Vec<ServiceAction>,
-    ) -> Option<Registration> {
+    ) -> Option<Registration<H>> {
         let reg = self.registrations.remove(&handle)?;
         if let Some(handles) = self.session_handles.get_mut(&reg.owner) {
             handles.remove(&handle);
@@ -360,43 +510,57 @@ impl ServiceRegistry {
             .is_some_and(|s| matches!(s.role, SessionRole::Local));
         match kind {
             RegistrationKind::Provide(service) => {
-                if let Some(count) = self.provider_counts.get_mut(service) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.provider_counts.remove(service);
-                    }
-                }
-                if let Some(by_owner) = self.providers_by_service.get_mut(service) {
-                    if let Some(handles) = by_owner.get_mut(&owner) {
-                        handles.remove(&handle);
-                        if handles.is_empty() {
-                            by_owner.remove(&owner);
+                let svc = service.service;
+                if let Some(dt) = self.domains.get_mut(&service.domain) {
+                    if let Some(count) = dt.provider_counts.get_mut(&svc) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            dt.provider_counts.remove(&svc);
                         }
                     }
-                    if by_owner.is_empty() {
-                        self.providers_by_service.remove(service);
+                    if let Some(by_owner) = dt.providers_by_service.get_mut(&svc) {
+                        if let Some(handles) = by_owner.get_mut(&owner) {
+                            handles.remove(&handle);
+                            if handles.is_empty() {
+                                by_owner.remove(&owner);
+                            }
+                        }
+                        if by_owner.is_empty() {
+                            dt.providers_by_service.remove(&svc);
+                        }
                     }
                 }
+                self.prune_domain_if_empty(&service.domain);
             }
             RegistrationKind::Use(service) => {
-                if let Some(count) = self.use_counts.get_mut(service) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.use_counts.remove(service);
+                let svc = service.service;
+                if let Some(dt) = self.domains.get_mut(&service.domain) {
+                    if let Some(count) = dt.use_counts.get_mut(&svc) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            dt.use_counts.remove(&svc);
+                        }
+                    }
+                    if is_local_owner && let Some(count) = dt.local_interest_counts.get_mut(&svc) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            dt.local_interest_counts.remove(&svc);
+                        }
                     }
                 }
-                if is_local_owner && let Some(count) = self.local_interest_counts.get_mut(service) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.local_interest_counts.remove(service);
-                    }
-                }
+                self.prune_domain_if_empty(&service.domain);
             }
             RegistrationKind::Method { service, method } => {
-                self.method_owners.remove(&(service.clone(), *method));
+                if let Some(dt) = self.domains.get_mut(&service.domain) {
+                    dt.method_owners.remove(&(service.service, *method));
+                }
+                self.prune_domain_if_empty(&service.domain);
             }
             RegistrationKind::Event { service, event } => {
-                self.event_owners.remove(&(service.clone(), *event));
+                if let Some(dt) = self.domains.get_mut(&service.domain) {
+                    dt.event_owners.remove(&(service.service, *event));
+                }
+                self.prune_domain_if_empty(&service.domain);
                 actions.push(ServiceAction::LifetimeEnded(LifetimeKey::Registration(
                     handle,
                 )));
@@ -407,13 +571,17 @@ impl ServiceRegistry {
                 spec,
                 ..
             } => {
-                self.field_owners.remove(&(service.clone(), *field_id));
-                for m in spec.getter.into_iter().chain(spec.setter) {
-                    self.method_owners.remove(&(service.clone(), m));
+                let svc = service.service;
+                if let Some(dt) = self.domains.get_mut(&service.domain) {
+                    dt.field_owners.remove(&(svc, *field_id));
+                    for m in spec.getter.into_iter().chain(spec.setter) {
+                        dt.method_owners.remove(&(svc, m));
+                    }
+                    if let Some(n) = spec.notifier {
+                        dt.event_owners.remove(&(svc, n));
+                    }
                 }
-                if let Some(n) = spec.notifier {
-                    self.event_owners.remove(&(service.clone(), n));
-                }
+                self.prune_domain_if_empty(&service.domain);
                 actions.push(ServiceAction::LifetimeEnded(LifetimeKey::Registration(
                     handle,
                 )));
@@ -424,32 +592,37 @@ impl ServiceRegistry {
                 groups,
                 ..
             } => {
-                self.unadmitted_events.remove(&handle);
+                let svc = service.service;
                 if is_local_owner {
-                    if let Some(count) = self.local_interest_counts.get_mut(service) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            self.local_interest_counts.remove(service);
+                    if let Some(dt) = self.domains.get_mut(&service.domain) {
+                        if let Some(count) = dt.local_interest_counts.get_mut(&svc) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                dt.local_interest_counts.remove(&svc);
+                            }
                         }
-                    }
-                    if let Some(count) = self.local_subscription_counts.get_mut(service) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            self.local_subscription_counts.remove(service);
-                            self.service_subscription_periods.remove(service);
+                        if let Some(count) = dt.local_subscription_counts.get_mut(&svc) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                dt.local_subscription_counts.remove(&svc);
+                                dt.service_subscription_periods.remove(&svc);
+                            }
                         }
                     }
                     self.decrement_group_demands(service, groups);
                 }
-                for &ev in events {
-                    let key = (service.clone(), ev);
-                    if let Some(handles) = self.subscribers_by_event.get_mut(&key) {
-                        handles.remove(&handle);
-                        if handles.is_empty() {
-                            self.subscribers_by_event.remove(&key);
+                if let Some(dt) = self.domains.get_mut(&service.domain) {
+                    for &ev in events {
+                        let key = (svc, ev);
+                        if let Some(handles) = dt.subscribers_by_event.get_mut(&key) {
+                            handles.remove(&handle);
+                            if handles.is_empty() {
+                                dt.subscribers_by_event.remove(&key);
+                            }
                         }
                     }
                 }
+                self.prune_domain_if_empty(&service.domain);
             }
             RegistrationKind::Find(_) => {}
         }
@@ -462,7 +635,7 @@ impl ServiceRegistry {
         active_remote_call_services: &BTreeSet<DomainServiceKey>,
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
-    ) -> Option<Registration> {
+    ) -> Option<Registration<H>> {
         let reg = self.remove_registration_inner(handle, actions)?;
         let affects_offer = matches!(
             reg.kind,
@@ -711,7 +884,7 @@ impl ServiceRegistry {
                 if let RegistrationKind::Provide(s) = &reg.kind {
                     affected_services.insert(s.clone());
                 }
-                removed_handles.push((handle, reg.kind));
+                removed_handles.push((handle, reg.owner, reg.kind));
             }
         }
         self.access_tokens
@@ -726,8 +899,8 @@ impl ServiceRegistry {
             &mut cascade_removed,
             actions,
         );
-        for (h, _owner, kind, _cause) in cascade_removed {
-            removed_handles.push((h, kind));
+        for (h, owner, kind, _cause) in cascade_removed {
+            removed_handles.push((h, owner, kind));
         }
         self.network_active
             .retain(|h, _| self.registrations.contains_key(h));

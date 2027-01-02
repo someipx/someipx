@@ -78,9 +78,9 @@ struct DirectLifecycleKey {
 
 impl DirectLifecycleWorld {
     fn new(key1: DirectGrantKey, dl: MonoTime) -> Self {
-        let mut submit = DirectSubmitCore::new(16 * 1024, 32, 32);
+        let mut submit = DirectSubmitCore::new(16 * 1024, 32);
         assert!(submit.install_grant(
-            1,
+            key1,
             Some(DirectCallerSlot {
                 key: key1,
                 token_handle: HandleId(1),
@@ -89,16 +89,16 @@ impl DirectLifecycleWorld {
                 active: true,
             }),
         ));
-        submit.admit_call(40, key1, 1, dl, false).unwrap();
+        submit.admit_call(40, key1, dl, false).unwrap();
         submit.record_write_queued();
         assert_eq!(
-            submit.check_caller_route(1, key1, 2, false),
+            submit.check_caller_route(key1, 2, false),
             DirectRouteDecision::Admit { is_ff: true }
         );
         submit.record_write_queued();
 
         let mut provider = DirectProviderCore::new();
-        provider.install_slot(1, key1, BTreeSet::from([1, 2]));
+        provider.install_slot(key1, BTreeSet::from([1, 2]));
 
         Self {
             submit,
@@ -125,7 +125,7 @@ impl DirectLifecycleWorld {
                 } else {
                     match self
                         .submit
-                        .check_queued_request_before_write(40, 1, now, false)
+                        .check_queued_request_before_write(40, now, false)
                     {
                         DirectQueuedWriteCheck::Proceed => {
                             self.rr_frame = RrFramePc::FirstBytesWritten;
@@ -149,12 +149,12 @@ impl DirectLifecycleWorld {
                     }
                 } else {
                     self.rr_frame = RrFramePc::FrameCompleted;
-                    self.submit.mark_call_sent(40, 1);
+                    self.submit.mark_call_sent(40);
                     self.submit.record_write_finished();
                     if self.provider_peer_detached
                         && matches!(
                             self.provider
-                                .admit_request(1, 40, 1, false, Some(false), false, true),
+                                .admit_request(40, 1, false, Some(false), false, true),
                             DirectProviderAdmit::Admit { .. }
                         )
                     {
@@ -171,9 +171,9 @@ impl DirectLifecycleWorld {
                 } else {
                     self.ff_frame = FfFramePc::SentOnWire;
                     self.submit.record_write_finished();
-                    let admit =
-                        self.provider
-                            .admit_request(1, 50, 2, true, Some(false), false, true);
+                    let admit = self
+                        .provider
+                        .admit_request(50, 2, true, Some(false), false, true);
                     if self.provider_authority_revoked
                         && matches!(admit, DirectProviderAdmit::Admit { .. })
                     {
@@ -201,8 +201,7 @@ impl DirectLifecycleWorld {
             }
             LifecycleStep::ProviderPeerDetach => {
                 self.provider_peer_detached = true;
-                let _ = self.submit.drain_acks();
-                let _ = self.provider.close_peer_detached(1);
+                let _ = self.provider.close_peer_detached();
             }
             LifecycleStep::HardRevoke => {
                 self.provider_authority_revoked = true;
@@ -421,7 +420,7 @@ pub fn check_direct_drain_model() -> Result<ModelReport, ModelViolation> {
         ),
         (
             "provider_peer_detach",
-            "DirectSubmitCore::drain_acks + DirectProviderCore::close_peer_detached (FF until EOF)",
+            "DirectProviderCore::close_peer_detached (FF until EOF)",
         ),
         (
             "hard_revoke / peer_eof",

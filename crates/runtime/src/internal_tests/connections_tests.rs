@@ -130,23 +130,24 @@ fn failure_recovery_is_scoped_bounded_and_releases_objects() {
         .map(|_| monitor.register(identity()))
         .collect();
     let view = monitor.snapshot();
-    assert!(view["active"].as_array().unwrap().len() <= DIAGNOSTIC_OBJECTS);
+    assert_eq!(view["active"].as_array().unwrap().len(), DIAGNOSTIC_OBJECTS);
+    assert_eq!(view["active_count"], TRACKED);
     assert_eq!(
         view["active"].as_array().unwrap().len() + view["truncated"].as_u64().unwrap() as usize,
-        TRACKED + 1
+        TRACKED
     );
-    assert_eq!(monitor.snapshot()["health"]["coverage_complete"], false);
+    assert_eq!(view["health"]["status"], "healthy");
+    assert!(monitor.healthy(&identity().services[0]));
     drop(all);
     assert_eq!(monitor.snapshot()["active_count"], 0);
-    let mut oversized = identity();
-    oversized.domain = "d".repeat(METADATA_BYTES + 1);
-    let omitted = monitor.register(oversized);
-    let view = monitor.snapshot();
-    assert_eq!(view["tracked_metadata_bytes"], 0);
-    assert_eq!(view["active_count"], 1);
-    assert_eq!(view["health"]["status"], "unknown");
-    assert_eq!(view["health"]["metrics_complete"], false);
-    drop(omitted);
+    // Verify lock-free has_faults transitions cleanly across failure -> recovery.
+    let conn = monitor.register(identity());
+    assert!(monitor.healthy(&identity().services[0]));
+    conn.failed(io::ErrorKind::ConnectionReset);
+    assert!(!monitor.healthy(&identity().services[0]));
+    conn.ready(None, None);
+    assert!(monitor.healthy(&identity().services[0]));
+    drop(conn);
     assert_eq!(monitor.snapshot()["active_count"], 0);
 }
 

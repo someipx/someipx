@@ -393,7 +393,7 @@ max_session_pending_calls = 4096       # 单本地会话集中路径最大并发
 
 当单个会话的在途调用数达到 `max_session_pending_calls` 时，新的集中调用会返回 `ResourceExhausted`；`max_session_memory_bytes` 由该会话的在途集中调用、排队发布和保留的 Field 值共用。其他应用保持各自独立的会话额度，同时共同受全局 `centralized_memory_bytes` 约束。通过 `someipxctl config check` 可离线查看合并后的 `[runtime]` 生效值。应用断开后，若仍有未释放的发布批次或共享 Field 切片引用，对应额度会在最后一个引用释放时归还。
 
-在多网络域共享同一分片时，若某一域的大消息借用了队列空闲空间，而另一域随后在保护额度内需要空间，系统会从借用域队尾回收条目，并触发受影响发布端的 SDK 数据丢失回调。
+在多网络域共享同一分片时，各网络域受独立固定积压上限（2,048 条与 6 MiB，域队列为空时允许单条不超过 8 MiB 的大消息）以及分片总上限约束；超出上限时直接返回 `ResourceExhausted`，不跨域名借用或回收其他域的在途条目。
 
 ### 6. SDK 线程池规模：`[sdk]`
 

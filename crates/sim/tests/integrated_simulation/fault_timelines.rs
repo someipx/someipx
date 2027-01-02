@@ -370,7 +370,6 @@ fn long_horizon_churn_fixed_and_fresh_identities_bounded_reclamation() {
             action_id: fid,
             action: SimAction::UpdateEffectiveGroups {
                 mode: (r % 3) as u8,
-                reject_budget: r % 3 == 1,
             },
         });
         fid += 1;

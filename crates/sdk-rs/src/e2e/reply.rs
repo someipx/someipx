@@ -1,10 +1,11 @@
 //! Stateless server-side E2E reply protection and error-reply fallback.
 use super::super::{MethodResponse, Payload, ResponseKind, ServiceId};
-use super::{E2E_RATE, ProtectedReply, RATE_REPLY_PROTECT, ReplyProtection};
+use super::{
+    ProtectedReply, RATE_REPLY_PROTECT, ReplyProtection, log_e2e_failure, make_reply_prefix,
+};
 use someipx_config::E2eConfig;
 use someipx_ipc::ErrorCode;
 use someipx_ipc::protocol::{message_type, return_code};
-use someipx_observability::{self as app_log, Level, Suppressed};
 use someipx_wire::e2e::Stamp;
 
 pub(super) fn protect_error_reply(
@@ -19,30 +20,8 @@ pub(super) fn protect_error_reply(
     } else {
         return_code::E2E
     };
-    let is_method = cfg.protection.profile.method();
+    let reply_prefix = make_reply_prefix(cfg, service, req_prefix, message_type::ERROR, error_code);
     if let Some(stamp) = req_stamp {
-        let reply_prefix = (!is_method).then(|| {
-            let p = req_prefix.unwrap_or([
-                0,
-                0,
-                0,
-                0,
-                someipx_wire::protocol::PROTOCOL_VERSION,
-                service.major,
-                0,
-                0,
-            ]);
-            [
-                p[0],
-                p[1],
-                p[2],
-                p[3],
-                p[4],
-                p[5],
-                message_type::ERROR,
-                error_code,
-            ]
-        });
         let reply_stamp = stamp.reply(true);
         if let Ok(out) = cfg
             .protection
@@ -68,28 +47,6 @@ pub(super) fn protect_error_reply(
             Payload::new(),
         );
     }
-    let reply_prefix = (!is_method).then(|| {
-        let p = req_prefix.unwrap_or([
-            0,
-            0,
-            0,
-            0,
-            someipx_wire::protocol::PROTOCOL_VERSION,
-            service.major,
-            0,
-            0,
-        ]);
-        [
-            p[0],
-            p[1],
-            p[2],
-            p[3],
-            p[4],
-            p[5],
-            message_type::ERROR,
-            return_code::E2E,
-        ]
-    });
     (
         message_type::ERROR,
         return_code::E2E,
@@ -107,61 +64,33 @@ impl ReplyProtection {
         // Check BOTH Setter reply business length AND Field Notifier E2E business
         // length before protecting. Any violation converts OK into ERROR +
         // E2E_NOT_AVAILABLE and blocks both cache update and broadcast.
-        let setter_len_invalid = response.kind == ResponseKind::Response
-            && rc == return_code::OK
+        let is_ok_response = response.kind == ResponseKind::Response && rc == return_code::OK;
+        let setter_len_invalid = is_ok_response
             && self
                 .cfg
                 .protection
                 .validate_business_length(response.payload.len())
                 .is_err();
-        let notifier_len_invalid = response.kind == ResponseKind::Response
-            && rc == return_code::OK
+        let notifier_len_invalid = is_ok_response
             && self.commit_allowed
             && self
                 .field
                 .as_ref()
-                .and_then(|f| f.notifier_e2e.as_ref())
-                .is_some_and(|n_cfg| {
-                    n_cfg
-                        .protection
-                        .validate_business_length(response.payload.len())
-                        .is_err()
-                });
+                .is_some_and(|f| f.notifier_length_invalid(response.payload.len()));
         if !setter_len_invalid && !notifier_len_invalid {
             return None;
         }
-        if let Some(suppressed) = E2E_RATE.check(RATE_REPLY_PROTECT) {
-            app_log::emit(
-                Level::Warn,
-                "sdk.e2e",
-                format_args!(
-                    "event=reply_protect_failed reason=invalid_length svc=0x{:04x} inst=0x{:04x} major={} len={} setter_invalid={setter_len_invalid} notifier_invalid={notifier_len_invalid} fallback_rc=0x{:02x}{}",
-                    self.service.service_id,
-                    self.service.instance_id,
-                    self.service.major,
-                    response.payload.len(),
-                    return_code::E2E_NOT_AVAILABLE,
-                    Suppressed(suppressed)
-                ),
-            );
-        }
+        log_e2e_failure(
+            RATE_REPLY_PROTECT,
+            "reply_protect_failed",
+            self.service,
+            format_args!(
+                "reason=invalid_length len={} setter_invalid={setter_len_invalid} notifier_invalid={notifier_len_invalid} fallback_rc=0x{:02x}",
+                response.payload.len(),
+                return_code::E2E_NOT_AVAILABLE
+            ),
+        );
         Some(self.reject_code(return_code::E2E_NOT_AVAILABLE))
-    }
-
-    fn build_reply_prefix(&self, msg_type: u8, rc: u8) -> Option<[u8; 8]> {
-        (!self.cfg.protection.profile.method()).then(|| {
-            let p = self.req_prefix.unwrap_or([
-                0,
-                0,
-                0,
-                0,
-                someipx_wire::protocol::PROTOCOL_VERSION,
-                self.service.major,
-                0,
-                0,
-            ]);
-            [p[0], p[1], p[2], p[3], p[4], p[5], msg_type, rc]
-        })
     }
 
     /// Statelessly protect a server reply completely outside `Mutex<E2eState>`.
@@ -175,26 +104,22 @@ impl ReplyProtection {
             return rejected;
         }
         let Some(req_stamp) = self.req_stamp else {
-            if let Some(suppressed) = E2E_RATE.check(RATE_REPLY_PROTECT) {
-                app_log::emit(
-                    Level::Warn,
-                    "sdk.e2e",
-                    format_args!(
-                        "event=reply_protect_failed reason=missing_request_stamp svc=0x{:04x} inst=0x{:04x} major={} fallback_rc=0x{:02x}{}",
-                        self.service.service_id,
-                        self.service.instance_id,
-                        self.service.major,
-                        return_code::E2E,
-                        Suppressed(suppressed)
-                    ),
-                );
-            }
+            log_e2e_failure(
+                RATE_REPLY_PROTECT,
+                "reply_protect_failed",
+                self.service,
+                format_args!(
+                    "reason=missing_request_stamp fallback_rc=0x{:02x}",
+                    return_code::E2E
+                ),
+            );
             return self.reject_code(return_code::E2E);
         };
         let business =
             (self.commit_allowed && msg_type == message_type::RESPONSE && rc == return_code::OK)
                 .then(|| response.payload.clone());
-        let reply_prefix = self.build_reply_prefix(msg_type, rc);
+        let reply_prefix =
+            make_reply_prefix(&self.cfg, self.service, self.req_prefix, msg_type, rc);
         let reply_stamp = req_stamp.reply(msg_type == message_type::ERROR);
         if let Ok(out) = self.cfg.protection.protect_with_prefix(
             reply_prefix.as_ref(),
@@ -216,20 +141,15 @@ impl ReplyProtection {
             } else {
                 return_code::E2E_NOT_AVAILABLE
             };
-        if let Some(suppressed) = E2E_RATE.check(RATE_REPLY_PROTECT) {
-            app_log::emit(
-                Level::Warn,
-                "sdk.e2e",
-                format_args!(
-                    "event=reply_protect_failed reason=protect_error svc=0x{:04x} inst=0x{:04x} major={} len={} fallback_rc=0x{fallback_code:02x}{}",
-                    self.service.service_id,
-                    self.service.instance_id,
-                    self.service.major,
-                    response.payload.len(),
-                    Suppressed(suppressed)
-                ),
-            );
-        }
+        log_e2e_failure(
+            RATE_REPLY_PROTECT,
+            "reply_protect_failed",
+            self.service,
+            format_args!(
+                "reason=protect_error len={} fallback_rc=0x{fallback_code:02x}",
+                response.payload.len()
+            ),
+        );
         self.reject_code(fallback_code)
     }
 

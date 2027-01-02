@@ -1,10 +1,10 @@
 //! Per-shard discovery, domain online/pause/forget state, subscription status,
 //! and inbound network notification delivery.
 
-use crate::direct::DirectAttachment;
 use crate::global::GlobalState;
 use crate::registry::{
-    from_proto_query, from_proto_service, map_service_error, to_proto_service, to_proto_sub_state,
+    as_service_ref, from_proto_query, from_proto_service, map_service_error, to_proto_service,
+    to_proto_sub_state,
 };
 use crate::shard::DomainShard;
 use someipx_ipc::*;
@@ -36,8 +36,10 @@ impl DomainShard {
         minor: u32,
         available: bool,
     ) -> Result<(), Error> {
-        let proto_svc = to_proto_service(&service);
-        let already_present = self.registry.found().contains_key(&proto_svc);
+        let already_present = self
+            .registry
+            .found_minor(as_service_ref(&service))
+            .is_some();
         let reserved = if available && !already_present {
             global.try_reserve_discovered()
         } else {
@@ -48,7 +50,7 @@ impl DomainShard {
         let mut removed = Vec::new();
         let mut actions = Vec::new();
         let delta = match self.registry.discovered(
-            proto_svc,
+            to_proto_service(&service),
             minor,
             available,
             reserved,
@@ -103,15 +105,15 @@ impl DomainShard {
         global: &GlobalState,
         service: &ServiceKey,
     ) -> Option<u64> {
-        let proto_svc = to_proto_service(service);
-        let has_active_call = if self.registry.local_interest_count(&proto_svc) > 0 {
+        let sref = as_service_ref(service);
+        let has_active_call = if self.registry.local_interest_count(sref) > 0 {
             false
         } else {
             self.active_remote_call_services(global.mono_now())
-                .contains(&proto_svc)
+                .contains(&to_proto_service(service))
         };
         self.registry
-            .used_service_period(&proto_svc, has_active_call)
+            .used_service_period(sref, has_active_call)
             .map(|p| p.raw())
     }
 
@@ -191,7 +193,7 @@ impl DomainShard {
     }
 
     pub(crate) fn service_minor(&self, global: &GlobalState, service: &ServiceKey) -> Option<u32> {
-        match self.registry.resolve_minor(&to_proto_service(service)) {
+        match self.registry.resolve_minor(as_service_ref(service)) {
             MinorResolution::Resolved(minor) => Some(minor),
             MinorResolution::CheckStaticContracts => {
                 let sessions = global.sessions.read();
@@ -227,12 +229,12 @@ impl DomainShard {
     }
 
     pub(crate) fn local_available(&self, s: &ServiceKey) -> bool {
-        self.registry.local_available(&to_proto_service(s))
+        self.registry.local_available(as_service_ref(s))
     }
 
     pub(crate) fn ready(&self, global: &GlobalState, s: &ServiceKey) -> bool {
         self.registry
-            .ready(&to_proto_service(s), global.connections.healthy(s))
+            .ready(as_service_ref(s), global.connections.healthy(s))
     }
 
     pub(crate) fn set_transport_ready(
@@ -282,6 +284,9 @@ impl DomainShard {
             );
         }
         self.apply_service_actions(global, actions);
+        if changed {
+            self.sync_all_direct_event_fanout(global);
+        }
     }
 
     pub(crate) fn pause_domain(&mut self, global: &GlobalState, domain: &str) -> bool {
@@ -304,17 +309,13 @@ impl DomainShard {
         );
         global.connections.domain_state(domain, false);
         self.apply_service_actions(global, actions);
+        self.sync_all_direct_event_fanout(global);
         self.domain_pause_tx
             .send_modify(|rev| *rev = rev.wrapping_add(1));
         true
     }
 
-    pub(crate) fn resume_domain(
-        &mut self,
-        global: &GlobalState,
-        domain: &str,
-        attachments: &mut Vec<DirectAttachment>,
-    ) -> bool {
+    pub(crate) fn resume_domain(&mut self, global: &GlobalState, domain: &str) -> bool {
         let mut actions = Vec::new();
         let (changed, effective_online) = self.registry.resume_domain(domain, &mut actions);
         if !changed {
@@ -349,13 +350,19 @@ impl DomainShard {
                 .map(|s| from_proto_service(&s))
                 .collect();
             for service in local_services {
-                self.maybe_propose_direct_for_service(global, &service, attachments);
+                self.maybe_propose_direct_for_service(global, &service);
             }
         }
+        self.sync_all_direct_event_fanout(global);
         true
     }
 
-    pub(crate) fn set_sd_domain_active(&mut self, domain: &str, active: bool) {
+    pub(crate) fn set_sd_domain_active(
+        &mut self,
+        global: &GlobalState,
+        domain: &str,
+        active: bool,
+    ) {
         self.active_sd_domains_tx.send_modify(|set| {
             if active {
                 set.insert(domain.to_owned());
@@ -363,6 +370,7 @@ impl DomainShard {
                 set.remove(domain);
             }
         });
+        self.sync_all_direct_event_fanout(global);
     }
 
     pub(crate) fn forget_domain(&mut self, global: &GlobalState, domain: &str) {
@@ -385,14 +393,12 @@ impl DomainShard {
             self.domain_pause_tx
                 .send_modify(|rev| *rev = rev.wrapping_add(1));
         }
-        self.set_sd_domain_active(domain, false);
+        self.set_sd_domain_active(global, domain, false);
         global.connections.forget_domain(domain);
         if removed_found > 0 {
             global.release_discovered(removed_found);
         }
-        let released = self
-            .network_publications
-            .retain(|pub_item| pub_item.service.domain != domain);
+        let released = self.network_publications.forget_domain(domain);
         if released > 0 {
             self.calls_lease.release(&global.calls_quota, released);
         }
@@ -437,7 +443,7 @@ impl DomainShard {
             recipients.map(|set| set.iter().copied().map(HandleId).collect::<BTreeSet<_>>());
         let mut actions = Vec::new();
         self.registry.network_subscription_status(
-            &to_proto_service(service),
+            as_service_ref(service),
             event_ids,
             to_proto_sub_state(state),
             proto_recipients.as_ref(),
@@ -458,7 +464,7 @@ impl DomainShard {
         let proto_recipients =
             recipients.map(|set| set.iter().copied().map(HandleId).collect::<BTreeSet<_>>());
         let targets = self.registry.network_notification_recipients(
-            &to_proto_service(&service),
+            as_service_ref(&service),
             event,
             proto_recipients.as_ref(),
         );
@@ -474,7 +480,7 @@ impl DomainShard {
         let shard_idx = self.shard_index();
         if targets.len() == 1 {
             let target = targets[0];
-            if let Some(meta) = self.handle_meta.get(&target.handle.raw()) {
+            if let Some(meta) = self.registry.meta(target.handle) {
                 global.event_to(
                     shard_idx,
                     &meta.owner,
@@ -490,7 +496,7 @@ impl DomainShard {
             return;
         }
         for target in targets {
-            if let Some(meta) = self.handle_meta.get(&target.handle.raw()) {
+            if let Some(meta) = self.registry.meta(target.handle) {
                 global.event_to(
                     shard_idx,
                     &meta.owner,
@@ -507,7 +513,7 @@ impl DomainShard {
     }
 
     pub(crate) fn available(&self, s: &ServiceKey) -> bool {
-        self.registry.available(&to_proto_service(s))
+        self.registry.available(as_service_ref(s))
     }
 
     pub(crate) fn notify_service(&mut self, global: &GlobalState, s: &ServiceKey) {
@@ -521,7 +527,7 @@ impl DomainShard {
         );
         let mut actions = Vec::new();
         self.registry
-            .notify_service(&to_proto_service(s), &mut actions);
+            .notify_service(as_service_ref(s), &mut actions);
         self.apply_service_actions(global, actions);
     }
 }

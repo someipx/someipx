@@ -38,9 +38,10 @@ impl Drop for Admission {
         drop(self.permit.take());
         let rejections = self.daemon.ipc_conn_rejections();
         if rejections.has_active() {
-            rejections.record_recovered(
-                someipx_observability::resource::ResourceKind::DaemonIpcConnections,
+            rejections.record_recovery(
                 someipx_observability::resource::ResourceReason::ItemsExhausted,
+                someipx_observability::resource::RESOURCE_TARGET,
+                format_args!(""),
             );
         }
     }
@@ -248,8 +249,8 @@ impl WorkerPool {
                 .max_ipc_connections
                 .saturating_sub(self.admitted.available_permits()) as u64;
             self.daemon.ipc_conn_rejections().record_rejection(
-                someipx_observability::resource::ResourceKind::DaemonIpcConnections,
                 someipx_observability::resource::ResourceReason::ItemsExhausted,
+                someipx_observability::resource::RESOURCE_TARGET,
                 format_args!(
                     "boot={} stage=accept used={used} limit={} requested=1",
                     self.boot, self.max_ipc_connections
@@ -322,14 +323,18 @@ pub(crate) fn publish_config_diagnostics(runtime: &Runtime, store: &someipx_conf
 }
 
 #[cfg(unix)]
-pub(crate) fn publish_runtime_diagnostics(daemon: &DaemonContext, workers: usize) {
+pub(crate) fn publish_runtime_diagnostics(daemon: &Arc<DaemonContext>, workers: usize) {
+    let daemon_for_provider = Arc::clone(daemon);
+    daemon.runtime().set_diagnostics_provider(Arc::new(move || {
+        serde_json::json!({
+            "reactor_work": daemon_for_provider.worker_reports(),
+        })
+    }));
     let value = serde_json::json!({
         "platform": format!("{:?}", someipx_platform::current()),
         "protocol_baseline": "AUTOSAR R24-11",
         "interface_monitor": daemon.host().monitor_name(),
         "execution_workers": workers,
-        "runtime_lock": daemon.runtime().runtime_lock_metrics(),
-        "reactor_work": daemon.worker_reports(),
     });
     daemon.runtime().update_diagnostics(value);
 }
@@ -506,9 +511,12 @@ async fn run_worker(
             scheduled = timer.tick() => {
                 {
                     let runtime = ctx.runtime();
-                    runtime.task_state(index, "reactor", TaskState::Running);
+                    runtime.reactor_heartbeat(index);
                     runtime.expire_shard(index);
-                    runtime.observe_scheduler_lag(tokio::time::Instant::now().saturating_duration_since(scheduled));
+                    runtime.observe_scheduler_lag_on_shard(
+                        index,
+                        tokio::time::Instant::now().saturating_duration_since(scheduled),
+                    );
                     if index == 0 {
                         runtime.drain_failed_sessions();
                     }
@@ -522,7 +530,6 @@ async fn run_worker(
                 }
                 if last_diagnostics.elapsed() >= DIAGNOSTIC_INTERVAL {
                     ctx.publish_worker_report();
-                    if index == 0 { publish_runtime_diagnostics(&daemon, count); }
                     last_diagnostics = Instant::now();
                 }
             }

@@ -1,13 +1,16 @@
 //! Outbound UDP socket abstraction, datagram decode/reassembly helpers, and batch transmit I/O.
 
-use super::{Event, SendJob, failure, known_tp, protocol, remaining, while_bound};
+use super::{
+    Event, Readiness, SendJob, failure, known_tp, pending_key_of, protocol, remaining, while_bound,
+};
+use crate::stream_send::PacedScheduler;
 use someipx_config::ServiceContract;
 use someipx_runtime::limits::*;
 use someipx_wire::protocol::{HEADER_BYTES, message_type};
-use someipx_wire::{Message, Reassembler, decode_datagram};
+use someipx_wire::{Message, Reassembler, decode_datagram, segment_parts};
+use std::{cell::Cell, io, rc::Rc, sync::Weak as SyncWeak};
 #[cfg(test)]
-use std::{cell::Cell, cell::RefCell, collections::VecDeque};
-use std::{io, rc::Rc, sync::Weak as SyncWeak};
+use std::{cell::RefCell, collections::VecDeque};
 use tokio::{sync::mpsc, time::Instant};
 
 /// Preserve the bounded FIFO send while incomplete TP messages continue to
@@ -205,7 +208,311 @@ pub(super) struct PacedSendJob {
     pub(super) job: SendJob,
     pub(super) segments: Vec<someipx_wire::Segment>,
     pub(super) next_index: usize,
-    pub(super) next_send: tokio::time::Instant,
+}
+
+pub(super) trait OutboundDatagramSink {
+    async fn send_segment(
+        &mut self,
+        job: &SendJob,
+        segment: &someipx_wire::Segment,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Instant>;
+
+    async fn send_unpaced(
+        &mut self,
+        job: &SendJob,
+        segments: &[someipx_wire::Segment],
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Instant> {
+        let mut last = Instant::now();
+        for segment in segments {
+            last = self.send_segment(job, segment, bytes).await?;
+        }
+        Ok(last)
+    }
+
+    fn is_recoverable_timeout(&self, err: &io::Error) -> bool;
+}
+
+impl OutboundDatagramSink for UdpWriteHandle {
+    async fn send_segment(
+        &mut self,
+        job: &SendJob,
+        segment: &someipx_wire::Segment,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Instant> {
+        send_udp_segment(self, job, segment, bytes).await
+    }
+
+    async fn send_unpaced(
+        &mut self,
+        job: &SendJob,
+        segments: &[someipx_wire::Segment],
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<Instant> {
+        write_udp_request_unpaced(self, job, segments, bytes).await
+    }
+
+    fn is_recoverable_timeout(&self, err: &io::Error) -> bool {
+        err.kind() == io::ErrorKind::TimedOut
+    }
+}
+
+enum DispatchOutcome {
+    Done,
+    StartedPaced,
+    StopWriter,
+}
+
+struct DatagramWriterState<S> {
+    sink: S,
+    bytes: Vec<u8>,
+    // PRS_SOMEIP_00731 + PRS_SOMEIP_00742/00750: pace multi-segment TP jobs
+    // per message without blocking distinct `(service_id, method_id)` streams,
+    // while keeping same-stream messages strictly FIFO so TP sessions never
+    // interleave or overtake each other on the wire.
+    scheduler: PacedScheduler<(u16, u16), PacedSendJob, SendJob>,
+    busy: Rc<Cell<bool>>,
+    tx: mpsc::Sender<Event>,
+    writer_readiness: Readiness,
+}
+
+impl<S: OutboundDatagramSink> DatagramWriterState<S> {
+    fn sync_busy(&self) {
+        self.busy.set(!self.scheduler.is_empty());
+    }
+
+    async fn fail_writer(&self, e: io::Error) {
+        self.sync_busy();
+        self.writer_readiness.fail(e.kind(), &e.to_string());
+        let _ = self.tx.send(Event::Failed(e)).await;
+    }
+
+    async fn dispatch_job(&mut self, job: SendJob) -> DispatchOutcome {
+        if job.cancelled.get() || Instant::now() >= job.deadline {
+            return DispatchOutcome::Done;
+        }
+        self.busy.set(true);
+        let segments: Vec<_> = match segment_parts(&job.message, &job.cfg).map_err(protocol) {
+            Ok(parts) => parts.collect(),
+            Err(e) => {
+                self.fail_writer(e).await;
+                return DispatchOutcome::StopWriter;
+            }
+        };
+        if segments.len() <= 1 || job.tp_separation.is_zero() {
+            let result = self
+                .sink
+                .send_unpaced(&job, &segments, &mut self.bytes)
+                .await;
+            self.sync_busy();
+            match result {
+                Ok(sent_at) => {
+                    job.mark_written_at(sent_at);
+                    if job.ff
+                        && self
+                            .tx
+                            .send(Event::Sent(pending_key_of(&job.message), job.job_id))
+                            .await
+                            .is_err()
+                    {
+                        return DispatchOutcome::StopWriter;
+                    }
+                    DispatchOutcome::Done
+                }
+                Err(e) if self.sink.is_recoverable_timeout(&e) => {
+                    // Only this request missed its own deadline; keep shared association alive.
+                    DispatchOutcome::Done
+                }
+                Err(e) => {
+                    self.fail_writer(e).await;
+                    DispatchOutcome::StopWriter
+                }
+            }
+        } else {
+            match self
+                .sink
+                .send_segment(&job, &segments[0], &mut self.bytes)
+                .await
+            {
+                Ok(_) => {
+                    let key = (job.message.service_id, job.message.method_id);
+                    let next_send = Instant::now() + job.tp_separation;
+                    self.scheduler.push_paced(
+                        Some(key),
+                        next_send,
+                        PacedSendJob {
+                            job,
+                            segments,
+                            next_index: 1,
+                        },
+                    );
+                    self.busy.set(true);
+                    DispatchOutcome::StartedPaced
+                }
+                Err(e) if self.sink.is_recoverable_timeout(&e) => {
+                    self.sync_busy();
+                    DispatchOutcome::Done
+                }
+                Err(e) => {
+                    self.fail_writer(e).await;
+                    DispatchOutcome::StopWriter
+                }
+            }
+        }
+    }
+
+    async fn drain_deferred(&mut self, key: (u16, u16)) -> bool {
+        while let Some(job) = self.scheduler.pop_deferred(&key) {
+            match self.dispatch_job(job).await {
+                DispatchOutcome::StartedPaced => break,
+                DispatchOutcome::Done => {}
+                DispatchOutcome::StopWriter => return false,
+            }
+        }
+        self.sync_busy();
+        true
+    }
+
+    async fn advance_due_paced(&mut self) -> bool {
+        let now = Instant::now();
+        let mut i = 0;
+        let mut completed_keys: Vec<(u16, u16)> = Vec::new();
+        while i < self.scheduler.paced.len() {
+            if self.scheduler.paced[i].state.job.cancelled.get()
+                || now >= self.scheduler.paced[i].state.job.deadline
+            {
+                let removed = self.scheduler.paced.swap_remove(i);
+                if let Some(key) = removed.stream_key {
+                    completed_keys.push(key);
+                }
+                continue;
+            }
+            if self.scheduler.paced[i].next_send > now {
+                i += 1;
+                continue;
+            }
+            let idx = self.scheduler.paced[i].state.next_index;
+            let result = self
+                .sink
+                .send_segment(
+                    &self.scheduler.paced[i].state.job,
+                    &self.scheduler.paced[i].state.segments[idx],
+                    &mut self.bytes,
+                )
+                .await;
+            match result {
+                Ok(sent_at) => {
+                    if idx + 1 >= self.scheduler.paced[i].state.segments.len() {
+                        let finished = self.scheduler.paced.swap_remove(i);
+                        // A TP request is complete only after its final datagram.
+                        finished.state.job.mark_written_at(sent_at);
+                        if finished.state.job.ff
+                            && self
+                                .tx
+                                .send(Event::Sent(
+                                    pending_key_of(&finished.state.job.message),
+                                    finished.state.job.job_id,
+                                ))
+                                .await
+                                .is_err()
+                        {
+                            self.sync_busy();
+                            return false;
+                        }
+                        if let Some(key) = finished.stream_key {
+                            completed_keys.push(key);
+                        }
+                    } else {
+                        self.scheduler.paced[i].state.next_index = idx + 1;
+                        self.scheduler.paced[i].next_send =
+                            Instant::now() + self.scheduler.paced[i].state.job.tp_separation;
+                        i += 1;
+                    }
+                }
+                Err(e) if self.sink.is_recoverable_timeout(&e) => {
+                    // Only this paced request missed its own deadline; keep shared association alive.
+                    let removed = self.scheduler.paced.swap_remove(i);
+                    if let Some(key) = removed.stream_key {
+                        completed_keys.push(key);
+                    }
+                }
+                Err(e) => {
+                    self.fail_writer(e).await;
+                    return false;
+                }
+            }
+        }
+        for key in completed_keys {
+            if !self.drain_deferred(key).await {
+                return false;
+            }
+        }
+        self.sync_busy();
+        true
+    }
+}
+
+pub(super) async fn run_outbound_datagram_writer<S: OutboundDatagramSink>(
+    sink: S,
+    mut jobs: mpsc::Receiver<SendJob>,
+    busy: Rc<Cell<bool>>,
+    tx: mpsc::Sender<Event>,
+    writer_readiness: Readiness,
+) {
+    let mut state = DatagramWriterState {
+        sink,
+        bytes: Vec::new(),
+        scheduler: PacedScheduler::new(),
+        busy,
+        tx,
+        writer_readiness,
+    };
+    enum Wake {
+        Incoming(Option<SendJob>),
+        PacedDue,
+    }
+    let paced_sleep = tokio::time::sleep_until(Instant::now());
+    tokio::pin!(paced_sleep);
+    let mut armed_deadline: Option<Instant> = None;
+    loop {
+        let earliest = state.scheduler.earliest_deadline();
+        if earliest != armed_deadline {
+            if let Some(deadline) = earliest {
+                paced_sleep.as_mut().reset(deadline);
+            }
+            armed_deadline = earliest;
+        }
+        let wake = tokio::select! {
+            incoming = jobs.recv() => Wake::Incoming(incoming),
+            _ = &mut paced_sleep, if earliest.is_some() => {
+                armed_deadline = None;
+                Wake::PacedDue
+            }
+        };
+        match wake {
+            Wake::Incoming(None) => break,
+            Wake::Incoming(Some(job)) => {
+                if job.cancelled.get() || Instant::now() >= job.deadline {
+                    continue;
+                }
+                let key = (job.message.service_id, job.message.method_id);
+                if state.scheduler.has_active_stream(&key) {
+                    state.scheduler.defer(key, job);
+                    state.busy.set(true);
+                    continue;
+                }
+                if matches!(state.dispatch_job(job).await, DispatchOutcome::StopWriter) {
+                    break;
+                }
+            }
+            Wake::PacedDue => {
+                if !state.advance_due_paced().await {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

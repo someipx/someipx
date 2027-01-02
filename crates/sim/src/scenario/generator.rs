@@ -124,10 +124,7 @@ impl FuzzBuilder {
                     timeout_ms: 25,
                 });
             }
-            14 => self.push(SimAction::UpdateEffectiveGroups {
-                mode: arg1 % 3,
-                reject_budget: (arg2 & 1) != 0,
-            }),
+            14 => self.push(SimAction::UpdateEffectiveGroups { mode: arg1 % 3 }),
             _ => self.push(SimAction::DirectControl {
                 hard_revoke: (arg1 & 1) != 0,
             }),

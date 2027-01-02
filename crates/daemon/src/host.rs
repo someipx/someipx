@@ -7,23 +7,62 @@ use someipx_config::{ConfigStore, Domain};
 use someipx_platform::InterfaceAddress;
 #[cfg(unix)]
 use someipx_runtime::limits::INTERFACE_POLL;
-#[cfg(unix)]
-use std::sync::Arc;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     io,
     net::IpAddr,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Lock-free liveness token for one observed `(interface, address, index, up)`
+/// network generation. Flipped to `false` atomically before `HostMonitor`
+/// publishes a snapshot where the observation changed or disappeared.
+#[derive(Clone, Debug)]
+pub struct NetworkGeneration {
+    generation: u64,
+    live: Arc<AtomicBool>,
+}
+
+impl NetworkGeneration {
+    #[cfg(test)]
+    pub(crate) fn inactive() -> Self {
+        Self {
+            generation: 0,
+            live: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Observation {
     index: u32,
     up: bool,
     generation: u64,
+    live: Arc<AtomicBool>,
 }
+
+impl PartialEq for Observation {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.up == other.up && self.generation == other.generation
+    }
+}
+
+impl Eq for Observation {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NetworkSnapshot {
@@ -42,6 +81,14 @@ impl NetworkSnapshot {
         self.observation(interface, address)
             .filter(|state| state.up)
             .map(|state| state.generation)
+    }
+    pub fn handle(&self, interface: &str, address: IpAddr) -> Option<NetworkGeneration> {
+        self.observation(interface, address)
+            .filter(|state| state.up)
+            .map(|state| NetworkGeneration {
+                generation: state.generation,
+                live: Arc::clone(&state.live),
+            })
     }
 }
 
@@ -76,16 +123,16 @@ impl Observations {
         };
         let mut observations: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
         for interface in &interfaces {
-            let generation = match self
+            let (generation, live) = match self
                 .snapshot
                 .observation(&interface.interface, interface.address)
             {
                 Some(previous)
                     if previous.index == interface.index && previous.up == interface.up =>
                 {
-                    previous.generation
+                    (previous.generation, Arc::clone(&previous.live))
                 }
-                _ => allocate()?,
+                _ => (allocate()?, Arc::new(AtomicBool::new(interface.up))),
             };
             observations
                 .entry(interface.interface.clone())
@@ -96,8 +143,22 @@ impl Observations {
                         index: interface.index,
                         up: interface.up,
                         generation,
+                        live,
                     },
                 );
+        }
+        // Invalidate every replaced or removed observation atomically before
+        // publishing the new snapshot and waking watch listeners.
+        for (iface, addrs) in &self.snapshot.observations {
+            for (addr, prev) in addrs {
+                let kept = observations
+                    .get(iface)
+                    .and_then(|next_addrs| next_addrs.get(addr))
+                    .is_some_and(|next| Arc::ptr_eq(&prev.live, &next.live));
+                if !kept {
+                    prev.live.store(false, Ordering::Release);
+                }
+            }
         }
         let revision = allocate()?;
         self.next = next;
@@ -136,6 +197,10 @@ impl HostMonitor {
 
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        *self.changes.borrow()
     }
 
     fn publish_interfaces(&self, interfaces: Vec<InterfaceAddress>) -> io::Result<NetworkSnapshot> {
@@ -178,8 +243,20 @@ impl HostMonitor {
             .generation(interface, address)
     }
 
+    pub(crate) fn network_handle(
+        &self,
+        interface: &str,
+        address: IpAddr,
+    ) -> Option<NetworkGeneration> {
+        self.observations.read().snapshot.handle(interface, address)
+    }
+
     pub fn generation(&self, domain: &Domain) -> Option<u64> {
         self.network_generation(&domain.interface, domain.address)
+    }
+
+    pub fn handle(&self, domain: &Domain) -> Option<NetworkGeneration> {
+        self.network_handle(&domain.interface, domain.address)
     }
 
     pub fn online(&self, domain: &Domain) -> bool {

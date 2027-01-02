@@ -1,5 +1,4 @@
 //! Shared C data layout, callback signatures and error constants.
-#![cfg_attr(not(unix), allow(dead_code))]
 use super::application::{SxResponse, SxServiceToken};
 use std::ffi::c_void;
 

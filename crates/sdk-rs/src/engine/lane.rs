@@ -202,10 +202,10 @@ fn handle_server_event(inner: &Arc<Inner>, physical: Lane, mut event: Event) -> 
     {
         *t = monotonic_ns();
     }
-    // Route methods directly from the sole FIFO data reader to
-    // the bounded callback pool. Only admission runs here; user
-    // code always runs on a business worker.
-    if matches!(event, Event::Invocation { .. })
+    // Route methods and notifications directly from the sole FIFO data reader to
+    // the bounded callback pool. Only admission runs here; user code always runs
+    // on a business worker.
+    if matches!(event, Event::Invocation { .. } | Event::Notification { .. })
         && let Some(application) = inner.application.get()
     {
         if let Some(app) = application.upgrade() {

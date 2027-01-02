@@ -28,14 +28,7 @@ enum SimEv {
         msg_type: u8,
         rc: u8,
     },
-    DirectFinish {
-        key: DirectGrantKey,
-        generation: u64,
-        auth_gen: u64,
-        outcome: DirectPairOutcome,
-    },
     DirectReply {
-        generation: u64,
         op_id: u64,
         msg_type: u8,
         rc: u8,
@@ -43,11 +36,6 @@ enum SimEv {
     },
     DirectCancel {
         op_id: u64,
-    },
-    DirectReplyAck {
-        generation: u64,
-        op_id: u64,
-        status: DirectAckStatus,
     },
 }
 
@@ -65,11 +53,9 @@ struct Stage4SimWorld {
     direct_provider: DirectProviderCore,
     next_token: u64,
     next_op: u64,
-    auth_gen: u64,
-    active_direct_grants: Vec<(DirectGrantKey, u64)>,
+    active_direct_grants: Vec<DirectGrantKey>,
     submitted_central: BTreeMap<u64, u32>,
     submitted_direct: BTreeMap<u64, u32>,
-    submitted_direct_acks: BTreeMap<u64, u32>,
     trace: TraceLog,
 }
 
@@ -90,15 +76,13 @@ impl Stage4SimWorld {
             client_ids,
             active_cid,
             direct_coord: DirectGrantCoordinator::new(0, 4, DEFAULT_MAX_DIRECT_GRANTS),
-            direct_submit: DirectSubmitCore::new(1024, 128, 64),
+            direct_submit: DirectSubmitCore::new(1024, 128),
             direct_provider: DirectProviderCore::new(),
             next_token: 1,
             next_op: 1,
-            auth_gen: 1,
             active_direct_grants: Vec::new(),
             submitted_central: BTreeMap::new(),
             submitted_direct: BTreeMap::new(),
-            submitted_direct_acks: BTreeMap::new(),
             trace: TraceLog::new(),
         }
     }
@@ -164,12 +148,6 @@ impl Stage4SimWorld {
             replay.assert_or_report(
                 completions <= 1,
                 format!("direct call op={op} completed {completions} times"),
-            );
-        }
-        for (&op, &completions) in &self.submitted_direct_acks {
-            replay.assert_or_report(
-                completions <= 1,
-                format!("direct ack op={op} completed {completions} times"),
             );
         }
         let expected_in_flight: usize = self
@@ -285,150 +263,44 @@ impl Stage4SimWorld {
                         outcome,
                     );
                 }
-                SimEv::DirectFinish {
-                    key,
-                    generation,
-                    auth_gen,
-                    outcome,
-                } => {
-                    let recheck = DirectRecheckFacts {
-                        stopping: false,
-                        current_auth_gen: self.auth_gen,
-                        method_paused: false,
-                        domain_offline: false,
-                        caller_alive: true,
-                        provider_alive: true,
-                        local_available: true,
-                        sole_provider_valid: true,
-                        token_valid: true,
-                        scope_valid: true,
-                    };
-                    let dec = self.direct_coord.finish_attachment(
-                        key,
-                        generation,
-                        auth_gen,
-                        recheck,
-                        outcome,
-                        self.clock.now(),
-                        MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS),
-                    );
-                    let label = match dec {
-                        DirectFinishDecision::Deliver { .. } => {
-                            if self.direct_submit.is_closed()
-                                || self.direct_submit.generation().is_some()
-                            {
-                                let (_, call_ids, ack_ids) = self.direct_submit.fail_all();
-                                for id in call_ids {
-                                    *self.submitted_direct.entry(id).or_insert(0) += 1;
-                                }
-                                for id in ack_ids {
-                                    *self.submitted_direct_acks.entry(id).or_insert(0) += 1;
-                                }
-                                self.direct_submit = DirectSubmitCore::new(16 * 1024, 128, 64);
-                                self.direct_provider = DirectProviderCore::new();
-                                self.active_direct_grants.clear();
-                            }
-                            self.direct_submit.install_grant(
-                                generation,
-                                Some(DirectCallerSlot {
-                                    key,
-                                    token_handle: HandleId(10),
-                                    methods: BTreeSet::from([1, 2]),
-                                    fire_and_forget: BTreeSet::from([2]),
-                                    active: true,
-                                }),
-                            );
-                            self.direct_provider.install_slot(
-                                generation,
-                                key,
-                                BTreeSet::from([1, 2]),
-                            );
-                            self.active_direct_grants.push((key, generation));
-                            "delivered"
-                        }
-                        DirectFinishDecision::Aborted => "aborted",
-                    };
-                    self.record_trace(
-                        step,
-                        "direct",
-                        format!("gen={generation}"),
-                        "finish_attach",
-                        label,
-                    );
-                }
                 SimEv::DirectReply {
-                    generation,
                     op_id,
                     msg_type,
                     rc,
                     body_rejected,
                 } => {
-                    let outcome = match self.direct_submit.claim_reply_waiter(generation, op_id) {
-                        DirectClaimDecision::Early => "early_ignored",
-                        DirectClaimDecision::Missing => "missing",
-                        DirectClaimDecision::Claimed { .. } => {
-                            let eval = self.direct_submit.complete_claimed_reply(
-                                generation,
-                                op_id,
-                                msg_type,
-                                rc,
-                                body_rejected,
-                                self.clock.now(),
-                            );
-                            let _ = self.direct_submit.abort_claimed_reply(
-                                generation,
-                                op_id,
-                                self.clock.now(),
-                            );
-                            if !matches!(eval, DirectClaimedReplyDecision::AlreadyTerminated { .. })
-                            {
-                                *self.submitted_direct.entry(op_id).or_insert(0) += 1;
-                            }
-                            match eval {
-                                DirectClaimedReplyDecision::AlreadyTerminated { .. } => {
-                                    "already_terminated"
-                                }
-                                DirectClaimedReplyDecision::ReadyToCommit { .. } => "committed",
-                                DirectClaimedReplyDecision::BodyRejected { .. } => "body_rejected",
-                                DirectClaimedReplyDecision::Expired { .. } => "expired",
-                                DirectClaimedReplyDecision::InvalidHeader { .. } => {
-                                    "invalid_header"
-                                }
-                            }
-                        }
+                    let eval = self.direct_submit.resolve_reply(
+                        op_id,
+                        msg_type,
+                        rc,
+                        body_rejected,
+                        self.clock.now(),
+                    );
+                    if !matches!(
+                        eval,
+                        DirectReplyDecision::Early | DirectReplyDecision::Missing
+                    ) {
+                        *self.submitted_direct.entry(op_id).or_insert(0) += 1;
+                    }
+                    let outcome = match eval {
+                        DirectReplyDecision::Early => "early_ignored",
+                        DirectReplyDecision::Missing => "missing",
+                        DirectReplyDecision::ReadyToCommit { .. } => "committed",
+                        DirectReplyDecision::BodyRejected => "body_rejected",
+                        DirectReplyDecision::Expired { .. } => "expired",
+                        DirectReplyDecision::InvalidHeader => "invalid_header",
                     };
                     self.record_trace(step, "direct", format!("op={op_id}"), "reply", outcome);
                 }
                 SimEv::DirectCancel { op_id } => {
-                    let outcome = if let Some(grant_gen) =
-                        self.direct_submit.cancel_call(op_id, self.clock.now())
-                    {
-                        self.direct_provider.record_cancel(grant_gen, op_id);
+                    let outcome = if self.direct_submit.cancel_call(op_id, self.clock.now()) {
+                        self.direct_provider.record_cancel(op_id);
                         *self.submitted_direct.entry(op_id).or_insert(0) += 1;
                         "cancelled"
                     } else {
                         "cancel_miss"
                     };
                     self.record_trace(step, "direct", format!("op={op_id}"), "cancel", outcome);
-                }
-                SimEv::DirectReplyAck {
-                    generation,
-                    op_id,
-                    status,
-                } => {
-                    let dec = self.direct_submit.on_reply_ack(generation, op_id, status);
-                    if !matches!(dec, DirectReplyAckDecision::Ignored) {
-                        *self.submitted_direct_acks.entry(op_id).or_insert(0) += 1;
-                    }
-                    let outcome = match dec {
-                        DirectReplyAckDecision::Accepted => "ack_accepted",
-                        DirectReplyAckDecision::StaleHandle => "ack_stale",
-                        DirectReplyAckDecision::ResourceExhausted => "ack_exhausted",
-                        DirectReplyAckDecision::Rejected => "ack_rejected",
-                        DirectReplyAckDecision::PrematureAck => "ack_premature",
-                        DirectReplyAckDecision::Ignored => "ack_ignored",
-                    };
-                    self.record_trace(step, "direct", format!("ack={op_id}"), "reply_ack", outcome);
                 }
             }
             self.assert_invariants(replay);

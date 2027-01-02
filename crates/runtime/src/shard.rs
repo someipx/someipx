@@ -5,17 +5,16 @@
 //! tokens, subscriptions, discovery, centralized calls, Field commit eligibility,
 //! and direct-grant coordination) is owned exclusively by `someipx_protocol`
 //! state machines (`ServiceRegistry`, `CentralizedCallTable`, `DirectGrantCoordinator`).
-//! `DomainShard` retains only execution-layer resources: session references,
-//! retained Field payloads, call quota leases/sites, Unix endpoint FDs, and
-//! Tokio watch/notify channels.
+//! Execution-layer metadata (`HandleMeta`, `PendingCallResources`) is stored
+//! inline inside those protocol tables to eliminate shadow maps.
 
 use crate::Authorizer;
 use crate::direct::DirectGrantEndpoints;
+use crate::file_diagnostics::{AbandonedCallDetails, FailureDetails};
 use crate::global::{GlobalState, QuotaLease, SessionRecord};
 use crate::limits::MAX_REACTORS;
-use crate::metrics::FastMap;
 use crate::routing::PendingCallResources;
-use crate::service_state::PublicationQueue;
+use crate::service_state::{LifetimeFlag, PublicationQueue};
 use parking_lot::{Mutex, MutexGuard};
 use someipx_ipc::Payload;
 use someipx_protocol::call::CentralizedCallTable;
@@ -25,9 +24,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::{
     Arc, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::Instant;
 use tokio::sync::{Notify, watch};
 
 pub(crate) const SHARD_BITS: u32 = 4;
@@ -51,10 +49,11 @@ pub(crate) const fn decode_shard_id(id: u64, shard_count: usize) -> Option<usize
     }
 }
 
-/// Execution-layer ownership and metadata byte charge for one registered handle.
+/// Execution-layer ownership and optional retained Field value stored inline
+/// inside [`ServiceRegistry<HandleMeta>`].
 pub(crate) struct HandleMeta {
     pub(crate) owner: Arc<SessionRecord>,
-    pub(crate) charged_bytes: usize,
+    pub(crate) field_payload: Option<Box<RetainedFieldPayload>>,
 }
 
 /// Execution-layer retained Field value payload and optional E2E wire prefix.
@@ -68,8 +67,6 @@ pub(crate) struct RetainedFieldPayload {
 pub(crate) struct LockCounters {
     pub(crate) calls: AtomicU64,
     pub(crate) contended: AtomicU64,
-    pub(crate) wait_ns: AtomicU64,
-    pub(crate) hold_ns: AtomicU64,
 }
 
 #[repr(align(128))]
@@ -78,14 +75,15 @@ pub(crate) struct ShardSlot {
     pub(crate) owner: std::sync::OnceLock<crate::owner::Mailbox>,
     pub(crate) control_revision: watch::Sender<u64>,
     pub(crate) domain_pause_tx: watch::Sender<u64>,
+    pub(crate) has_pending_deadlines: AtomicBool,
     pub(crate) counters: LockCounters,
 }
 
 pub(crate) struct ShardGuard<'a> {
     guard: MutexGuard<'a, DomainShard>,
-    counters: &'a LockCounters,
-    acquired: Option<Instant>,
+    deadline_flag: &'a AtomicBool,
     owner: Option<&'a crate::owner::Mailbox>,
+    mutated: bool,
 }
 
 impl Deref for ShardGuard<'_> {
@@ -103,6 +101,7 @@ impl DerefMut for ShardGuard<'_> {
             self.owner.is_none_or(|m| m.local() || m.stopped()),
             "write outside domain owner"
         );
+        self.mutated = true;
         &mut self.guard
     }
 }
@@ -110,11 +109,11 @@ impl DerefMut for ShardGuard<'_> {
 impl Drop for ShardGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        if let Some(acquired) = self.acquired {
-            self.counters.hold_ns.fetch_add(
-                (acquired.elapsed().as_nanos().min(u64::MAX as u128) as u64).saturating_mul(64),
-                Ordering::Relaxed,
-            );
+        if self.mutated {
+            let pending = !self.guard.calls.is_empty()
+                || self.guard.direct.unacked_fd_count() > 0
+                || self.guard.uncovered_remote_interests;
+            self.deadline_flag.store(pending, Ordering::Release);
         }
     }
 }
@@ -135,31 +134,26 @@ impl ShardSlot {
             owner: std::sync::OnceLock::new(),
             control_revision,
             domain_pause_tx,
+            has_pending_deadlines: AtomicBool::new(false),
             counters: LockCounters::default(),
         }
     }
 
     #[inline]
     pub(crate) fn lock(&self) -> ShardGuard<'_> {
-        let calls = self.counters.calls.fetch_add(1, Ordering::Relaxed);
+        self.counters.calls.fetch_add(1, Ordering::Relaxed);
         let guard = match self.mutex.try_lock() {
             Some(guard) => guard,
             None => {
-                let started = Instant::now();
                 self.counters.contended.fetch_add(1, Ordering::Relaxed);
-                let guard = self.mutex.lock();
-                self.counters.wait_ns.fetch_add(
-                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                    Ordering::Relaxed,
-                );
-                guard
+                self.mutex.lock()
             }
         };
         ShardGuard {
             guard,
-            counters: &self.counters,
+            deadline_flag: &self.has_pending_deadlines,
             owner: self.owner.get(),
-            acquired: (calls & 63 == 0).then(Instant::now),
+            mutated: false,
         }
     }
 }
@@ -169,34 +163,38 @@ pub(crate) struct DomainShard {
     next_seq: u64,
     cached_auth_gen: u64,
     cached_authorizer: Option<Arc<dyn Authorizer>>,
-    pub(crate) registry_lease: QuotaLease,
     pub(crate) calls_lease: QuotaLease,
-    /// Bytes currently charged to `registry_lease` for `registry`'s shared
-    /// per-service Eventgroup demand index (`group_demand_index_bytes`).
-    /// Owned by the group demand lifecycle rather than any single subscriber handle.
-    pub(crate) group_demand_charged_bytes: usize,
-    /// Single authoritative protocol state machine for services, registrations,
-    /// lifecycles, tokens, subscriptions, discovery, and Field commit eligibility.
-    pub(crate) registry: ServiceRegistry,
-    /// Execution-layer owner session references and byte charges per handle.
-    pub(crate) handle_meta: FastMap<u64, HandleMeta>,
-    /// Execution-layer retained Field payload values keyed by Field handle.
-    pub(crate) field_payloads: FastMap<u64, RetainedFieldPayload>,
-    /// Single authoritative protocol state machine for centralized calls & deadlines.
-    pub(crate) calls: CentralizedCallTable,
-    /// Execution-layer session refs, sites, and byte quota reservations keyed by call token.
-    pub(crate) call_resources: FastMap<u64, PendingCallResources>,
+    /// Authoritative protocol state machine for services, registrations,
+    /// lifecycles, tokens, subscriptions, discovery, and Field commit eligibility,
+    /// carrying `HandleMeta` inline.
+    pub(crate) registry: ServiceRegistry<HandleMeta>,
+    /// Authoritative protocol state machine for centralized calls & deadlines,
+    /// carrying `PendingCallResources` inline.
+    pub(crate) calls: CentralizedCallTable<PendingCallResources>,
     pub(crate) centralized_calls_forwarded: u64,
     pub(crate) domain_pause_tx: watch::Sender<u64>,
     pub(crate) active_sd_domains_tx: watch::Sender<BTreeSet<String>>,
     pub(crate) control_revision: watch::Sender<u64>,
-    /// Single authoritative protocol state machine for direct-grant coordination.
+    /// Authoritative protocol state machine for direct-grant coordination.
     pub(crate) direct: DirectGrantCoordinator,
     /// Execution-layer session refs and unacked Unix FDs keyed by direct grant key.
     pub(crate) direct_endpoints: HashMap<DirectGrantKey, DirectGrantEndpoints>,
+    /// Domains whose effective configuration enables SOME/IP-SD discovery.
+    pub(crate) network_fanout_domains: BTreeSet<String>,
+    /// Local services whose effective configuration defines `static_subscribers`.
+    pub(crate) static_subscriber_services: BTreeSet<someipx_protocol::id::DomainServiceKey>,
+    /// Providers currently notified `has_non_direct = false` for `(provider, service, event)`.
+    pub(crate) direct_event_fanout_sent: HashMap<
+        (
+            someipx_protocol::id::SessionId,
+            someipx_protocol::id::DomainServiceKey,
+            u16,
+        ),
+        bool,
+    >,
     pub(crate) network_publications: PublicationQueue,
     pub(crate) publication_wakeups: HashMap<String, Weak<Notify>>,
-    pub(crate) publication_lifetimes: HashMap<LifetimeKey, watch::Sender<bool>>,
+    pub(crate) publication_lifetimes: HashMap<LifetimeKey, Arc<LifetimeFlag>>,
     pub(crate) uncovered_remote_interests: bool,
 }
 
@@ -212,20 +210,18 @@ impl DomainShard {
             next_seq: 1,
             cached_auth_gen: 0,
             cached_authorizer: None,
-            registry_lease: QuotaLease::default(),
             calls_lease: QuotaLease::default(),
-            group_demand_charged_bytes: 0,
             registry: ServiceRegistry::default(),
-            handle_meta: FastMap::default(),
-            field_payloads: FastMap::default(),
             calls: CentralizedCallTable::new(),
-            call_resources: FastMap::default(),
             centralized_calls_forwarded: 0,
             domain_pause_tx,
             active_sd_domains_tx,
             control_revision,
             direct: DirectGrantCoordinator::new(shard_id, SHARD_BITS, DEFAULT_MAX_DIRECT_GRANTS),
             direct_endpoints: HashMap::new(),
+            network_fanout_domains: BTreeSet::new(),
+            static_subscriber_services: BTreeSet::new(),
+            direct_event_fanout_sent: HashMap::new(),
             network_publications: PublicationQueue::default(),
             publication_wakeups: HashMap::new(),
             publication_lifetimes: HashMap::new(),
@@ -297,17 +293,10 @@ impl DomainShard {
         let finalized: Vec<_> = outcome
             .removed_handles
             .into_iter()
-            .map(|(h, kind)| {
-                let owner = self
-                    .handle_meta
-                    .get(&h.raw())
-                    .map_or(someipx_protocol::id::SessionId(app), |m| {
-                        someipx_protocol::id::SessionId(m.owner.id())
-                    });
-                (h, owner, kind, "session_ended")
-            })
+            .map(|(h, owner, kind)| (h, owner, kind, "session_ended"))
             .collect();
         self.finalize_removed_handles(global, finalized);
+        self.sync_all_direct_event_fanout(global);
 
         let now_mono = global.mono_now();
         let terminated = self.calls.drain_scope(
@@ -317,44 +306,42 @@ impl DomainShard {
             someipx_protocol::call::TerminalKind::Disconnected,
             now_mono,
         );
-        for term in terminated {
-            if let Some(mut res) = self.release_call_resources(global, &term.record, true) {
-                if term.record.caller == someipx_protocol::id::SessionId(app) {
-                    if res.site.progress.last_confirmed == "handler_queue"
-                        && res.handler.wrote_ipc(res.site.trace_id)
-                    {
-                        res.site.progress.last_confirmed = "handler_ipc_write_complete";
-                    }
-                    global.record_failure_on_shard(
-                        shard_idx,
-                        "abandoned_calls",
-                        serde_json::json!({
-                            "app": app,
-                            "operation": term.record.operation,
-                            "stage": "lifecycle",
-                            "reason": "caller_disconnected",
-                            "call": res.site,
-                        }),
-                    );
-                    continue;
-                }
-                if term.record.handler == someipx_protocol::id::SessionId(app)
-                    && res.site.progress.last_confirmed == "handler_queue"
-                    && disconnected.wrote_ipc(res.site.trace_id)
+        for mut term in terminated {
+            self.release_call_resources(global, &term.record, &mut term.meta, true);
+            if term.record.caller == someipx_protocol::id::SessionId(app) {
+                if term.meta.site.progress.last_confirmed == "handler_queue"
+                    && term.meta.handler.wrote_ipc(term.meta.site.trace_id)
                 {
-                    res.site.progress.last_confirmed = "handler_ipc_write_complete";
+                    term.meta.site.progress.last_confirmed = "handler_ipc_write_complete";
                 }
-                self.finish_call(
-                    global,
-                    &term.record,
-                    &res,
-                    Err(GlobalState::err(
-                        someipx_ipc::ErrorCode::Disconnected,
-                        "handler disconnected; execution may have occurred",
-                    )),
-                    "lifecycle",
+                global.record_failure_on_shard(
+                    shard_idx,
+                    FailureDetails::AbandonedCall(AbandonedCallDetails {
+                        app,
+                        operation: term.record.operation,
+                        stage: "lifecycle",
+                        reason: "caller_disconnected",
+                        call: term.meta.site,
+                    }),
                 );
+                continue;
             }
+            if term.record.handler == someipx_protocol::id::SessionId(app)
+                && term.meta.site.progress.last_confirmed == "handler_queue"
+                && disconnected.wrote_ipc(term.meta.site.trace_id)
+            {
+                term.meta.site.progress.last_confirmed = "handler_ipc_write_complete";
+            }
+            self.finish_call(
+                global,
+                &term.record,
+                &term.meta,
+                Err(GlobalState::err(
+                    someipx_ipc::ErrorCode::Disconnected,
+                    "handler disconnected; execution may have occurred",
+                )),
+                "lifecycle",
+            );
         }
         self.refresh_service_interests(global);
         self.notify_control();

@@ -4,7 +4,7 @@ use super::super::*;
 use super::*;
 
 #[test]
-fn claimed_reply_body_rejection_delivers_once_and_acks_exhausted() {
+fn reply_body_rejection_delivers_resource_exhausted_once() {
     let manager = Arc::new(DirectManager::new(
         "caller".into(),
         Session {
@@ -15,7 +15,7 @@ fn claimed_reply_body_rejection_delivers_once_and_acks_exhausted() {
         test_pools(),
     ));
     let _enter = manager.pools.io.handle().unwrap().enter();
-    let (conn, mut peer, _app) = make_pair_on_reactor(
+    let (conn, _peer, _app) = make_pair_on_reactor(
         &manager,
         DirectRole::Caller,
         Session {
@@ -27,7 +27,6 @@ fn claimed_reply_body_rejection_delivers_once_and_acks_exhausted() {
     );
     manager.install_test_caller_grant(
         test_grant_key(701),
-        1,
         test_service(),
         vec![1],
         70,
@@ -42,7 +41,6 @@ fn claimed_reply_body_rejection_delivers_once_and_acks_exhausted() {
                 op_id,
                 PendingDirectCall {
                     key: test_grant_key(701),
-                    generation: 1,
                     deadline: Instant::now() + Duration::from_secs(5),
                     deliver: DirectDeliver::TestHook(Box::new(move |id, res| {
                         tx.send((id, res)).unwrap();
@@ -51,19 +49,13 @@ fn claimed_reply_body_rejection_delivers_once_and_acks_exhausted() {
                 },
             )
             .unwrap();
-        submit.core.mark_call_sent(op_id, 1);
+        submit.core.mark_call_sent(op_id);
     }
 
-    // Claim waiter at header decode time, then fail body receive byte budget ->
-    // delivers single ResourceExhausted error and sends ResourceExhausted ACK.
-    let claimed = conn.claim_reply_waiter(1, op_id);
-    assert!(matches!(claimed, ClaimedReply::Waiter(_)));
     conn.handle_reply(
-        1,
         op_id,
         message_type::RESPONSE,
         return_code::OK,
-        FLAG_CONFIRM,
         None,
         None,
         Payload::new(),
@@ -73,233 +65,16 @@ fn claimed_reply_body_rejection_delivers_once_and_acks_exhausted() {
             requested: 2048,
         }),
         2048,
-        claimed,
     );
     let (id, res) = rx.recv_timeout(Duration::from_secs(1)).unwrap();
     assert_eq!(id, op_id);
     assert_eq!(res.unwrap_err().code, ErrorCode::ResourceExhausted);
     assert!(rx.try_recv().is_err());
-    assert_eq!(conn.submit.lock().core.claimed_reply_count(), 0);
-
-    let (ack_tx, ack_rx) = mpsc::channel();
-    manager.pools.io.handle().unwrap().spawn(async move {
-        let msg = read_direct_frame_async(&mut peer, MAX_FRAME).await.unwrap();
-        ack_tx.send(msg).unwrap();
-    });
-    assert!(matches!(
-        ack_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        DirectMessage::ReplyAck {
-            generation: 1,
-            operation_id,
-            status: ReplyAckStatus::ResourceExhausted,
-        } if operation_id == op_id
-    ));
-}
-
-#[test]
-fn disconnect_while_reply_claimed_delivers_disconnected_once_and_releases_in_flight() {
-    let manager = Arc::new(DirectManager::new(
-        "caller".into(),
-        Session {
-            boot: 1,
-            id: 1,
-            generation: 1,
-        },
-        test_pools(),
-    ));
-    let _enter = manager.pools.io.handle().unwrap().enter();
-    let (conn, _peer, _app) = make_pair_on_reactor(
-        &manager,
-        DirectRole::Caller,
-        Session {
-            boot: 1,
-            id: 2,
-            generation: 1,
-        },
-        "provider",
-    );
-    manager.install_test_caller_grant(
-        test_grant_key(702),
-        1,
-        test_service(),
-        vec![1],
-        71,
-        conn.clone(),
-    );
-    let op_id = DIRECT_OP_BIT | 702;
-    let (tx, rx) = mpsc::channel();
-    {
-        let mut submit = conn.submit.lock();
-        submit
-            .insert_call(
-                op_id,
-                PendingDirectCall {
-                    key: test_grant_key(702),
-                    generation: 1,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    deliver: DirectDeliver::TestHook(Box::new(move |id, res| {
-                        tx.send((id, res)).unwrap();
-                    })),
-                    e2e_check: None,
-                },
-            )
-            .unwrap();
-        submit.core.mark_call_sent(op_id, 1);
-    }
-
-    // Claim waiter, then connection fails before body completes -> reader drops ClaimedWaiter.
-    let claimed = conn.claim_reply_waiter(1, op_id);
-    assert_eq!(conn.submit.lock().core.claimed_reply_count(), 1);
-    conn.fail_all("read_error", DirectConnection::disconnected_err());
-    drop(claimed);
-
-    let (id, res) = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert_eq!(id, op_id);
-    assert_eq!(res.unwrap_err().code, ErrorCode::Disconnected);
-    assert!(rx.try_recv().is_err());
-    assert_eq!(conn.submit.lock().core.claimed_reply_count(), 0);
-}
-
-#[test]
-fn committed_reply_is_not_rolled_back_when_reply_ack_write_fails() {
-    let manager = Arc::new(DirectManager::new(
-        "caller".into(),
-        Session {
-            boot: 1,
-            id: 1,
-            generation: 1,
-        },
-        test_pools(),
-    ));
-    let _enter = manager.pools.io.handle().unwrap().enter();
-    let (conn, peer, _app) = make_pair_on_reactor(
-        &manager,
-        DirectRole::Caller,
-        Session {
-            boot: 1,
-            id: 2,
-            generation: 1,
-        },
-        "provider",
-    );
-    let op_id = DIRECT_OP_BIT | 703;
-    let pool = manager.pools.results.clone();
-    let res = pool.reserve(256).unwrap();
-    let tracker = Arc::new(CallbackTracker::default());
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let mut submit = conn.submit.lock();
-        submit
-            .insert_call(
-                op_id,
-                PendingDirectCall {
-                    key: test_grant_key(703),
-                    generation: 1,
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    deliver: DirectDeliver::Result(DirectResultCommitter {
-                        pool,
-                        reservation: res,
-                        accepted_work: tracker.acquire(),
-                        context: 703,
-                        completion: MethodCompletion::Awaited(tx),
-                    }),
-                    e2e_check: None,
-                },
-            )
-            .unwrap();
-        submit.core.mark_call_sent(op_id, 1);
-    }
-
-    let claimed = conn.claim_reply_waiter(1, op_id);
-    // Close peer socket BEFORE handle_reply tries to send ReplyAck::Accepted.
-    drop(peer);
-    conn.handle_reply(
-        1,
-        op_id,
-        message_type::RESPONSE,
-        return_code::OK,
-        FLAG_CONFIRM,
-        None,
-        None,
-        Payload::from(b"committed-ok".to_vec()),
-        None,
-        12,
-        claimed,
-    );
-
-    // Caller MUST still receive the committed response; ACK write failure never rolls back.
-    let outcome = rx.blocking_recv().unwrap().result.outcome;
-    assert!(matches!(
-        outcome,
-        RequestOutcome::Response(r) if r.payload.as_slice() == b"committed-ok"
-    ));
-}
-
-#[test]
-fn deferred_reply_ack_drop_and_ack_race_leaves_zero_leaked_pending_records() {
-    let manager = Arc::new(DirectManager::new(
-        "provider".into(),
-        Session {
-            boot: 1,
-            id: 2,
-            generation: 1,
-        },
-        test_pools(),
-    ));
-    let _enter = manager.pools.io.handle().unwrap().enter();
-    let (conn, _peer, _app) = make_pair_on_reactor(
-        &manager,
-        DirectRole::Provider,
-        Session {
-            boot: 1,
-            id: 1,
-            generation: 1,
-        },
-        "caller",
-    );
-    let target = DirectReplyTarget {
-        conn: conn.clone(),
-        generation: 1,
-        operation_id: DIRECT_OP_BIT | 704,
-    };
-    let ack_handle = target
-        .submit_reply_confirmed(
-            message_type::RESPONSE,
-            return_code::OK,
-            None,
-            Payload::from(b"ok".to_vec()),
-        )
-        .unwrap();
-    assert_eq!(conn.submit.lock().pending_acks.len(), 1);
-    // Dropping the handle before ACK arrives removes the pending ACK record cleanly.
-    drop(ack_handle);
-    assert_eq!(conn.submit.lock().pending_acks.len(), 0);
-    assert_eq!(conn.submit.lock().core.pending_bytes(), 0);
-
-    // Late ACK for dropped handle is ignored without panic or underflow.
-    conn.handle_reply_ack(1, DIRECT_OP_BIT | 704, ReplyAckStatus::Accepted);
-    assert_eq!(conn.submit.lock().pending_acks.len(), 0);
-    assert_eq!(conn.submit.lock().core.pending_bytes(), 0);
-
-    // Premature ACK (before reply write completes) fails the handle with InvalidMessage.
-    let op2 = DIRECT_OP_BIT | 705;
-    let completion = Arc::new(AckCompletion::new());
-    conn.submit
-        .lock()
-        .insert_ack(op2, 1, completion.clone())
-        .unwrap();
-    conn.handle_reply_ack(1, op2, ReplyAckStatus::Accepted);
-    let handle2 = DirectReplyAck::new(op2, completion, Arc::downgrade(&conn));
-    assert_eq!(
-        handle2.wait(Duration::from_secs(1)).unwrap_err().code,
-        ErrorCode::InvalidMessage
-    );
-    assert_eq!(conn.submit.lock().pending_acks.len(), 0);
     assert_eq!(conn.submit.lock().core.pending_bytes(), 0);
 }
 
 #[test]
-fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof() {
+fn single_lock_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof() {
     use crate::engine::test_support::Peer;
     use crate::engine::{Reply, ServerMessage};
     use crate::{Application, Config};
@@ -307,13 +82,13 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
     use std::io::{Read, Write};
 
     for mode in [
-        "control_then_revoke",
-        "claimed_hard_revoke",
-        "claimed_timeout_blocked_body",
-        "claimed_eof_after_timeout",
+        "reply_then_revoke",
+        "hard_revoke_before_reply",
+        "timeout_before_body",
+        "eof_after_timeout",
     ] {
         let listener_path = std::env::temp_dir().join(format!(
-            "sx-claimed-{mode}-{}-{}.sock",
+            "sx-reply-term-{mode}-{}-{}.sock",
             std::process::id(),
             NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -349,7 +124,7 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
             .unwrap()
             .with_control_timeout(Duration::from_millis(500))
             .unwrap();
-        let app = Application::connect_blocking(&listener_path, "claimed-test", cfg).unwrap();
+        let app = Application::connect_blocking(&listener_path, "reply-term-test", cfg).unwrap();
         let _ = std::fs::remove_file(&listener_path);
         let current = app.inner.client();
         let session = current.session();
@@ -357,9 +132,8 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         let (local, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let make_grant = |generation: u64, method: u16| DirectGrant {
-            key: test_grant_key(generation),
-            generation,
+        let grant = DirectGrant {
+            key: test_grant_key(1),
             role: DirectRole::Caller,
             service: ServiceKey {
                 domain: "local".into(),
@@ -368,7 +142,7 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
                 major: 1,
             },
             minor: 0,
-            methods: vec![method],
+            methods: vec![1],
             fire_and_forget: vec![],
             subscription: None,
             provider_resource: ControlResourceRef {
@@ -394,14 +168,14 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         };
         app.inner
             .direct
-            .attach(&app.inner, make_grant(1, 1), Some(Arc::new(local.into())));
+            .attach(&app.inner, grant, Some(Arc::new(local.into())));
         let conn = app
             .inner
             .direct
             .state
             .lock()
             .grants
-            .get(&(test_grant_key(1), 1))
+            .get(&test_grant_key(1))
             .unwrap()
             .conn
             .clone();
@@ -450,11 +224,10 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
 
         let (head, body) = someipx_ipc::direct::encode_direct_frame(
             &DirectMessage::Reply {
-                generation: 1,
                 operation_id: op,
                 message_type: message_type::RESPONSE,
                 return_code: return_code::OK,
-                flags: FLAG_CONFIRM,
+                flags: 0,
                 failure_cause: None,
                 wire_prefix: None,
                 payload: Payload::from(vec![42]),
@@ -463,48 +236,27 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         )
         .unwrap();
 
-        peer.write_all(head.as_slice()).unwrap();
-        while conn.submit.lock().core.claimed_reply_count() != 1 {
-            assert!(started.elapsed() < Duration::from_secs(1));
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        if mode == "control_then_revoke" {
+        if mode == "reply_then_revoke" {
+            peer.write_all(head.as_slice()).unwrap();
             peer.write_all(&body).unwrap();
             let (id, res, _) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(id, op);
             assert_eq!(res, Ok(vec![42]));
-            let mut h = [0u8; 16];
-            peer.read_exact(&mut h).unwrap();
-            let hdr = someipx_ipc::direct::decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
-            let mut bytes = vec![0u8; hdr.body_len];
-            peer.read_exact(&mut bytes).unwrap();
-            let ack =
-                someipx_ipc::direct::decode_direct_frame(hdr, &bytes, Default::default()).unwrap();
-            assert!(matches!(
-                ack,
-                DirectMessage::ReplyAck {
-                    generation: 1,
-                    operation_id,
-                    status: ReplyAckStatus::Accepted,
-                } if operation_id == op
-            ));
             // Revoke AFTER commit closes the 1:1 socket and must NOT overwrite or double-deliver.
             app.inner.dispatch(
                 &current.inner,
                 Event::DirectDetach {
                     key: test_grant_key(1),
-                    generation: 1,
                     reason: err(ErrorCode::Cancelled, "post-commit revoke").to_ipc(),
                 },
             );
             assert!(conn.is_closed_for_test());
-        } else if mode == "claimed_hard_revoke" {
+        } else if mode == "hard_revoke_before_reply" {
+            peer.write_all(head.as_slice()).unwrap();
             app.inner.dispatch(
                 &current.inner,
                 Event::DirectDetach {
                     key: test_grant_key(1),
-                    generation: 1,
                     reason: err(ErrorCode::Cancelled, "hard revoke").to_ipc(),
                 },
             );
@@ -517,6 +269,7 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         } else {
             // Timeout while body is stalled: caller receives Timeout at original deadline
             // BEFORE body or EOF ever arrives!
+            peer.write_all(head.as_slice()).unwrap();
             let (id, res, elapsed) = rx.recv_timeout(Duration::from_millis(450)).unwrap();
             assert_eq!(id, op);
             assert_eq!(res, Err(ErrorCode::Timeout), "mode={mode}");
@@ -524,7 +277,7 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
                 elapsed < Duration::from_millis(400),
                 "mode={mode} timed out late at {elapsed:?}"
             );
-            if mode == "claimed_eof_after_timeout" {
+            if mode == "eof_after_timeout" {
                 peer.shutdown(std::net::Shutdown::Write).unwrap();
             } else {
                 peer.write_all(&body).unwrap();
@@ -538,7 +291,6 @@ fn claimed_reply_retains_termination_authority_for_hard_revoke_timeout_and_eof()
         );
         assert_eq!(conn.submit.lock().pending_deliveries.len(), 0);
         assert_eq!(conn.submit.lock().core.pending_bytes(), 0);
-        assert_eq!(conn.submit.lock().core.claimed_reply_count(), 0);
         drop(peer);
         drop(app);
         let _ = server.join();

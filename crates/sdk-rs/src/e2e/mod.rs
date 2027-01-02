@@ -53,6 +53,27 @@ const RATE_CLIENT_REPLY_CHECK: usize = 2;
 const RATE_CLIENT_EVENT_CHECK: usize = 3;
 const RATE_REPLY_PROTECT: usize = 4;
 
+pub(super) fn log_e2e_failure(
+    bucket: usize,
+    event: &'static str,
+    service: ServiceId,
+    detail: std::fmt::Arguments<'_>,
+) {
+    if let Some(suppressed) = E2E_RATE.check(bucket) {
+        app_log::emit(
+            Level::Warn,
+            "sdk.e2e",
+            format_args!(
+                "event={event} svc=0x{:04x} inst=0x{:04x} major={} {detail}{}",
+                service.service_id,
+                service.instance_id,
+                service.major,
+                Suppressed(suppressed)
+            ),
+        );
+    }
+}
+
 fn log_sm_transition(
     direction: &'static str,
     service: Option<ServiceId>,
@@ -157,6 +178,45 @@ struct RxStream {
     sm: Option<StateMachine>,
 }
 
+impl RxStream {
+    fn new(origin: OriginKey, cfg: &E2eConfig) -> Self {
+        Self {
+            origin,
+            sequence: Sequence::default(),
+            sm: cfg
+                .state_machine
+                .clone()
+                .map(|c| StateMachine::new(c).expect("validated E2E config")),
+        }
+    }
+
+    fn step_sm(
+        &mut self,
+        direction: &'static str,
+        service: ServiceId,
+        member: u16,
+        cfg: &E2eConfig,
+        profile: ProfileCheckStatus,
+    ) -> Option<SmState> {
+        self.sm.as_mut().map(|sm| {
+            let prev = sm.state();
+            let next = sm.step(profile);
+            if prev != next {
+                log_sm_transition(
+                    direction,
+                    Some(service),
+                    member,
+                    cfg.protection.profile,
+                    prev,
+                    next,
+                    profile,
+                );
+            }
+            next
+        })
+    }
+}
+
 pub(super) fn origin_key(origin: &RequestOrigin) -> OriginKey {
     match origin {
         RequestOrigin::Unknown => OriginKey::Unknown,
@@ -225,6 +285,29 @@ fn make_prefix(
     ]
 }
 
+#[inline]
+fn make_reply_prefix(
+    cfg: &E2eConfig,
+    service: ServiceId,
+    req_prefix: Option<[u8; 8]>,
+    msg_type: u8,
+    rc: u8,
+) -> Option<[u8; 8]> {
+    (!cfg.protection.profile.method()).then(|| {
+        let p = req_prefix.unwrap_or([
+            0,
+            0,
+            0,
+            0,
+            someipx_wire::protocol::PROTOCOL_VERSION,
+            service.major,
+            0,
+            0,
+        ]);
+        [p[0], p[1], p[2], p[3], p[4], p[5], msg_type, rc]
+    })
+}
+
 fn validate_ordinary_prefix(
     prefix: Option<[u8; 8]>,
     expected_major: u8,
@@ -285,22 +368,6 @@ pub(super) struct PendingReplyCheck {
     request_stamp: Stamp,
 }
 
-pub(super) fn provider_field_key(
-    service: ServiceId,
-    accessors: FieldAccessors,
-) -> someipx_protocol::field::ProviderFieldKey {
-    someipx_protocol::field::ProviderFieldKey {
-        service: someipx_protocol::id::ServiceKey {
-            service: service.service_id,
-            instance: service.instance_id,
-            major: service.major,
-        },
-        getter: accessors.getter,
-        setter: accessors.setter,
-        notifier: accessors.notifier,
-    }
-}
-
 /// Field metadata attached to a Setter request so `ResponseSender` knows
 /// whether a committed OK reply must update the SDK cache and (for E2E fields)
 /// send `UpdateField` to update the daemon cache and notify subscribers.
@@ -314,6 +381,20 @@ pub(super) struct FieldReplyInfo {
     pub(super) notifier: Option<u16>,
     pub(super) notifier_e2e: Option<Arc<E2eConfig>>,
     pub(super) is_e2e_field: bool,
+}
+
+impl FieldReplyInfo {
+    pub(in crate::engine::application) fn notifier_length_invalid(
+        &self,
+        payload_len: usize,
+    ) -> bool {
+        self.notifier_e2e.as_ref().is_some_and(|n_cfg| {
+            n_cfg
+                .protection
+                .validate_business_length(payload_len)
+                .is_err()
+        })
+    }
 }
 
 /// Server-side reply protection context captured when a protected request arrives.
@@ -365,8 +446,6 @@ pub(super) struct E2eState {
     server_rx: HashMap<(ServiceId, u16, ServerSource), RxStream>,
     client_reply_sm: HashMap<(u64, u16), StateMachine>,
     client_event_rx: HashMap<(u64, u16), RxStream>,
-    field_tracker: someipx_protocol::field::ProviderFieldTracker,
-    field_payloads: BTreeMap<someipx_protocol::field::ProviderFieldKey, Payload>,
 }
 
 impl E2eState {
@@ -381,119 +460,6 @@ impl E2eState {
 
     pub(super) fn set_remote_services(&mut self, remote_services: HashSet<ServiceId>) {
         self.remote_services = remote_services;
-    }
-
-    pub(super) fn register_field(
-        &mut self,
-        service: ServiceId,
-        accessors: FieldAccessors,
-        daemon_handle: u64,
-        initial: Option<Payload>,
-    ) -> (
-        someipx_protocol::field::FieldRegistrationId,
-        someipx_protocol::id::SessionBindingId,
-    ) {
-        let key = provider_field_key(service, accessors);
-        let (reg_id, binding_id) = self.field_tracker.register(
-            key,
-            someipx_protocol::id::HandleId(daemon_handle),
-            initial.is_some(),
-        );
-        if let Some(value) = initial {
-            self.field_payloads.insert(key, value);
-        } else {
-            self.field_payloads.remove(&key);
-        }
-        (reg_id, binding_id)
-    }
-
-    pub(super) fn unregister_field(&mut self, service: ServiceId, accessors: FieldAccessors) {
-        let key = provider_field_key(service, accessors);
-        self.field_tracker.unregister(key);
-        self.field_payloads.remove(&key);
-    }
-
-    pub(super) fn detach_field_handle(
-        &mut self,
-        service: ServiceId,
-        accessors: FieldAccessors,
-        registration_id: someipx_protocol::field::FieldRegistrationId,
-    ) -> Option<someipx_protocol::id::SessionBindingId> {
-        let key = provider_field_key(service, accessors);
-        self.field_tracker.detach_handle(key, registration_id)
-    }
-
-    pub(super) fn rebind_field_handle(
-        &mut self,
-        service: ServiceId,
-        accessors: FieldAccessors,
-        registration_id: someipx_protocol::field::FieldRegistrationId,
-        new_handle: u64,
-    ) -> Option<someipx_protocol::id::SessionBindingId> {
-        let key = provider_field_key(service, accessors);
-        self.field_tracker.rebind_handle(
-            key,
-            registration_id,
-            someipx_protocol::id::HandleId(new_handle),
-        )
-    }
-
-    pub(super) fn begin_field_commit(
-        &mut self,
-        service: ServiceId,
-        accessors: FieldAccessors,
-        registration_id: someipx_protocol::field::FieldRegistrationId,
-        binding_id: someipx_protocol::id::SessionBindingId,
-        daemon_handle: u64,
-    ) -> Option<someipx_protocol::field::FieldCommitToken> {
-        let key = provider_field_key(service, accessors);
-        self.field_tracker.begin_commit(
-            key,
-            registration_id,
-            binding_id,
-            someipx_protocol::id::HandleId(daemon_handle),
-        )
-    }
-
-    pub(super) fn record_field_submitted(
-        &mut self,
-        token: someipx_protocol::field::FieldCommitToken,
-    ) -> bool {
-        self.field_tracker.record_submitted(token)
-    }
-
-    pub(super) fn should_emit_setter_update(
-        &self,
-        token: someipx_protocol::field::FieldCommitToken,
-    ) -> bool {
-        self.field_tracker.should_emit_setter_update(token)
-    }
-
-    /// Update the local Field recovery cache only if `token` still matches the
-    /// active registration incarnation, daemon handle, and monotonic confirmation order.
-    pub(super) fn confirm_field_value(
-        &mut self,
-        token: someipx_protocol::field::FieldCommitToken,
-        value: Payload,
-    ) -> bool {
-        if self.field_tracker.try_confirm(token) {
-            self.field_payloads.insert(token.key, value);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn get_field_value(
-        &self,
-        service: ServiceId,
-        accessors: FieldAccessors,
-    ) -> Option<Payload> {
-        let key = provider_field_key(service, accessors);
-        self.field_tracker
-            .has_confirmed_value(key)
-            .then(|| self.field_payloads.get(&key).cloned())
-            .flatten()
     }
 
     pub(super) fn release_server_service(&mut self, service: ServiceId) {
@@ -620,32 +586,23 @@ impl E2eState {
         if !self.server_rx.contains_key(&key)
             && (stamp.is_none() || self.server_rx.len() >= MAX_SERVER_RX_STREAMS)
         {
-            if self.server_rx.len() >= MAX_SERVER_RX_STREAMS
-                && let Some(suppressed) = E2E_RATE.check(RATE_SERVER_RX_CAP)
-            {
-                app_log::emit(
-                    Level::Warn,
-                    "sdk.e2e",
+            if self.server_rx.len() >= MAX_SERVER_RX_STREAMS {
+                log_e2e_failure(
+                    RATE_SERVER_RX_CAP,
+                    "server_rx_capacity",
+                    service,
                     format_args!(
-                        "event=server_rx_capacity svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} streams={} limit={MAX_SERVER_RX_STREAMS}{}",
-                        service.service_id,
-                        service.instance_id,
-                        service.major,
-                        self.server_rx.len(),
-                        Suppressed(suppressed)
+                        "method=0x{method:04x} streams={} limit={MAX_SERVER_RX_STREAMS}",
+                        self.server_rx.len()
                     ),
                 );
             }
             return (ProfileCheckStatus::Error, None);
         }
-        let receiver = self.server_rx.entry(key).or_insert_with(|| RxStream {
-            origin,
-            sequence: Sequence::default(),
-            sm: cfg
-                .state_machine
-                .clone()
-                .map(|c| StateMachine::new(c).expect("validated E2E config")),
-        });
+        let receiver = self
+            .server_rx
+            .entry(key)
+            .or_insert_with(|| RxStream::new(origin, cfg));
         if stamp.is_some() {
             receiver.origin = origin;
         }
@@ -653,22 +610,7 @@ impl E2eState {
             &cfg.protection,
             Some(stamp.ok_or(ProfileCheckStatus::Error)),
         );
-        let state = receiver.sm.as_mut().map(|sm| {
-            let prev = sm.state();
-            let next = sm.step(profile);
-            if prev != next {
-                log_sm_transition(
-                    "server_rx",
-                    Some(service),
-                    method,
-                    cfg.protection.profile,
-                    prev,
-                    next,
-                    profile,
-                );
-            }
-            next
-        });
+        let state = receiver.step_sm("server_rx", service, method, cfg, profile);
         (profile, state)
     }
 
@@ -683,69 +625,9 @@ impl E2eState {
         let rx = self
             .client_event_rx
             .entry((subscription_handle, event))
-            .or_insert_with(|| RxStream {
-                origin: OriginKey::Unknown,
-                sequence: Sequence::default(),
-                sm: cfg
-                    .state_machine
-                    .clone()
-                    .map(|c| StateMachine::new(c).expect("validated E2E config")),
-            });
+            .or_insert_with(|| RxStream::new(OriginKey::Unknown, cfg));
         let profile = rx.sequence.check(&cfg.protection, Some(stamp_res));
-        let state = rx.sm.as_mut().map(|sm| {
-            let prev = sm.state();
-            let next = sm.step(profile);
-            if prev != next {
-                log_sm_transition(
-                    "event_rx",
-                    Some(service),
-                    event,
-                    cfg.protection.profile,
-                    prev,
-                    next,
-                    profile,
-                );
-            }
-            next
-        });
-        E2eStatus { profile, state }
-    }
-
-    fn step_event_error(
-        &mut self,
-        service: ServiceId,
-        subscription_handle: u64,
-        event: u16,
-        cfg: &E2eConfig,
-    ) -> E2eStatus {
-        let rx = self
-            .client_event_rx
-            .entry((subscription_handle, event))
-            .or_insert_with(|| RxStream {
-                origin: OriginKey::Unknown,
-                sequence: Sequence::default(),
-                sm: cfg
-                    .state_machine
-                    .clone()
-                    .map(|c| StateMachine::new(c).expect("validated E2E config")),
-            });
-        let profile = ProfileCheckStatus::Error;
-        let state = rx.sm.as_mut().map(|sm| {
-            let prev = sm.state();
-            let next = sm.step(profile);
-            if prev != next {
-                log_sm_transition(
-                    "event_rx",
-                    Some(service),
-                    event,
-                    cfg.protection.profile,
-                    prev,
-                    next,
-                    profile,
-                );
-            }
-            next
-        });
+        let state = rx.step_sm("event_rx", service, event, cfg, profile);
         E2eStatus { profile, state }
     }
 }

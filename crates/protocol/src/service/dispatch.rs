@@ -2,13 +2,13 @@ use super::ServiceRegistry;
 use super::types::{
     DiscoveryQuery, FieldGetterDecision, FieldInitialTarget, FieldSetterCommit, FieldSetterStart,
     FieldSpec, FieldUpdateDecision, MethodTargetDecision, NotificationRecipient, Registration,
-    RegistrationKind, ServiceAction, ServiceError, SetterSlot, SubscriptionIntent,
+    RegistrationKind, ServiceAction, ServiceError, ServiceRef, SetterSlot, SubscriptionIntent,
     SubscriptionStatus,
 };
 use crate::id::{DomainServiceKey, HandleId, PublicationOrigin, SessionId};
 use std::collections::BTreeSet;
 
-impl ServiceRegistry {
+impl<H> ServiceRegistry<H> {
     /// Return all unique discovery queries in canonical order.
     pub fn discovery_queries(&self) -> Vec<DiscoveryQuery> {
         self.registrations
@@ -22,8 +22,7 @@ impl ServiceRegistry {
             .collect()
     }
 
-    /// Return all remote subscription intents whose required Eventgroups have
-    /// been admitted and budgeted, in ascending `HandleId` order.
+    /// Return all remote subscription intents in ascending `HandleId` order.
     pub fn subscription_intents(&self) -> Vec<SubscriptionIntent> {
         self.registrations
             .iter()
@@ -34,18 +33,14 @@ impl ServiceRegistry {
                     && self.is_local_session(reg.owner)
                     && !self.local_available(service)
                 {
-                    let admitted_events: Vec<u16> = events
-                        .iter()
-                        .copied()
-                        .filter(|&ev| self.event_network_admitted(handle, ev))
-                        .collect();
-                    if admitted_events.is_empty() {
+                    let event_list: Vec<u16> = events.iter().copied().collect();
+                    if event_list.is_empty() {
                         return None;
                     }
                     Some(SubscriptionIntent {
                         handle,
                         service: service.clone(),
-                        events: admitted_events,
+                        events: event_list,
                     })
                 } else {
                     None
@@ -55,16 +50,16 @@ impl ServiceRegistry {
     }
 
     /// Project a network subscription status transition onto matching local
-    /// subscription handles whose required Eventgroups are admitted, in
-    /// ascending `HandleId` order.
-    pub fn network_subscription_status(
+    /// subscription handles in ascending `HandleId` order.
+    pub fn network_subscription_status<'a>(
         &mut self,
-        service: &DomainServiceKey,
+        service: impl Into<ServiceRef<'a>>,
         event_ids: &[u16],
         state: SubscriptionStatus,
         recipients: Option<&BTreeSet<HandleId>>,
         actions: &mut Vec<ServiceAction>,
     ) {
+        let svc = service.into();
         let matching: Vec<(HandleId, SessionId, Vec<u16>)> = self
             .registrations
             .iter()
@@ -78,22 +73,22 @@ impl ServiceRegistry {
                 else {
                     return None;
                 };
-                if s != service {
+                if s != &svc {
                     return None;
                 }
-                let admitted: Vec<u16> = event_ids
+                let matched: Vec<u16> = event_ids
                     .iter()
                     .copied()
-                    .filter(|id| events.contains(id) && self.event_network_admitted(handle, *id))
+                    .filter(|id| events.contains(id))
                     .collect();
-                (!admitted.is_empty()).then_some((handle, reg.owner, admitted))
+                (!matched.is_empty()).then_some((handle, reg.owner, matched))
             })
             .collect();
-        for (handle, owner, admitted_events) in matching {
+        for (handle, owner, matched_events) in matching {
             let previous = self.subscription_states.insert(handle, state);
             let active = self.network_active.entry(handle).or_default();
             let mut changed = false;
-            for event in admitted_events {
+            for event in matched_events {
                 changed |= if matches!(state, SubscriptionStatus::Active) {
                     active.insert(event)
                 } else {
@@ -112,13 +107,17 @@ impl ServiceRegistry {
 
     /// Select eligible local recipients for an incoming network notification in
     /// ascending `HandleId` order, deduplicating by `(owner, scoped_subscription)`.
-    pub fn network_notification_recipients(
+    pub fn network_notification_recipients<'a>(
         &self,
-        service: &DomainServiceKey,
+        service: impl Into<ServiceRef<'a>>,
         event: u16,
         recipients: Option<&BTreeSet<HandleId>>,
     ) -> Vec<NotificationRecipient> {
-        let Some(handles) = self.subscribers_by_event.get(&(service.clone(), event)) else {
+        let svc = service.into();
+        let Some(handles) = self
+            .domain(svc.domain)
+            .and_then(|dt| dt.subscribers_by_event.get(&(svc.service, event)))
+        else {
             return Vec::new();
         };
         let mut seen = BTreeSet::new();
@@ -129,7 +128,6 @@ impl ServiceRegistry {
             };
             let scoped_subscription = self.access_children.contains_key(&handle).then_some(handle);
             if recipients.is_none_or(|selected| selected.contains(&handle))
-                && self.event_network_admitted(handle, event)
                 && self
                     .network_active
                     .get(&handle)
@@ -149,19 +147,34 @@ impl ServiceRegistry {
 
     /// Select eligible local recipients for a local publication in ascending
     /// `HandleId` order, skipping handles already delivered directly.
-    pub fn local_publication_recipients(
+    pub fn local_publication_recipients<'a>(
         &self,
-        service: &DomainServiceKey,
+        service: impl Into<ServiceRef<'a>>,
         event: u16,
         already_delivered: &[HandleId],
     ) -> Vec<NotificationRecipient> {
-        let Some(handles) = self.subscribers_by_event.get(&(service.clone(), event)) else {
+        let svc = service.into();
+        let Some(handles) = self
+            .domain(svc.domain)
+            .and_then(|dt| dt.subscribers_by_event.get(&(svc.service, event)))
+        else {
             return Vec::new();
         };
+        let mut sorted_delivered = Vec::new();
+        let use_binary = already_delivered.len() > 8;
+        if use_binary {
+            sorted_delivered.extend_from_slice(already_delivered);
+            sorted_delivered.sort_unstable();
+        }
         let mut seen = BTreeSet::new();
         let mut out = Vec::with_capacity(handles.len());
         for &handle in handles {
-            if already_delivered.contains(&handle) {
+            let delivered = if use_binary {
+                sorted_delivered.binary_search(&handle).is_ok()
+            } else {
+                already_delivered.contains(&handle)
+            };
+            if delivered {
                 continue;
             }
             let Some(reg) = self.registrations.get(&handle) else {
@@ -183,14 +196,16 @@ impl ServiceRegistry {
 
     /// Build the authoritative [`PublicationOrigin`] for an active registered
     /// Event or Field handle on a locally offered service.
-    pub fn publication_origin(
+    pub fn publication_origin<'a>(
         &self,
         publisher: HandleId,
-        service: &DomainServiceKey,
+        service: impl Into<ServiceRef<'a>>,
     ) -> Option<PublicationOrigin> {
+        let svc = service.into();
         let reg = self.registrations.get(&publisher)?;
-        let provide_period = *self.provider_periods.get(&(reg.owner, service.clone()))?;
-        let local_offer_period = *self.local_offers.get(service)?;
+        let dt = self.domain(svc.domain)?;
+        let provide_period = *dt.provider_periods.get(&(reg.owner, svc.service))?;
+        let local_offer_period = *dt.local_offers.get(&svc.service)?;
         Some(PublicationOrigin {
             registration: publisher,
             provide_period,
@@ -206,16 +221,20 @@ impl ServiceRegistry {
         let Some(service) = reg.kind.service() else {
             return false;
         };
-        self.provider_periods.get(&(reg.owner, service.clone())) == Some(&origin.provide_period)
-            && self.local_offers.get(service) == Some(&origin.local_offer_period)
+        let Some(dt) = self.domain(&service.domain) else {
+            return false;
+        };
+        dt.provider_periods.get(&(reg.owner, service.service)) == Some(&origin.provide_period)
+            && dt.local_offers.get(&service.service) == Some(&origin.local_offer_period)
     }
 
-    /// Check eligibility to publish an ordinary Event and return its [`PublicationOrigin`].
+    /// Check eligibility to publish an ordinary Event and return its borrowed
+    /// target service, event ID, and [`PublicationOrigin`] without allocating.
     pub fn check_publish_event(
         &self,
         caller: SessionId,
         handle: HandleId,
-    ) -> Result<(DomainServiceKey, u16, PublicationOrigin), ServiceError> {
+    ) -> Result<(&DomainServiceKey, u16, PublicationOrigin), ServiceError> {
         let reg = self
             .registrations
             .get(&handle)
@@ -232,17 +251,18 @@ impl ServiceRegistry {
         let origin = self
             .publication_origin(handle, service)
             .ok_or(ServiceError::PublisherNotProviding)?;
-        Ok((service.clone(), *event, origin))
+        Ok((service, *event, origin))
     }
 
     /// Return all initialized Field initial values for `service` matching `events`,
     /// in canonical ascending `HandleId` order.
-    pub fn field_initial_targets(
+    pub fn field_initial_targets<'a>(
         &self,
-        service: &DomainServiceKey,
+        service: impl Into<ServiceRef<'a>>,
         events: &[u16],
     ) -> Vec<FieldInitialTarget> {
-        if !self.local_offers.contains_key(service) {
+        let svc = service.into();
+        if !self.local_available(svc) {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -257,7 +277,7 @@ impl ServiceRegistry {
                 initialized: true,
                 ..
             } = &reg.kind
-                && s == service
+                && s == &svc
                 && events.contains(event_id)
                 && self.is_provider(reg.owner, s)
                 && let Some(origin) = self.publication_origin(handle, s)
@@ -275,27 +295,28 @@ impl ServiceRegistry {
 
     /// Route a Method, Field Getter, or Field Setter invocation and claim the
     /// Field setter slot if applicable.
-    pub fn resolve_method_target(
+    pub fn resolve_method_target<'a>(
         &mut self,
-        service: &DomainServiceKey,
+        service: impl Into<ServiceRef<'a>>,
         method: u16,
         fire_and_forget: bool,
         payload_empty: bool,
         call_token: u64,
     ) -> Result<MethodTargetDecision, ServiceError> {
-        if !self.local_available(service) && !self.remote_available(service) {
+        let svc = service.into();
+        if !self.local_available(svc) && !self.remote_available(svc) {
             return Err(ServiceError::ServiceUnavailable);
         }
         let handle = *self
-            .method_owners
-            .get(&(service.clone(), method))
+            .domain(svc.domain)
+            .and_then(|dt| dt.method_owners.get(&(svc.service, method)))
             .ok_or(ServiceError::ServiceUnavailable)?;
         let owner = self
             .registrations
             .get(&handle)
             .ok_or(ServiceError::ServiceUnavailable)?
             .owner;
-        if !self.is_provider(owner, service) {
+        if !self.is_provider(owner, svc) {
             return Err(ServiceError::ServiceUnavailable);
         }
         let reg = self
@@ -414,7 +435,7 @@ impl ServiceRegistry {
         &self,
         caller: SessionId,
         handle: HandleId,
-    ) -> Result<DomainServiceKey, ServiceError> {
+    ) -> Result<&DomainServiceKey, ServiceError> {
         let reg = self
             .registrations
             .get(&handle)
@@ -434,7 +455,7 @@ impl ServiceRegistry {
         if !*has_e2e && active_setter.is_some() {
             return Err(ServiceError::FieldSetterPending);
         }
-        Ok(service.clone())
+        Ok(service)
     }
 
     /// Commit an `UpdateField` after payload retention succeeded.
@@ -445,7 +466,7 @@ impl ServiceRegistry {
         notify: bool,
         actions: &mut Vec<ServiceAction>,
     ) -> Result<FieldUpdateDecision, ServiceError> {
-        let service = self.check_field_update(caller, handle)?;
+        let service = self.check_field_update(caller, handle)?.clone();
         let already_local = self.local_available(&service);
         let (became_initialized, notifier) = {
             let reg = self

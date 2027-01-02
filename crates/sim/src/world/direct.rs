@@ -10,10 +10,9 @@ use crate::oracle::OracleCallOutcome;
 use crate::scenario::DirectGrantMode;
 use someipx_protocol::direct::{
     DIRECT_ATTACH_FD_HOLD_MICROS, DirectCallerSlot, DirectCandidate, DirectDetachCode,
-    DirectFinishDecision, DirectGrantKey, DirectGrantMember, DirectGrantPlan, DirectGrantScope,
-    DirectPairOutcome, DirectProposalInput, DirectProviderAdmit, DirectProviderCore,
-    DirectRecheckFacts, DirectResourceRef, DirectRevokeScope, DirectRouteDecision,
-    DirectSubmitCore,
+    DirectGrantKey, DirectGrantMember, DirectGrantScope, DirectIssuedGrant, DirectProposalInput,
+    DirectProviderAdmit, DirectProviderCore, DirectResourceRef, DirectRevokeScope,
+    DirectRouteDecision, DirectSubmitCore,
 };
 use someipx_protocol::id::{HandleId, SessionId};
 use someipx_protocol::service::RegistrationKind;
@@ -167,7 +166,6 @@ impl IntegratedWorld {
         mode: DirectGrantMode,
     ) -> Result<(), WorldFailure> {
         let dir_dom = direct_domain_key();
-        // Compute sole local provider strictly from ServiceRegistry (matching runtime/src/direct.rs:200-224).
         let providers = self.ecu_a.registry.local_provide_handles(&dir_dom);
         let unique_owners: BTreeSet<SessionId> = providers.iter().map(|(s, _)| *s).collect();
         if unique_owners.len() != 1 {
@@ -178,17 +176,15 @@ impl IntegratedWorld {
         let Some(token_handle) = self.ecu_a.direct_token_handle else {
             return Ok(());
         };
-        let token_valid = self.ecu_a.registry.registration(token_handle).is_some();
-        if !token_valid {
+        if self.ecu_a.registry.registration(token_handle).is_none() {
             return Ok(());
         }
 
-        let outcome = self
-            .ecu_a
-            .direct_coord
-            .propose_for_token(DirectProposalInput {
+        let hold = MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS);
+        let now = self.now();
+        let outcome = self.ecu_a.direct_coord.propose_for_token(
+            DirectProposalInput {
                 issuer_boot: self.ecu_a.boot,
-                auth_gen: 1,
                 platform_supports_direct: true,
                 stopping: false,
                 domain_offline: self.ecu_a.registry.domain_effectively_offline("ecu"),
@@ -199,7 +195,7 @@ impl IntegratedWorld {
                 caller_is_local_alive: true,
                 provider_is_sole_local_alive: unique_owners.len() == 1,
                 both_have_peer_identity: true,
-                service: dir_dom.clone(),
+                service: dir_dom,
                 minor: MAIN_MINOR,
                 token_resource: DirectResourceRef {
                     session_boot: self.ecu_a.boot,
@@ -214,60 +210,31 @@ impl IntegratedWorld {
                     handle: provider_handle,
                 },
                 candidates: build_direct_candidates(mode),
-            });
-        let recheck = DirectRecheckFacts {
-            stopping: false,
-            current_auth_gen: 1,
-            method_paused: false,
-            domain_offline: self.ecu_a.registry.domain_effectively_offline("ecu"),
-            caller_alive: true,
-            provider_alive: true,
-            local_available: self.ecu_a.registry.local_available(&dir_dom),
-            sole_provider_valid: unique_owners.len() == 1,
-            token_valid,
-            scope_valid: true,
-        };
-        for plan in outcome.plans {
-            self.finish_direct_plan(plan, provider_sess, token_handle, recheck)?;
+            },
+            now,
+            hold,
+        );
+        for issued in outcome.issued {
+            self.attach_issued_direct_grant(issued, provider_sess, token_handle)?;
         }
         Ok(())
     }
 
-    fn finish_direct_plan(
+    fn attach_issued_direct_grant(
         &mut self,
-        plan: DirectGrantPlan,
+        issued: DirectIssuedGrant,
         provider_sess: SessionId,
         token_handle: HandleId,
-        recheck: DirectRecheckFacts,
     ) -> Result<(), WorldFailure> {
-        let hold = MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS);
-        let dec = self.ecu_a.direct_coord.finish_attachment(
-            plan.key,
-            plan.generation,
-            1,
-            recheck,
-            DirectPairOutcome::Created,
-            self.now(),
-            hold,
-        );
-        let DirectFinishDecision::Deliver {
-            key, generation, ..
-        } = dec
-        else {
-            return Ok(());
-        };
+        let key = issued.key;
         let provider = self
             .ecu_a
             .direct_coord
-            .handle_attach_ack(provider_sess, key, generation);
-        let caller = self
-            .ecu_a
-            .direct_coord
-            .handle_attach_ack(SESS_LOCAL_A, key, generation);
+            .handle_attach_ack(provider_sess, key);
+        let caller = self.ecu_a.direct_coord.handle_attach_ack(SESS_LOCAL_A, key);
         if !provider.release_provider_fd || !caller.release_caller_fd {
             self.ecu_a.direct_coord.on_attach_delivery_failed(
                 key,
-                generation,
                 provider.release_provider_fd.then_some(provider_sess),
             );
             return Err(WorldFailure::InvalidScenario(
@@ -277,17 +244,17 @@ impl IntegratedWorld {
         let DirectGrantScope::Methods {
             methods,
             fire_and_forget,
-        } = plan.scope
+        } = issued.scope
         else {
             return Err(WorldFailure::InvalidScenario(
                 "expected a direct method scope".into(),
             ));
         };
         // Each 1:1 grant owns a fresh dedicated DirectSubmitCore + DirectProviderCore.
-        self.ecu_a.direct_submit = DirectSubmitCore::new(64 * 1024, 128, 64);
+        self.ecu_a.direct_submit = DirectSubmitCore::new(64 * 1024, 128);
         self.ecu_a.direct_provider = DirectProviderCore::new();
         if !self.ecu_a.direct_submit.install_grant(
-            generation,
+            key,
             Some(DirectCallerSlot {
                 key,
                 token_handle,
@@ -298,17 +265,17 @@ impl IntegratedWorld {
         ) {
             self.ecu_a
                 .direct_coord
-                .on_attach_delivery_failed(key, generation, Some(provider_sess));
+                .on_attach_delivery_failed(key, Some(provider_sess));
             return Err(WorldFailure::InvalidScenario(
                 "direct caller slot rejected".into(),
             ));
         }
         self.ecu_a
             .direct_provider
-            .install_slot(generation, key, methods.clone());
+            .install_slot(key, methods.clone());
         self.record_trace(
             "ecu-a",
-            format!("direct_grant:gen={generation}"),
+            format!("direct_grant:id={}", key.grant_id),
             "direct_attached",
             format!("methods={methods:?}"),
         )
@@ -342,19 +309,13 @@ impl IntegratedWorld {
         } else {
             METHOD_UDP_RR
         };
-        let Some((grant_gen, grant_key)) =
+        let Some(grant_key) =
             self.select_direct_grant(op_label, method, fire_and_forget, deadline)?
         else {
             return Ok(());
         };
-        let Some(direct_op) = self.admit_direct_call(
-            op_label,
-            grant_gen,
-            grant_key,
-            method,
-            fire_and_forget,
-            deadline,
-        )?
+        let Some(direct_op) =
+            self.admit_direct_call(op_label, grant_key, method, fire_and_forget, deadline)?
         else {
             return Ok(());
         };
@@ -392,14 +353,13 @@ impl IntegratedWorld {
                 "ecu-a",
                 format!("direct:op={op_label}"),
                 "direct_ff_sent",
-                format!("gen={grant_gen}"),
+                format!("grant={}", grant_key.grant_id),
             );
         }
 
-        self.ecu_a
-            .direct_submit
-            .mark_call_sent(direct_op, grant_gen);
-        self.direct_ops.insert(op_label, (grant_gen, direct_op));
+        self.ecu_a.direct_submit.mark_call_sent(direct_op);
+        self.direct_ops
+            .insert(op_label, (grant_key.grant_id, direct_op));
         self.oracle
             .acquire_resource("direct_call_a", format!("op={op_label}"), 1);
 
@@ -411,7 +371,7 @@ impl IntegratedWorld {
             WorldEvent::DirectReplyDeliver {
                 ecu_a_boot: self.ecu_a.boot,
                 op_label,
-                grant_gen,
+                grant_id: grant_key.grant_id,
                 direct_op,
                 payload,
                 return_code: reply_rc,
@@ -421,7 +381,10 @@ impl IntegratedWorld {
             "ecu-a",
             format!("direct:op={op_label}"),
             "direct_rr_submit",
-            format!("gen={grant_gen} direct_op={direct_op} rc={reply_rc}"),
+            format!(
+                "grant={} direct_op={direct_op} rc={reply_rc}",
+                grant_key.grant_id
+            ),
         )
     }
 
@@ -431,12 +394,12 @@ impl IntegratedWorld {
         method: u16,
         fire_and_forget: bool,
         deadline: MonoTime,
-    ) -> Result<Option<(u64, DirectGrantKey)>, WorldFailure> {
+    ) -> Result<Option<DirectGrantKey>, WorldFailure> {
         let grant = self.ecu_a.direct_submit.caller_grant_key();
-        let route = grant.filter(|&(generation, key)| {
+        let route = grant.filter(|&key| {
             self.ecu_a
                 .direct_submit
-                .check_caller_route(generation, key, method, false)
+                .check_caller_route(key, method, false)
                 == DirectRouteDecision::Admit {
                     is_ff: fire_and_forget,
                 }
@@ -465,7 +428,6 @@ impl IntegratedWorld {
     fn admit_direct_call(
         &mut self,
         op_label: u32,
-        grant_gen: u64,
         grant_key: DirectGrantKey,
         method: u16,
         fire_and_forget: bool,
@@ -478,7 +440,7 @@ impl IntegratedWorld {
             && self
                 .ecu_a
                 .direct_submit
-                .admit_call(direct_op, grant_key, grant_gen, deadline, false)
+                .admit_call(direct_op, grant_key, deadline, false)
                 .is_err()
         {
             self.record_rejected_call(op_label, false, deadline)?;
@@ -491,7 +453,6 @@ impl IntegratedWorld {
             return Ok(None);
         }
         let provider_admit = self.ecu_a.direct_provider.admit_request(
-            grant_gen,
             direct_op,
             method,
             fire_and_forget,
@@ -520,14 +481,14 @@ impl IntegratedWorld {
             .ecu_a
             .direct_coord
             .revoke_scope(DirectRevokeScope::All, DirectDetachCode::Cancelled);
-        if let Some((gen_id, key)) = self.ecu_a.direct_submit.caller_grant_key() {
-            let (_, calls, _acks) = self.ecu_a.direct_submit.fail_all();
+        if let Some(key) = self.ecu_a.direct_submit.caller_grant_key() {
+            let (_, calls) = self.ecu_a.direct_submit.fail_all();
             let _ = self.ecu_a.direct_provider.fail_all(false);
             for direct_op in calls {
                 if let Some((&op_label, _)) = self
                     .direct_ops
                     .iter()
-                    .find(|&(_, &(g, d))| g == gen_id && d == direct_op)
+                    .find(|&(_, &(gid, d))| gid == key.grant_id && d == direct_op)
                 {
                     self.direct_ops.remove(&op_label);
                     self.oracle
@@ -553,7 +514,7 @@ impl IntegratedWorld {
             }
             self.record_trace(
                 "ecu-a",
-                format!("direct_grant:key={}:gen={gen_id}", key.grant_id),
+                format!("direct_grant:key={}", key.grant_id),
                 "direct_revoked",
                 "ok",
             )?;

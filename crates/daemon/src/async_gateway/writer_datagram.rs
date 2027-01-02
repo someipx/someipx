@@ -1,16 +1,13 @@
 //! Datagram writer loop with TP separation-time pacing and per-stream FIFO ordering.
 
-use super::writer::{AssociationGuard, Binding, WriteJob};
-use super::{LivenessFlag, peer_unreachable};
-use someipx_runtime::limits::*;
-use std::{
-    cell::Cell,
-    collections::{HashMap, VecDeque},
-    io,
-    net::SocketAddr,
-    rc::Rc,
+use super::writer::{
+    AssociationGuard, Binding, WriteJob, drive_until_invalidated, with_lazy_timeout,
 };
-use tokio::sync::mpsc;
+use super::{LivenessFlag, peer_unreachable};
+use crate::stream_send::PacedScheduler;
+use someipx_runtime::limits::*;
+use std::{cell::Cell, io, net::SocketAddr, rc::Rc};
+use tokio::{sync::mpsc, time::Instant};
 
 pub(super) trait DatagramWrite {
     /// Plain UDP can finish immediately without allocating cancellation waits.
@@ -102,7 +99,12 @@ async fn send_single_datagram_part(
         return Ok(false);
     }
     let bytes = encode_datagram_part(job, session, index, scratch);
-    let immediate = socket.try_send(bytes, job.target);
+    let immediate = loop {
+        match socket.try_send(bytes, job.target) {
+            Some(Err(ref error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
     let sent = match immediate {
         Some(Err(ref error)) if error.kind() == io::ErrorKind::WouldBlock => None,
         Some(result) => Some(result),
@@ -111,20 +113,37 @@ async fn send_single_datagram_part(
     let sent = match sent {
         Some(result) => result,
         None => {
-            let binding_invalidated = job.binding.wait_invalidated();
-            let scope_invalidated = job.scope.invalidated();
-            tokio::select! {
-                biased;
-                _ = binding_invalidated => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "endpoint binding ended during write")),
-                _ = scope_invalidated => {
+            let send_fut = async {
+                loop {
+                    match socket.send(bytes, job.target).await {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        other => return other,
+                    }
+                }
+            };
+            match drive_until_invalidated(
+                &job.binding,
+                &job.scope,
+                with_lazy_timeout(NETWORK_WRITE_TIMEOUT, send_fut),
+            )
+            .await
+            {
+                Some(result) => result,
+                None => {
+                    if !job.binding.is_valid() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "endpoint binding ended during write",
+                        ));
+                    }
                     if socket.cancellation_retires() {
-                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "secure publication withdrawn during write"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "secure publication withdrawn during write",
+                        ));
                     }
                     return Ok(false);
-                },
-                result = tokio::time::timeout(NETWORK_WRITE_TIMEOUT, socket.send(bytes, job.target)) => {
-                    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "datagram send deadline"))?
-                },
+                }
             }
         }
     };
@@ -170,13 +189,6 @@ pub(super) async fn write_datagram_job(
         .segments
         .as_ref()
         .map_or(job.packets.len(), |segments| segments.len());
-    let tp_separation = job.tp_separation;
-    let pace_tp = total > 1 && !tp_separation.is_zero();
-    // These futures register watches lazily on the first blocked record, then
-    // retain them across the job instead of subscribing again for each TP part.
-    let binding_invalidated = job.binding.wait_invalidated();
-    let scope_invalidated = job.scope.invalidated();
-    tokio::pin!(binding_invalidated, scope_invalidated);
     let mut index = 0;
     while index < total {
         if !job.binding.is_valid() {
@@ -190,8 +202,7 @@ pub(super) async fn write_datagram_job(
         }
         let burst_end =
             (((index / NETWORK_DATAGRAM_BURST) + 1) * NETWORK_DATAGRAM_BURST).min(total);
-        if !pace_tp
-            && let Some(segments) = &job.segments
+        if let Some(segments) = &job.segments
             && let Some(batch) =
                 socket.try_send_segments(&segments[index..burst_end], session, job.target)
         {
@@ -219,63 +230,11 @@ pub(super) async fn write_datagram_job(
                 }
             }
         }
-        let bytes = encode_datagram_part(job, session, index, scratch);
-        let immediate = socket.try_send(bytes, job.target);
-        let sent = match immediate {
-            Some(Err(ref error)) if error.kind() == io::ErrorKind::WouldBlock => None,
-            Some(result) => Some(result),
-            None => None,
-        };
-        let sent = match sent {
-            Some(result) => result,
-            None => tokio::select! {
-                biased;
-                _ = &mut binding_invalidated => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "endpoint binding ended during write")),
-                _ = &mut scope_invalidated => {
-                    if socket.cancellation_retires() {
-                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "secure publication withdrawn during write"));
-                    }
-                    break;
-                },
-                result = tokio::time::timeout(NETWORK_WRITE_TIMEOUT, socket.send(bytes, job.target)) => {
-                    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "datagram send deadline"))?
-                },
-            },
-        };
-        let sent = match sent {
-            Ok(sent) => sent,
-            Err(error) => {
-                job.scope.datagram_failed(&error);
-                return Err(error);
-            }
-        };
-        if sent > 0
-            && let Some(notification) = &job.notification
-        {
-            notification.commit();
-        }
-        if sent != bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "partial datagram send",
-            ));
+        if !send_single_datagram_part(socket, job, session, index, scratch).await? {
+            break;
         }
         index += 1;
-        if pace_tp && index < total {
-            // PRS_SOMEIP_00731: honor configured separation time between
-            // consecutive TP segments to protect low-memory peer ECU rings.
-            tokio::select! {
-                biased;
-                _ = &mut binding_invalidated => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "endpoint binding ended during TP pacing")),
-                _ = &mut scope_invalidated => {
-                    if socket.cancellation_retires() {
-                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "secure publication withdrawn during TP pacing"));
-                    }
-                    break;
-                },
-                _ = tokio::time::sleep(tp_separation) => {}
-            }
-        } else if total > 1 && index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
+        if total > 1 && index < total && index.is_multiple_of(NETWORK_DATAGRAM_BURST) {
             tokio::task::yield_now().await;
         }
     }
@@ -292,10 +251,7 @@ pub(super) fn continue_after_datagram_error_with(
     target: SocketAddr,
     error: &io::Error,
 ) -> bool {
-    if !matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    ) {
+    if error.kind() != io::ErrorKind::WouldBlock {
         let slot = match error.kind() {
             io::ErrorKind::NetworkUnreachable => 0,
             io::ErrorKind::HostUnreachable => 1,
@@ -318,7 +274,7 @@ pub(super) fn continue_after_datagram_error_with(
     peer_unreachable(error)
         || matches!(
             error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         )
 }
 
@@ -330,12 +286,10 @@ type DatagramStreamKey = (SocketAddr, u16, u16);
 
 struct PacedWriteJob {
     seq: u64,
-    stream_key: Option<DatagramStreamKey>,
     job: WriteJob,
     session: Option<u16>,
     index: usize,
     total: usize,
-    next_send: tokio::time::Instant,
 }
 
 struct DatagramWriterState {
@@ -346,8 +300,7 @@ struct DatagramWriterState {
     // endpoint never inherit head-of-line delay, while strictly serializing
     // subsequent messages on the SAME `(target, service_id, method_id)` stream
     // in FIFO order so TP sessions never interleave or overtake each other.
-    paced: Vec<PacedWriteJob>,
-    deferred: HashMap<DatagramStreamKey, VecDeque<(u64, WriteJob)>>,
+    scheduler: PacedScheduler<DatagramStreamKey, PacedWriteJob, (u64, WriteJob)>,
     pending_flushes: Vec<(u64, tokio::sync::oneshot::Sender<()>)>,
     fatal_on_any_error: bool,
     last_error: Option<Rc<Cell<Option<io::ErrorKind>>>>,
@@ -358,8 +311,7 @@ impl DatagramWriterState {
         Self {
             scratch: Vec::with_capacity(1416),
             send_rate: someipx_observability::KeyedRateLimiter::data_path(),
-            paced: Vec::new(),
-            deferred: HashMap::new(),
+            scheduler: PacedScheduler::new(),
             pending_flushes: Vec::new(),
             fatal_on_any_error,
             last_error,
@@ -395,8 +347,9 @@ impl DatagramWriterState {
         let mut idx = 0;
         while idx < self.pending_flushes.len() {
             let fseq = self.pending_flushes[idx].0;
-            let has_older_paced = self.paced.iter().any(|p| p.seq < fseq);
+            let has_older_paced = self.scheduler.paced.iter().any(|p| p.state.seq < fseq);
             let has_older_deferred = self
+                .scheduler
                 .deferred
                 .values()
                 .any(|q| q.iter().any(|(s, _)| *s < fseq));
@@ -412,7 +365,7 @@ impl DatagramWriterState {
     }
 
     /// Start sending `job` immediately (unpaced runs to completion; paced sends
-    /// segment 0 and parks the remainder in `paced`). Returns `Ok(started_paced)`
+    /// segment 0 and parks the remainder in `scheduler`). Returns `Ok(started_paced)`
     /// or `Err(())` when a fatal writer error requires shutting down the writer.
     async fn dispatch_job(
         &mut self,
@@ -430,7 +383,7 @@ impl DatagramWriterState {
             .map_or(job.packets.len(), |segments| segments.len());
         if total == 0 {
             if let Some(flushed) = job.flushed.take() {
-                if self.paced.is_empty() && self.deferred.is_empty() {
+                if self.scheduler.is_empty() {
                     let _ = flushed.send(());
                 } else {
                     self.pending_flushes.push((seq, flushed));
@@ -456,16 +409,18 @@ impl DatagramWriterState {
         let session = job.notification.as_ref().map(|n| n.next.get());
         match send_single_datagram_part(socket, &job, session, 0, &mut self.scratch).await {
             Ok(true) => {
-                let next_send = tokio::time::Instant::now() + job.tp_separation;
-                self.paced.push(PacedWriteJob {
-                    seq,
+                let next_send = Instant::now() + job.tp_separation;
+                self.scheduler.push_paced(
                     stream_key,
-                    job,
-                    session,
-                    index: 1,
-                    total,
                     next_send,
-                });
+                    PacedWriteJob {
+                        seq,
+                        job,
+                        session,
+                        index: 1,
+                        total,
+                    },
+                );
                 Ok(true)
             }
             Ok(false) => {
@@ -494,14 +449,7 @@ impl DatagramWriterState {
         let Some(key) = key else {
             return Ok(());
         };
-        loop {
-            let next_item = self.deferred.get_mut(&key).and_then(VecDeque::pop_front);
-            if self.deferred.get(&key).is_some_and(VecDeque::is_empty) {
-                self.deferred.remove(&key);
-            }
-            let Some((next_seq_item, next_job)) = next_item else {
-                break;
-            };
+        while let Some((next_seq_item, next_job)) = self.scheduler.pop_deferred(&key) {
             if self
                 .dispatch_job(socket, next_seq_item, next_job, Some(key))
                 .await?
@@ -513,30 +461,30 @@ impl DatagramWriterState {
     }
 
     async fn advance_due_paced(&mut self, socket: &impl DatagramWrite) -> Result<(), ()> {
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         let mut i = 0;
         let mut completed_streams: Vec<Option<DatagramStreamKey>> = Vec::new();
-        while i < self.paced.len() {
-            if !self.paced[i].job.binding.is_valid() {
+        while i < self.scheduler.paced.len() {
+            if !self.scheduler.paced[i].state.job.binding.is_valid() {
                 return Err(());
             }
-            if !self.paced[i].job.scope.valid() {
-                let cancelled = self.paced.swap_remove(i);
-                if let Some(flushed) = cancelled.job.flushed {
+            if !self.scheduler.paced[i].state.job.scope.valid() {
+                let cancelled = self.scheduler.paced.swap_remove(i);
+                if let Some(flushed) = cancelled.state.job.flushed {
                     let _ = flushed.send(());
                 }
                 completed_streams.push(cancelled.stream_key);
                 continue;
             }
-            if self.paced[i].next_send > now {
+            if self.scheduler.paced[i].next_send > now {
                 i += 1;
                 continue;
             }
-            let idx = self.paced[i].index;
-            let session = self.paced[i].session;
+            let idx = self.scheduler.paced[i].state.index;
+            let session = self.scheduler.paced[i].state.session;
             match send_single_datagram_part(
                 socket,
-                &self.paced[i].job,
+                &self.scheduler.paced[i].state.job,
                 session,
                 idx,
                 &mut self.scratch,
@@ -544,35 +492,35 @@ impl DatagramWriterState {
             .await
             {
                 Ok(true) => {
-                    if idx + 1 >= self.paced[i].total {
-                        let finished = self.paced.swap_remove(i);
-                        finished.job.scope.sent();
-                        if let Some(flushed) = finished.job.flushed {
+                    if idx + 1 >= self.scheduler.paced[i].state.total {
+                        let finished = self.scheduler.paced.swap_remove(i);
+                        finished.state.job.scope.sent();
+                        if let Some(flushed) = finished.state.job.flushed {
                             let _ = flushed.send(());
                         }
                         completed_streams.push(finished.stream_key);
                     } else {
-                        self.paced[i].index = idx + 1;
-                        self.paced[i].next_send =
-                            tokio::time::Instant::now() + self.paced[i].job.tp_separation;
+                        self.scheduler.paced[i].state.index = idx + 1;
+                        self.scheduler.paced[i].next_send =
+                            Instant::now() + self.scheduler.paced[i].state.job.tp_separation;
                         i += 1;
                     }
                 }
                 Ok(false) => {
-                    let cancelled = self.paced.swap_remove(i);
-                    if let Some(flushed) = cancelled.job.flushed {
+                    let cancelled = self.scheduler.paced.swap_remove(i);
+                    if let Some(flushed) = cancelled.state.job.flushed {
                         let _ = flushed.send(());
                     }
                     completed_streams.push(cancelled.stream_key);
                 }
                 Err(error) => {
-                    let target = self.paced[i].job.target;
-                    let job_binding = self.paced[i].job.binding.clone();
-                    let failed = self.paced.swap_remove(i);
+                    let target = self.scheduler.paced[i].state.job.target;
+                    let job_binding = self.scheduler.paced[i].state.job.binding.clone();
+                    let failed = self.scheduler.paced.swap_remove(i);
                     if self.is_fatal_error(target, &error, &job_binding) {
                         return Err(());
                     }
-                    if let Some(flushed) = failed.job.flushed {
+                    if let Some(flushed) = failed.state.job.flushed {
                         let _ = flushed.send(());
                     }
                     completed_streams.push(failed.stream_key);
@@ -609,7 +557,9 @@ pub(super) async fn datagram_writer_inner(
     let mut next_seq = 0u64;
     let mut writes_closed = false;
     let binding_invalidated = binding.wait_invalidated();
-    tokio::pin!(binding_invalidated);
+    let paced_sleep = tokio::time::sleep_until(Instant::now());
+    tokio::pin!(binding_invalidated, paced_sleep);
+    let mut armed_deadline: Option<Instant> = None;
 
     enum Wake {
         BindingEnded,
@@ -620,13 +570,19 @@ pub(super) async fn datagram_writer_inner(
 
     loop {
         state.deliver_ready_flushes();
-        if writes_closed && state.paced.is_empty() && state.deferred.is_empty() {
+        if writes_closed && state.scheduler.is_empty() {
             break;
         }
         if !binding.is_valid() {
             return;
         }
-        let earliest = state.paced.iter().map(|p| p.next_send).min();
+        let earliest = state.scheduler.earliest_deadline();
+        if earliest != armed_deadline {
+            if let Some(deadline) = earliest {
+                paced_sleep.as_mut().reset(deadline);
+            }
+            armed_deadline = earliest;
+        }
         let mut incoming_job = None;
         let wake = tokio::select! {
             _ = &mut binding_invalidated => Wake::BindingEnded,
@@ -637,12 +593,10 @@ pub(super) async fn datagram_writer_inner(
                 }
                 None => Wake::Closed,
             },
-            _ = async {
-                match earliest {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            }, if earliest.is_some() => Wake::PacedDue,
+            _ = &mut paced_sleep, if earliest.is_some() => {
+                armed_deadline = None;
+                Wake::PacedDue
+            }
         };
         match wake {
             Wake::BindingEnded => return,
@@ -658,9 +612,9 @@ pub(super) async fn datagram_writer_inner(
                 next_seq += 1;
                 let stream_key = job.stream_key();
                 if let Some(key) = stream_key
-                    && state.paced.iter().any(|p| p.stream_key == Some(key))
+                    && state.scheduler.has_active_stream(&key)
                 {
-                    state.deferred.entry(key).or_default().push_back((seq, job));
+                    state.scheduler.defer(key, (seq, job));
                     continue;
                 }
                 if state

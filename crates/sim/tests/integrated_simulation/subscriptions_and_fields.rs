@@ -3,7 +3,7 @@
 
 use someipx_protocol::id::{
     DomainServiceKey, EventgroupDemandPeriod, HandleId, ProviderTransport, RemoteInterestPeriod,
-    SdSubscriptionAttempt, SdSubscriptionGeneration, ServiceKey, SessionId, SubscriptionPeriod,
+    SdAttemptId, ServiceKey, SessionId, SubscriptionPeriod,
 };
 use someipx_protocol::sd::{
     DelaySampler, OfferConfig, OfferTiming, SdDatagram, SdError, SdEvent, SdMachine,
@@ -140,24 +140,14 @@ fn verify_overlapping_groups_and_effective_config(dom: &DomainServiceKey) {
     assert!(reg.eventgroup_demand_period(dom, 1).unwrap() > p_g1_initial);
     assert!(reg.eventgroup_demand_period(dom, 2).unwrap() > p_g2_initial);
 
-    // Partial budget expansion rejection: effective config adds group 3 to 0x8001;
-    // HandleId(12) is admitted while HandleId(13) is rejected -> HandleId(13) MUST be
-    // excluded from network_notification_recipients and MUST NOT piggyback on HandleId(12)!
+    // Atomic effective-config expansion and contraction: effective config adds group 3 to 0x8001,
+    // immediately updating both HandleId(12) and HandleId(13) without losing group 1 demand period.
+    let p_g1_before = reg.eventgroup_demand_period(dom, 1).unwrap();
     let mut map_expanded = map_base.clone();
     map_expanded.insert(0x8001, BTreeSet::from([1, 3]));
-    let updates =
-        reg.set_effective_event_groups(BTreeMap::from([(dom.clone(), map_expanded)]), &mut actions);
-    for upd in updates {
-        if upd.handle == HandleId(12) {
-            reg.apply_subscription_group_additions(upd.handle, upd.added_groups, &mut actions);
-        } else {
-            reg.reject_subscription_group_expansion(upd.handle, &mut actions);
-        }
-    }
-    assert_eq!(
-        reg.subscription_status(HandleId(13)),
-        Some(SubscriptionStatus::Rejected)
-    );
+    reg.set_effective_event_groups(BTreeMap::from([(dom.clone(), map_expanded)]), &mut actions);
+    assert_eq!(reg.eventgroup_demand_period(dom, 1), Some(p_g1_before));
+    assert!(reg.eventgroup_demand_period(dom, 3).is_some());
     reg.network_subscription_status(
         dom,
         &[0x8001, 0x8002],
@@ -168,15 +158,12 @@ fn verify_overlapping_groups_and_effective_config(dom: &DomainServiceKey) {
     let recips = reg.network_notification_recipients(dom, 0x8001, None);
     assert_eq!(
         recips.iter().map(|r| r.handle).collect::<Vec<_>>(),
-        vec![HandleId(12)],
-        "rejected HandleId(13) must never receive shared notification via admitted HandleId(12)"
+        vec![HandleId(12), HandleId(13)]
     );
-    // Capacity recovers when effective config reverts & HandleId(13) is re-admitted.
-    let updates_back =
-        reg.set_effective_event_groups(BTreeMap::from([(dom.clone(), map_base)]), &mut actions);
-    for upd in updates_back {
-        reg.apply_subscription_group_additions(upd.handle, upd.added_groups, &mut actions);
-    }
+    // Reverting effective config drops group 3 demand period while preserving group 1.
+    reg.set_effective_event_groups(BTreeMap::from([(dom.clone(), map_base)]), &mut actions);
+    assert_eq!(reg.eventgroup_demand_period(dom, 1), Some(p_g1_before));
+    assert_eq!(reg.eventgroup_demand_period(dom, 3), None);
     reg.network_subscription_status(
         dom,
         &[0x8001],
@@ -237,13 +224,22 @@ fn verify_sd_counter_wraparound() {
                 src_addr: SocketAddr,
                 t: MonoTime,
                 samp: &mut FixedSampler| {
-        while let Some(att) = src.prepare_transmit(t).unwrap() {
-            src.complete_transmit(att.id, TransmitOutcome::Sent, t)
-                .unwrap();
+        loop {
+            let mut captured = None;
+            let Some(_) = src
+                .flush_next(t, |target, bytes| {
+                    captured = Some((target, bytes.to_vec()));
+                    TransmitOutcome::Sent
+                })
+                .unwrap()
+            else {
+                break;
+            };
+            let (target, bytes) = captured.unwrap();
             let dg = SdDatagram {
-                bytes: att.bytes,
+                bytes,
                 source: src_addr,
-                destination: att.target.ip(),
+                destination: target.ip(),
                 interface: 0,
             };
             for item in dst.parse_datagram(&dg).into_iter().flatten() {
@@ -257,7 +253,7 @@ fn verify_sd_counter_wraparound() {
 
     let mut wraps_15_to_0 = 0usize;
     let mut prev_counter = None;
-    let mut prev_gen = SdSubscriptionGeneration(0);
+    let mut prev_gen = SdAttemptId(0);
     let mut stale_wire_acks_replayed = 0usize;
     let mut ledger = ConsumerGroupLedger::new(
         RemoteInterestPeriod(1),
@@ -303,11 +299,14 @@ fn verify_sd_counter_wraparound() {
             sd_c.tick(now, &mut samp).unwrap();
             pump(&mut sd_c, &mut sd_p, cons_addr, now, &mut samp);
             sd_p.tick(now, &mut samp).unwrap();
-            while let Some(att) = sd_p.prepare_transmit(now).unwrap() {
-                sd_p.complete_transmit(att.id, TransmitOutcome::Sent, now)
-                    .unwrap();
-                delayed_real_wire_acks.push(att.bytes);
-            }
+            while sd_p
+                .flush_next(now, |_, bytes| {
+                    delayed_real_wire_acks.push(bytes.to_vec());
+                    TransmitOutcome::Sent
+                })
+                .unwrap()
+                .is_some()
+            {}
             assert!(
                 !delayed_real_wire_acks.is_empty(),
                 "provider must emit real wire SubscribeEventgroupAck on wrapped cycle={cycle}"
@@ -331,7 +330,7 @@ fn verify_sd_counter_wraparound() {
             .unwrap();
         assert!(
             sd_gen > prev_gen,
-            "local SdSubscriptionGeneration must stay strictly monotonic across 4-bit counter wrap"
+            "local SdAttemptId must stay strictly monotonic across 4-bit counter wrap"
         );
         let stale_gen = prev_gen;
         prev_gen = sd_gen;
@@ -351,7 +350,6 @@ fn verify_sd_counter_wraparound() {
                 &members,
                 1,
                 stale_gen,
-                SdSubscriptionAttempt(1),
                 SdSubState::Closed,
                 &BTreeSet::from([HandleId(1)]),
                 &mut ca,
@@ -378,10 +376,10 @@ fn verify_sd_counter_wraparound() {
                     ev,
                     SdEvent::Subscription {
                         group: 1,
-                        generation,
+                        attempt,
                         state: SdSubState::Active,
                         ..
-                    } if generation == sd_gen
+                    } if attempt >= sd_gen
                 ),
                 "delayed real wire ACK from superseded generation must NOT confirm wrapped cycle={cycle} gen={sd_gen:?}"
             );
@@ -395,11 +393,11 @@ fn verify_sd_counter_wraparound() {
         while let Some(ev) = sd_c.next_event() {
             if let SdEvent::Subscription {
                 group: 1,
-                generation,
+                attempt,
                 state: SdSubState::Active,
                 ..
             } = ev
-                && generation == sd_gen
+                && attempt >= sd_gen
             {
                 saw_active = true;
             }

@@ -226,11 +226,24 @@ pub fn try_send_to_many(
         msgs[idx].msg_hdr.msg_iovlen = if payload.is_empty() { 1 } else { 2 } as _;
     }
     Some(socket.try_io(tokio::io::Interest::WRITABLE, || {
-        let sent = unsafe { libc::sendmmsg(socket.as_raw_fd(), msgs.as_mut_ptr(), count as _, 0) };
-        if sent < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let sent = sent as usize;
+        let sent = loop {
+            let sent = unsafe {
+                libc::sendmmsg(
+                    socket.as_raw_fd(),
+                    msgs.as_mut_ptr(),
+                    count as _,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if sent < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break sent as usize;
+        };
         for (idx, msg) in msgs.iter().take(sent).enumerate() {
             if msg.msg_len as usize != expected_len {
                 return if idx == 0 {
@@ -344,19 +357,25 @@ impl UdpRecvBatch {
                 hdr.msg_flags = 0;
             }
             let received = socket.try_io(tokio::io::Interest::READABLE, || {
-                let n = unsafe {
-                    libc::recvmmsg(
-                        socket.as_raw_fd(),
-                        self.linux.msgs.as_mut_ptr(),
-                        count as _,
-                        libc::MSG_DONTWAIT,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if n < 0 {
-                    return Err(std::io::Error::last_os_error());
+                loop {
+                    let n = unsafe {
+                        libc::recvmmsg(
+                            socket.as_raw_fd(),
+                            self.linux.msgs.as_mut_ptr(),
+                            count as _,
+                            libc::MSG_DONTWAIT,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return Ok(n as usize);
                 }
-                Ok(n as usize)
             })?;
             self.last_was_short = count > 1 && received < count;
             for idx in 0..received {
@@ -371,12 +390,36 @@ impl UdpRecvBatch {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = max;
-            let (n, peer) = socket.try_recv_from(&mut self.buf[..RECV_SLOT_BYTES])?;
+            let (n, peer) = loop {
+                match socket.try_recv_from(&mut self.buf[..RECV_SLOT_BYTES]) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other?,
+                }
+            };
             self.lens[0] = n;
             self.addrs[0] = Some(peer);
             self.last_was_short = false;
             Ok(1)
         }
+    }
+
+    /// Receive one datagram with peer address into slot 0 without holding
+    /// `&mut self` across an `.await`. Useful after a short batch read when
+    /// one [`UdpRecvBatch`] is shared across multiple sockets on a worker.
+    pub fn try_recv_from_single(
+        &mut self,
+        socket: &tokio::net::UdpSocket,
+    ) -> std::io::Result<usize> {
+        let (n, peer) = loop {
+            match socket.try_recv_from(&mut self.buf[..RECV_SLOT_BYTES]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => break other?,
+            }
+        };
+        self.lens[0] = n;
+        self.addrs[0] = Some(peer);
+        self.last_was_short = false;
+        Ok(1)
     }
 
     pub fn try_recv_batch(
@@ -406,19 +449,25 @@ impl UdpRecvBatch {
                 hdr.msg_flags = 0;
             }
             let received = socket.try_io(tokio::io::Interest::READABLE, || {
-                let n = unsafe {
-                    libc::recvmmsg(
-                        socket.as_raw_fd(),
-                        self.linux.msgs.as_mut_ptr(),
-                        count as _,
-                        libc::MSG_DONTWAIT,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if n < 0 {
-                    return Err(std::io::Error::last_os_error());
+                loop {
+                    let n = unsafe {
+                        libc::recvmmsg(
+                            socket.as_raw_fd(),
+                            self.linux.msgs.as_mut_ptr(),
+                            count as _,
+                            libc::MSG_DONTWAIT,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return Ok(n as usize);
                 }
-                Ok(n as usize)
             })?;
             self.last_was_short = count > 1 && received < count;
             for ((len, addr), msg) in self
@@ -435,12 +484,32 @@ impl UdpRecvBatch {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = max;
-            let n = socket.try_recv(&mut self.buf[..RECV_SLOT_BYTES])?;
+            let n = loop {
+                match socket.try_recv(&mut self.buf[..RECV_SLOT_BYTES]) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other?,
+                }
+            };
             self.lens[0] = n;
             self.addrs[0] = None;
             self.last_was_short = false;
             Ok(1)
         }
+    }
+
+    /// Receive one datagram on a connected socket into slot 0 without holding
+    /// `&mut self` across an `.await`.
+    pub fn try_recv_single(&mut self, socket: &tokio::net::UdpSocket) -> std::io::Result<usize> {
+        let n = loop {
+            match socket.try_recv(&mut self.buf[..RECV_SLOT_BYTES]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => break other?,
+            }
+        };
+        self.lens[0] = n;
+        self.addrs[0] = None;
+        self.last_was_short = false;
+        Ok(1)
     }
 
     pub async fn recv_from_batch(

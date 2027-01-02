@@ -1,28 +1,25 @@
-//! Per-transport event bridge lane: receiver reconciliation and SD event dispatch.
+//! Per-transport consumer event bridge lane: receiver reconciliation and SD event dispatch.
 
-use super::publication::CachedEventTargets;
-use super::receiver::{Receiver, drain_one_receiver};
+use super::receiver::{CachedReceiverControl, Receiver, ReceiverSocket, drain_one_receiver};
 use super::{
-    SubscriptionPass, api, current_interest_period, current_periods, current_subscription_period,
-    event_member_specs, key, mono_now, proto_transport, secure_events, service_consumers_map,
-    subscription_admission_reason, subscription_admission_state, wire,
+    DomainIntents, DomainSubscribers, SubscriptionPass, api, current_interest_period,
+    current_periods, current_subscription_period, event_member_specs, key, mono_now,
+    proto_transport, service_consumers_map, subscription_admission_reason,
+    subscription_admission_state, wire,
 };
 use crate::context::WorkerContext;
 use crate::remote::Route;
 use someipx_config::{Domain, EffectiveConfig, ServiceKey, Transport};
 use someipx_ipc::SubscriptionState;
 use someipx_protocol::id::{
-    HandleId, ProviderRegistration, RemoteInterestPeriod, SdSubscriptionAttempt,
-    SdSubscriptionGeneration, ServiceKey as WireService, SubscriptionPeriod,
+    HandleId, RemoteInterestPeriod, SdAttemptId, ServiceKey as WireService, SubscriptionPeriod,
 };
 use someipx_protocol::sd::{RemoteLoss, SdEvent, SubscriptionState as WireState};
-use someipx_protocol::subscription::{
-    ConsumerGroupLedger, ProviderInitialTracker, select_transport_events,
-};
+use someipx_protocol::subscription::{ConsumerGroupLedger, select_transport_events};
 use someipx_runtime::limits::*;
 use someipx_transport::discovery::DiscoveryDriver;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     rc::Rc,
     sync::Arc,
@@ -32,28 +29,17 @@ pub(super) struct TransportBridge {
     pub(super) ctx: Rc<WorkerContext>,
     pub(super) wake: Rc<tokio::sync::Notify>,
     pub(super) transport: Transport,
-    pub(super) publications: bool,
     pub(super) clock_origin: tokio::time::Instant,
     pub(super) receivers: BTreeMap<ServiceKey, Receiver>,
     pub(super) reconnect_after: BTreeMap<ServiceKey, tokio::time::Instant>,
     pub(super) notification_intents: BTreeSet<ServiceKey>,
     pub(super) cursor: usize,
-    pub(super) initial_tracker: ProviderInitialTracker,
-    pub(super) static_subscriber_ids: BTreeMap<(ServiceKey, someipx_config::StaticSubscriber), u64>,
-    pub(super) next_static_subscriber_id: u64,
-    pub(super) static_validities:
-        BTreeMap<(ServiceKey, u16, u64, u64), someipx_runtime::PublicationValidity>,
-    pub(super) target_cache: HashMap<(u16, u16, u8, u16), CachedEventTargets>,
-    pub(super) pending_publications: VecDeque<someipx_runtime::NetworkPublication>,
-    pub(super) runtime_publications_more: bool,
-    pub(super) publication_wakeup: Option<(String, Arc<tokio::sync::Notify>)>,
 }
 
 impl TransportBridge {
     pub(super) fn new(
         ctx: Rc<WorkerContext>,
         transport: Transport,
-        publications: bool,
         wake: Rc<tokio::sync::Notify>,
         clock_origin: tokio::time::Instant,
     ) -> Self {
@@ -61,47 +47,12 @@ impl TransportBridge {
             ctx,
             wake,
             transport,
-            publications,
             clock_origin,
             receivers: BTreeMap::new(),
             reconnect_after: BTreeMap::new(),
             notification_intents: BTreeSet::new(),
             cursor: 0,
-            initial_tracker: ProviderInitialTracker::new(),
-            static_subscriber_ids: BTreeMap::new(),
-            next_static_subscriber_id: 1,
-            static_validities: BTreeMap::new(),
-            target_cache: HashMap::new(),
-            pending_publications: VecDeque::new(),
-            runtime_publications_more: false,
-            publication_wakeup: None,
         }
-    }
-
-    fn prune_dynamic_initial_retries(
-        &mut self,
-        domain: &Domain,
-        effective: &EffectiveConfig,
-        driver: Option<&DiscoveryDriver>,
-    ) {
-        let active_services: BTreeSet<WireService> = effective
-            .services
-            .keys()
-            .filter(|s| s.domain == domain.name)
-            .map(wire)
-            .collect();
-        let active_regs: BTreeSet<ProviderRegistration> = self
-            .initial_tracker
-            .pending_dynamic_keys()
-            .into_iter()
-            .filter_map(|(_, reg)| {
-                driver
-                    .is_some_and(|d| d.provider_subscription_active(reg))
-                    .then_some(reg)
-            })
-            .collect();
-        self.initial_tracker
-            .retain_dynamic(&active_services, &active_regs);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -143,14 +94,16 @@ impl TransportBridge {
             return false;
         }
         if self.receivers.len() >= EVENT_RECEIVERS {
-            state.record_failure(
-                "subscription_failures",
-                serde_json::json!({
-                    "service": api(k),
-                    "stage": "receiver_capacity",
-                    "error": "ResourceExhausted",
-                }),
-            );
+            state.record_subscription_failure(someipx_runtime::SubscriptionFailure {
+                service: api(k),
+                group: None,
+                event: None,
+                peer: None,
+                endpoint: None,
+                stage: "receiver_capacity",
+                error: Some(std::borrow::Cow::Borrowed("ResourceExhausted")),
+                reason: None,
+            });
             let raw_subs: BTreeSet<u64> = subscribers.keys().map(|h| h.raw()).collect();
             state.network_subscription_status(
                 &api(k),
@@ -181,7 +134,7 @@ impl TransportBridge {
             )
             .and_then(|addr| self.ctx.endpoints().static_receiver(addr))
             .and_then(|socket| {
-                secure_events::Receiver::from_multicast_socket(
+                ReceiverSocket::from_multicast_socket(
                     &self.ctx,
                     socket,
                     subscription.local_endpoint,
@@ -193,14 +146,16 @@ impl TransportBridge {
             }) {
                 Ok(receiver) => receiver,
                 Err(error) => {
-                    state.record_failure(
-                        "subscription_failures",
-                        serde_json::json!({
-                            "service": api(k),
-                            "stage": "static_receiver",
-                            "error": format!("{:?}", error.kind()),
-                        }),
-                    );
+                    state.record_subscription_failure(someipx_runtime::SubscriptionFailure {
+                        service: api(k),
+                        group: None,
+                        event: None,
+                        peer: None,
+                        endpoint: None,
+                        stage: "static_receiver",
+                        error: Some(std::borrow::Cow::Owned(format!("{:?}", error.kind()))),
+                        reason: None,
+                    });
                     state.network_subscription_status(
                         &api(k),
                         &supported.iter().copied().collect::<Vec<_>>(),
@@ -215,7 +170,7 @@ impl TransportBridge {
                 }
             }
         } else {
-            match secure_events::Receiver::unicast(
+            match ReceiverSocket::unicast(
                 self.ctx.clone(),
                 domain,
                 remote,
@@ -225,14 +180,16 @@ impl TransportBridge {
             ) {
                 Ok(receiver) => receiver,
                 Err(error) => {
-                    state.record_failure(
-                        "subscription_failures",
-                        serde_json::json!({
-                            "service": api(k),
-                            "stage": "notification_association",
-                            "error": format!("{:?}", error.kind()),
-                        }),
-                    );
+                    state.record_subscription_failure(someipx_runtime::SubscriptionFailure {
+                        service: api(k),
+                        group: None,
+                        event: None,
+                        peer: None,
+                        endpoint: None,
+                        stage: "notification_association",
+                        error: Some(std::borrow::Cow::Owned(format!("{:?}", error.kind()))),
+                        reason: None,
+                    });
                     self.reconnect_after.insert(
                         k.clone(),
                         tokio::time::Instant::now() + std::time::Duration::from_secs(1),
@@ -267,6 +224,7 @@ impl TransportBridge {
                 pending: BTreeMap::new(),
                 multicast: BTreeMap::new(),
                 last_multicast_group: 0,
+                control: CachedReceiverControl::default(),
             },
         );
         true
@@ -287,7 +245,7 @@ impl TransportBridge {
         now_mono: someipx_protocol::time::MonoTime,
     ) {
         for &group in groups {
-            let Some(&(demand_period, sd_generation, attempt_state)) =
+            let Some(&(demand_period, sd_subscription, attempt_state)) =
                 subscriptions.active.get(&(k.clone(), group))
             else {
                 continue;
@@ -296,7 +254,7 @@ impl TransportBridge {
             receiver.ledger.bind_dynamic_group(
                 group,
                 demand_period,
-                sd_generation,
+                sd_subscription,
                 attempt_state,
                 &mut bind_actions,
             );
@@ -337,14 +295,19 @@ impl TransportBridge {
                                         .collect();
                                     let raw_added: BTreeSet<u64> =
                                         added.iter().map(|h| h.raw()).collect();
-                                    state.record_failure(
-                                        "subscription_failures",
-                                        serde_json::json!({
-                                            "service": api(k),
-                                            "group": group,
-                                            "stage": "request_field_initial",
-                                            "error": subscription_admission_reason(&error),
-                                        }),
+                                    state.record_subscription_failure(
+                                        someipx_runtime::SubscriptionFailure {
+                                            service: api(k),
+                                            group: Some(group),
+                                            event: None,
+                                            peer: None,
+                                            endpoint: None,
+                                            stage: "request_field_initial",
+                                            error: Some(std::borrow::Cow::Owned(
+                                                subscription_admission_reason(&error),
+                                            )),
+                                            reason: None,
+                                        },
                                     );
                                     state.network_subscription_status(
                                         &api(k),
@@ -368,8 +331,8 @@ impl TransportBridge {
                     let mut attempt_actions = Vec::new();
                     receiver.ledger.sync_group_attempt(
                         group,
-                        sd_generation,
-                        d.subscription_attempt_state(wire(k), group, sd_generation),
+                        sd_subscription,
+                        d.subscription_attempt_state(wire(k), group, sd_subscription),
                         &mut attempt_actions,
                     );
                     receiver.apply_consumer_actions(k, state.as_ref(), attempt_actions, None);
@@ -378,46 +341,30 @@ impl TransportBridge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reconcile(
         &mut self,
         domain: &Domain,
         effective: &EffectiveConfig,
         routes: &BTreeMap<ServiceKey, Route>,
+        all_intents: &DomainIntents,
+        all_subscribers: &DomainSubscribers,
         state: &Arc<someipx_runtime::Runtime>,
         mut driver: Option<&mut DiscoveryDriver>,
         subscriptions: &mut SubscriptionPass<'_>,
     ) {
-        self.prune_dynamic_initial_retries(domain, effective, driver.as_deref());
-
         let proto_tr = proto_transport(&self.transport);
-        let mut intents: BTreeMap<ServiceKey, BTreeSet<u16>> = BTreeMap::new();
-        let mut subscribers: BTreeMap<ServiceKey, BTreeMap<HandleId, Vec<u16>>> = BTreeMap::new();
-        for (handle, k, events) in
-            state.subscription_intents_in_shard(state.shard_for_domain(&domain.name))
-        {
-            if k.domain != domain.name {
-                continue;
-            }
-            let k = ServiceKey {
-                domain: k.domain,
-                service_id: k.service_id,
-                instance_id: k.instance_id,
-                major: k.major,
-            };
-            subscribers
-                .entry(k.clone())
-                .or_default()
-                .insert(HandleId(handle), events.clone());
-            intents.entry(k).or_default().extend(events);
-        }
-        intents.retain(|k, events| {
-            effective.remote_contract(k).is_some_and(|interface| {
+        let mut intents: BTreeMap<ServiceKey, &BTreeSet<u16>> = BTreeMap::new();
+        for (k, events) in all_intents {
+            if effective.remote_contract(k).is_some_and(|interface| {
                 let specs = event_member_specs(interface);
                 !select_transport_events(&specs, events, proto_tr)
                     .0
                     .is_empty()
-            })
-        });
+            }) {
+                intents.insert(k.clone(), events);
+            }
+        }
         let intended: BTreeSet<_> = intents.keys().cloned().collect();
         // The subscription intent outlives transient receivers and even a
         // temporarily missing route; only its explicit removal abandons recovery.
@@ -460,7 +407,7 @@ impl TransportBridge {
                 continue;
             };
             let specs = event_member_specs(&remote.interface);
-            let (supported, groups) = select_transport_events(&specs, &events, proto_tr);
+            let (supported, groups) = select_transport_events(&specs, events, proto_tr);
             if supported.is_empty() {
                 continue;
             }
@@ -474,6 +421,7 @@ impl TransportBridge {
                     )
                     .ok()
                 });
+            let subscribers = &all_subscribers[&k];
             if !self.ensure_receiver(
                 &k,
                 domain,
@@ -484,7 +432,7 @@ impl TransportBridge {
                 interest_period,
                 sub_period,
                 &supported,
-                &subscribers[&k],
+                subscribers,
                 state,
             ) {
                 continue;
@@ -498,7 +446,7 @@ impl TransportBridge {
                     .unwrap_or_default(),
             );
 
-            let live_consumers: BTreeSet<HandleId> = subscribers[&k].keys().copied().collect();
+            let live_consumers: BTreeSet<HandleId> = subscribers.keys().copied().collect();
             let demand_periods = state.service_group_demand_periods(&api(&k));
             let mut actions = Vec::new();
             receiver.ledger.sync_groups_and_events(
@@ -524,7 +472,7 @@ impl TransportBridge {
                     receiver.ledger.reconcile_static(
                         &specs,
                         active_groups,
-                        &subscribers[&k],
+                        subscribers,
                         &mut actions,
                     );
                     receiver.apply_consumer_actions(&k, state.as_ref(), actions, None);
@@ -541,19 +489,14 @@ impl TransportBridge {
                 &specs,
                 &groups,
                 proto_tr,
-                &subscribers[&k],
+                subscribers,
                 state,
                 &mut driver,
                 subscriptions,
                 now_mono,
             );
-            receiver.project_consumers(&k, &remote.interface, &subscribers[&k], state);
+            receiver.project_consumers(&k, &remote.interface, subscribers, state);
             receiver.ledger.prune_initial_retries(&specs);
-        }
-        if self.publications {
-            self.reconcile_static_initial_values(domain, effective, state, driver.as_deref());
-            // Publish has already completed locally. Report downstream writer rejection in the daemon log.
-            self.drain_publications(domain, effective, state, driver.as_deref());
         }
         self.drain_receivers(routes, state);
     }
@@ -609,7 +552,7 @@ impl TransportBridge {
         state: &Arc<someipx_runtime::Runtime>,
         remote: WireService,
         group: u16,
-        generation: SdSubscriptionGeneration,
+        attempt: SdAttemptId,
         endpoint: Option<SocketAddr>,
     ) {
         if self.transport != Transport::Udp {
@@ -628,9 +571,7 @@ impl TransportBridge {
             current_interest_period(state, &k),
             current_subscription_period(state, &k),
         ) || !demand_ok
-            || !receiver
-                .ledger
-                .accepts_multicast_endpoint(group, generation)
+            || !receiver.ledger.accepts_multicast_endpoint(group, attempt)
         {
             return;
         }
@@ -646,16 +587,16 @@ impl TransportBridge {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 receiver.ledger.mark_multicast_failed(group);
-                state.record_failure(
-                    "subscription_failures",
-                    serde_json::json!({
-                        "service": api(&k),
-                        "group": group,
-                        "endpoint": endpoint,
-                        "stage": "multicast_scope",
-                        "error": format!("{:?}", error.kind()),
-                    }),
-                );
+                state.record_subscription_failure(someipx_runtime::SubscriptionFailure {
+                    service: api(&k),
+                    group: Some(group),
+                    event: None,
+                    peer: None,
+                    endpoint: Some(endpoint),
+                    stage: "multicast_scope",
+                    error: Some(std::borrow::Cow::Owned(format!("{:?}", error.kind()))),
+                    reason: None,
+                });
                 return;
             }
         };
@@ -675,7 +616,7 @@ impl TransportBridge {
             udp: Some(receiver.source),
             tcp: None,
         };
-        match secure_events::Receiver::multicast(
+        match ReceiverSocket::multicast(
             &self.ctx,
             scoped_endpoint,
             domain,
@@ -692,17 +633,16 @@ impl TransportBridge {
             }
             Err(error) => {
                 receiver.ledger.mark_multicast_failed(group);
-                state.record_failure(
-                    "subscription_failures",
-                    serde_json::json!({
-                        "service": api(&k),
-                        "group": group,
-                        "peer": receiver.source,
-                        "endpoint": scoped_endpoint,
-                        "stage": "multicast_setup",
-                        "error": format!("{:?}", error.kind()),
-                    }),
-                );
+                state.record_subscription_failure(someipx_runtime::SubscriptionFailure {
+                    service: api(&k),
+                    group: Some(group),
+                    event: None,
+                    peer: Some(receiver.source),
+                    endpoint: Some(scoped_endpoint),
+                    stage: "multicast_setup",
+                    error: Some(std::borrow::Cow::Owned(format!("{:?}", error.kind()))),
+                    reason: None,
+                });
             }
         }
     }
@@ -715,8 +655,7 @@ impl TransportBridge {
         state: &Arc<someipx_runtime::Runtime>,
         remote: WireService,
         group: u16,
-        generation: SdSubscriptionGeneration,
-        attempt: SdSubscriptionAttempt,
+        attempt: SdAttemptId,
         wire_state: &WireState,
     ) {
         let k = key(&domain.name, remote);
@@ -749,7 +688,6 @@ impl TransportBridge {
             if receiver.ledger.on_sd_subscription_state(
                 &specs,
                 group,
-                generation,
                 attempt,
                 wire_state.clone(),
                 &live_consumers,
@@ -765,7 +703,6 @@ impl TransportBridge {
         domain: &Domain,
         effective: &EffectiveConfig,
         state: &Arc<someipx_runtime::Runtime>,
-        driver: &mut DiscoveryDriver,
         event: &SdEvent,
     ) {
         match event {
@@ -781,77 +718,24 @@ impl TransportBridge {
                 self.receivers.remove(&service);
                 self.reconnect_after.remove(&service);
             }
-            SdEvent::Unsubscribed {
-                key: remote,
-                group,
-                peer,
-            } => {
-                if self.publications {
-                    self.initial_tracker
-                        .cancel_peer_group(*remote, *group, *peer);
-                }
-            }
             SdEvent::MulticastEndpoint {
                 key: remote,
                 group,
-                generation,
+                attempt,
                 endpoint,
             } => {
                 self.handle_multicast_endpoint_event(
-                    domain,
-                    effective,
-                    state,
-                    *remote,
-                    *group,
-                    *generation,
-                    *endpoint,
+                    domain, effective, state, *remote, *group, *attempt, *endpoint,
                 );
             }
             SdEvent::Subscription {
                 key: remote,
                 group,
-                generation,
                 attempt,
                 state: wire_state,
             } => {
                 self.handle_sd_subscription_event(
-                    domain,
-                    effective,
-                    state,
-                    *remote,
-                    *group,
-                    *generation,
-                    *attempt,
-                    wire_state,
-                );
-            }
-            SdEvent::Subscribed {
-                registration,
-                endpoints,
-                initial: true,
-            } => {
-                self.handle_initial_value_event(
-                    domain,
-                    effective,
-                    state,
-                    driver,
-                    *registration,
-                    endpoints,
-                    false,
-                );
-            }
-            SdEvent::InitialValueRetry {
-                registration,
-                endpoints,
-            } => {
-                self.handle_initial_value_event(
-                    domain,
-                    effective,
-                    state,
-                    driver,
-                    *registration,
-                    endpoints,
-                    true,
+                    domain, effective, state, *remote, *group, *attempt, wire_state,
                 );
             }
             _ => {}

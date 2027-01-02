@@ -4,7 +4,7 @@ use super::codec_reply::{
     INGRESS_RATE, INGRESS_RATE_LOOKUP, INGRESS_RATE_PEER_CAP, INGRESS_RATE_ROUTE_CAP,
     configured_silent, error, header, log_decode_error, reply_allowed_for_raw,
 };
-use super::connection::{Reader, Received, ResponseRoute, RouteMap};
+use super::connection::{ResponseRoute, RouteMap};
 use super::key;
 use super::writer::{WriteScope, Writer};
 use crate::context::WorkerContext;
@@ -315,123 +315,38 @@ impl InboundDispatcher {
         }
     }
 
-    pub(super) fn handle_udp_batch(
+    fn dispatch_datagram_slice(
         &mut self,
         services: &[EffectiveProvidedService],
-        incoming: &Reader,
-        udp_batch: &mut Option<someipx_transport::datagram::UdpRecvBatch>,
-        mut batch_len: usize,
-    ) -> bool {
-        let mut udp_burst = 0usize;
-        let mut saw_tp = false;
-        loop {
-            let received = self.trace.received();
-            let received_ms = self.started.elapsed().as_millis() as u64;
-            for slot_idx in 0..batch_len {
-                let (raw_slice, source) = udp_batch
-                    .as_ref()
-                    .expect("UDP batch allocated")
-                    .slot(slot_idx);
-                let Some(source) = source else {
-                    continue;
-                };
-                let single_frame = raw_slice.len() >= 16
-                    && (u32::from_be_bytes(raw_slice[4..8].try_into().unwrap()) as usize)
-                        .checked_add(8)
-                        == Some(raw_slice.len());
-                if single_frame {
-                    match Message::decode_borrowed(raw_slice, usize::MAX, self.receive_return_code)
-                    {
-                        Ok((m, payload_slice)) => {
-                            if m.message_type & message_type::TP_FLAG != 0 {
-                                saw_tp = true;
-                            }
-                            self.dispatch_message(
-                                services,
-                                m,
-                                Some(payload_slice),
-                                source,
-                                received,
-                                received_ms,
-                            );
-                        }
-                        Err(e) => self.send_malformed_reply(services, raw_slice, source, &e),
-                    }
-                } else {
-                    let mut offset = 0;
-                    let bytes = bytes::Bytes::copy_from_slice(raw_slice);
-                    for item in
-                        decode_datagram_owned(bytes.clone(), usize::MAX, self.receive_return_code)
-                    {
-                        let raw = &bytes[offset..];
-                        offset += if raw.len() >= 8 {
-                            (u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize)
-                                .saturating_add(8)
-                                .min(raw.len())
-                        } else {
-                            raw.len()
-                        };
-                        match item {
-                            Ok(m) => {
-                                if m.message_type & message_type::TP_FLAG != 0 {
-                                    saw_tp = true;
-                                }
-                                self.dispatch_message(
-                                    services,
-                                    m,
-                                    None,
-                                    source,
-                                    received,
-                                    received_ms,
-                                );
-                            }
-                            Err(e) => self.send_malformed_reply(services, raw, source, &e),
-                        }
-                    }
-                }
-                udp_burst += 1;
-            }
-            let limit = if saw_tp { NETWORK_DATAGRAM_BURST } else { 16 };
-            let short_batch = udp_batch
-                .as_ref()
-                .is_some_and(someipx_transport::datagram::UdpRecvBatch::last_was_short);
-            if short_batch || udp_burst >= limit {
-                return false;
-            }
-            let Reader::Udp(socket) = incoming else {
-                return false;
-            };
-            match udp_batch
-                .as_mut()
-                .expect("UDP batch allocated")
-                .try_recv_from_batch(socket, (limit - udp_burst).min(16))
-            {
-                Ok(next_len) => batch_len = next_len,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
-                Err(error) => {
-                    if error.kind() != io::ErrorKind::UnexpectedEof {
-                        self.diagnostic.failed(error.kind());
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-
-    pub(super) async fn handle_single_chunk(
-        &mut self,
-        services: &[EffectiveProvidedService],
-        decoder: &mut TcpDecoder,
-        received_data: Received<'_>,
+        raw_slice: &[u8],
         source: SocketAddr,
+        received: Option<u64>,
+        received_ms: u64,
     ) -> bool {
-        let received = self.trace.received();
-        let received_ms = self.started.elapsed().as_millis() as u64;
-        let mut failure = None;
-        let mut multi_messages: Vec<Message> = Vec::new();
-        if self.datagram {
+        let mut saw_tp = false;
+        let single_frame = raw_slice.len() >= 16
+            && (u32::from_be_bytes(raw_slice[4..8].try_into().unwrap()) as usize).checked_add(8)
+                == Some(raw_slice.len());
+        if single_frame {
+            match Message::decode_borrowed(raw_slice, usize::MAX, self.receive_return_code) {
+                Ok((m, payload_slice)) => {
+                    if m.message_type & message_type::TP_FLAG != 0 {
+                        saw_tp = true;
+                    }
+                    self.dispatch_message(
+                        services,
+                        m,
+                        Some(payload_slice),
+                        source,
+                        received,
+                        received_ms,
+                    );
+                }
+                Err(e) => self.send_malformed_reply(services, raw_slice, source, &e),
+            }
+        } else {
             let mut offset = 0;
-            let bytes: bytes::Bytes = received_data.into_bytes();
+            let bytes = bytes::Bytes::copy_from_slice(raw_slice);
             for item in decode_datagram_owned(bytes.clone(), usize::MAX, self.receive_return_code) {
                 let raw = &bytes[offset..];
                 offset += if raw.len() >= 8 {
@@ -442,21 +357,109 @@ impl InboundDispatcher {
                     raw.len()
                 };
                 match item {
-                    Ok(m) => multi_messages.push(m),
+                    Ok(m) => {
+                        if m.message_type & message_type::TP_FLAG != 0 {
+                            saw_tp = true;
+                        }
+                        self.dispatch_message(services, m, None, source, received, received_ms);
+                    }
                     Err(e) => self.send_malformed_reply(services, raw, source, &e),
                 }
             }
-        } else {
-            multi_messages = match decoder.push(received_data.as_slice()) {
-                Ok(v) => v,
-                Err(e) => {
-                    failure = Some(e);
-                    decoder.take_valid_prefix()
+        }
+        saw_tp
+    }
+
+    pub(super) fn handle_udp_readable(
+        &mut self,
+        services: &[EffectiveProvidedService],
+        socket: &tokio::net::UdpSocket,
+        last_was_short: &mut bool,
+    ) -> bool {
+        let ctx = Rc::clone(&self.ctx);
+        ctx.with_udp_recv_batch(|batch| {
+            let mut udp_burst = 0usize;
+            let mut saw_tp = false;
+            let mut batch_len = match if *last_was_short {
+                *last_was_short = false;
+                batch.try_recv_from_single(socket)
+            } else {
+                let res = batch.try_recv_from_batch(socket, 16);
+                if res.is_ok() {
+                    *last_was_short = batch.last_was_short();
+                }
+                res
+            } {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::UnexpectedEof {
+                        self.diagnostic.failed(error.kind());
+                    }
+                    return true;
                 }
             };
+            loop {
+                let received = self.trace.received();
+                let received_ms = self.started.elapsed().as_millis() as u64;
+                for slot_idx in 0..batch_len {
+                    let (raw_slice, source) = batch.slot(slot_idx);
+                    let Some(source) = source else {
+                        continue;
+                    };
+                    saw_tp |= self.dispatch_datagram_slice(
+                        services,
+                        raw_slice,
+                        source,
+                        received,
+                        received_ms,
+                    );
+                    udp_burst += 1;
+                }
+                let limit = if saw_tp { NETWORK_DATAGRAM_BURST } else { 16 };
+                if *last_was_short || udp_burst >= limit {
+                    return false;
+                }
+                match batch.try_recv_from_batch(socket, (limit - udp_burst).min(16)) {
+                    Ok(next_len) => {
+                        *last_was_short = batch.last_was_short();
+                        batch_len = next_len;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::UnexpectedEof {
+                            self.diagnostic.failed(error.kind());
+                        }
+                        return true;
+                    }
+                }
+            }
+        })
+    }
+
+    pub(super) async fn handle_single_chunk(
+        &mut self,
+        services: &[EffectiveProvidedService],
+        decoder: &mut TcpDecoder,
+        received_data: &[u8],
+        source: SocketAddr,
+    ) -> bool {
+        let received = self.trace.received();
+        let received_ms = self.started.elapsed().as_millis() as u64;
+        if self.datagram {
+            self.dispatch_datagram_slice(services, received_data, source, received, received_ms);
+            return false;
         }
+        let mut failure = None;
+        let multi_messages = match decoder.push(received_data) {
+            Ok(v) => v,
+            Err(e) => {
+                failure = Some(e);
+                decoder.take_valid_prefix()
+            }
+        };
         for (index, m) in multi_messages.into_iter().enumerate() {
-            if !self.datagram && index % 32 == 31 {
+            if index % 32 == 31 {
                 tokio::task::yield_now().await;
             }
             self.dispatch_message(services, m, None, source, received, received_ms);

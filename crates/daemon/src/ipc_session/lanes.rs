@@ -5,7 +5,7 @@ use crate::{context::WorkerContext, execution::Admission};
 use someipx_ipc::*;
 use someipx_runtime::limits::*;
 use someipx_runtime::{RuntimeLaneReceiver, RuntimeReceiver, SessionHandle};
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 use tokio::{net::UnixStream, sync::watch};
 
 pub(super) async fn bind_data(
@@ -174,18 +174,11 @@ async fn reader(
         let runtime = ctx.runtime();
         if !received.rejected && matches!(frame.value.command, Command::Snapshot) {
             if let Some((id, permit)) = runtime.prepare_session_snapshot(session, frame.value) {
-                let rt = Arc::clone(runtime);
-                let (data, permit) =
-                    tokio::task::spawn_blocking(move || (rt.capture_snapshot(), permit))
-                        .await
-                        .map_err(std::io::Error::other)?;
-                runtime.complete_session_snapshot(
-                    session,
-                    id,
-                    data.map_err(|e| std::io::Error::other(e.message))?
-                        .into_value(),
-                    permit,
-                );
+                let data = runtime
+                    .capture_snapshot_async()
+                    .await
+                    .map_err(|e| std::io::Error::other(e.message))?;
+                runtime.complete_session_snapshot(session, id, data.into_value(), permit);
             }
         } else {
             let rejection = received.rejected.then(|| {

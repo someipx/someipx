@@ -46,7 +46,7 @@ fn svc(domain: &str, service_id: u16) -> ServiceKey {
 }
 
 fn send_cmd(r: &Runtime, s: &SessionHandle, id: u64, command: Command) {
-    let plans = r.handle(
+    r.handle(
         s,
         Request {
             id,
@@ -54,10 +54,6 @@ fn send_cmd(r: &Runtime, s: &SessionHandle, id: u64, command: Command) {
             command,
         },
     );
-    for plan in plans {
-        let pair = plan.socket_pair();
-        r.finish_direct_attachment(plan, pair);
-    }
 }
 
 fn cmd_ok(r: &Runtime, s: &SessionHandle, rx: &SyncReceiver, id: u64, command: Command) -> Reply {

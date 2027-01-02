@@ -23,22 +23,24 @@ pub use timing::{
 };
 pub use types::{
     DATAGRAM_REPLY_BYTES, DATAGRAM_REPLY_ENTRIES, DecodedSdMessage, MAX_ACK_REPLY_BYTES,
-    OfferRequirements, OfferedGroupSpec, ProviderRegistrationInfo, ProviderSubscriptionDeps,
-    REPLY_BYTES_CAPACITY, REPLY_ENTRIES_CAPACITY, RemoteLoss, RemoteService, ReplyUsage,
-    SdDatagram, SdDiagnostic, SdError, SdEvent, SdInspection, SdStatus, SdSubscriptionAttemptState,
-    SubscribeNackReason, SubscriptionRejection, SubscriptionState, TransmitAttempt, TransmitCommit,
-    TransmitErrorKind, TransmitOutcome,
+    OfferRequirements, OfferedGroupSpec, ProviderRegistrationInfo, REPLY_BYTES_CAPACITY,
+    REPLY_ENTRIES_CAPACITY, RemoteLoss, RemoteService, ReplyUsage, SdDatagram, SdDiagnostic,
+    SdDiagnosticBucket, SdDiagnosticLevel, SdError, SdEvent, SdInspection, SdStatus,
+    SdSubscriptionAttemptState, SubscribeNackReason, SubscriptionRejection, SubscriptionState,
+    TransmitCommit, TransmitErrorKind, TransmitOutcome,
 };
 
-use crate::id::{AssociationGeneration, AssociationKey, ProviderRegistration, ServiceKey};
+use crate::id::{
+    AssociationGeneration, AssociationKey, ProviderRegistration, SdAttemptId, ServiceKey,
+};
 use crate::time::{MonoDuration, MonoTime};
 use someipx_wire::Error as WireError;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(test)]
-pub(in crate::sd) use types::{Delayed, PendingPacket, SentTimer, SubscriptionClose};
+pub(in crate::sd) use types::{Delayed, FindSchedule, PendingPacket, SentTimer};
 use types::{
-    FindIdentity, FindSchedule, MAX_DIAGNOSTICS, Offered, ProviderSubscription, SendSession,
+    FindQuery, FindState, MAX_DIAGNOSTICS, Offered, ProviderSubscription, SendSession,
     StaticSubscriberBinding, WantedSubscription,
 };
 
@@ -52,6 +54,7 @@ pub struct SdMachine {
     target: SocketAddr,
     interface_index: u32,
     outbound: VecDeque<types::PendingPacket>,
+    reply_usage: ReplyUsage,
     peers: BTreeMap<SocketAddr, types::Peer>,
     multicast_session: SendSession,
     peer_capacity_drops: u64,
@@ -61,15 +64,12 @@ pub struct SdMachine {
     remote: BTreeMap<ServiceKey, RemoteService>,
     remote_losses: BTreeMap<ServiceKey, RemoteLoss>,
     wanted: BTreeMap<(ServiceKey, u16), WantedSubscription>,
-    next_wanted_generation: u64,
+    next_attempt_id: u64,
     provided: BTreeMap<(ServiceKey, u16, SocketAddr, u8), ProviderSubscription>,
     provider_subscription_revision: u64,
     next_provider_registration: Option<u64>,
     static_subscribers: BTreeMap<(ServiceKey, u16, SocketAddr), StaticSubscriberBinding>,
-    finds: Vec<FindIdentity>,
-    find_schedule: BTreeMap<FindIdentity, FindSchedule>,
-    active_find_generation: BTreeMap<FindIdentity, u64>,
-    next_find_generation: u64,
+    finds: BTreeMap<FindQuery, FindState>,
     find_timing: Option<FindTiming>,
     events: VecDeque<SdEvent>,
     diagnostics: VecDeque<SdDiagnostic>,
@@ -80,7 +80,6 @@ pub struct SdMachine {
     allowed_subscriber_addresses: BTreeSet<IpAddr>,
     reply_to_find_without_unicast_flag: bool,
     delayed: VecDeque<(MonoTime, types::Delayed)>,
-    next_transmit_id: u64,
     offer_requirements: BTreeMap<ServiceKey, OfferRequirements>,
     offered_group_specs: BTreeMap<(ServiceKey, u16), OfferedGroupSpec>,
     service_udp_ready: BTreeMap<ServiceKey, bool>,
@@ -107,6 +106,7 @@ impl SdMachine {
             target,
             interface_index,
             outbound: VecDeque::new(),
+            reply_usage: ReplyUsage::default(),
             peers: BTreeMap::new(),
             multicast_session: SendSession::default(),
             peer_capacity_drops: 0,
@@ -116,15 +116,12 @@ impl SdMachine {
             remote: BTreeMap::new(),
             remote_losses: BTreeMap::new(),
             wanted: BTreeMap::new(),
-            next_wanted_generation: 1,
+            next_attempt_id: 1,
             provided: BTreeMap::new(),
             provider_subscription_revision: 0,
             next_provider_registration: Some(1),
             static_subscribers: BTreeMap::new(),
-            finds: Vec::new(),
-            find_schedule: BTreeMap::new(),
-            active_find_generation: BTreeMap::new(),
-            next_find_generation: 1,
+            finds: BTreeMap::new(),
             find_timing: None,
             events: VecDeque::new(),
             diagnostics: VecDeque::new(),
@@ -135,12 +132,17 @@ impl SdMachine {
             allowed_subscriber_addresses: BTreeSet::new(),
             reply_to_find_without_unicast_flag: true,
             delayed: VecDeque::new(),
-            next_transmit_id: 1,
             offer_requirements: BTreeMap::new(),
             offered_group_specs: BTreeMap::new(),
             service_udp_ready: BTreeMap::new(),
             active_associations: BTreeMap::new(),
         })
+    }
+
+    pub(super) fn alloc_attempt_id(&mut self) -> SdAttemptId {
+        let id = SdAttemptId(self.next_attempt_id);
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        id
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -196,35 +198,12 @@ impl SdMachine {
         Ok(())
     }
 
-    /// Declare or clear explicit Offer endpoint transport requirements for `key`.
-    pub fn set_offer_requirements(&mut self, key: ServiceKey, req: Option<OfferRequirements>) {
-        match req {
-            Some(req) => {
-                self.offer_requirements.insert(key, req);
-            }
-            None => {
-                self.offer_requirements.remove(&key);
-            }
-        }
-    }
-
+    /// Replace the full Offer endpoint transport requirements snapshot for this domain.
     pub fn sync_offer_requirements(
         &mut self,
         requirements: BTreeMap<ServiceKey, OfferRequirements>,
     ) {
         self.offer_requirements = requirements;
-    }
-
-    /// Declare per-group required provider transports for an offered service.
-    pub fn set_offered_group_specs(
-        &mut self,
-        key: ServiceKey,
-        specs: BTreeMap<u16, OfferedGroupSpec>,
-    ) {
-        self.offered_group_specs.retain(|(svc, _), _| *svc != key);
-        for (group, spec) in specs {
-            self.offered_group_specs.insert((key, group), spec);
-        }
     }
 
     /// Replace the full per-group provider transport specification snapshot for
@@ -236,81 +215,42 @@ impl SdMachine {
         self.offered_group_specs = specs;
     }
 
-    /// Explicitly update whether `key`'s provider UDP notification sender is ready.
-    pub fn set_service_udp_ready(&mut self, key: ServiceKey, ready: bool) {
-        let was_ready = self.service_udp_ready.get(&key).copied().unwrap_or(false);
-        if ready || self.offered.contains_key(&key) {
-            self.service_udp_ready.insert(key, ready);
-        } else {
-            self.service_udp_ready.remove(&key);
+    fn revoke_provided(
+        provided: &mut BTreeMap<(ServiceKey, u16, SocketAddr, u8), ProviderSubscription>,
+        revision: &mut u64,
+        mut is_invalid: impl FnMut(&ProviderSubscription) -> bool,
+    ) {
+        let mut revoked = false;
+        for sub in provided.values_mut() {
+            if sub.live && is_invalid(sub) {
+                sub.live = false;
+                revoked = true;
+            }
         }
-        if was_ready && !ready {
-            let mut revoked = false;
-            for sub in self.provided.values_mut() {
-                if sub.registration.key == key && sub.requires_udp_ready && sub.live {
-                    sub.live = false;
-                    revoked = true;
-                }
-            }
-            if revoked {
-                self.provider_subscription_revision =
-                    self.provider_subscription_revision.wrapping_add(1);
-            }
+        if revoked {
+            *revision = revision.wrapping_add(1);
         }
     }
 
     /// Replace the full UDP sender readiness snapshot for currently offered
     /// services, pruning withdrawn services and revoking affected subscriptions.
     pub fn sync_service_udp_ready(&mut self, ready: BTreeMap<ServiceKey, bool>) {
+        if self.service_udp_ready == ready {
+            return;
+        }
         self.service_udp_ready = ready;
-        let mut revoked = false;
-        for sub in self.provided.values_mut() {
-            if sub.live
-                && sub.requires_udp_ready
-                && !self
-                    .service_udp_ready
-                    .get(&sub.registration.key)
-                    .copied()
-                    .unwrap_or(false)
-            {
-                sub.live = false;
-                revoked = true;
-            }
-        }
-        if revoked {
-            self.provider_subscription_revision =
-                self.provider_subscription_revision.wrapping_add(1);
-        }
-    }
-
-    /// Explicitly update one connection-oriented provider transport association's generation.
-    pub fn set_provider_association(
-        &mut self,
-        key: AssociationKey,
-        generation: Option<AssociationGeneration>,
-    ) {
-        let prev = match generation {
-            Some(assoc_gen) => self.active_associations.insert(key, assoc_gen),
-            None => self.active_associations.remove(&key),
-        };
-        if prev != generation {
-            let mut revoked = false;
-            for sub in self.provided.values_mut() {
-                if sub.live
-                    && sub
-                        .required_associations
-                        .iter()
-                        .any(|(k, expected)| *k == key && Some(*expected) != generation)
-                {
-                    sub.live = false;
-                    revoked = true;
-                }
-            }
-            if revoked {
-                self.provider_subscription_revision =
-                    self.provider_subscription_revision.wrapping_add(1);
-            }
-        }
+        let ready_ref = &self.service_udp_ready;
+        Self::revoke_provided(
+            &mut self.provided,
+            &mut self.provider_subscription_revision,
+            |sub| {
+                sub.requires_udp_ready
+                    && !ready_ref
+                        .get(&sub.registration.key)
+                        .copied()
+                        .unwrap_or(false)
+            },
+        );
     }
 
     /// Replace the full set of currently ready provider transport associations.
@@ -322,22 +262,16 @@ impl SdMachine {
             return;
         }
         self.active_associations = active;
-        let mut revoked = false;
-        for sub in self.provided.values_mut() {
-            if sub.live
-                && !sub
-                    .required_associations
+        let active_ref = &self.active_associations;
+        Self::revoke_provided(
+            &mut self.provided,
+            &mut self.provider_subscription_revision,
+            |sub| {
+                !sub.required_associations
                     .iter()
-                    .all(|(k, expected)| self.active_associations.get(k) == Some(expected))
-            {
-                sub.live = false;
-                revoked = true;
-            }
-        }
-        if revoked {
-            self.provider_subscription_revision =
-                self.provider_subscription_revision.wrapping_add(1);
-        }
+                    .all(|(k, expected)| active_ref.get(k) == Some(expected))
+            },
+        );
     }
 
     /// Explicitly update whether a consumer-side wanted subscription's local

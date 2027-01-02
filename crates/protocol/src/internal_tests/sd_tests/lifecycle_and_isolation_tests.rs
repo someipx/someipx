@@ -116,21 +116,17 @@ fn unsubscribe_then_resubscribe_and_shutdown_drain_under_queue_and_write_pressur
     // Drain blocking normal packet, queue StopSubscribe, inject WouldBlock + PermissionDenied, then succeed.
     let _ = flush_all(&mut m, ms(10));
     m.tick(ms(10), &mut sampler).unwrap();
-    let att1 = m.prepare_transmit(ms(10)).unwrap().unwrap();
     assert_eq!(
-        m.complete_transmit(att1.id, TransmitOutcome::WouldBlock, ms(10))
+        m.flush_next(ms(10), |_, _| TransmitOutcome::WouldBlock)
             .unwrap(),
-        TransmitCommit::Deferred
+        Some(TransmitCommit::Deferred)
     );
-    let att2 = m.prepare_transmit(ms(10)).unwrap().unwrap();
     assert_eq!(
-        m.complete_transmit(
-            att2.id,
-            TransmitOutcome::Failed(TransmitErrorKind::PermissionDenied),
-            ms(10)
-        )
+        m.flush_next(ms(10), |_, _| {
+            TransmitOutcome::Failed(TransmitErrorKind::PermissionDenied)
+        })
         .unwrap(),
-        TransmitCommit::Dropped
+        Some(TransmitCommit::Dropped)
     );
     m.tick(ms(70), &mut sampler).unwrap();
     let stop = flush_all(&mut m, ms(70));
@@ -418,13 +414,13 @@ fn offer_requirements_reject_unusable_offer_without_renewing_lease() {
     let mut m = make_machine(32);
     let mut sampler = FixedDelaySampler::min();
     m.find(ms(0), 0x1234, 1, 1, 0, &mut sampler).unwrap();
-    m.set_offer_requirements(
+    m.sync_offer_requirements(BTreeMap::from([(
         key(),
-        Some(OfferRequirements {
+        OfferRequirements {
             udp_required: true,
             tcp_required: false,
-        }),
-    );
+        },
+    )]));
     let mut offer = Entry::service(entry_type::OFFER_SERVICE, 0x1234, 1, 1, 0, 3);
     offer.first_count = 1;
     let mk = |entry, tcp| Packet {
@@ -485,16 +481,13 @@ fn withdrawn_and_detached_services_do_not_accumulate_policy_or_udp_ready_entries
             service: id,
             ..key()
         };
-        m.set_offered_group_specs(
-            k,
-            BTreeMap::from([(
-                1,
-                OfferedGroupSpec {
-                    transports: BTreeSet::from([ProviderTransport::Udp]),
-                    has_udp_field: false,
-                },
-            )]),
-        );
+        m.sync_offered_group_specs(BTreeMap::from([(
+            (k, 1),
+            OfferedGroupSpec {
+                transports: BTreeSet::from([ProviderTransport::Udp]),
+                has_udp_field: false,
+            },
+        )]));
         m.provide(
             ms(0),
             k,
@@ -505,7 +498,7 @@ fn withdrawn_and_detached_services_do_not_accumulate_policy_or_udp_ready_entries
             default_offer_config(),
         )
         .unwrap();
-        m.set_service_udp_ready(k, true);
+        m.sync_service_udp_ready(BTreeMap::from([(k, true)]));
         m.withdraw(k).unwrap();
         flush_all(&mut m, ms(0));
     }
@@ -558,4 +551,35 @@ fn withdrawn_and_detached_services_do_not_accumulate_policy_or_udp_ready_entries
     m.sync_service_udp_ready(BTreeMap::new());
     assert!(m.service_udp_ready.is_empty());
     assert!(!m.provider_subscription_active(ms(10), reg));
+}
+
+#[test]
+fn sd_diagnostic_display_and_log_meta_preserve_structured_format() {
+    let diag = SdDiagnostic::SubscribeNack {
+        reason: SubscribeNackReason::TransportOrAssociationNotReady,
+        peer: peer_a(),
+        key: key(),
+        group: 0x001a,
+        counter: 7,
+    };
+    assert_eq!(
+        diag.log_meta(),
+        (SdDiagnosticLevel::Warn, SdDiagnosticBucket::SubscribeNack)
+    );
+    assert_eq!(
+        diag.to_string(),
+        "event=subscribe_nack reason=validator_rejected peer=10.10.0.2:30490 svc=0x1234 inst=0x0001 major=1 eg=0x001a counter=7"
+    );
+    let filtered = SdDiagnostic::DatagramFilteredDestination {
+        peer: peer_a(),
+        destination: local_addr().ip(),
+    };
+    assert_eq!(
+        filtered.log_meta(),
+        (SdDiagnosticLevel::Debug, SdDiagnosticBucket::Decode)
+    );
+    assert_eq!(
+        filtered.to_string(),
+        "event=datagram_filtered reason=destination_mismatch peer=10.10.0.2:30490 dst=10.10.0.1"
+    );
 }

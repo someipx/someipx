@@ -385,7 +385,10 @@ fn initial_find_delay_is_sampled_per_service_and_stays_in_range() {
     for service in 1..100 {
         let before = h.now;
         h.m.find(h.now, service, 1, 1, 0, &mut h.sampler).unwrap();
-        let at = h.m.find_schedule[&(service, 1, 1, 0)].0;
+        let at = h.m.finds[&FindQuery::from_tuple((service, 1, 1, 0))]
+            .schedule
+            .unwrap()
+            .deadline;
         let delta_ms = (at.as_micros() - before.as_micros()) / 1000;
         assert!((10..=100).contains(&delta_ms));
         delays.insert(delta_ms);

@@ -7,6 +7,7 @@ use crate::{
     service::ServiceContract,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Deployment documents describe routes but do not themselves send requests.
 pub enum ConfigOwner {
@@ -200,7 +201,7 @@ impl OwnerConfiguration {
 #[derive(Clone, Default)]
 pub struct ConfigStore {
     pub(crate) owners: BTreeMap<String, OwnerConfiguration>,
-    pub(crate) effective: EffectiveConfig,
+    pub(crate) effective: Arc<EffectiveConfig>,
     pub(crate) total_documents: usize,
     pub(crate) total_bytes: usize,
     platform_config_locked: bool,
@@ -216,14 +217,14 @@ impl ConfigStore {
     pub fn platform_config_locked(&self) -> bool {
         self.platform_config_locked
     }
-    pub fn effective(&self) -> &EffectiveConfig {
+    pub fn effective(&self) -> &Arc<EffectiveConfig> {
         &self.effective
     }
     /// Read-only view containing only the compiled effective configuration (no owner table).
     pub fn effective_view(&self) -> Self {
         Self {
             owners: BTreeMap::new(),
-            effective: self.effective.clone(),
+            effective: Arc::clone(&self.effective),
             total_documents: 0,
             total_bytes: 0,
             platform_config_locked: self.platform_config_locked,
@@ -232,30 +233,26 @@ impl ConfigStore {
     /// Read-only execution view. Ownership and validation remain in the central store.
     pub fn partition(&self, worker: usize, workers: usize) -> Self {
         assert!(workers > 0 && worker < workers);
-        let mut result = Self {
+        let mut effective = (*self.effective).clone();
+        effective
+            .domains
+            .retain(|name, _| domain_worker(name, workers) == worker);
+        effective
+            .services
+            .retain(|key, _| effective.domains.contains_key(&key.domain));
+        effective
+            .remote_services
+            .retain(|key, _| effective.domains.contains_key(&key.domain));
+        effective
+            .static_subscriber_generations
+            .retain(|key, _| effective.services.contains_key(key));
+        Self {
             owners: BTreeMap::new(),
-            effective: self.effective.clone(),
+            effective: Arc::new(effective),
             total_documents: 0,
             total_bytes: 0,
             platform_config_locked: self.platform_config_locked,
-        };
-        result
-            .effective
-            .domains
-            .retain(|name, _| domain_worker(name, workers) == worker);
-        result
-            .effective
-            .services
-            .retain(|key, _| result.effective.domains.contains_key(&key.domain));
-        result
-            .effective
-            .remote_services
-            .retain(|key, _| result.effective.domains.contains_key(&key.domain));
-        result
-            .effective
-            .static_subscriber_generations
-            .retain(|key, _| result.effective.services.contains_key(key));
-        result
+        }
     }
     fn preserve_static_subscriber_generations(&self, next: &mut EffectiveConfig) {
         for (service, config) in &next.services {
@@ -381,7 +378,7 @@ impl ConfigStore {
         }
         self.total_documents = next_documents;
         self.total_bytes = next_bytes;
-        self.effective = effective;
+        self.effective = Arc::new(effective);
         Ok(self.effective.revision)
     }
     pub fn detach(&mut self, owner: &str) -> Result<bool, ConfigError> {
@@ -404,7 +401,7 @@ impl ConfigStore {
         self.preserve_static_subscriber_generations(&mut effective);
         self.total_documents = self.total_documents.saturating_sub(removed_documents);
         self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
-        self.effective = effective;
+        self.effective = Arc::new(effective);
         Ok(true)
     }
 }

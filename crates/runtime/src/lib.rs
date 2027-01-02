@@ -26,6 +26,7 @@ pub use channel::{
     QueuedMessage, RuntimeLaneReceiver, RuntimeReceiver, RuntimeSender, runtime_channel,
 };
 pub use client_id::{ClientIdLease, ClientIdPool, client_id_quarantine};
+pub use file_diagnostics::SubscriptionFailure;
 pub use global::{RuntimeConfig, SessionHandle};
 pub use metrics::FastBuildHasher;
 pub use policy::{
@@ -119,7 +120,7 @@ impl Runtime {
     /// critical task is `Running` with fresh reactor heartbeats.
     #[inline]
     pub fn core_ready(&self) -> bool {
-        !self.global.is_stopping() && self.global.health.lock().ready()
+        !self.global.is_stopping() && self.global.health.ready()
     }
 
     #[inline]
@@ -147,11 +148,7 @@ impl Runtime {
         &self.global.request_trace
     }
 
-    /// Start a bounded request latency trace window. When `include_direct` is
-    /// true, local method direct-IPC grants for `service_id` are temporarily
-    /// revoked and paused for the duration of the window so local calls flow
-    /// through centralized tracing, and automatically restored when the
-    /// returned [`RuntimeTraceWindow`] finishes or is dropped.
+    /// Start a bounded request latency trace window (synchronous control path).
     pub fn start_request_trace(
         self: &Arc<Self>,
         service_id: u16,
@@ -187,6 +184,56 @@ impl Runtime {
                 )
             })?;
         }
+        self.record_trace_pause(service_id, method, seconds, total_revoked);
+        Ok(trace)
+    }
+
+    /// Start a bounded request latency trace window asynchronously across shards
+    /// without blocking any OS thread.
+    pub async fn start_request_trace_async(
+        self: &Arc<Self>,
+        service_id: u16,
+        method: u16,
+        seconds: u16,
+        include_direct: bool,
+    ) -> Result<RuntimeTraceWindow, Error> {
+        let window = self
+            .global
+            .request_trace
+            .start(service_id, method, seconds)?;
+        if !include_direct {
+            return Ok(RuntimeTraceWindow {
+                window: Some(window),
+                direct_pause: None,
+            });
+        }
+        self.global
+            .direct_trace_paused_service
+            .store(u32::from(service_id), Ordering::Release);
+        let trace = RuntimeTraceWindow {
+            window: Some(window),
+            direct_pause: Some((Arc::clone(self), service_id, method)),
+        };
+        let mut total_revoked = 0;
+        for index in 0..self.shards.len() {
+            total_revoked += self
+                .control_async(index, move |rt| {
+                    rt.shards[index].lock().revoke_direct_scope(
+                        &rt.global,
+                        someipx_protocol::direct::DirectRevokeScope::ServiceMethodsOnly {
+                            service_id,
+                        },
+                        ErrorCode::Cancelled,
+                        "trace --include-direct",
+                    )
+                })
+                .await?;
+        }
+        self.record_trace_pause(service_id, method, seconds, total_revoked);
+        Ok(trace)
+    }
+
+    fn record_trace_pause(&self, service_id: u16, method: u16, seconds: u16, total_revoked: usize) {
         self.global.flight_recorder.record(
             "direct",
             "trace_pause",
@@ -200,7 +247,6 @@ impl Runtime {
             "boot={} event=trace_pause svc=0x{service_id:04x} method=0x{method:04x} seconds={seconds} revoked_grants={total_revoked}",
             self.global.boot
         );
-        Ok(trace)
     }
 
     pub(crate) fn resume_direct_after_trace(&self, service_id: u16, method: u16) {
@@ -219,7 +265,9 @@ impl Runtime {
         }
         for index in 0..self.shards.len() {
             if let Some(owner) = self.remote_owner(index) {
-                owner.schedule_resume(service_id);
+                owner.submit_background(Box::new(move |rt| {
+                    rt.restore_trace_shard(index, service_id);
+                }));
             } else {
                 self.restore_trace_shard(index, service_id);
             }
@@ -244,23 +292,15 @@ impl Runtime {
         if self.is_stopping() {
             return;
         }
-        let mut plans = Vec::new();
-        {
-            let mut shard = self.shards[index].lock();
-            let services: Vec<_> = shard
-                .registry
-                .local_offers()
-                .keys()
-                .filter(|s| s.service.service == service_id)
-                .map(registry::from_proto_service)
-                .collect();
-            for service in services {
-                shard.maybe_propose_direct_for_service(&self.global, &service, &mut plans);
-            }
-        }
-        for plan in plans {
-            let pair = plan.socket_pair();
-            self.finish_direct_attachment(plan, pair);
+        let mut shard = self.shards[index].lock();
+        let services: Vec<_> = shard
+            .registry
+            .local_offers()
+            .filter(|(s, _)| s.service.service == service_id)
+            .map(|(s, _)| registry::from_proto_service_ref(s))
+            .collect();
+        for service in services {
+            shard.maybe_propose_direct_for_service(&self.global, &service);
         }
     }
 
@@ -349,60 +389,53 @@ impl Runtime {
     }
 
     pub fn expect_task(&self, worker: usize, component: &'static str, heartbeat: bool) {
-        self.global
-            .health
-            .lock()
-            .expect(worker, component, heartbeat);
+        self.global.health.expect(worker, component, heartbeat);
     }
 
     pub fn task_state(&self, worker: usize, component: &'static str, state: health::TaskState) {
-        self.global.health.lock().update(worker, component, state);
+        self.global.health.update(worker, component, state);
     }
 
+    /// Lock-free periodic reactor heartbeat for worker `worker`.
+    #[inline]
+    pub fn reactor_heartbeat(&self, worker: usize) {
+        self.global.health.reactor_heartbeat(worker);
+    }
+
+    #[inline]
     pub fn observe_scheduler_lag(&self, lag: Duration) {
-        let micros = lag.as_micros().min(u64::MAX as u128) as u64;
-        self.global
-            .scheduler_samples
-            .fetch_add(1, Ordering::Relaxed);
-        self.global
-            .scheduler_max_us
-            .fetch_max(micros, Ordering::Relaxed);
-        if lag > Duration::from_millis(10) {
-            self.global
-                .scheduler_over_10ms
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        self.global.metrics.observe_scheduler_lag(MAX_REACTORS, lag);
+    }
+
+    #[inline]
+    pub fn observe_scheduler_lag_on_shard(&self, shard: usize, lag: Duration) {
+        self.global.metrics.observe_scheduler_lag(shard, lag);
     }
 
     /// Aggregate real-time per-shard lock telemetry without locking any shard.
     pub fn runtime_lock_metrics(&self) -> serde_json::Value {
-        let (mut total_calls, mut total_contended, mut total_wait, mut total_hold) =
-            (0u64, 0u64, 0u64, 0u64);
+        let (mut total_calls, mut total_contended) = (0u64, 0u64);
         let mut shards = Vec::with_capacity(self.shards.len());
         for (s, slot) in self.shards.iter().enumerate() {
             let calls = slot.counters.calls.load(Ordering::Relaxed);
             let contended = slot.counters.contended.load(Ordering::Relaxed);
-            let wait = slot.counters.wait_ns.load(Ordering::Relaxed);
-            let hold = slot.counters.hold_ns.load(Ordering::Relaxed);
             total_calls = total_calls.saturating_add(calls);
             total_contended = total_contended.saturating_add(contended);
-            total_wait = total_wait.saturating_add(wait);
-            total_hold = total_hold.saturating_add(hold);
             shards.push(serde_json::json!({
                 "shard": s,
-                "execution":slot.owner.get().map(owner::Mailbox::metrics),
+                "execution": slot.owner.get().map(owner::Mailbox::metrics),
                 "lock_calls": calls,
                 "lock_contended": contended,
-                "lock_wait_ns": wait,
-                "lock_hold_ns": hold,
+                "lock_wait_ns": 0u64,
+                "lock_hold_ns": 0u64,
             }));
         }
         serde_json::json!({
             "consistency": "per_shard",
             "lock_calls": total_calls,
             "lock_contended": total_contended,
-            "lock_wait_ns": total_wait,
-            "lock_hold_ns": total_hold,
+            "lock_wait_ns": 0u64,
+            "lock_hold_ns": 0u64,
             "shards": shards,
         })
     }
@@ -423,25 +456,6 @@ impl Runtime {
         Some(counter.0)
     }
 
-    fn refresh_diagnostics_projection(state: &mut global::DiagnosticsState) {
-        let size = Self::json_encoded_len(&state.raw).unwrap_or(usize::MAX);
-        let projected = if size <= DIAGNOSTIC_BYTES {
-            state.raw.clone()
-        } else {
-            static TRUNC_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::protocol();
-            if let Some(suppressed) = TRUNC_RATE.check() {
-                log::warn!(
-                    target: "runtime.diagnostics",
-                    "event=diagnostics_truncated encoded_bytes={size} limit={DIAGNOSTIC_BYTES}{}",
-                    someipx_observability::Suppressed(suppressed)
-                );
-            }
-            serde_json::json!({"truncated": true, "encoded_bytes": size})
-        };
-        state.projected = Arc::new(projected);
-    }
-
     pub fn try_acquire_observer_snapshot_permit(
         &self,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -460,49 +474,50 @@ impl Runtime {
             .ok()
     }
 
+    /// Install a lazy provider merged into `diagnostics` only during snapshot capture.
+    pub fn set_diagnostics_provider(
+        &self,
+        provider: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
+    ) {
+        *self.global.diagnostics_provider.write() = Some(provider);
+    }
+
     pub fn update_diagnostics(&self, fields: serde_json::Value) {
-        let mut state = self.global.diagnostics.lock();
+        let mut raw = self.global.diagnostics.lock();
         if let serde_json::Value::Object(entries) = fields {
-            if !state.raw.is_object() {
-                state.raw = serde_json::Value::Object(serde_json::Map::new());
+            if !raw.is_object() {
+                *raw = serde_json::Value::Object(serde_json::Map::new());
             }
-            let target = state
-                .raw
+            let target = raw
                 .as_object_mut()
                 .expect("diagnostics initialized as JSON object");
             for (key, value) in entries {
                 target.insert(key, value);
             }
         } else {
-            state.raw = fields;
+            *raw = fields;
         }
-        Self::refresh_diagnostics_projection(&mut state);
     }
 
     pub fn set_sd_diagnostics(&self, domain: &str, status: Option<serde_json::Value>) {
-        let mut state = self.global.diagnostics.lock();
-        if !state.raw.is_object() {
+        let mut raw = self.global.diagnostics.lock();
+        if !raw.is_object() {
             if status.is_none() {
                 return;
             }
-            state.raw = serde_json::Value::Object(serde_json::Map::new());
+            *raw = serde_json::Value::Object(serde_json::Map::new());
         }
         if let Some(status) = status {
-            if state.raw.get("sd").is_none() {
-                state.raw["sd"] = serde_json::json!({});
+            if raw.get("sd").is_none() {
+                raw["sd"] = serde_json::json!({});
             }
-            state.raw["sd"][domain] = status;
-        } else if let Some(domains) = state
-            .raw
-            .get_mut("sd")
-            .and_then(serde_json::Value::as_object_mut)
-        {
+            raw["sd"][domain] = status;
+        } else if let Some(domains) = raw.get_mut("sd").and_then(serde_json::Value::as_object_mut) {
             domains.remove(domain);
             if domains.is_empty() {
-                state.raw.as_object_mut().unwrap().remove("sd");
+                raw.as_object_mut().unwrap().remove("sd");
             }
         }
-        Self::refresh_diagnostics_projection(&mut state);
     }
 
     /// Atomically replace the embedding authorization policy, bump `authorizer_gen`,
@@ -579,9 +594,8 @@ impl Runtime {
         shard.refresh_service_interests(&self.global);
         if shard
             .registry
-            .service_interests()
-            .get(&registry::to_proto_service(&service))
-            != Some(&RemoteInterestPeriod(period))
+            .service_interest(registry::as_service_ref(&service))
+            != Some(RemoteInterestPeriod(period))
         {
             return Err(GlobalState::err(
                 ErrorCode::StaleHandle,
@@ -655,19 +669,18 @@ impl Runtime {
             someipx_protocol::call::TerminalKind::Disconnected,
             now_mono,
         );
-        for term in terminated {
-            if let Some(res) = shard.release_call_resources(&self.global, &term.record, true) {
-                shard.finish_call(
-                    &self.global,
-                    &term.record,
-                    &res,
-                    Err(GlobalState::err(
-                        ErrorCode::Disconnected,
-                        "daemon stopping; execution may have occurred",
-                    )),
-                    "lifecycle",
-                );
-            }
+        for mut term in terminated {
+            shard.release_call_resources(&self.global, &term.record, &mut term.meta, true);
+            shard.finish_call(
+                &self.global,
+                &term.record,
+                &term.meta,
+                Err(GlobalState::err(
+                    ErrorCode::Disconnected,
+                    "daemon stopping; execution may have occurred",
+                )),
+                "lifecycle",
+            );
         }
         let released = shard.network_publications.clear();
         if released > 0 {
@@ -676,12 +689,17 @@ impl Runtime {
                 .release(&self.global.calls_quota, released);
         }
     }
+
     pub fn shutdown(&self) {
         if self.global.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
         let app_count = self.global.sessions.read().apps.len();
-        log::info!(target:"runtime.lifecycle","shutdown started boot={} applications={app_count}",self.global.boot);
+        log::info!(
+            target: "runtime.lifecycle",
+            "shutdown started boot={} applications={app_count}",
+            self.global.boot
+        );
         for index in 0..self.shards.len() {
             if self.control(index, move |rt| rt.stop_shard(index)).is_err() {
                 // Only a failed, no-longer-running owner permits supervisor reclamation.
@@ -745,7 +763,7 @@ impl Runtime {
     pub(crate) fn owns_event(&self, s: &ServiceKey, e: u16) -> bool {
         self.test_shard_for_domain(&s.domain)
             .registry
-            .owns_event(&registry::to_proto_service(s), e)
+            .owns_event(registry::as_service_ref(s), e)
     }
 
     pub(crate) fn service_minor(&self, s: &ServiceKey) -> Option<u32> {

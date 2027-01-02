@@ -2,11 +2,10 @@
 //!
 //! Runs with zero real OS sockets, zero sleeps, zero Tokio drivers, and zero
 //! system clock calls. Every transmission attempt, blockage, failure, and
-//! completion is driven explicitly via `prepare_transmit` / `complete_transmit`.
+//! completion is driven explicitly via `flush_next`.
 
 mod lifecycle_and_isolation_tests;
 mod session_and_ack_tests;
-mod stale_completion_tests;
 
 use super::*;
 use crate::id::ServiceKey;
@@ -108,15 +107,46 @@ fn decode_wire(bytes: &[u8]) -> (Message, Packet) {
     (msg, pkt)
 }
 
-fn flush_all(machine: &mut SdMachine, now: MonoTime) -> Vec<(TransmitAttempt, Message, Packet)> {
+#[derive(Debug, PartialEq, Eq)]
+struct SentDatagram {
+    target: SocketAddr,
+    session_id: u16,
+    reboot: bool,
+    bytes: Vec<u8>,
+}
+
+fn flush_one(
+    machine: &mut SdMachine,
+    now: MonoTime,
+    outcome: TransmitOutcome,
+) -> Result<Option<(SentDatagram, TransmitCommit)>, SdError> {
+    let mut captured: Option<(SocketAddr, Vec<u8>)> = None;
+    let Some(commit) = machine.flush_next(now, |target, bytes| {
+        captured = Some((target, bytes.to_vec()));
+        outcome
+    })?
+    else {
+        return Ok(None);
+    };
+    let (target, bytes) = captured.unwrap();
+    let (msg, pkt) = decode_wire(&bytes);
+    Ok(Some((
+        SentDatagram {
+            target,
+            session_id: msg.session_id,
+            reboot: pkt.reboot,
+            bytes,
+        },
+        commit,
+    )))
+}
+
+fn flush_all(machine: &mut SdMachine, now: MonoTime) -> Vec<(SentDatagram, Message, Packet)> {
     let mut out = Vec::new();
-    while let Some(attempt) = machine.prepare_transmit(now).unwrap() {
-        let (msg, pkt) = decode_wire(&attempt.bytes);
-        let commit = machine
-            .complete_transmit(attempt.id, TransmitOutcome::Sent, now)
-            .unwrap();
+    while let Some((sent, commit)) = flush_one(machine, now, TransmitOutcome::Sent).unwrap() {
         assert_eq!(commit, TransmitCommit::Sent);
-        out.push((attempt, msg, pkt));
+        let (msg, pkt) = decode_wire(&sent.bytes);
+        out.push((sent, msg, pkt));
     }
     out
 }
@@ -144,7 +174,7 @@ fn deliver_datagram(
     source: SocketAddr,
     destination: IpAddr,
     pre_flush: bool,
-) -> Result<Vec<(TransmitAttempt, Message, Packet)>, SdError> {
+) -> Result<Vec<(SentDatagram, Message, Packet)>, SdError> {
     let mut flushed = Vec::new();
     let mut sampler = FixedDelaySampler::min();
     let mut first_err = None;

@@ -212,10 +212,24 @@ fn local_offer_period_tracks_capabilities_not_proxy_membership_value_updates_or_
     runtime.disconnect(&member);
     assert_eq!(runtime.offered_services(), vec![(service(), fourth)]);
     runtime.disconnect(&owner);
-    assert!(runtime.test_sole_shard().registry.local_offers().is_empty());
+    assert!(
+        runtime
+            .test_sole_shard()
+            .registry
+            .local_offers()
+            .next()
+            .is_none()
+    );
     assert_eq!(runtime.provider_generation(&service()), aggregate);
     runtime.disconnect(&proxy);
-    assert!(runtime.test_sole_shard().registry.local_offers().is_empty());
+    assert!(
+        runtime
+            .test_sole_shard()
+            .registry
+            .local_offers()
+            .next()
+            .is_none()
+    );
     assert!(runtime.test_sole_shard().publication_lifetimes.is_empty());
 }
 #[test]
@@ -767,6 +781,6 @@ fn remote_notifications_require_matching_ack_and_queue_is_bounded() {
         r.take_network_publications("local", usize::MAX, usize::MAX)
             .0
             .len(),
-        4096
+        2048
     );
 }

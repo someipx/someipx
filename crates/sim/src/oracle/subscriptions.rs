@@ -3,7 +3,7 @@
 
 use super::{IndependentOracle, OracleViolation};
 use crate::scenario::{ConsumerSlot, EventKind, NodeId};
-use someipx_protocol::id::{SdSubscriptionAttempt, SdSubscriptionGeneration};
+use someipx_protocol::id::SdAttemptId;
 use someipx_protocol::sd::{SdSubscriptionAttemptState, SubscriptionState};
 use someipx_protocol::time::MonoTime;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +14,6 @@ pub(super) struct OracleSubscription {
     pub(super) consumer: ConsumerSlot,
     pub(super) events: BTreeSet<EventKind>,
     pub(super) admitted_groups: BTreeSet<u16>,
-    pub(super) unadmitted_events: BTreeSet<EventKind>,
     /// True once a dynamic remote Field subscriber has been covered by a confirmed
     /// `SubscribeEventgroupAck` on group 1 (ordinary events inherit an active ACK directly).
     pub(super) field_confirmed: bool,
@@ -22,7 +21,7 @@ pub(super) struct OracleSubscription {
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingSample {
-    pub(super) attempts: BTreeMap<u16, (SdSubscriptionGeneration, SdSubscriptionAttempt)>,
+    pub(super) attempts: BTreeMap<u16, SdAttemptId>,
     pub(super) labels: BTreeSet<u32>,
     pub(super) boot: u64,
     pub(super) bytes: Vec<u8>,
@@ -53,10 +52,9 @@ pub fn effective_groups_for_mode(mode: u8) -> BTreeMap<EventKind, BTreeSet<u16>>
 }
 
 impl IndependentOracle {
-    /// Independently derive effective-group expansion / contraction and budget-rejection
-    /// outcomes strictly from raw inputs (`mode`, `reject_budget`) without reading any
-    /// computed diff from the SUT.
-    pub fn apply_effective_groups(&mut self, mode: u8, reject_budget: bool) {
+    /// Independently derive effective-group expansion / contraction strictly from
+    /// raw `mode` without reading any computed diff from the SUT.
+    pub fn apply_effective_groups(&mut self, mode: u8) {
         let new_map = effective_groups_for_mode(mode);
         self.effective_groups = new_map.clone();
         for sub in self.subscriptions.values_mut() {
@@ -69,31 +67,7 @@ impl IndependentOracle {
                 .filter_map(|ev| new_map.get(ev))
                 .flat_map(|gs| gs.iter().copied())
                 .collect();
-            let added: BTreeSet<u16> = target_groups
-                .difference(&sub.admitted_groups)
-                .copied()
-                .collect();
-            // Removals always take effect immediately (no extra budget needed).
-            sub.admitted_groups.retain(|g| target_groups.contains(g));
-
-            if reject_budget && !added.is_empty() {
-                sub.unadmitted_events = sub
-                    .events
-                    .iter()
-                    .copied()
-                    .filter(|ev| {
-                        new_map
-                            .get(ev)
-                            .is_some_and(|gs| gs.iter().any(|g| added.contains(g)))
-                    })
-                    .collect();
-                if sub.unadmitted_events.contains(&EventKind::FieldNotifier) {
-                    sub.field_confirmed = false;
-                }
-            } else {
-                sub.admitted_groups.extend(added);
-                sub.unadmitted_events.clear();
-            }
+            sub.admitted_groups = target_groups;
         }
     }
 
@@ -104,7 +78,6 @@ impl IndependentOracle {
                 for sub in self.subscriptions.values_mut() {
                     if sub.consumer.node() == NodeId::EcuB
                         && sub.events.contains(&EventKind::FieldNotifier)
-                        && !sub.unadmitted_events.contains(&EventKind::FieldNotifier)
                     {
                         sub.field_confirmed = true;
                     }
@@ -144,9 +117,9 @@ impl IndependentOracle {
         });
     }
 
-    pub(crate) fn register_group(&mut self, group: u16, generation: SdSubscriptionGeneration) {
+    pub(crate) fn register_group(&mut self, group: u16, subscription: SdAttemptId) {
         self.unregister_group(group);
-        self.registrations.insert(group, generation);
+        self.registrations.insert(group, subscription);
     }
 
     pub(crate) fn refresh_attempts(
@@ -154,20 +127,20 @@ impl IndependentOracle {
         sd: &someipx_protocol::sd::SdMachine,
         service: someipx_protocol::id::ServiceKey,
     ) {
-        for (&group, &generation) in &self.registrations {
-            let state = sd.subscription_attempt_state(service, group, generation);
+        for (&group, &subscription) in &self.registrations {
+            let state = sd.subscription_attempt_state(service, group, subscription);
             self.eligible.remove(&group);
             if let Some(SdSubscriptionAttemptState {
                 attempt,
                 pre_ack_eligible: true,
             }) = state
             {
-                self.eligible.insert(group, (generation, attempt));
+                self.eligible.insert(group, attempt);
             }
             self.pending.retain(|_, p| {
                 if p.attempts
                     .get(&group)
-                    .is_some_and(|pair| Some(*pair) != state.map(|st| (generation, st.attempt)))
+                    .is_some_and(|&a| Some(a) != state.map(|st| st.attempt))
                 {
                     p.attempts.remove(&group);
                 }
@@ -216,11 +189,14 @@ impl IndependentOracle {
     pub(crate) fn observe_subscription(
         &mut self,
         group: u16,
-        generation: SdSubscriptionGeneration,
-        attempt: SdSubscriptionAttempt,
+        attempt: SdAttemptId,
         state: &SubscriptionState,
     ) {
-        if self.registrations.get(&group) != Some(&generation) {
+        if !self
+            .registrations
+            .get(&group)
+            .is_some_and(|&base| attempt >= base)
+        {
             return;
         }
         if *state == SubscriptionState::Closed {
@@ -235,9 +211,7 @@ impl IndependentOracle {
         self.eligible.remove(&group);
         self.pending.retain(|&event, sample| {
             let admitted = sample.attempts.remove(&group);
-            if active
-                && admitted == Some((generation, attempt))
-                && self.effective_groups[&event].contains(&group)
+            if active && admitted == Some(attempt) && self.effective_groups[&event].contains(&group)
             {
                 self.due.insert(event, sample.clone());
                 false
@@ -299,7 +273,6 @@ impl IndependentOracle {
                 consumer,
                 events: ev_set,
                 admitted_groups,
-                unadmitted_events: BTreeSet::new(),
                 field_confirmed: consumer.node() != NodeId::EcuB,
             },
         );
@@ -323,9 +296,6 @@ impl IndependentOracle {
                 continue;
             }
             for ev in &sub.events {
-                if sub.unadmitted_events.contains(ev) {
-                    continue;
-                }
                 if let Some(ev_groups) = self.effective_groups.get(ev) {
                     groups.extend(ev_groups.iter().copied());
                 }
@@ -359,11 +329,7 @@ impl IndependentOracle {
     pub fn expected_recipients(&self, node: NodeId, event: EventKind) -> BTreeSet<u32> {
         self.subscriptions
             .iter()
-            .filter(|(_, sub)| {
-                sub.consumer.node() == node
-                    && sub.events.contains(&event)
-                    && !sub.unadmitted_events.contains(&event)
-            })
+            .filter(|(_, sub)| sub.consumer.node() == node && sub.events.contains(&event))
             .map(|(&label, _)| label)
             .collect()
     }

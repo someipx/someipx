@@ -1183,7 +1183,7 @@ def run(duration: float, out_dir: Path = None):
                         and active_tp == 0
                         and closed_tp == 0
                         and final_snap['capacity']['centralized_calls_bytes_used'] == 0
-                        and final_snap['capacity']['registry_bytes_used'] == 0
+                        and final_snap['capacity']['registrations_used'] == 0
                         and final_snap['network_publication_queue'] == 0):
                     break
                 assert time.monotonic() < zero_deadline, ('resource return-to-zero deadline', final_snap)

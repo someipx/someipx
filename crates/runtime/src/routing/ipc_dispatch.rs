@@ -3,15 +3,14 @@
 
 use super::{CallSite, CommandTarget, OperationContext, classify_command};
 use crate::Runtime;
-use crate::direct::DirectAttachment;
-use crate::file_diagnostics::{self, CommandIdentity};
+use crate::file_diagnostics::{self, CommandIdentity, RegisteredHandlerInfo};
 use crate::global::{GlobalState, SessionHandle, SessionRecord};
 use crate::limits::MAX_REACTORS;
 use crate::registry::from_proto_service;
 use crate::shard::{DomainShard, decode_shard_id};
 
 use someipx_ipc::*;
-use someipx_observability::resource::{ResourceKind, ResourceReason};
+use someipx_observability::resource::{RESOURCE_TARGET, ResourceReason};
 use someipx_protocol::call::AdmitOpDecision;
 use someipx_protocol::id::{HandleId, SessionId};
 use someipx_protocol::service::RegistrationKind;
@@ -53,15 +52,15 @@ fn command_log_meta(command: &Command) -> (&'static str, &'static str) {
 fn build_shard_call_site(
     shard: &DomainShard,
     app: u64,
-    context: &OperationContext,
-    call_meta: Option<(Option<ServiceKey>, u16, Option<u64>)>,
+    context: &mut OperationContext,
+    call_meta: Option<(u16, Option<u64>)>,
     outcome: &Result<Option<Reply>, Error>,
-) -> (Option<CallSite>, Option<serde_json::Value>) {
+) -> (Option<CallSite>, Option<RegisteredHandlerInfo>) {
     if matches!(outcome, Ok(None)) {
         return (None, None);
     }
-    let site = call_meta.map(|(service, method, handle)| {
-        let key = service.or_else(|| {
+    let site = call_meta.map(|(method, handle)| {
+        let key = context.failed_call_service.take().or_else(|| {
             handle
                 .and_then(|h| shard.registry.registration(HandleId(h)))
                 .filter(|r| r.owner == SessionId(app))
@@ -86,12 +85,15 @@ fn build_shard_call_site(
             outbound: None,
         }
     });
-    let registered_handler = if outcome.as_ref().err().and_then(Runtime::call_reason)
+    let registered_handler = if outcome
+        .as_ref()
+        .err()
+        .and_then(file_diagnostics::error_reason)
         == Some("no_handler")
         && let Some(ref call_site) = site
         && let Some(ref svc) = call_site.service
     {
-        Some(shard.registered_handler_json(svc, call_site.method))
+        shard.registered_handler_info(svc, call_site.method)
     } else {
         None
     };
@@ -108,13 +110,7 @@ impl Runtime {
         received: Option<u64>,
     ) -> Option<u64> {
         let context = self.make_operation_context(&session.0, &req.command, Some(origin));
-        let (sample, attachments) =
-            self.dispatch_admitted(session, req, None, context, Some(received));
-        for plan in attachments {
-            let pair = plan.socket_pair();
-            self.finish_direct_attachment(plan, pair);
-        }
-        sample
+        self.dispatch_admitted(session, req, None, context, Some(received))
     }
 
     /// Validate, authorize, acquire a shared snapshot permit, and capture
@@ -155,10 +151,11 @@ impl Runtime {
                 AdmitOpDecision::CancelledBeforeDispatch { .. } | AdmitOpDecision::Admitted => {}
             }
         }
-        if record.rejections.has_active() {
-            record.rejections.record_recovered(
-                ResourceKind::DaemonIpcReceive,
+        if record.ipc_rejections.has_active() {
+            record.ipc_rejections.record_recovery(
                 ResourceReason::BytesExhausted,
+                RESOURCE_TARGET,
+                format_args!(""),
             );
         }
         if let Err(error) =
@@ -215,7 +212,7 @@ impl Runtime {
         );
     }
 
-    pub fn handle(&self, session: &SessionHandle, req: Request) -> Vec<DirectAttachment> {
+    pub fn handle(&self, session: &SessionHandle, req: Request) {
         if matches!(req.command, Command::Snapshot) {
             if let Some((id, permit)) = self.prepare_session_snapshot(session, req) {
                 match self.capture_snapshot() {
@@ -225,11 +222,11 @@ impl Runtime {
                     Err(e) => self.result(session, id, Err(e)),
                 }
             }
-            return Vec::new();
+            return;
         }
         let mut context = self.make_operation_context(&session.0, &req.command, None);
         context.local_received = self.global.request_trace.received();
-        self.dispatch_admitted(session, req, None, context, None).1
+        let _ = self.dispatch_admitted(session, req, None, context, None);
     }
 
     pub fn reject_request(&self, session: &SessionHandle, req: Request, reason: Error) {
@@ -262,23 +259,20 @@ impl Runtime {
                 .map(usize::from),
             _ => None,
         };
-        let work = move |rt: &Runtime, session: &SessionHandle| {
-            if !session.0.is_alive() {
-                return;
-            }
-            let (_, plans) =
-                rt.apply_admitted(session, req, rejection, context, None, classification);
-            for plan in plans {
-                let pair = plan.socket_pair();
-                rt.finish_direct_attachment(plan, pair);
-            }
-        };
         if let Some(index) = index {
+            if self.remote_owner(index).is_some() {
+                context.crossed_mailbox = true;
+            }
             let session = session.clone();
-            self.on_owner(index, weight.max(64), move |rt| work(rt, &session))
-                .await?;
-        } else {
-            work(self, session);
+            self.on_owner(index, weight.max(64), move |rt| {
+                if !session.0.is_alive() {
+                    return;
+                }
+                let _ = rt.apply_admitted(&session, req, rejection, context, None, classification);
+            })
+            .await?;
+        } else if session.0.is_alive() {
+            let _ = self.apply_admitted(session, req, rejection, context, None, classification);
         }
         Ok(())
     }
@@ -369,11 +363,8 @@ impl Runtime {
         rejection: Option<Error>,
         mut context: OperationContext,
         inbound_received: Option<Option<u64>>,
-    ) -> (Option<u64>, Vec<DirectAttachment>) {
-        let Some(classification) = self.admit(session, &req, rejection.is_some(), &mut context)
-        else {
-            return (None, Vec::new());
-        };
+    ) -> Option<u64> {
+        let classification = self.admit(session, &req, rejection.is_some(), &mut context)?;
         self.apply_admitted(
             session,
             req,
@@ -394,9 +385,9 @@ impl Runtime {
         let app = record.id();
         let site = self.unsharded_call_site(app, &req.command, context);
         if reason.code == ErrorCode::ResourceExhausted {
-            record.rejections.record_rejection(
-                ResourceKind::DaemonIpcReceive,
+            record.ipc_rejections.record_rejection(
                 ResourceReason::BytesExhausted,
+                RESOURCE_TARGET,
                 format_args!(
                     "boot={} session={app} operation={} app={} stage=ipc_receive limit={IPC_QUEUE_BYTES}",
                     self.global.boot, req.id, record.name
@@ -435,7 +426,7 @@ impl Runtime {
         id: u64,
         outcome: Result<Option<Reply>, Error>,
         site: Option<&CallSite>,
-        registered_handler: Option<serde_json::Value>,
+        registered_handler: Option<RegisteredHandlerInfo>,
     ) {
         match outcome {
             Ok(Some(reply)) => self.global.deliver_result_to_with_permit(
@@ -470,18 +461,19 @@ impl Runtime {
         req: Request,
         is_call: bool,
         operation_kind: &str,
-        action: &CommandIdentity,
         context: &mut OperationContext,
         inbound_received: Option<Option<u64>>,
-    ) -> (Option<u64>, Vec<DirectAttachment>) {
+    ) -> Option<u64> {
         let app = record.id();
         let id = req.id;
-        let mut attachments = Vec::new();
+        // Calls always report via `CallSite` (never `log_operation_failure`);
+        // Reply / Publish / Release / Direct only hold integers (zero String clone).
+        let action = (!is_call).then(|| CommandIdentity::of(&req.command));
         let mut sample = None;
         let op_err_to_log = {
             let mut shard = self.shards[shard_idx].lock();
             if !record.is_alive() {
-                return (None, Vec::new());
+                return None;
             }
             context.request.trace_id = shard.next_id();
             if let Some(received) = inbound_received
@@ -520,10 +512,8 @@ impl Runtime {
                 .as_ref()
                 .map(|svc| (shard.available(svc), shard.local_available(svc)));
             let call_meta = is_call.then(|| match &req.command {
-                Command::Call {
-                    service, method, ..
-                } => (Some(service.clone()), *method, None),
-                Command::CallWithToken { handle, method, .. } => (None, *method, Some(*handle)),
+                Command::Call { method, .. } => (*method, None),
+                Command::CallWithToken { handle, method, .. } => (*method, Some(*handle)),
                 _ => unreachable!(),
             });
             let is_control = !matches!(
@@ -540,14 +530,7 @@ impl Runtime {
                     | Command::CallbackObservation { .. }
                     | Command::DirectAttachAck { .. }
             );
-            let outcome = shard.execute_context(
-                &self.global,
-                record,
-                id,
-                req.command,
-                context,
-                &mut attachments,
-            );
+            let outcome = shard.execute_context(&self.global, record, id, req.command, context);
             if is_call && !matches!(outcome, Ok(None)) {
                 record.admission.lock().remove_in_flight(id);
             }
@@ -576,10 +559,10 @@ impl Runtime {
             }
             op_err_to_log
         };
-        if let Some(error) = &op_err_to_log {
+        if let (Some(error), Some(action)) = (&op_err_to_log, &action) {
             Self::log_operation_failure(self.global.boot, app, id, operation_kind, action, error);
         }
-        (sample, attachments)
+        sample
     }
 
     fn apply_admitted(
@@ -590,7 +573,7 @@ impl Runtime {
         mut context: OperationContext,
         inbound_received: Option<Option<u64>>,
         classification: CommandTarget,
-    ) -> (Option<u64>, Vec<DirectAttachment>) {
+    ) -> Option<u64> {
         let record = &session.0;
         let app = record.id();
         let (target, operation_kind) = command_log_meta(&req.command);
@@ -603,15 +586,15 @@ impl Runtime {
             req.command,
             Command::Call { .. } | Command::CallWithToken { .. }
         );
-        let action = file_diagnostics::CommandIdentity::of(&req.command);
         if let Some(reason) = rejection {
             self.apply_rejected_command(record, &req, reason, &context);
-            return (None, Vec::new());
+            return None;
         }
-        if record.rejections.has_active() {
-            record.rejections.record_recovered(
-                ResourceKind::DaemonIpcReceive,
+        if record.ipc_rejections.has_active() {
+            record.ipc_rejections.record_recovery(
                 ResourceReason::BytesExhausted,
+                RESOURCE_TARGET,
+                format_args!(""),
             );
         }
 
@@ -628,6 +611,7 @@ impl Runtime {
                         self.disconnect(session);
                     }
                     Err(e) => {
+                        let action = CommandIdentity::of(&req.command);
                         Self::log_operation_failure(
                             self.global.boot,
                             app,
@@ -639,9 +623,10 @@ impl Runtime {
                         self.deliver_command_outcome(MAX_REACTORS, record, id, Err(e), None, None);
                     }
                 }
-                (None, Vec::new())
+                None
             }
             CommandTarget::Cancel => {
+                let action = CommandIdentity::of(&req.command);
                 let outcome = self.execute_cancel_command(record, id, req.command, &context);
                 if let Err(error) = &outcome {
                     Self::log_operation_failure(
@@ -654,9 +639,10 @@ impl Runtime {
                     );
                 }
                 self.deliver_command_outcome(MAX_REACTORS, record, id, outcome, None, None);
-                (None, Vec::new())
+                None
             }
             CommandTarget::SessionOnly => {
+                let action = CommandIdentity::of(&req.command);
                 let outcome = self.execute_session_only_command(record, id, req.command, &context);
                 if let Err(error) = &outcome {
                     Self::log_operation_failure(
@@ -669,9 +655,10 @@ impl Runtime {
                     );
                 }
                 self.deliver_command_outcome(MAX_REACTORS, record, id, outcome, None, None);
-                (None, Vec::new())
+                None
             }
             CommandTarget::ForgedHandle => {
+                let action = (!is_call).then(|| CommandIdentity::of(&req.command));
                 let call_meta = is_call.then(|| match &req.command {
                     Command::CallWithToken { handle, method, .. } => (*method, Some(*handle)),
                     _ => unreachable!(),
@@ -686,7 +673,7 @@ impl Runtime {
                     origin: context.request.origin.clone(),
                     outbound: None,
                 });
-                if let Err(error) = &outcome
+                if let (Err(error), Some(action)) = (&outcome, &action)
                     && site.is_none()
                 {
                     Self::log_operation_failure(
@@ -694,7 +681,7 @@ impl Runtime {
                         app,
                         id,
                         operation_kind,
-                        &action,
+                        action,
                         error,
                     );
                 }
@@ -706,7 +693,7 @@ impl Runtime {
                     site.as_ref(),
                     None,
                 );
-                (None, Vec::new())
+                None
             }
             CommandTarget::Shard(s) => self.apply_shard_command(
                 s,
@@ -714,7 +701,6 @@ impl Runtime {
                 req,
                 is_call,
                 operation_kind,
-                &action,
                 &mut context,
                 inbound_received,
             ),

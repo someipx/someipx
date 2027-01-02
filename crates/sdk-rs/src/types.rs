@@ -290,17 +290,6 @@ pub enum SubscriptionStatus {
 }
 pub(super) type AvailabilityHandler = Arc<dyn Fn(ServiceAvailability) + Send + Sync>;
 pub(super) type SubscriptionHandler = Arc<dyn Fn(SubscriptionStatus) + Send + Sync>;
-pub(super) struct ServiceWatch {
-    pub(super) serial: u64,
-    pub(super) key: ServiceKey,
-    pub(super) find: Option<u64>,
-    pub(super) usage: Option<u64>,
-    pub(super) reported: Option<bool>,
-    pub(super) desired: Option<u32>,
-    pub(super) revision: u64,
-    pub(super) wake: u64,
-    pub(super) token: Option<ServiceToken>,
-}
 // An IPC error message can originate outside this process. Only expose known SDK causes.
 pub(super) fn local_cause(e: &Error) -> &'static str {
     if let Some(cause) = e.resource_cause {

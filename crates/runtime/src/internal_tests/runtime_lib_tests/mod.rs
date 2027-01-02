@@ -1,5 +1,5 @@
 use super::*;
-use crate::registry::{from_proto_service, to_proto_service};
+use crate::registry::to_proto_service;
 use someipx_protocol::id::HandleId;
 use someipx_protocol::service::{RegistrationKind, SubscriptionStatus};
 use std::collections::{BTreeSet, HashMap};
@@ -65,7 +65,7 @@ fn proxy(r: &Runtime, name: &str) -> (SessionHandle, Receiver) {
     (session, rx)
 }
 fn invoke(r: &Runtime, s: &SessionHandle, id: u64, c: Command) {
-    let plans = r.handle(
+    r.handle(
         s,
         Request {
             id,
@@ -73,10 +73,6 @@ fn invoke(r: &Runtime, s: &SessionHandle, id: u64, c: Command) {
             command: c,
         },
     );
-    for plan in plans {
-        let pair = plan.socket_pair();
-        r.finish_direct_attachment(plan, pair);
-    }
 }
 fn public_reply(
     runtime: &Runtime,

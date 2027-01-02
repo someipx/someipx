@@ -172,11 +172,6 @@ pub enum CallMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TerminationState {
     Waiting,
-    /// Reply header matched and claimed by the reader; the reader owns reading
-    /// and finalizing the reply body, while the call remains eligible for
-    /// timeout, hard revocation, cancellation, and disconnect until an outcome
-    /// is actually committed.
-    Claimed,
     /// Final outcome has been decided; all late events are ignored.
     Decided(TerminalKind),
 }
@@ -204,12 +199,10 @@ pub enum E2eTimeoutEffect {
     StepNoNewDataOnce,
 }
 
-/// Non-consuming rejection reason when an input is ineligible to claim/terminate.
+/// Non-consuming rejection reason when an input is ineligible to terminate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CallEventReject {
     AlreadyDecided,
-    AlreadyClaimed,
-    NotClaimed,
     BeforeSendCompleted,
     UnexpectedReplyForFireAndForget,
     SendCompleteOnRequestResponse,
@@ -277,7 +270,6 @@ impl CallSlotState {
     ) -> Result<(), CallEventReject> {
         match self.termination {
             TerminationState::Waiting => {}
-            TerminationState::Claimed => return Err(CallEventReject::AlreadyClaimed),
             TerminationState::Decided(_) => return Err(CallEventReject::AlreadyDecided),
         }
         if !matches!(self.mode, CallMode::RequestResponse) {
@@ -308,43 +300,8 @@ impl CallSlotState {
         }
     }
 
-    /// Claim a waiting RR slot at reply header decode time (Direct IPC).
-    /// Leaves the slot untouched on `BeforeSendCompleted` or FF mismatch.
-    pub fn claim_for_reply(
-        &mut self,
-        received_at: Option<FineMonoTime>,
-    ) -> Result<(), CallEventReject> {
-        self.check_reply_gate(received_at)?;
-        self.termination = TerminationState::Claimed;
-        Ok(())
-    }
-
-    /// Complete a previously claimed RR slot (Direct IPC), enforcing the
-    /// deadline rule (`now >= deadline` -> Timeout, never Success).
-    pub fn finish_claimed_reply(
-        &mut self,
-        reply: Result<ReplyKind, TerminalKind>,
-        now: FineMonoTime,
-    ) -> Result<(TerminalKind, E2eTimeoutEffect), CallEventReject> {
-        if self.termination != TerminationState::Claimed {
-            return Err(
-                if matches!(self.termination, TerminationState::Decided(_)) {
-                    CallEventReject::AlreadyDecided
-                } else {
-                    CallEventReject::NotClaimed
-                },
-            );
-        }
-        let kind = match reply {
-            Ok(_) if self.is_expired_at(now) => TerminalKind::Timeout,
-            Ok(reply_kind) => TerminalKind::Response(reply_kind),
-            Err(err_kind) => err_kind,
-        };
-        Ok(self.commit_terminal(kind))
-    }
-
     /// Atomically decide an RR reply directly from `Waiting` (Centralized,
-    /// Outbound, SDK Centralized Wait).
+    /// Outbound, SDK Centralized Wait, and SDK Direct Call).
     pub fn decide_reply(
         &mut self,
         reply_kind: ReplyKind,
@@ -368,11 +325,7 @@ impl CallSlotState {
         now: FineMonoTime,
     ) -> Result<(TerminalKind, E2eTimeoutEffect), CallEventReject> {
         if !self.is_waiting() {
-            return Err(if self.termination == TerminationState::Claimed {
-                CallEventReject::AlreadyClaimed
-            } else {
-                CallEventReject::AlreadyDecided
-            });
+            return Err(CallEventReject::AlreadyDecided);
         }
         if !matches!(self.mode, CallMode::FireAndForgetSendWait) {
             return Err(CallEventReject::SendCompleteOnRequestResponse);
@@ -390,14 +343,10 @@ impl CallSlotState {
     /// Atomically decide a non-reply terminal event (Timeout, Cancel, Disconnect,
     /// Unavailable, ResourceExhausted, TransportFailed).
     ///
-    /// Valid from both `Waiting` and `Claimed` because claiming a reply header
-    /// does not commit an outcome: timeout, hard revocation, cancellation, and
-    /// disconnect must still terminate a claimed call before body commit.
-    ///
     /// When `apply_deadline_override` is true and `now >= deadline`, a late
     /// transport/local failure is normalized to `Timeout` (matching Runtime
-    /// `fail_request` and direct claimed-EOF semantics). Cancel and Disconnect
-    /// preserve their own terminal kind unless explicitly passed as `Timeout`.
+    /// `fail_request` semantics). Cancel and Disconnect preserve their own
+    /// terminal kind unless explicitly passed as `Timeout`.
     pub fn decide_terminal(
         &mut self,
         kind: TerminalKind,

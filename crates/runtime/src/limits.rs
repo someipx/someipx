@@ -18,9 +18,9 @@ pub const OBSERVER_SLOTS: usize = 2;
 /// Kept independent of `OBSERVER_SLOTS` so slow app sessions can never starve `someipxctl status`.
 pub const APP_SNAPSHOT_SLOTS: usize = 16;
 pub const MAX_DISCOVERED_SERVICES: usize = 4096;
-/// Byte ceiling for metadata entries stored in the runtime resource registry.
-/// Easily accommodates tens of thousands of entries while bounding zero-payload floods.
-pub const REGISTRY_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+/// Total registration handle ceiling across all shards (each entry's domain is
+/// capped at 128 bytes and subscription event lists at 1024 entries).
+pub const MAX_REGISTRATIONS: usize = 65_536;
 /// Shared byte ceiling for centralized calls (metadata and requests) and queued publications.
 pub const CENTRALIZED_CALLS_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum outstanding timeout-triggered callback probes retained per application.

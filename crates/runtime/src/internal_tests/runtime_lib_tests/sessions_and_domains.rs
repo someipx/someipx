@@ -514,7 +514,7 @@ fn domain_pause_and_resume_isolate_sibling_domains_and_survive_interface_flaps()
 
     // Resuming while physically offline keeps dom_a unavailable until online arrives.
     r.set_domain_online("dom_a", false);
-    assert!(r.resume_domain("dom_a").0);
+    assert!(r.resume_domain("dom_a"));
     assert!(!r.is_domain_paused("dom_a"));
     assert!(!r.ready(&svc_a));
     r.set_domain_online("dom_a", true);

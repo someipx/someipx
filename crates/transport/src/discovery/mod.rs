@@ -288,25 +288,11 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         self.machine.sync_offer_requirements(requirements);
     }
 
-    pub fn set_offered_group_specs(
-        &mut self,
-        key: ServiceKey,
-        specs: BTreeMap<u16, OfferedGroupSpec>,
-    ) {
-        self.machine.set_offered_group_specs(key, specs);
-    }
-
     pub fn sync_offered_group_specs(
         &mut self,
         specs: BTreeMap<(ServiceKey, u16), OfferedGroupSpec>,
     ) {
         self.machine.sync_offered_group_specs(specs);
-    }
-
-    pub fn set_service_udp_ready(&mut self, key: ServiceKey, ready: bool) {
-        self.drain_failed_handles();
-        self.machine.set_service_udp_ready(key, ready);
-        self.sync_handles();
     }
 
     pub fn sync_service_udp_ready(&mut self, ready: BTreeMap<ServiceKey, bool>) {
@@ -315,12 +301,12 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         self.sync_handles();
     }
 
-    pub fn provider_subscription_deps(
+    pub fn provider_subscription_info(
         &self,
         registration: ProviderRegistration,
-    ) -> Option<someipx_protocol::sd::ProviderSubscriptionDeps> {
+    ) -> Option<someipx_protocol::sd::ProviderRegistrationInfo> {
         self.machine
-            .provider_subscription_deps(self.now(), registration)
+            .provider_subscription_info(self.now(), registration)
     }
 
     pub fn sync_provider_associations(
@@ -468,10 +454,10 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         &self,
         key: ServiceKey,
         group: u16,
-        generation: someipx_protocol::id::SdSubscriptionGeneration,
+        subscription: someipx_protocol::id::SdAttemptId,
     ) -> Option<someipx_protocol::sd::SdSubscriptionAttemptState> {
         self.machine
-            .subscription_attempt_state(key, group, generation)
+            .subscription_attempt_state(key, group, subscription)
     }
 
     pub fn next_event(&mut self) -> Option<SdEvent> {
@@ -560,9 +546,9 @@ impl<S: SdSocket> DiscoveryDriver<S> {
         ttl: u32,
         endpoints: Vec<OptionValue>,
         allow_multicast: bool,
-    ) -> Result<someipx_protocol::id::SdSubscriptionGeneration, Error> {
+    ) -> Result<someipx_protocol::id::SdAttemptId, Error> {
         let now = self.now();
-        let generation = self.machine.subscribe(
+        let subscription = self.machine.subscribe(
             now,
             key,
             group,
@@ -576,7 +562,7 @@ impl<S: SdSocket> DiscoveryDriver<S> {
             self.flush_outbound_with(&mut NoopSync)?;
         }
         self.emit_diagnostics();
-        Ok(generation)
+        Ok(subscription)
     }
 
     pub fn request_initial_value(&mut self, key: ServiceKey, group: u16) -> Result<(), Error> {

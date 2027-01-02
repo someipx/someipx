@@ -115,9 +115,9 @@ notifier=32769
             receiver.ledger.bind_dynamic_group(
                 1,
                 g1_dp,
-                SdSubscriptionGeneration(1),
+                SdAttemptId(1),
                 Some(SdSubscriptionAttemptState {
-                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                    attempt: SdAttemptId(1),
                     pre_ack_eligible: true,
                 }),
                 &mut init_actions,
@@ -125,8 +125,7 @@ notifier=32769
             receiver.ledger.on_sd_subscription_state(
                 &specs,
                 1,
-                SdSubscriptionGeneration(1),
-                someipx_protocol::id::SdSubscriptionAttempt(1),
+                SdAttemptId(1),
                 WireState::Active,
                 &BTreeSet::from([HandleId(old)]),
                 &mut init_actions,
@@ -186,8 +185,7 @@ notifier=32769
                 &SdEvent::Subscription {
                     key: wire(&key),
                     group: 1,
-                    generation: SdSubscriptionGeneration(1),
-                    attempt: someipx_protocol::id::SdSubscriptionAttempt(1),
+                    attempt: SdAttemptId(1),
                     state: WireState::Active,
                 },
             );
@@ -252,18 +250,11 @@ notifier=32769
                     &mut sampler,
                 )
                 .unwrap();
-            if let Some(attempt) = machine
-                .prepare_transmit(someipx_protocol::time::MonoTime::ZERO)
-                .unwrap()
-            {
-                machine
-                    .complete_transmit(
-                        attempt.id,
-                        someipx_protocol::sd::TransmitOutcome::Sent,
-                        someipx_protocol::time::MonoTime::ZERO,
-                    )
-                    .unwrap();
-            }
+            let _ = machine
+                .flush_next(someipx_protocol::time::MonoTime::ZERO, |_, _| {
+                    someipx_protocol::sd::TransmitOutcome::Sent
+                })
+                .unwrap();
             while machine.next_event().is_some() {}
             bridge.subscriptions.insert(
                 (key.clone(), 1),
@@ -271,7 +262,7 @@ notifier=32769
                     demand_period: state
                         .eventgroup_demand_period(&api(&key), 1)
                         .unwrap_or(EventgroupDemandPeriod(1)),
-                    sd_generation: SdSubscriptionGeneration(1),
+                    sd_subscription: SdAttemptId(1),
                     endpoints: vec![OptionValue::ipv4([127, 0, 0, 1], 30522, false, false)],
                 },
             );
@@ -353,7 +344,7 @@ address="127.0.0.1"
             })).unwrap();
             let source = "127.0.0.1:30500".parse().unwrap();
             let route = Route { static_subscription: None, interface: interface.clone(), udp: Some(source), tcp: None };
-            let udp = secure_events::Receiver::unicast(ctx.clone(), domain, &route, None, Transport::Udp, Rc::new(tokio::sync::Notify::new())).unwrap();
+            let udp = ReceiverSocket::unicast(ctx.clone(), domain, &route, None, Transport::Udp, Rc::new(tokio::sync::Notify::new())).unwrap();
             let mut declaration = document.clone();
             declaration.remote_services.push(someipx_config::ConsumedServiceConfig { address: Some("127.0.0.1".parse().unwrap()), contract: interface.clone(), static_subscription: None });
             let (tx, mut rx) = someipx_runtime::runtime_channel(64);
@@ -374,10 +365,10 @@ address="127.0.0.1"
                 .unwrap_or(EventgroupDemandPeriod(1));
             let demand_map = BTreeMap::from([(1, g1_dp)]);
             ledger.sync_groups_and_events(&specs, BTreeSet::from([32769, 32770]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(seed_sub)]), &mut init_actions);
-            let att1 = SdSubscriptionAttemptState { attempt: someipx_protocol::id::SdSubscriptionAttempt(1), pre_ack_eligible: true };
-            ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(1), Some(att1), &mut init_actions);
-            ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(1), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(seed_sub)]), &mut init_actions);
-            let mut receiver = Receiver { ledger, udp, source, static_endpoint: Some(source), known_fields: BTreeMap::new(), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0 };
+            let att1 = SdSubscriptionAttemptState { attempt: SdAttemptId(1), pre_ack_eligible: true };
+            ledger.bind_dynamic_group(1, g1_dp, SdAttemptId(1), Some(att1), &mut init_actions);
+            ledger.on_sd_subscription_state(&specs, 1, att1.attempt, WireState::Active, &BTreeSet::from([HandleId(seed_sub)]), &mut init_actions);
+            let mut receiver = Receiver { ledger, udp, source, static_endpoint: Some(source), known_fields: BTreeMap::new(), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0, control: Default::default() };
             receiver.notification(&interface.key(), &interface, &interface.events[0], true, None, vec![1; STATIC_FIELD_CACHE_BYTES - STATIC_FIELD_CACHE_ENTRY_BYTES].into(), &state, MonoTime::ZERO);
             assert_eq!(receiver.known_fields.len(), 1);
             receiver.notification(&interface.key(), &interface, &interface.events[1], true, None, vec![2].into(), &state, MonoTime::ZERO);
@@ -394,8 +385,8 @@ address="127.0.0.1"
             assert!(receiver.known_fields.is_empty(), "unconfirmed relationship cannot seed a replay");
             let mut reactivate = Vec::new();
             receiver.ledger.sync_groups_and_events(&specs, BTreeSet::from([32769, 32770, 32771]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(seed_sub)]), &mut reactivate);
-            receiver.ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(1), Some(att1), &mut reactivate);
-            receiver.ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(1), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(seed_sub)]), &mut reactivate);
+            receiver.ledger.bind_dynamic_group(1, g1_dp, SdAttemptId(1), Some(att1), &mut reactivate);
+            receiver.ledger.on_sd_subscription_state(&specs, 1, att1.attempt, WireState::Active, &BTreeSet::from([HandleId(seed_sub)]), &mut reactivate);
             receiver.apply_consumer_actions(&interface.key(), &state, reactivate, None);
             let someipx_ipc::Reply::Handle {handle:subscription} = command(&state, &session,&mut rx,2,someipx_ipc::Command::Subscribe {service:api(&interface.key()),events:vec![32769,32770,32771]}) else {panic!()};
             // Force both fields into uncached state via oversized payloads before projecting the new consumer.
@@ -425,7 +416,8 @@ address="127.0.0.1"
             let mut dyn_ledger = ConsumerGroupLedger::new(interest_period, sub_period, false, someipx_ipc::IPC_QUEUE_BYTES);
             let mut dyn_actions = Vec::new();
             dyn_ledger.sync_groups_and_events(&specs, BTreeSet::from([32769]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(subscription)]), &mut dyn_actions);
-            dyn_ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(2), Some(att1), &mut dyn_actions);
+            let att2 = SdSubscriptionAttemptState { attempt: SdAttemptId(2), pre_ack_eligible: true };
+            dyn_ledger.bind_dynamic_group(1, g1_dp, SdAttemptId(2), Some(att2), &mut dyn_actions);
             // Simulate pending-buffer overflow so subscription enters missing_initials cleanly.
             let mut overflow_specs = specs.clone();
             for extra in 0u16..32 {
@@ -438,7 +430,7 @@ address="127.0.0.1"
                 dyn_ledger.on_notification(MonoTime::ZERO, &overflow_specs[specs.len() + extra as usize], 1, &overflow_consumers, &mut dyn_actions);
             }
             dyn_ledger.on_notification(MonoTime::ZERO, &specs[0], 1, &overflow_consumers, &mut dyn_actions);
-            dyn_ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(2), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut dyn_actions);
+            dyn_ledger.on_sd_subscription_state(&specs, 1, att2.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut dyn_actions);
             receiver.ledger = dyn_ledger;
             assert!(receiver.ledger.missing_initials().contains_key(&HandleId(subscription)));
             state.network_subscription_status(&api(&interface.key()),&[32769],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
@@ -451,21 +443,21 @@ address="127.0.0.1"
             other_route.interface.tcp_port=Some(30502);
             other_route.interface.events[1].transport=Transport::Tcp;
             other_route.tcp=Some("127.0.0.1:30502".parse().unwrap());
-            let udp = secure_events::Receiver::unicast(ctx.clone(), domain,&other_route,None,Transport::Tcp,Rc::new(tokio::sync::Notify::new())).unwrap();
+            let udp = ReceiverSocket::unicast(ctx.clone(), domain,&other_route,None,Transport::Tcp,Rc::new(tokio::sync::Notify::new())).unwrap();
             let other_specs = event_member_specs(&other_route.interface);
             let mut other_ledger = ConsumerGroupLedger::new(interest_period, sub_period, false, someipx_ipc::IPC_QUEUE_BYTES);
             let mut other_actions = Vec::new();
             other_ledger.sync_groups_and_events(&other_specs, BTreeSet::from([32770, 32771]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(subscription)]), &mut other_actions);
-            other_ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(2), Some(att1), &mut other_actions);
-            other_ledger.on_sd_subscription_state(&other_specs, 1, SdSubscriptionGeneration(2), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut other_actions);
+            other_ledger.bind_dynamic_group(1, g1_dp, SdAttemptId(2), Some(att2), &mut other_actions);
+            other_ledger.on_sd_subscription_state(&other_specs, 1, att2.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut other_actions);
             other_ledger.record_cache_field(32770, 1, &mut other_actions);
-            let other = Receiver { ledger: other_ledger, udp, source, static_endpoint: None, known_fields: BTreeMap::from([(32770, (None, vec![8].into()))]), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0 };
+            let other = Receiver { ledger: other_ledger, udp, source, static_endpoint: None, known_fields: BTreeMap::from([(32770, (None, vec![8].into()))]), pending: BTreeMap::new(), multicast: BTreeMap::new(), last_multicast_group: 0, control: Default::default() };
 
             // Put UDP lane receiver into missing_initials for both 32769 and 32770.
             let mut udp_ledger = ConsumerGroupLedger::new(interest_period, sub_period, false, someipx_ipc::IPC_QUEUE_BYTES);
             let mut udp_actions = Vec::new();
             udp_ledger.sync_groups_and_events(&specs, BTreeSet::from([32769]), &BTreeSet::from([1]), &demand_map, &BTreeSet::from([HandleId(subscription)]), &mut udp_actions);
-            udp_ledger.bind_dynamic_group(1, g1_dp, SdSubscriptionGeneration(2), Some(att1), &mut udp_actions);
+            udp_ledger.bind_dynamic_group(1, g1_dp, SdAttemptId(2), Some(att2), &mut udp_actions);
             let mut udp_overflow_events: Vec<u16> = (0u16..32).map(|extra| 0x9000 + extra).collect();
             udp_overflow_events.extend([32769, 32770]);
             let udp_overflow_consumers = BTreeMap::from([(HandleId(subscription), udp_overflow_events)]);
@@ -473,7 +465,7 @@ address="127.0.0.1"
                 udp_ledger.on_notification(MonoTime::ZERO, &overflow_specs[specs.len() + extra as usize], 1, &udp_overflow_consumers, &mut udp_actions);
             }
             udp_ledger.on_notification(MonoTime::ZERO, &specs[0], 1, &udp_overflow_consumers, &mut udp_actions);
-            udp_ledger.on_sd_subscription_state(&specs, 1, SdSubscriptionGeneration(2), att1.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut udp_actions);
+            udp_ledger.on_sd_subscription_state(&specs, 1, att2.attempt, WireState::Active, &BTreeSet::from([HandleId(subscription)]), &mut udp_actions);
             receiver.ledger = udp_ledger;
             state.network_subscription_status(&api(&interface.key()),&[32769,32770,32771],SubscriptionState::Rejected,Some(&BTreeSet::from([subscription])));
             while rx.try_recv().is_ok() {}
@@ -675,11 +667,9 @@ fn ack_multicast_requires_real_plain_udp() {
                 &mut sampler,
             )
             .unwrap();
-        if let Some(attempt) = machine.prepare_transmit(MonoTime::ZERO).unwrap() {
-            machine
-                .complete_transmit(attempt.id, TransmitOutcome::Sent, MonoTime::ZERO)
-                .unwrap();
-        }
+        let _ = machine
+            .flush_next(MonoTime::ZERO, |_, _| TransmitOutcome::Sent)
+            .unwrap();
         while machine.next_event().is_some() {}
         let mut ack = Entry::eventgroup(
             entry_type::SUBSCRIBE_EVENTGROUP_ACK,

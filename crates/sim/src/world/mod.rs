@@ -68,7 +68,7 @@ pub struct IntegratedWorld {
     cooperative_direct_denied: usize,
     direct_method_not_granted: usize,
     simultaneous_race_winner: Option<String>,
-    direct_ops: BTreeMap<u32, (u64, u64)>, // op_label -> (grant_gen, direct_op_id)
+    direct_ops: BTreeMap<u32, (u64, u64)>, // op_label -> (grant_id, direct_op_id)
     race_ops: BTreeMap<u32, u64>,          // op_label -> central_token
     udp: UdpEndpoint,
     notif_udp_port: u16,
@@ -254,10 +254,8 @@ impl IntegratedWorld {
                 0x0500_0000_0000_0000u64 ^ (u64::from(*tag) << 32) ^ u64::from(*op_label)
             }
             WorldEvent::DirectReplyDeliver {
-                op_label,
-                grant_gen,
-                ..
-            } => 0x0600_0000_0000_0000u64 ^ (grant_gen << 32) ^ u64::from(*op_label),
+                op_label, grant_id, ..
+            } => 0x0600_0000_0000_0000u64 ^ (grant_id << 32) ^ u64::from(*op_label),
             WorldEvent::SimRaceReply { op_label, .. } => {
                 0x0700_0000_0000_0000u64 ^ u64::from(*op_label)
             }
@@ -394,10 +392,7 @@ impl IntegratedWorld {
                 op_label,
                 timeout_ms,
             } => self.trigger_simultaneous_race(op_label, timeout_ms),
-            SimAction::UpdateEffectiveGroups {
-                mode,
-                reject_budget,
-            } => self.update_effective_groups(mode, reject_budget),
+            SimAction::UpdateEffectiveGroups { mode } => self.update_effective_groups(mode),
             SimAction::FieldGet {
                 op_label,
                 consumer,

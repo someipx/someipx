@@ -4,13 +4,16 @@ use super::super::*;
 use super::*;
 
 #[test]
-fn batch_ff_send_eligibility_enforces_expiry_mixed_deadlines_partial_write_and_token_release() {
+fn queued_ff_send_eligibility_enforces_expiry_mixed_deadlines_partial_write_and_token_release() {
     use crate::engine::test_support::Peer;
     use crate::engine::{Reply, ServerMessage};
     use crate::{Application, Config};
+    use someipx_ipc::direct::{HEADER_LEN, REQUEST_BODY_LEN};
     use someipx_ipc::{ControlResourceRef, DirectPeerRef, Event, ServiceKey};
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
+
+    const REQ_OVERHEAD: usize = HEADER_LEN + REQUEST_BODY_LEN;
 
     let spawn_app = |tag: &str, sess_id: u64| {
         let listener_path = std::env::temp_dir().join(format!(
@@ -83,16 +86,16 @@ transport='tcp'
     };
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum BatchCase {
+    enum QueueCase {
         AllExpired,
         MixedWithTokenRelease,
         PartialAndWouldBlockRetry,
     }
 
     for case in [
-        BatchCase::AllExpired,
-        BatchCase::MixedWithTokenRelease,
-        BatchCase::PartialAndWouldBlockRetry,
+        QueueCase::AllExpired,
+        QueueCase::MixedWithTokenRelease,
+        QueueCase::PartialAndWouldBlockRetry,
     ] {
         let (caller_app, caller_srv) = spawn_app("caller", 1);
         let (prov_app, prov_srv) = spawn_app("prov", 2);
@@ -123,7 +126,7 @@ transport='tcp'
         }
 
         let (caller_fd, mut from_caller) = std::os::unix::net::UnixStream::pair().unwrap();
-        if case == BatchCase::PartialAndWouldBlockRetry {
+        if case == QueueCase::PartialAndWouldBlockRetry {
             let sz: i32 = 4096;
             for (fd, opt) in [
                 (caller_fd.as_raw_fd(), libc::SO_SNDBUF),
@@ -138,15 +141,14 @@ transport='tcp'
             }
         }
         let (mut to_provider, prov_fd) = std::os::unix::net::UnixStream::pair().unwrap();
-        let make_grant = |generation: u64,
+        let make_grant = |grant_id: u64,
                           role: DirectRole,
                           methods: Vec<u16>,
                           ff: Vec<u16>,
                           sub: Option<u64>,
                           tok_h: u64| {
             DirectGrant {
-                key: test_grant_key(generation),
-                generation,
+                key: test_grant_key(grant_id),
                 role,
                 service: svc_key.clone(),
                 minor: 0,
@@ -216,7 +218,7 @@ transport='tcp'
             .state
             .lock()
             .grants
-            .get(&(test_grant_key(2), 2))
+            .get(&test_grant_key(2))
             .unwrap()
             .conn
             .clone();
@@ -226,7 +228,7 @@ transport='tcp'
             .state
             .lock()
             .grants
-            .get(&(test_grant_key(2), 2))
+            .get(&test_grant_key(2))
             .unwrap()
             .conn
             .clone();
@@ -252,7 +254,7 @@ transport='tcp'
                                to: &mut std::os::unix::net::UnixStream,
                                first_timeout: Duration,
                                idle_timeout: Duration|
-         -> Vec<(u8, u64, usize)> {
+         -> Vec<(u8, usize)> {
             let mut frames = Vec::new();
             loop {
                 from.set_read_timeout(Some(if frames.is_empty() {
@@ -285,8 +287,7 @@ transport='tcp'
                 buf[..16].copy_from_slice(&hdr);
                 from.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 from.read_exact(&mut buf[16..]).unwrap();
-                let gen_id = u64::from_be_bytes(buf[16..24].try_into().unwrap());
-                frames.push((buf[6], gen_id, 16 + body_len));
+                frames.push((buf[6], 16 + body_len));
                 to.write_all(&buf).unwrap();
             }
             frames
@@ -317,9 +318,15 @@ transport='tcp'
         };
 
         match case {
-            BatchCase::AllExpired => {
-                // Head 1 MiB FF occupies writer; two 60 ms FFs queue behind it and expire before batch write.
-                submit_ff(&tok2, 2, 1024 * 1024 + 5000 - 44, Duration::from_secs(5), 0);
+            QueueCase::AllExpired => {
+                // Head 1 MiB FF occupies writer; two 60 ms FFs queue behind it and expire before write.
+                submit_ff(
+                    &tok2,
+                    2,
+                    1024 * 1024 + 5000 - REQ_OVERHEAD,
+                    Duration::from_secs(5),
+                    0,
+                );
                 wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_millis(60), 1);
                 submit_ff(&tok2, 2, 18, Duration::from_millis(60), 2);
@@ -330,7 +337,7 @@ transport='tcp'
                     Duration::from_secs(2),
                     Duration::from_millis(80),
                 );
-                assert_eq!(frames, vec![(3, 2, 1024 * 1024 + 5000)]);
+                assert_eq!(frames, vec![(1, 1024 * 1024 + 5000)]);
                 let mut outcomes: Vec<_> = (0..3)
                     .map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap())
                     .collect();
@@ -349,10 +356,16 @@ transport='tcp'
                 }
                 assert_eq!(ff2_hits.load(Ordering::Acquire), 1);
             }
-            BatchCase::MixedWithTokenRelease => {
+            QueueCase::MixedWithTokenRelease => {
                 // Head 1 MiB + [Expired, Valid, Expired] + normal token release while queued:
                 // only head and valid mid frame hit the wire, followed strictly by FIFO EOF.
-                submit_ff(&tok2, 2, 1024 * 1024 + 5000 - 44, Duration::from_secs(5), 0);
+                submit_ff(
+                    &tok2,
+                    2,
+                    1024 * 1024 + 5000 - REQ_OVERHEAD,
+                    Duration::from_secs(5),
+                    0,
+                );
                 wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_millis(60), 1);
                 submit_ff(&tok2, 2, 18, Duration::from_secs(5), 2);
@@ -362,7 +375,6 @@ transport='tcp'
                     &prov_app.inner.client().inner,
                     Event::DirectDetach {
                         key: test_grant_key(2),
-                        generation: 2,
                         reason: err(ErrorCode::StaleHandle, "released").to_ipc(),
                     },
                 );
@@ -373,7 +385,10 @@ transport='tcp'
                     Duration::from_secs(2),
                     Duration::from_millis(80),
                 );
-                assert_eq!(frames, vec![(3, 2, 1024 * 1024 + 5000), (3, 2, 44 + 18)]);
+                assert_eq!(
+                    frames,
+                    vec![(1, 1024 * 1024 + 5000), (1, REQ_OVERHEAD + 18)]
+                );
                 let mut outcomes: Vec<_> = (0..4)
                     .map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap())
                     .collect();
@@ -397,23 +412,20 @@ transport='tcp'
                 assert!(prov_conn.is_closed_for_test());
                 assert!(caller_conn.is_closed_for_test());
             }
-            BatchCase::PartialAndWouldBlockRetry => {
-                // Small 4 KiB socket buffers force partial writes + WouldBlock inside batch:
-                // head 16 KiB (5s) + frame 1 (40 ms, expired before batch) +
-                // frame 2 (16 KiB, 5s, partially written in batch) +
-                // frame 3 (120 ms, hits WouldBlock in batch and expires during writable().await) +
+            QueueCase::PartialAndWouldBlockRetry => {
+                // Small 4 KiB socket buffers force partial writes + WouldBlock while draining:
+                // head 16 KiB (5s) + frame 1 (40 ms, expired before dequeue) +
+                // frame 2 (16 KiB, 5s, partially written) +
+                // frame 3 (120 ms, expires while frame 2 waits for writable()) +
                 // frame 4 (5s, valid tail).
-                let big = 16 * 1024 - 44;
+                let big = 16 * 1024 - REQ_OVERHEAD;
                 submit_ff(&tok2, 2, big, Duration::from_secs(5), 0);
                 wait_head_started(&from_caller);
                 submit_ff(&tok2, 2, 17, Duration::from_millis(40), 1);
                 submit_ff(&tok2, 2, big, Duration::from_secs(5), 2);
                 submit_ff(&tok2, 2, 23, Duration::from_millis(120), 3);
                 submit_ff(&tok2, 2, 29, Duration::from_secs(5), 4);
-                // Let frame 1 expire while head blocks in kernel socket buffer.
                 std::thread::sleep(Duration::from_millis(70));
-                // Read ONLY head frame so batch starts: skips expired frame 1, starts writing frame 2,
-                // fills 4 KiB buffer (WouldBlock) before frame 3's first byte can leave.
                 from_caller
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -421,7 +433,6 @@ transport='tcp'
                 from_caller.read_exact(&mut head_buf).unwrap();
                 assert_eq!(&head_buf[0..4], b"SXIP");
                 to_provider.write_all(&head_buf).unwrap();
-                // Wait past frame 3's 120 ms deadline while frame 2 is partially blocked.
                 std::thread::sleep(Duration::from_millis(140));
                 let rest = read_all_frames(
                     &mut from_caller,
@@ -429,7 +440,7 @@ transport='tcp'
                     Duration::from_secs(2),
                     Duration::from_millis(80),
                 );
-                assert_eq!(rest, vec![(3, 2, 16 * 1024), (3, 2, 44 + 29)]);
+                assert_eq!(rest, vec![(1, 16 * 1024), (1, REQ_OVERHEAD + 29)]);
                 let mut outcomes: Vec<_> = (0..5)
                     .map(|_| rx.recv_timeout(Duration::from_secs(1)).unwrap())
                     .collect();
@@ -453,7 +464,7 @@ transport='tcp'
         }
 
         // Verify complete resource reclamation after every case.
-        let expect_closed = case == BatchCase::MixedWithTokenRelease;
+        let expect_closed = case == QueueCase::MixedWithTokenRelease;
         let end = Instant::now() + Duration::from_secs(2);
         loop {
             let w = caller_conn.submit.lock().core.outstanding_writes();

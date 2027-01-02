@@ -131,26 +131,117 @@ fn shutdown_io_and_signal_callbacks_does_not_block_on_active_callback() {
 }
 
 #[test]
-fn enqueue_with_after_runs_after_releasing_permits_and_idle_serial_key() {
+fn publication_queue_releases_permits_and_busy_before_waking_publish() {
     let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 1).unwrap(), None).unwrap();
-    let lane = pools.business.clone();
-    let initial_slots = lane.incoming_slots.available_permits();
+    let queue = Arc::new(super::super::PublicationQueue::new());
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+    let initial_slots = queue.slots.available_permits();
     let (tx, rx) = std::sync::mpsc::channel();
-    let lane_in_after = lane.clone();
-    assert!(lane.enqueue_with_after(
-        7,
-        lane.reserve_incoming(64).unwrap(),
-        || {},
-        move || {
-            tx.send((
-                lane_in_after.serial_busy(7),
-                lane_in_after.incoming_slots.available_permits(),
-            ))
-            .unwrap();
-        },
-    ));
-    let (busy, slots_after) = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let queue_in_cb = queue.clone();
+    let publish = queue
+        .enqueue_reserved(
+            &pools,
+            &shutdown_tx,
+            queue.reserve(64).unwrap(),
+            super::super::Publish::new(pools.results.reserve(1).unwrap(), pools.results.clone()),
+            async { Ok(()) },
+        )
+        .unwrap();
+    publish.on_complete(move |res| {
+        tx.send((
+            res.is_ok(),
+            queue_in_cb.is_busy(),
+            queue_in_cb.slots.available_permits(),
+        ))
+        .unwrap();
+    });
+    let (ok, busy, slots_after) = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(ok);
     assert!(!busy);
     assert_eq!(slots_after, initial_slots);
+
+    // Publish::wait_blocking wakes via Condvar and reports Timeout when held.
+    let hold = queue.hold_for_test(&pools, &shutdown_tx);
+    let timed_out = queue
+        .enqueue_reserved(
+            &pools,
+            &shutdown_tx,
+            queue.reserve(64).unwrap(),
+            super::super::Publish::new(pools.results.reserve(1).unwrap(), pools.results.clone()),
+            async { Ok(()) },
+        )
+        .unwrap();
+    let delayed_ok = queue
+        .enqueue_reserved(
+            &pools,
+            &shutdown_tx,
+            queue.reserve(64).unwrap(),
+            super::super::Publish::new(pools.results.reserve(1).unwrap(), pools.results.clone()),
+            async { Ok(()) },
+        )
+        .unwrap();
+    assert_eq!(
+        timed_out
+            .wait_blocking(std::time::Duration::from_millis(25))
+            .unwrap_err()
+            .code,
+        super::super::ErrorCode::Timeout
+    );
+    drop(hold);
+    delayed_ok
+        .wait_blocking(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(!queue.is_busy());
+    assert_eq!(queue.slots.available_permits(), initial_slots);
+    pools.shutdown();
+}
+
+#[test]
+fn method_completion_oneshot_runs_once_and_awaited_skips_callback_guard() {
+    let pools = SdkPools::new(WorkerCounts::validate(1, 1, 1, 1).unwrap(), None).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tracker = Arc::new(CallbackTracker::default());
+    let oneshot = MethodCompletion::OneShot(Box::new(move |r| {
+        tx.send(r.request_id).unwrap();
+    }));
+    assert!(oneshot.needs_callback_guard());
+    oneshot.deliver(
+        MethodResult {
+            request_id: 77,
+            context: 0,
+            e2e: None,
+            outcome: super::super::RequestOutcome::Sent,
+        },
+        &pools.results,
+        pools.results.reserve(1).unwrap(),
+        None,
+        tracker.acquire(),
+    );
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        77
+    );
+    tracker
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(2))
+        .unwrap();
+
+    let (aw_tx, mut aw_rx) = tokio::sync::oneshot::channel();
+    let awaited = MethodCompletion::Awaited(aw_tx);
+    assert!(!awaited.needs_callback_guard());
+    let guard = CallbackGuard::noop();
+    assert_eq!(tracker.count.load(std::sync::atomic::Ordering::Acquire), 0);
+    awaited.deliver(
+        MethodResult {
+            request_id: 88,
+            context: 0,
+            e2e: None,
+            outcome: super::super::RequestOutcome::Sent,
+        },
+        &pools.results,
+        pools.results.reserve(1).unwrap(),
+        None,
+        guard,
+    );
+    assert_eq!(aw_rx.try_recv().unwrap().result.request_id, 88);
     pools.shutdown();
 }

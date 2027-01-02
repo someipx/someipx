@@ -117,8 +117,7 @@ fn sharded_quota_exact_fallback_and_publication_queue_domain_flood_isolation() {
 
 #[test]
 fn sharded_quota_exact_borrow_800b_512b_boundary_and_over_release_protection() {
-    use crate::global::{QuotaLease, SessionQuota, ShardedQuota};
-    use someipx_wire::ByteBudget;
+    use crate::global::{QuotaLease, ShardedQuota};
 
     // Exact Codex boundary test: limit = 800 B, chunk = 512 B.
     let quota = ShardedQuota::new(
@@ -195,13 +194,23 @@ fn sharded_quota_exact_borrow_800b_512b_boundary_and_over_release_protection() {
     assert_eq!(quota.leased(), 0);
 
     // SessionQuota atomic underflow protection & linear permit concurrency check.
-    let sq = Arc::new(SessionQuota::new(ByteBudget::new(4096), 4));
+    let rt_sq = Runtime::with_config(
+        1,
+        crate::RuntimeConfig {
+            max_session_pending_calls: 4,
+            ..Default::default()
+        },
+    );
+    let (tx_sq, _rx_sq) = crate::runtime_channel(8);
+    let sess_sq = rt_sq.attach("sq-test".into(), tx_sq).unwrap();
+    let rec = Arc::clone(&sess_sq.0);
+    let sq = &rec.session_quota;
     assert_eq!(sq.pending_calls_used(), 0);
     assert_eq!(sq.try_release_pending_call_for_test(), Err(()));
     assert_eq!(sq.pending_calls_used(), 0);
 
-    let p1 = sq.try_acquire_pending_call().unwrap();
-    let p2 = sq.try_acquire_pending_call().unwrap();
+    let p1 = rec.try_acquire_pending_call().unwrap();
+    let p2 = rec.try_acquire_pending_call().unwrap();
     assert_eq!(sq.pending_calls_used(), 2);
     drop(p1);
     assert_eq!(sq.pending_calls_used(), 1);
@@ -213,12 +222,12 @@ fn sharded_quota_exact_borrow_800b_512b_boundary_and_over_release_protection() {
     let max_seen = Arc::new(AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..8 {
-            let sq = Arc::clone(&sq);
+            let rec = Arc::clone(&rec);
             let max_seen = Arc::clone(&max_seen);
             scope.spawn(move || {
                 for _ in 0..500 {
-                    if let Ok(permit) = sq.try_acquire_pending_call() {
-                        let used = sq.pending_calls_used();
+                    if let Ok(permit) = rec.try_acquire_pending_call() {
+                        let used = rec.session_quota.pending_calls_used();
                         max_seen.fetch_max(used, Ordering::Relaxed);
                         assert!(used <= 4);
                         std::thread::yield_now();
@@ -230,6 +239,7 @@ fn sharded_quota_exact_borrow_800b_512b_boundary_and_over_release_protection() {
     });
     assert!(max_seen.load(Ordering::Relaxed) <= 4);
     assert_eq!(sq.pending_calls_used(), 0);
+    rt_sq.disconnect(&sess_sq);
 }
 
 #[test]
@@ -396,7 +406,6 @@ fn stage6a_runtime_mixed_workload_two_shards_background_and_recovery() {
     {
         let s0 = runtime.test_shard(0);
         assert_eq!(s0.calls.len(), 1);
-        assert_eq!(s0.call_resources.len(), 1);
         assert_eq!(s0.calls_lease.used(), w);
         assert_eq!(s0.calls_lease.reserved(), w);
         assert_eq!(runtime.global.calls_quota.leased(), pub_bg + w);
@@ -453,7 +462,6 @@ fn stage6a_runtime_mixed_workload_two_shards_background_and_recovery() {
     {
         let s0 = runtime.test_shard(0);
         assert_eq!(s0.calls.len(), 2);
-        assert_eq!(s0.call_resources.len(), 2);
         assert_eq!(s0.calls_lease.used(), 2 * w);
         assert_eq!(s0.calls_lease.reserved(), 2 * w);
         assert_eq!(runtime.global.calls_quota.leased(), pub_bg + 2 * w);
@@ -556,7 +564,6 @@ fn stage6a_runtime_mixed_workload_two_shards_background_and_recovery() {
     {
         let s0 = runtime.test_shard(0);
         assert_eq!(s0.calls.len(), 0);
-        assert_eq!(s0.call_resources.len(), 0);
         assert_eq!(s0.calls_lease.used(), 0);
         assert_eq!(s0.calls_lease.reserved(), 0);
         assert_eq!(runtime.global.calls_quota.leased(), pub_bg);
@@ -626,12 +633,11 @@ fn stage6a_runtime_mixed_workload_two_shards_background_and_recovery() {
     for sess in [&app_a, &app_b, &app_c, &app_d, &prov0] {
         runtime.disconnect(sess);
     }
-    assert_eq!(runtime.global.registry_quota.leased(), 0);
+    assert_eq!(runtime.global.registrations_used(), 0);
     assert_eq!(runtime.global.calls_quota.leased(), 0);
     for s in 0..2 {
         let shard = runtime.test_shard(s);
-        assert_eq!(shard.registry_lease.used(), 0);
-        assert_eq!(shard.registry_lease.reserved(), 0);
+        assert_eq!(shard.registry.registrations().len(), 0);
         assert_eq!(shard.calls_lease.used(), 0);
         assert_eq!(shard.calls_lease.reserved(), 0);
     }

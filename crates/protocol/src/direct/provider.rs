@@ -28,7 +28,6 @@ pub enum DirectProviderFinalAdmit {
 #[derive(Clone, Debug)]
 pub struct DirectProviderSlotCore {
     pub key: DirectGrantKey,
-    pub generation: u64,
     pub methods: BTreeSet<u16>,
     pub open: bool,
     pub caller_detached: bool,
@@ -38,10 +37,9 @@ pub struct DirectProviderSlotCore {
 }
 
 impl DirectProviderSlotCore {
-    pub fn new(generation: u64, key: DirectGrantKey, methods: BTreeSet<u16>, open: bool) -> Self {
+    pub fn new(key: DirectGrantKey, methods: BTreeSet<u16>, open: bool) -> Self {
         Self {
             key,
-            generation,
             methods,
             open,
             caller_detached: false,
@@ -99,22 +97,18 @@ impl DirectProviderCore {
         self.slot.is_none()
     }
 
-    pub fn install_slot(&mut self, generation: u64, key: DirectGrantKey, methods: BTreeSet<u16>) {
-        self.slot = Some(DirectProviderSlotCore::new(generation, key, methods, true));
+    pub fn install_slot(&mut self, key: DirectGrantKey, methods: BTreeSet<u16>) {
+        self.slot = Some(DirectProviderSlotCore::new(key, methods, true));
     }
 
-    pub fn record_cancel(&mut self, generation: u64, op_id: u64) {
-        if let Some(slot) = self.slot.as_mut()
-            && slot.generation == generation
-        {
+    pub fn record_cancel(&mut self, op_id: u64) {
+        if let Some(slot) = self.slot.as_mut() {
             slot.cancelled.record(op_id);
         }
     }
 
-    pub fn close_peer_detached(&mut self, generation: u64) -> bool {
-        if let Some(slot) = self.slot.as_mut()
-            && slot.generation == generation
-        {
+    pub fn close_peer_detached(&mut self) -> bool {
+        if let Some(slot) = self.slot.as_mut() {
             slot.close_peer_detached();
             true
         } else {
@@ -122,7 +116,7 @@ impl DirectProviderCore {
         }
     }
 
-    pub fn fail_all(&mut self, peer_closed: bool) -> Option<(u64, DirectGrantKey)> {
+    pub fn fail_all(&mut self, peer_closed: bool) -> Option<DirectGrantKey> {
         self.closed = true;
         let mut slot = self.slot.take()?;
         if peer_closed {
@@ -130,15 +124,13 @@ impl DirectProviderCore {
         } else {
             slot.close_authority_revoked();
         }
-        Some((slot.generation, slot.key))
+        Some(slot.key)
     }
 
     /// Initial admission check on receiving a direct Request frame.
     /// `expired_check`: `None` = clock domain mismatch, `Some(true)` = expired, `Some(false)` = valid.
-    #[allow(clippy::too_many_arguments)]
     pub fn admit_request(
         &mut self,
-        generation: u64,
         op_id: u64,
         method: u16,
         ff: bool,
@@ -147,7 +139,7 @@ impl DirectProviderCore {
         handler_available: bool,
     ) -> DirectProviderAdmit {
         use someipx_wire::protocol::return_code;
-        let Some(slot) = self.slot.as_mut().filter(|s| s.generation == generation) else {
+        let Some(slot) = self.slot.as_mut() else {
             return DirectProviderAdmit::Reject {
                 return_code: return_code::NOT_READY,
             };
@@ -186,7 +178,6 @@ impl DirectProviderCore {
     #[allow(clippy::too_many_arguments)]
     pub fn final_admit(
         &self,
-        generation: u64,
         expected_key: DirectGrantKey,
         op_id: u64,
         method: u16,
@@ -200,7 +191,7 @@ impl DirectProviderCore {
             if !authority_gate_open || expired || !handler_still_admitted {
                 return DirectProviderFinalAdmit::DropSilent;
             }
-            if let Some(slot) = self.slot.as_ref().filter(|s| s.generation == generation)
+            if let Some(slot) = self.slot.as_ref()
                 && (slot.authority_revoked
                     || slot.key != expected_key
                     || !slot.methods.contains(&method)
@@ -215,7 +206,7 @@ impl DirectProviderCore {
                 return_code: return_code::NOT_READY,
             };
         }
-        let Some(slot) = self.slot.as_ref().filter(|s| s.generation == generation) else {
+        let Some(slot) = self.slot.as_ref() else {
             return DirectProviderFinalAdmit::Reject {
                 return_code: return_code::NOT_READY,
             };
@@ -239,5 +230,16 @@ impl DirectProviderCore {
             };
         }
         DirectProviderFinalAdmit::Execute
+    }
+
+    /// Check whether a deferred direct reply is still locally permitted on this slot.
+    pub fn can_send_reply(&self, expected_key: DirectGrantKey, op_id: u64) -> bool {
+        !self.closed
+            && self.slot.as_ref().is_some_and(|slot| {
+                slot.key == expected_key
+                    && slot.open
+                    && !slot.authority_revoked
+                    && !slot.cancelled.contains(op_id)
+            })
     }
 }

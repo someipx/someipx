@@ -668,19 +668,13 @@ async fn endpoint_work(
         .as_ref()
         .map(|p| ctx.endpoints().security_profile(p))
         .transpose()?;
-    let security = contexts.clone();
     let datagram = matches!(settings.transport, Transport::Udp | Transport::Dtls);
     let secure = matches!(settings.transport, Transport::Tls | Transport::Dtls);
     let endpoints = Arc::clone(ctx.endpoints());
-    let endpoints_check = Arc::clone(&endpoints);
-    let addr = settings.addr;
-    let epoch = settings.epoch;
-    let binding = Binding::new(endpoints, move || {
-        endpoints_check.generation(addr, datagram, secure) == Some(epoch)
-            && security
-                .as_ref()
-                .is_none_or(crate::endpoint_pool::SecurityContexts::current)
-    });
+    let handle = endpoints
+        .endpoint_handle(settings.addr, datagram, secure)
+        .filter(|h| h.epoch() == settings.epoch);
+    let binding = Binding::endpoint(endpoints, handle, contexts.clone());
     let mut children = JoinSet::new();
     let result = match settings.transport {
         Transport::Udp => {

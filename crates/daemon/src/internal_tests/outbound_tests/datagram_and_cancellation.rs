@@ -11,7 +11,7 @@ async fn queued_datagram_prefix_cannot_restart_the_tail_tp_reception_clock() {
         let service=Arc::new(definition(&ctx, peer.local_addr().unwrap().port()).interface);
         let members=Arc::new(parking_lot::RwLock::new(vec![Arc::downgrade(&service)]));
         let diagnostic=ctx.connection(someipx_runtime::connections::Identity {domain:"tp-datagram-tail".into(),services:vec![],role:"outbound",transport:"udp",local:Some(local),peer:Some(peer.local_addr().unwrap()),recoverable:true});
-        let mut connection=datagram(socket.into_std().unwrap(),1416,members,40,Default::default(),diagnostic,#[cfg(unix)] None).await.unwrap();
+        let mut connection=datagram(ctx.clone(),socket.into_std().unwrap(),1416,members,40,Default::default(),diagnostic,#[cfg(unix)] None).await.unwrap();
         let response=|session|Message {service_id:4660,method_id:1,client_id:1,session_id:session,interface_version:1,message_type:message_type::RESPONSE,return_code:0,payload:vec![7].into()};
         let mut bytes=Vec::new();
         for id in 1..=OUTBOUND_QUEUE_ITEMS+1 {bytes.extend(response(id as u16).encode().unwrap());}
@@ -471,7 +471,7 @@ async fn queued_and_pending_writes_retire_on_network_generation_change() {
             let mut changed = interfaces.clone();
             changed.retain(|interface| {
                 !(interface.interface == definition.network_interface
-                    && interface.address == definition.network_address)
+                    && interface.address == definition.local.ip())
             });
             ctx.host().observe_for_test(changed);
             assert!(!definition.binding_current());

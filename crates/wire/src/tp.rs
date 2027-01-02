@@ -138,12 +138,12 @@ impl<P> Key<P> {
         }
     }
 }
-#[derive(Clone, Copy)]
-struct FastBuildHasher {
+#[derive(Clone, Copy, Debug)]
+pub struct FastBuildHasher {
     seed: u64,
 }
 impl FastBuildHasher {
-    fn new() -> Self {
+    pub fn new() -> Self {
         // Derive an unpredictable per-instance seed from the OS-seeded RandomState
         // so attacker-controlled network keys cannot trigger HashDoS collisions.
         Self {
@@ -156,7 +156,7 @@ impl Default for FastBuildHasher {
         Self::new()
     }
 }
-struct FastHasher(u64);
+pub struct FastHasher(u64);
 impl std::hash::BuildHasher for FastBuildHasher {
     type Hasher = FastHasher;
     fn build_hasher(&self) -> Self::Hasher {

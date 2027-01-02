@@ -9,7 +9,7 @@ use crate::{
     store::OwnerConfiguration,
     validate::{validate_consumer, validate_provider, validate_service},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(crate) fn compile(
     owners: &BTreeMap<String, OwnerConfiguration>,
@@ -524,23 +524,26 @@ fn validate_distinct_instance_ports(
     services: &[&EffectiveProvidedService],
     out: &EffectiveConfig,
 ) -> Result<(), ConfigError> {
-    for (i, a) in services.iter().enumerate() {
-        for b in &services[i + 1..] {
-            if a.service_id == b.service_id
-                && a.instance_id != b.instance_id
-                && ((a.udp_port.is_some() && a.udp_port == b.udp_port)
-                    || (a.tcp_port.is_some() && a.tcp_port == b.tcp_port))
-            {
-                return Err(ConfigError {
-                    source_name: out.sources[&format!("service:{:?}", a.key())].join(", "),
-                    field: format!("services.{:?}.ports", a.key()),
-                    reason: "distinct provided instances share a port".into(),
-                    other: format!(
-                        "; conflicts with {:?} in sources {:?}",
-                        b.key(),
-                        out.sources[&format!("service:{:?}", b.key())]
-                    ),
-                });
+    let mut by_port: HashMap<(u16, bool, u16), &EffectiveProvidedService> =
+        HashMap::with_capacity(services.len() * 2);
+    for &service in services {
+        for (is_tcp, port) in [(false, service.udp_port), (true, service.tcp_port)] {
+            let Some(port) = port else { continue };
+            if let Some(&first) = by_port.get(&(service.service_id, is_tcp, port)) {
+                if first.instance_id != service.instance_id {
+                    return Err(ConfigError {
+                        source_name: out.sources[&format!("service:{:?}", first.key())].join(", "),
+                        field: format!("services.{:?}.ports", first.key()),
+                        reason: "distinct provided instances share a port".into(),
+                        other: format!(
+                            "; conflicts with {:?} in sources {:?}",
+                            service.key(),
+                            out.sources[&format!("service:{:?}", service.key())]
+                        ),
+                    });
+                }
+            } else {
+                by_port.insert((service.service_id, is_tcp, port), service);
             }
         }
     }
@@ -553,43 +556,41 @@ fn validate_shared_endpoint_qos(
     services: &[&EffectiveProvidedService],
     out: &EffectiveConfig,
 ) -> Result<(), ConfigError> {
-    for (i, a) in services.iter().enumerate() {
-        let domain_a = &out.domains[&a.domain];
-        for b in &services[i + 1..] {
-            if a.domain != b.domain {
-                continue;
-            }
-            if a.udp_port.is_some() && a.udp_port == b.udp_port {
-                let qa = domain_a.qos.udp().merge_override(a.qos);
-                let qb = domain_a.qos.udp().merge_override(b.qos);
-                if qa != qb {
+    let mut by_endpoint: HashMap<(&str, bool, u16), (&EffectiveProvidedService, _)> =
+        HashMap::with_capacity(services.len() * 2);
+    for &service in services {
+        let domain = &out.domains[&service.domain];
+        for (is_tcp, port, effective_qos, reason) in [
+            (
+                false,
+                service.udp_port,
+                domain.qos.udp().merge_override(service.qos),
+                "shared UDP/DTLS endpoint requires identical effective QoS",
+            ),
+            (
+                true,
+                service.tcp_port,
+                domain.qos.tcp().merge_override(service.qos),
+                "shared TCP/TLS endpoint requires identical effective QoS",
+            ),
+        ] {
+            let Some(port) = port else { continue };
+            let key = (service.domain.as_str(), is_tcp, port);
+            if let Some(&(first, first_qos)) = by_endpoint.get(&key) {
+                if first_qos != effective_qos {
                     return Err(ConfigError {
-                        source_name: out.sources[&format!("service:{:?}", a.key())].join(", "),
-                        field: format!("services.{:?}.qos", a.key()),
-                        reason: "shared UDP/DTLS endpoint requires identical effective QoS".into(),
+                        source_name: out.sources[&format!("service:{:?}", first.key())].join(", "),
+                        field: format!("services.{:?}.qos", first.key()),
+                        reason: reason.into(),
                         other: format!(
                             "; conflicts with {:?} in sources {:?}",
-                            b.key(),
-                            out.sources[&format!("service:{:?}", b.key())]
+                            service.key(),
+                            out.sources[&format!("service:{:?}", service.key())]
                         ),
                     });
                 }
-            }
-            if a.tcp_port.is_some() && a.tcp_port == b.tcp_port {
-                let qa = domain_a.qos.tcp().merge_override(a.qos);
-                let qb = domain_a.qos.tcp().merge_override(b.qos);
-                if qa != qb {
-                    return Err(ConfigError {
-                        source_name: out.sources[&format!("service:{:?}", a.key())].join(", "),
-                        field: format!("services.{:?}.qos", a.key()),
-                        reason: "shared TCP/TLS endpoint requires identical effective QoS".into(),
-                        other: format!(
-                            "; conflicts with {:?} in sources {:?}",
-                            b.key(),
-                            out.sources[&format!("service:{:?}", b.key())]
-                        ),
-                    });
-                }
+            } else {
+                by_endpoint.insert(key, (service, effective_qos));
             }
         }
     }

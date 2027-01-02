@@ -1,80 +1,97 @@
 use super::ServiceRegistry;
 use super::types::{
-    FieldSpec, LifetimeKey, Registration, RegistrationKind, ServiceAction, SubscriptionStatus,
-    TokenEndReason,
+    FieldSpec, LifetimeKey, Registration, RegistrationKind, ServiceAction, ServiceRef,
+    SubscriptionStatus, TokenEndReason,
 };
-use crate::id::{DomainServiceKey, HandleId, ProvidePeriod, RemoteInterestPeriod, SessionId};
-use std::collections::BTreeSet;
+use crate::id::{
+    DomainServiceKey, HandleId, ProvidePeriod, RemoteInterestPeriod, ServiceKey, SessionId,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
-impl ServiceRegistry {
+impl<H> ServiceRegistry<H> {
     /// Recompute complete local Offers and emit `LifetimeStarted` / `LifetimeEnded`.
     pub(super) fn refresh_local_offers(&mut self, actions: &mut Vec<ServiceAction>) {
-        let current: BTreeSet<DomainServiceKey> = self
-            .providers_by_service
-            .keys()
-            .filter(|service| self.compute_local_available(service))
-            .cloned()
-            .collect();
-        let lost: Vec<DomainServiceKey> = self
-            .local_offers
-            .keys()
-            .filter(|service| !current.contains(*service))
-            .cloned()
-            .collect();
-        for service in lost {
-            if let Some(period) = self.local_offers.remove(&service) {
+        let mut current: BTreeSet<(String, ServiceKey)> = BTreeSet::new();
+        for (domain, dt) in &self.domains {
+            for &service in dt.providers_by_service.keys() {
+                if self.compute_local_available(ServiceRef::new(domain, service)) {
+                    current.insert((domain.clone(), service));
+                }
+            }
+        }
+        let mut lost: Vec<(String, ServiceKey)> = Vec::new();
+        for (domain, dt) in &self.domains {
+            for &service in dt.local_offers.keys() {
+                if !current.iter().any(|(d, s)| d == domain && *s == service) {
+                    lost.push((domain.clone(), service));
+                }
+            }
+        }
+        for (domain, service) in lost {
+            if let Some(period) = self
+                .domains
+                .get_mut(&domain)
+                .and_then(|dt| dt.local_offers.remove(&service))
+            {
                 actions.push(ServiceAction::LifetimeEnded(LifetimeKey::LocalOffer(
                     period,
                 )));
             }
             // If subscriptions exist while transitioning from local back to remote,
             // assign a fresh SubscriptionPeriod so no prior state can be inherited.
-            self.refresh_subscription_period_for_service(&service);
+            self.refresh_subscription_period_for_service(ServiceRef::new(&domain, service));
+            self.prune_domain_if_empty(&domain);
         }
-        for service in current {
-            if !self.local_offers.contains_key(&service) {
+        for (domain, service) in current {
+            if !self.local_available(ServiceRef::new(&domain, service)) {
                 let period = self.alloc_local_offer_period();
-                self.local_offers.insert(service.clone(), period);
+                self.domain_mut(&domain)
+                    .local_offers
+                    .insert(service, period);
                 actions.push(ServiceAction::LifetimeStarted(LifetimeKey::LocalOffer(
                     period,
                 )));
                 // Remote subscription lifecycle ends while locally offered.
-                self.clear_subscription_periods_for_service(&service);
+                self.clear_subscription_periods_for_service(ServiceRef::new(&domain, service));
             }
         }
     }
 
-    fn clear_subscription_periods_for_service(&mut self, service: &DomainServiceKey) {
-        self.service_subscription_periods.remove(service);
-        if let Some(groups) = self.group_demands.get_mut(service) {
-            for entry in groups.values_mut() {
-                entry.period_raw = 0;
+    fn clear_subscription_periods_for_service(&mut self, svc: ServiceRef<'_>) {
+        if let Some(dt) = self.domains.get_mut(svc.domain) {
+            dt.service_subscription_periods.remove(&svc.service);
+            if let Some(groups) = dt.group_demands.get_mut(&svc.service) {
+                for entry in groups.values_mut() {
+                    entry.period_raw = 0;
+                }
             }
         }
     }
 
-    fn refresh_subscription_period_for_service(&mut self, service: &DomainServiceKey) {
-        if self.local_available(service) {
-            self.clear_subscription_periods_for_service(service);
+    fn refresh_subscription_period_for_service(&mut self, svc: ServiceRef<'_>) {
+        if self.local_available(svc) {
+            self.clear_subscription_periods_for_service(svc);
             return;
         }
-        if self
-            .local_subscription_counts
-            .get(service)
-            .copied()
-            .unwrap_or(0)
-            > 0
-        {
-            if !self.service_subscription_periods.contains_key(service) {
+        let sub_count = self
+            .domain(svc.domain)
+            .and_then(|dt| dt.local_subscription_counts.get(&svc.service).copied())
+            .unwrap_or(0);
+        if sub_count > 0 {
+            let needs_period = self
+                .domain(svc.domain)
+                .is_none_or(|dt| !dt.service_subscription_periods.contains_key(&svc.service));
+            if needs_period {
                 let period = self.alloc_subscription_period();
-                self.service_subscription_periods
-                    .insert(service.clone(), period);
+                self.domain_mut(svc.domain)
+                    .service_subscription_periods
+                    .insert(svc.service, period);
             }
             // Assign fresh demand periods inline inside existing `GroupDemandEntry`
             // slots (zero heap allocation during local-to-remote transition).
             let groups: Vec<u16> = self
-                .group_demands
-                .get(service)
+                .domain(svc.domain)
+                .and_then(|dt| dt.group_demands.get(&svc.service))
                 .map(|by_group| {
                     by_group
                         .iter()
@@ -87,15 +104,16 @@ impl ServiceRegistry {
             for group in groups {
                 let period = self.alloc_group_demand_period();
                 if let Some(entry) = self
-                    .group_demands
-                    .get_mut(service)
+                    .domains
+                    .get_mut(svc.domain)
+                    .and_then(|dt| dt.group_demands.get_mut(&svc.service))
                     .and_then(|by_group| by_group.get_mut(&group))
                 {
                     entry.period_raw = period.raw();
                 }
             }
         } else {
-            self.clear_subscription_periods_for_service(service);
+            self.clear_subscription_periods_for_service(svc);
         }
     }
 
@@ -114,9 +132,19 @@ impl ServiceRegistry {
         self.reconcile_service_incarnations();
         self.invalidate_stale_access_tokens(removed_handles_out, actions);
         // Prune retired service incarnations when zero live providers and zero uses remain.
-        self.service_incarnations.retain(|service, _| {
-            self.live_services.contains(service) || self.use_counts.contains_key(service)
-        });
+        let mut empty_domains = Vec::new();
+        for (domain, dt) in &mut self.domains {
+            let live = &dt.live_services;
+            let uses = &dt.use_counts;
+            dt.service_incarnations
+                .retain(|service, _| live.contains(service) || uses.contains_key(service));
+            if dt.is_empty() {
+                empty_domains.push(domain.clone());
+            }
+        }
+        for domain in empty_domains {
+            self.domains.remove(&domain);
+        }
         self.refresh_service_interests(
             active_remote_call_services,
             live_contract_services,
@@ -125,48 +153,63 @@ impl ServiceRegistry {
     }
 
     fn end_inactive_provider_periods(&mut self, actions: &mut Vec<ServiceAction>) {
-        let ended_providers: Vec<((SessionId, DomainServiceKey), ProvidePeriod)> = self
-            .provider_periods
-            .iter()
-            .filter(|((owner, service), _)| {
-                !self
+        let mut ended_providers: Vec<(String, SessionId, ServiceKey, ProvidePeriod)> = Vec::new();
+        for (domain, dt) in &self.domains {
+            for (&(owner, service), &period) in &dt.provider_periods {
+                let active = dt
                     .providers_by_service
-                    .get(service)
-                    .and_then(|by_owner| by_owner.get(owner))
-                    .is_some_and(|handles| !handles.is_empty())
-            })
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
-        for (key, period) in ended_providers {
-            self.provider_periods.remove(&key);
+                    .get(&service)
+                    .and_then(|by_owner| by_owner.get(&owner))
+                    .is_some_and(|handles| !handles.is_empty());
+                if !active {
+                    ended_providers.push((domain.clone(), owner, service, period));
+                }
+            }
+        }
+        for (domain, owner, service, period) in ended_providers {
+            if let Some(dt) = self.domains.get_mut(&domain) {
+                dt.provider_periods.remove(&(owner, service));
+            }
+            self.prune_domain_if_empty(&domain);
             actions.push(ServiceAction::LifetimeEnded(LifetimeKey::Provide(period)));
         }
     }
 
     fn reconcile_service_incarnations(&mut self) {
-        // Retain suspended services only while at least one Use registration remains.
-        self.suspended_services
-            .retain(|service| self.use_counts.contains_key(service));
+        let mut newly_live: Vec<(String, ServiceKey)> = Vec::new();
+        for (domain, dt) in &mut self.domains {
+            // Retain suspended services only while at least one Use registration remains.
+            let uses = &dt.use_counts;
+            dt.suspended_services
+                .retain(|service| uses.contains_key(service));
 
-        let current_provided: BTreeSet<DomainServiceKey> = self
-            .providers_by_service
-            .iter()
-            .filter(|(_, by_owner)| !by_owner.is_empty())
-            .map(|(s, _)| s.clone())
-            .collect();
-        for service in &current_provided {
-            if !self.live_services.contains(service) {
-                let inc = self.alloc_incarnation();
-                self.service_incarnations.insert(service.clone(), inc);
+            let current_provided: BTreeSet<ServiceKey> = dt
+                .providers_by_service
+                .iter()
+                .filter(|(_, by_owner)| !by_owner.is_empty())
+                .map(|(&s, _)| s)
+                .collect();
+            let effectively_offline = dt.offline || dt.paused;
+            for &service in &current_provided {
+                if !dt.live_services.contains(&service) {
+                    newly_live.push((domain.clone(), service));
+                }
+                if !effectively_offline {
+                    dt.suspended_services.remove(&service);
+                }
             }
-            if !self.domain_effectively_offline(&service.domain) {
-                self.suspended_services.remove(service);
+            let suspended = &dt.suspended_services;
+            dt.live_services.retain(|service| {
+                current_provided.contains(service) || suspended.contains(service)
+            });
+            dt.live_services.extend(current_provided);
+        }
+        for (domain, service) in newly_live {
+            let inc = self.alloc_incarnation();
+            if let Some(dt) = self.domains.get_mut(&domain) {
+                dt.service_incarnations.insert(service, inc);
             }
         }
-        self.live_services.retain(|service| {
-            current_provided.contains(service) || self.suspended_services.contains(service)
-        });
-        self.live_services.extend(current_provided);
     }
 
     fn invalidate_stale_access_tokens(
@@ -246,31 +289,52 @@ impl ServiceRegistry {
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
     ) {
-        let mut current: BTreeSet<DomainServiceKey> = self
-            .local_interest_counts
-            .iter()
-            .filter_map(|(s, &count)| (count > 0).then_some(s.clone()))
-            .collect();
-        current.extend(active_remote_call_services.iter().cloned());
+        let mut current: BTreeMap<String, BTreeSet<ServiceKey>> = BTreeMap::new();
+        for (domain, dt) in &self.domains {
+            for (&service, &count) in &dt.local_interest_counts {
+                if count > 0 {
+                    current.entry(domain.clone()).or_default().insert(service);
+                }
+            }
+        }
+        for svc in active_remote_call_services {
+            current
+                .entry(svc.domain.clone())
+                .or_default()
+                .insert(svc.service);
+        }
 
         let mut changed = false;
-        let ended: Vec<(DomainServiceKey, RemoteInterestPeriod)> = self
-            .service_interests
-            .iter()
-            .filter(|(service, _)| !current.contains(*service))
-            .map(|(s, &p)| (s.clone(), p))
-            .collect();
+        let mut ended: Vec<(DomainServiceKey, RemoteInterestPeriod)> = Vec::new();
+        for (domain, dt) in &self.domains {
+            let active_in_domain = current.get(domain);
+            for (&service, &period) in &dt.service_interests {
+                if !active_in_domain.is_some_and(|set| set.contains(&service)) {
+                    ended.push((ServiceRef::new(domain, service).to_owned(), period));
+                }
+            }
+        }
         for (service, period) in ended {
-            self.service_interests.remove(&service);
-            self.transport_ready.remove(&service);
+            if let Some(dt) = self.domains.get_mut(&service.domain) {
+                dt.service_interests.remove(&service.service);
+                dt.transport_ready.remove(&service.service);
+            }
+            self.prune_domain_if_empty(&service.domain);
             actions.push(ServiceAction::RemoteInterestEnded { service, period });
             changed = true;
         }
-        for service in current {
-            if !self.service_interests.contains_key(&service) {
-                let period = self.alloc_interest_period();
-                self.service_interests.insert(service, period);
-                changed = true;
+        for (domain, services) in current {
+            for service in services {
+                if self
+                    .service_interest(ServiceRef::new(&domain, service))
+                    .is_none()
+                {
+                    let period = self.alloc_interest_period();
+                    self.domain_mut(&domain)
+                        .service_interests
+                        .insert(service, period);
+                    changed = true;
+                }
             }
         }
         self.prune_network_service_state(live_contract_services);
@@ -285,42 +349,66 @@ impl ServiceRegistry {
         &mut self,
         live_contract_services: &BTreeSet<DomainServiceKey>,
     ) {
-        if self.discovery.is_empty() && self.transport_ready.is_empty() {
+        if !self.has_network_state() {
             return;
         }
-        let mut retained: BTreeSet<DomainServiceKey> = self
-            .registrations
-            .values()
-            .filter_map(|reg| reg.kind.service().cloned())
-            .collect();
-        retained.extend(self.found.keys().cloned());
-        retained.extend(live_contract_services.iter().cloned());
-        self.discovery.retain(|s, _| retained.contains(s));
-        self.transport_ready.retain(|s, _| retained.contains(s));
+        let mut retained: BTreeMap<&str, BTreeSet<ServiceKey>> = BTreeMap::new();
+        for reg in self.registrations.values() {
+            if let Some(s) = reg.kind.service() {
+                retained
+                    .entry(s.domain.as_str())
+                    .or_default()
+                    .insert(s.service);
+            }
+        }
+        for s in live_contract_services {
+            retained
+                .entry(s.domain.as_str())
+                .or_default()
+                .insert(s.service);
+        }
+        let mut empty_domains = Vec::new();
+        for (domain, dt) in &mut self.domains {
+            let keep = retained.get(domain.as_str());
+            let found = &dt.found;
+            dt.discovery
+                .retain(|s, _| found.contains_key(s) || keep.is_some_and(|set| set.contains(s)));
+            dt.transport_ready
+                .retain(|s, _| found.contains_key(s) || keep.is_some_and(|set| set.contains(s)));
+            if dt.is_empty() {
+                empty_domains.push(domain.clone());
+            }
+        }
+        for domain in empty_domains {
+            self.domains.remove(&domain);
+        }
     }
 
     /// Emit `ServiceStateChanged`, update local/waiting subscription statuses,
     /// and schedule local Field initial value deliveries for `service`.
-    pub fn notify_service(&mut self, service: &DomainServiceKey, actions: &mut Vec<ServiceAction>) {
-        let up = self.available(service) && !self.domain_effectively_offline(&service.domain);
+    pub fn notify_service<'a>(
+        &mut self,
+        service: impl Into<ServiceRef<'a>>,
+        actions: &mut Vec<ServiceAction>,
+    ) {
+        let svc = service.into();
+        let up = self.available(svc) && !self.domain_effectively_offline(svc.domain);
         actions.push(ServiceAction::ServiceStateChanged {
-            service: service.clone(),
+            service: svc.to_owned(),
             discovered: up,
         });
-        let local = self.local_available(service);
+        let local = self.local_available(svc);
         let subscriptions: Vec<(HandleId, SessionId)> = self
             .registrations
             .iter()
             .filter_map(|(&handle, reg)| {
-                matches!(&reg.kind, RegistrationKind::Subscribe { service: k, .. } if k == service)
+                matches!(&reg.kind, RegistrationKind::Subscribe { service: k, .. } if k == &svc)
                     .then_some((handle, reg.owner))
             })
             .collect();
         for (handle, owner) in subscriptions {
             let state = if local {
                 SubscriptionStatus::Active
-            } else if self.unadmitted_events.contains_key(&handle) {
-                SubscriptionStatus::Rejected
             } else {
                 self.subscription_states
                     .get(&handle)
@@ -359,6 +447,7 @@ impl ServiceRegistry {
             kind: RegistrationKind::Subscribe {
                 service, events, ..
             },
+            ..
         }) = self.registrations.get(&subscription)
         else {
             return;
@@ -366,7 +455,7 @@ impl ServiceRegistry {
         if !self.local_available(service) || !self.scoped_subscription_available(subscription) {
             return;
         }
-        let Some(period) = self.local_offers.get(service).copied() else {
+        let Some(period) = self.local_offer_period(service) else {
             return;
         };
         if self.local_subscription_periods.get(&subscription) == Some(&period) {

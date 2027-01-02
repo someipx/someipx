@@ -2,17 +2,17 @@ use super::consumer::ConsumerGroupLedger;
 use super::types::{
     ConsumerAction, EventMemberSpec, INITIAL_RETRY_DELAY, MAX_PENDING_SAMPLES, PendingSampleMeta,
 };
-use crate::id::{HandleId, SdSubscriptionAttempt, SdSubscriptionGeneration};
+use crate::id::{HandleId, SdAttemptId};
 use crate::sd::SubscriptionState as SdSubscriptionState;
 use crate::service::SubscriptionStatus;
 use crate::time::MonoTime;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl ConsumerGroupLedger {
-    /// Handle an SD subscription state transition for `(group, generation, attempt)`.
+    /// Handle an SD subscription state transition for `(group, attempt)`.
     ///
     /// Returns `false` (and performs zero state mutations or actions) if
-    /// `generation` does not match the current bound SD subscription for `group`
+    /// `attempt` predates the current bound SD subscription for `group`
     /// (for example a late `Closed`, `Active`, `Expired`, or `Recovering` from
     /// an earlier retired demand period).
     #[allow(clippy::too_many_arguments)]
@@ -20,8 +20,7 @@ impl ConsumerGroupLedger {
         &mut self,
         members: &[EventMemberSpec],
         group: u16,
-        generation: SdSubscriptionGeneration,
-        attempt: SdSubscriptionAttempt,
+        attempt: SdAttemptId,
         wire_state: SdSubscriptionState,
         live_service_consumers: &BTreeSet<HandleId>,
         actions: &mut Vec<ConsumerAction>,
@@ -29,7 +28,7 @@ impl ConsumerGroupLedger {
         if !self
             .group_bindings
             .get(&group)
-            .is_some_and(|b| b.sd_generation == generation)
+            .is_some_and(|b| attempt >= b.subscription)
         {
             return false;
         }
@@ -71,14 +70,7 @@ impl ConsumerGroupLedger {
         });
 
         if accepted {
-            self.flush_pending_on_active(
-                group,
-                generation,
-                attempt,
-                events,
-                live_service_consumers,
-                actions,
-            );
+            self.flush_pending_on_active(group, attempt, events, live_service_consumers, actions);
         } else if local_failure
             || matches!(
                 wire_state,
@@ -89,7 +81,7 @@ impl ConsumerGroupLedger {
             )
         {
             self.initial_consumers.remove(&group);
-            self.strip_group_from_pending(group, actions);
+            self.strip_pending_group(group, None, actions);
         }
         true
     }
@@ -97,7 +89,7 @@ impl ConsumerGroupLedger {
     fn apply_group_state_transition(
         &mut self,
         group: u16,
-        attempt: SdSubscriptionAttempt,
+        attempt: SdAttemptId,
         wire_state: &SdSubscriptionState,
         local_failure: bool,
         accepted: bool,
@@ -133,17 +125,17 @@ impl ConsumerGroupLedger {
     fn flush_pending_on_active(
         &mut self,
         group: u16,
-        generation: SdSubscriptionGeneration,
-        attempt: SdSubscriptionAttempt,
+        attempt: SdAttemptId,
         events: Vec<u16>,
         live_service_consumers: &BTreeSet<HandleId>,
         actions: &mut Vec<ConsumerAction>,
     ) {
         let mut dropped_stale = Vec::new();
         for event_id in events {
-            let matches_attempt = self.pending_samples.get(&event_id).is_some_and(|meta| {
-                meta.admitted_groups.get(&group) == Some(&(generation, attempt))
-            });
+            let matches_attempt = self
+                .pending_samples
+                .get(&event_id)
+                .is_some_and(|meta| meta.admitted_groups.get(&group) == Some(&attempt));
             if matches_attempt && let Some(mut meta) = self.pending_samples.remove(&event_id) {
                 meta.recipients
                     .retain(|h| live_service_consumers.contains(h));
@@ -161,12 +153,12 @@ impl ConsumerGroupLedger {
             }
         }
         // Strip `group` from any remaining pending samples admitted under an
-        // earlier superseded attempt of this same `(group, generation)`.
+        // earlier superseded attempt of this group.
         self.pending_samples.retain(|event_id, meta| {
             if meta
                 .admitted_groups
                 .get(&group)
-                .is_some_and(|&(g, a)| g != generation || a != attempt)
+                .is_some_and(|&a| a != attempt)
             {
                 meta.admitted_groups.remove(&group);
                 if meta.admitted_groups.is_empty() {
@@ -242,14 +234,7 @@ impl ConsumerGroupLedger {
             }
             self.missing_initials.remove(&handle);
         }
-        if !self.is_static && self.missing_initials.is_empty() && self.other_missing.is_empty() {
-            let evicted: Vec<u16> = self.cached_field_sizes.keys().copied().collect();
-            self.cached_field_sizes.clear();
-            self.uncached_fields.clear();
-            if !evicted.is_empty() {
-                actions.push(ConsumerAction::EvictCachedFields { event_ids: evicted });
-            }
-        }
+        self.evict_unused_dynamic_cache(actions);
     }
 
     /// Process an incoming network notification for `member` (after period validation).
@@ -303,18 +288,14 @@ impl ConsumerGroupLedger {
         active: bool,
         member: &EventMemberSpec,
         all_service_consumers: &BTreeMap<HandleId, Vec<u16>>,
-    ) -> (
-        BTreeMap<u16, (SdSubscriptionGeneration, SdSubscriptionAttempt)>,
-        BTreeSet<HandleId>,
-    ) {
+    ) -> (BTreeMap<u16, SdAttemptId>, BTreeSet<HandleId>) {
         if !active {
-            let admitted: BTreeMap<u16, (SdSubscriptionGeneration, SdSubscriptionAttempt)> = member
+            let admitted: BTreeMap<u16, SdAttemptId> = member
                 .groups
                 .iter()
                 .filter_map(|g| {
                     let b = self.group_bindings.get(g)?;
-                    b.pre_ack_eligible
-                        .then_some((*g, (b.sd_generation, b.attempt)))
+                    b.pre_ack_eligible.then_some((*g, b.attempt))
                 })
                 .collect();
             let recips = if admitted.is_empty() {
@@ -340,7 +321,7 @@ impl ConsumerGroupLedger {
                 && let Some(binding) = self.group_bindings.get(g)
                 && binding.pre_ack_eligible
             {
-                admitted.insert(*g, (binding.sd_generation, binding.attempt));
+                admitted.insert(*g, binding.attempt);
                 for handle in handles {
                     if all_service_consumers
                         .get(handle)
@@ -361,7 +342,7 @@ impl ConsumerGroupLedger {
         active: bool,
         member: &EventMemberSpec,
         all_service_consumers: &BTreeMap<HandleId, Vec<u16>>,
-        admitted_groups: BTreeMap<u16, (SdSubscriptionGeneration, SdSubscriptionAttempt)>,
+        admitted_groups: BTreeMap<u16, SdAttemptId>,
         recipients: BTreeSet<HandleId>,
         actions: &mut Vec<ConsumerAction>,
     ) {
@@ -419,14 +400,7 @@ impl ConsumerGroupLedger {
     pub fn mark_consumer_restored(&mut self, handle: HandleId, actions: &mut Vec<ConsumerAction>) {
         self.missing_initials.remove(&handle);
         self.other_missing.remove(&handle);
-        if !self.is_static && self.missing_initials.is_empty() && self.other_missing.is_empty() {
-            let evicted: Vec<u16> = self.cached_field_sizes.keys().copied().collect();
-            self.cached_field_sizes.clear();
-            self.uncached_fields.clear();
-            if !evicted.is_empty() {
-                actions.push(ConsumerAction::EvictCachedFields { event_ids: evicted });
-            }
-        }
+        self.evict_unused_dynamic_cache(actions);
     }
 }
 

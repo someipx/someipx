@@ -212,14 +212,8 @@ fn write_action(out: &mut String, action: &SimAction) {
                 "simultaneous_race op={op_label} timeout_ms={timeout_ms}"
             );
         }
-        SimAction::UpdateEffectiveGroups {
-            mode,
-            reject_budget,
-        } => {
-            let _ = writeln!(
-                out,
-                "update_effective_groups mode={mode} reject={reject_budget}"
-            );
+        SimAction::UpdateEffectiveGroups { mode } => {
+            let _ = writeln!(out, "update_effective_groups mode={mode}");
         }
         SimAction::FieldGet {
             op_label,
@@ -680,19 +674,14 @@ fn parse_update_effective_groups_action(
     line_no: usize,
 ) -> Result<SimAction, String> {
     let mut mode = 0u8;
-    let mut reject_budget = false;
     for kv in args {
         let (k, v) = split_kv(kv, line_no)?;
         match k {
             "mode" => mode = parse_num(v, k)?,
-            "reject" => reject_budget = parse_bool(v, k)?,
             _ => return Err(format!("line {line_no}: unknown key '{k}'")),
         }
     }
-    Ok(SimAction::UpdateEffectiveGroups {
-        mode,
-        reject_budget,
-    })
+    Ok(SimAction::UpdateEffectiveGroups { mode })
 }
 
 fn parse_field_get_action(args: &[&str], line_no: usize) -> Result<SimAction, String> {

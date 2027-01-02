@@ -173,7 +173,7 @@ fn changed_buffer_settings_do_not_mutate_a_prepared_listener() {
         .local_addr()
         .unwrap();
     let store = configured_tcp(address);
-    let mut config = store.effective().clone();
+    let mut config = (**store.effective()).clone();
     config
         .domains
         .get_mut("d")
@@ -394,8 +394,9 @@ fn refresh_retires_a_socket_with_the_wrong_kernel_interface_before_rebinding() {
             tuning: SocketTuning::new(SocketBuffers::default().tcp(), SocketQos::default()),
             interface: "lo0".into(),
             address: address.ip(),
-            network_generation: host.network_generation("lo0", address.ip()).unwrap(),
+            network: host.network_handle("lo0", address.ip()).unwrap(),
             epoch: u64::MAX,
+            live: Arc::new(AtomicBool::new(true)),
         },
     );
     assert_eq!(

@@ -765,8 +765,9 @@ fn withdrawing_provider_preserves_field_value_for_reoffer() {
     invoke(&r, &a, 1, Command::Release { handle });
     assert_eq!(
         r.test_sole_shard()
-            .field_payloads
-            .get(&field_handle)
+            .registry
+            .meta(someipx_protocol::id::HandleId(field_handle))
+            .and_then(|m| m.field_payload.as_deref())
             .and_then(|v| v.value.as_ref())
             .map(|v| v.as_slice()),
         Some(&[42][..])

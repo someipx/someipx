@@ -113,6 +113,31 @@ impl Output {
     pub(super) async fn writable(&self) -> std::io::Result<()> {
         self.0.writable().await
     }
+    #[cfg(unix)]
+    pub(super) async fn wait_eof(&self) -> std::io::Result<()> {
+        let mut byte = [0u8; 1];
+        loop {
+            self.0.readable().await?;
+            match self.0.try_read(&mut byte) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected bytes on unidirectional event socket",
+                    ));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     pub(super) fn try_write_vectored(
         &self,
         parts: &[std::io::IoSlice<'_>],

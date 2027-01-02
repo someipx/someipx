@@ -4,9 +4,9 @@ use super::super::{
 };
 use super::{
     ApplicationRequest, AvailabilityHandler, Book, CALLBACK_PAYLOAD_OVERHEAD, CallbackGuard,
-    EventHandler, EventNotification, FieldAccessors, Inner, MethodResponse, RETIRED_SUBSCRIPTIONS,
-    ResponseSender, ReturnCode, ServiceAvailability, ServiceId, SubscriptionHandler,
-    SubscriptionStatus, cleanup_handle, discovery, e2e, err, handlers, key,
+    EventHandler, EventNotification, Inner, MethodResponse, ResponseSender, ReturnCode,
+    ServiceAvailability, ServiceId, SubscriptionHandler, SubscriptionStatus, cleanup_handle,
+    discovery, e2e, err, handlers,
 };
 use someipx_ipc::ResourceCause;
 use someipx_ipc::protocol::{message_type, return_code};
@@ -199,19 +199,19 @@ impl Inner {
     ) {
         match result {
             Ok(Reply::Handle { handle }) => {
-                let mut book = self.book.lock();
-                if let Some(watch) = book
-                    .watches
+                let mut discovery = self.discovery.lock();
+                if let Some(lane) = discovery
+                    .lanes
                     .get_mut(&service)
-                    .filter(|w| w.serial == serial)
+                    .filter(|l| l.serial == serial)
                 {
                     if find {
-                        watch.find = Some(handle)
+                        lane.find = Some(handle)
                     } else {
-                        watch.usage = Some(handle)
+                        lane.usage = Some(handle)
                     }
                 } else {
-                    drop(book);
+                    drop(discovery);
                     cleanup_handle(&self.client(), handle);
                 }
             }
@@ -226,52 +226,43 @@ impl Inner {
     }
 
     pub(super) fn fail_watch(self: &Arc<Self>, service: ServiceId, serial: u64, error: Error) {
-        let watch = {
-            let mut book = self.book.lock();
-            if book
-                .watches
-                .get(&service)
-                .is_some_and(|w| w.serial == serial)
-            {
-                book.watches.remove(&service)
-            } else {
-                None
-            }
-        };
-        if let Some(watch) = watch {
-            let client = self.client();
-            client.inner.warn(
-                "sdk.discovery",
-                format_args!(
-                    "svc=0x{:04x} inst=0x{:04x} major={} watch={serial} error={:?}",
-                    service.service_id, service.instance_id, service.major, error.code
-                ),
+        let handles = {
+            let mut discovery = self.discovery.lock();
+            let Some(lane) = discovery.lanes.get(&service).filter(|l| l.serial == serial) else {
+                return;
+            };
+            let handles = [lane.find, lane.usage];
+            self.discovery_changed_locked(
+                &mut discovery,
+                service,
+                serial,
+                discovery::DiscoveryNotice::Failed(error.clone()),
             );
-            if let Some(token) = watch.token {
-                self.retire_token(&token);
-            }
-            for handle in [watch.find, watch.usage].into_iter().flatten() {
-                cleanup_handle(&client, handle);
-            }
-            self.discovery_changed(service, serial, discovery::DiscoveryNotice::Failed(error));
+            handles
+        };
+        let client = self.client();
+        client.inner.warn(
+            "sdk.discovery",
+            format_args!(
+                "svc=0x{:04x} inst=0x{:04x} major={} watch={serial} error={:?}",
+                service.service_id, service.instance_id, service.major, error.code
+            ),
+        );
+        for handle in handles.into_iter().flatten() {
+            cleanup_handle(&client, handle);
         }
     }
 
     fn service_changed(self: &Arc<Self>, service: &ServiceKey, minor: Option<u32>) {
-        if !self
-            .interfaces
-            .iter()
-            .any(|(id, config)| key(*id, config) == *service)
-        {
+        let Some(&service_id) = self.service_ids.get(service) else {
             return;
-        }
+        };
         let minor = minor.filter(|minor| {
             self.interfaces
-                .get(&self.ident(service))
+                .get(&service_id)
                 .is_some_and(|interface| *minor >= interface.minor)
         });
         let available = minor.is_some();
-        let service_id = self.ident(service);
         {
             let tokens: Vec<_> = self
                 .book
@@ -288,26 +279,22 @@ impl Inner {
             }
         }
 
+        let mut discovery = self.discovery.lock();
         let notice = {
-            let mut book = self.book.lock();
-            let Some(watch) = book
-                .watches
+            let Some(lane) = discovery
+                .lanes
                 .get_mut(&service_id)
-                .filter(|w| w.key == *service)
+                .filter(|l| l.key == *service)
             else {
                 return;
             };
-            watch.wake = watch.wake.wrapping_add(1);
-            let changed = watch.desired != minor;
-            if changed {
-                watch.revision = watch.revision.wrapping_add(1);
-            }
-            watch.desired = minor;
+            let changed = lane.desired != minor;
+            lane.desired = minor;
             if available {
-                if changed || watch.reported != Some(true) {
-                    watch.reported = Some(true);
+                if changed || lane.reported != Some(true) {
+                    lane.reported = Some(true);
                     Some((
-                        watch.serial,
+                        lane.serial,
                         discovery::DiscoveryNotice::Available(ServiceId {
                             minor: minor.unwrap(),
                             ..service_id
@@ -316,10 +303,10 @@ impl Inner {
                 } else {
                     None
                 }
-            } else if watch.reported != Some(false) {
-                watch.reported = Some(false);
+            } else if lane.reported != Some(false) {
+                lane.reported = Some(false);
                 Some((
-                    watch.serial,
+                    lane.serial,
                     discovery::DiscoveryNotice::Unavailable(service_id),
                 ))
             } else {
@@ -327,7 +314,7 @@ impl Inner {
             }
         };
         if let Some((serial, notice)) = notice {
-            self.discovery_changed(service_id, serial, notice);
+            self.discovery_changed_locked(&mut discovery, service_id, serial, notice);
         }
     }
 
@@ -341,7 +328,7 @@ impl Inner {
         if !Arc::ptr_eq(&client.inner, source) {
             return;
         }
-        if matches!(event, Event::Invocation { .. })
+        if matches!(event, Event::Invocation { .. } | Event::Notification { .. })
             && (self.closed.load(Ordering::Acquire) || client.is_closed())
         {
             return;
@@ -353,13 +340,17 @@ impl Inner {
             }
             #[cfg(not(unix))]
             Event::DirectAttach { .. } => {}
-            Event::DirectDetach {
-                key,
-                generation,
-                reason,
+            Event::DirectDetach { key, reason } => {
+                self.direct.handle_direct_revoke(key, reason.into());
+            }
+            Event::DirectEventFanout {
+                service,
+                event,
+                has_non_direct,
             } => {
+                let service_id = self.ident(&service);
                 self.direct
-                    .handle_direct_revoke(key, generation, reason.into());
+                    .handle_event_fanout(service_id, event, has_non_direct);
             }
             Event::InspectCallback { token } => self.dispatch_inspect_callback(&client, token),
             Event::Service {
@@ -444,10 +435,7 @@ impl Inner {
         let mut book = self.book.lock();
         if state == SubscriptionState::Closed {
             book.early_notifications.remove(&handle);
-            book.retired_subscriptions.push_back(handle);
-            if book.retired_subscriptions.len() > RETIRED_SUBSCRIPTIONS {
-                book.retired_subscriptions.pop_front();
-            }
+            book.retired_subscriptions.insert(handle);
             if let Some(value) = book.subscriptions.get_mut(&handle) {
                 value.1 = state;
             }
@@ -455,7 +443,6 @@ impl Inner {
             book.subscriptions.entry(handle).or_insert((0, state)).1 = state;
         }
         self.queue_subscription_status(book, handle, state);
-        self.changed.notify_all();
     }
 
     fn verify_invocation_e2e(
@@ -525,8 +512,7 @@ impl Inner {
     fn dispatch_field_getter(
         &self,
         client: &Arc<Client>,
-        service_id: ServiceId,
-        accessors: FieldAccessors,
+        cached_value: Option<Payload>,
         token: u64,
         fire_and_forget: bool,
         payload: &Payload,
@@ -544,7 +530,7 @@ impl Inner {
                     Payload::new(),
                 )
             }
-        } else if let Some(val) = self.e2e.lock().get_field_value(service_id, accessors) {
+        } else if let Some(val) = cached_value {
             let resp = MethodResponse::response(ReturnCode::Ok, val);
             if let Some(rp) = reply_protection {
                 let p = rp.protect(resp);
@@ -586,32 +572,29 @@ impl Inner {
         }
     }
 
-    fn dispatch_invocation(self: &Arc<Self>, client: &Arc<Client>, inv: InvocationEvent) {
+    fn dispatch_invocation(self: &Arc<Self>, client: &Arc<Client>, mut inv: InvocationEvent) {
         // The data reader only admits work. User code runs on the
         // bounded business lane even when the callback could reply inline.
         let service_id = self.ident(&inv.service);
-        let (getter_accessors, setter_info) = {
-            let book = self.book.lock();
-            (
-                book.field_getters.get(&(service_id, inv.method)).copied(),
-                book.field_setters.get(&(service_id, inv.method)).copied(),
-            )
-        };
-        // Verify E2E inside the provider SDK before invoking any handler
-        // or reading the local E2E Field cache. Skip locking on non-E2E methods.
-        let payload = inv.payload.clone();
+        // Move `inv.payload` out without cloning; verify E2E outside `Book`
+        // (zero locks on non-E2E methods).
+        let raw_payload = std::mem::take(&mut inv.payload);
         let Some((payload, e2e, mut reply_protection)) =
-            self.verify_invocation_e2e(client, service_id, &inv, payload)
+            self.verify_invocation_e2e(client, service_id, &inv, raw_payload)
         else {
             return;
         };
-        // E2E Field Getter: reply directly from the provider SDK's pure
-        // business cache without requiring any user callback.
-        if let Some(accessors) = getter_accessors {
+        let pool = &self.pools.business;
+        // Single `Book` lock on the data reader covers Field Getter lookup,
+        // Field Setter / ordinary handler resolution, offer generation check,
+        // and callback admission.
+        let mut book = self.book.lock();
+        if let Some(accessors) = book.fields.getter_accessors(service_id, inv.method) {
+            let cached_value = book.fields.get_value(service_id, accessors);
+            drop(book);
             self.dispatch_field_getter(
                 client,
-                service_id,
-                accessors,
+                cached_value,
                 inv.token,
                 inv.fire_and_forget,
                 &payload,
@@ -619,56 +602,22 @@ impl Inner {
             );
             return;
         }
-        let field_commit = setter_info.map(
-            |(accessors, registration_id, binding_id, field_handle, notifier)| {
-                let is_e2e_field = [accessors.getter, accessors.setter, accessors.notifier]
-                    .into_iter()
-                    .flatten()
-                    .any(|id| self.e2e_configs.contains_key(&(service_id, id)));
-                Box::new(e2e::FieldReplyInfo {
-                    service: service_id,
-                    accessors,
-                    registration_id,
-                    binding_id,
-                    handle: field_handle,
-                    notifier,
-                    notifier_e2e: notifier
-                        .and_then(|n| self.e2e_configs.get(&(service_id, n)).cloned()),
-                    is_e2e_field,
-                })
-            },
-        );
-        if let (Some(rp), Some(info)) = (&mut reply_protection, &field_commit) {
-            rp.field = Some((**info).clone());
-        }
-        self.admit_or_reject_invocation(
-            client,
-            service_id,
-            inv,
-            payload,
-            e2e,
-            reply_protection,
-            field_commit,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn admit_or_reject_invocation(
-        self: &Arc<Self>,
-        client: &Arc<Client>,
-        service_id: ServiceId,
-        inv: InvocationEvent,
-        payload: Payload,
-        e2e: Option<super::E2eStatus>,
-        reply_protection: Option<Box<e2e::ReplyProtection>>,
-        field_commit: Option<Box<e2e::FieldReplyInfo>>,
-    ) {
-        let pool = &self.pools.business;
-        let mut book = self.book.lock();
-        let handler = book
-            .requests
-            .get(&(service_id, inv.method))
-            .map(|(_, handler)| handler.clone());
+        let (handler, setter_info) =
+            if let Some((accessors, registration_id, binding_id, field_handle, handler)) =
+                book.fields.setter_dispatch(service_id, inv.method)
+            {
+                (
+                    Some(handler),
+                    Some((accessors, registration_id, binding_id, field_handle)),
+                )
+            } else {
+                (
+                    book.requests
+                        .get(&(service_id, inv.method))
+                        .map(|(_, handler)| handler.clone()),
+                    None,
+                )
+            };
         // A request admitted under one Offer belongs to that Offer only.
         let offer_generation = book.admitted_offer_generation(service_id);
         let not_offered = offer_generation.is_none();
@@ -710,75 +659,95 @@ impl Inner {
                 },
             );
         drop(book);
-        if let Some((handler, offer_generation, reservation, budget, observation)) = admitted {
-            let reply_client = client.clone();
-            let control_timeout = self.control_timeout;
-            let owner = Arc::downgrade(self);
-            let e2e_owner = owner.clone();
-            let method = inv.method;
-            let token = inv.token;
-            let fire_and_forget = inv.fire_and_forget;
-            let timing_ns = inv.timing_ns;
-            let context = inv.context;
-            pool.enqueue(
-                Arc::as_ptr(&handler) as *const () as usize,
-                reservation,
-                move || {
-                    let response = ResponseSender {
-                        reply_protection,
-                        field_commit,
-                        e2e_owner: Some(e2e_owner),
-                        observation,
-                        timing: None,
-                        control_timeout,
-                        target: (!fire_and_forget).then_some(handlers::ReplyTarget::Centralized {
-                            client: reply_client,
-                            token,
-                        }),
-                        _handler: Some(handler.clone()),
-                        _budget: Some(budget),
-                    };
-                    // StopOffer, re-Offer or handler replacement while this
-                    // request waited in the queue closes its business entry.
-                    // The daemon has already failed the call; the late error
-                    // reply is only a local cleanup and cannot complete it twice.
-                    let admitted = owner.upgrade().is_some_and(|inner| {
-                        inner.book.lock().request_still_admitted(
-                            service_id,
-                            method,
-                            offer_generation,
-                            &handler,
-                        )
-                    });
-                    if !admitted {
-                        response.reject_not_ready();
-                        return;
-                    }
-                    let mut response = response;
-                    if let Some(o) = &response.observation {
-                        o.set(handlers::ActiveCallback::running());
-                    }
-                    response.timing = timing_ns.map(|sdk_received| someipx_ipc::ReplyTiming {
-                        sdk_received,
-                        callback_started: someipx_ipc::monotonic_ns(),
-                        ..Default::default()
-                    });
-                    handler(
-                        ApplicationRequest {
-                            e2e,
-                            response: None,
-                            context: *context,
-                            service: service_id,
-                            method,
-                            payload,
-                        },
-                        response,
-                    );
-                },
-            );
-        } else {
+        let Some((handler, offer_generation, reservation, budget, observation)) = admitted else {
             self.reject_unadmitted_invocation(client, &inv, not_offered, handler_missing);
+            return;
+        };
+        let field_commit =
+            setter_info.map(|(accessors, registration_id, binding_id, field_handle)| {
+                let is_e2e_field = [accessors.getter, accessors.setter, accessors.notifier]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| self.e2e_configs.contains_key(&(service_id, id)));
+                Box::new(e2e::FieldReplyInfo {
+                    service: service_id,
+                    accessors,
+                    registration_id,
+                    binding_id,
+                    handle: field_handle,
+                    notifier: accessors.notifier,
+                    notifier_e2e: accessors
+                        .notifier
+                        .and_then(|n| self.e2e_configs.get(&(service_id, n)).cloned()),
+                    is_e2e_field,
+                })
+            });
+        if let (Some(rp), Some(info)) = (&mut reply_protection, &field_commit) {
+            rp.field = Some((**info).clone());
         }
+        let reply_client = client.clone();
+        let control_timeout = self.control_timeout;
+        let owner = Arc::downgrade(self);
+        let e2e_owner = owner.clone();
+        let method = inv.method;
+        let token = inv.token;
+        let fire_and_forget = inv.fire_and_forget;
+        let timing_ns = inv.timing_ns;
+        let context = inv.context;
+        pool.enqueue(
+            Arc::as_ptr(&handler) as *const () as usize,
+            reservation,
+            move || {
+                let mut response = ResponseSender {
+                    reply_protection,
+                    field_commit,
+                    e2e_owner: Some(e2e_owner),
+                    observation,
+                    timing: None,
+                    control_timeout,
+                    target: (!fire_and_forget).then_some(handlers::ReplyTarget::Centralized {
+                        client: reply_client,
+                        token,
+                    }),
+                    _handler: Some(handler.clone()),
+                    _budget: Some(budget),
+                };
+                // Combine final admission check and `ActiveCallback::Running`
+                // transition into a single `Book` lock on the business worker.
+                let admitted = owner.upgrade().is_some_and(|inner| {
+                    let mut book = inner.book.lock();
+                    let ok =
+                        book.request_still_admitted(service_id, method, offer_generation, &handler);
+                    if ok
+                        && !fire_and_forget
+                        && let Some(slot) = book.active_callbacks.get_mut(&token)
+                    {
+                        *slot = handlers::ActiveCallback::running();
+                    }
+                    ok
+                });
+                if !admitted {
+                    response.reject_not_ready();
+                    return;
+                }
+                response.timing = timing_ns.map(|sdk_received| someipx_ipc::ReplyTiming {
+                    sdk_received,
+                    callback_started: someipx_ipc::monotonic_ns(),
+                    ..Default::default()
+                });
+                handler(
+                    ApplicationRequest {
+                        e2e,
+                        response: None,
+                        context: *context,
+                        service: service_id,
+                        method,
+                        payload,
+                    },
+                    response,
+                );
+            },
+        );
     }
 
     fn reject_unadmitted_invocation(
@@ -839,14 +808,14 @@ impl Inner {
 
     fn lookup_or_buffer_notification(
         self: &Arc<Self>,
-        service: ServiceKey,
+        service: &ServiceKey,
         event: u16,
         payload: &Payload,
         subscription: Option<u64>,
         wire_prefix: Option<[u8; 8]>,
     ) -> NotificationLookup {
         let mut book = self.book.lock();
-        if subscription.is_some_and(|h| book.retired_subscriptions.contains(&h)) {
+        if subscription.is_some_and(|h| book.retired_subscriptions.contains(h)) {
             return NotificationLookup::Ignore;
         }
         if let Some(handle) = subscription
@@ -876,7 +845,7 @@ impl Inner {
                 .entry(handle)
                 .or_default()
                 .push(Event::Notification {
-                    service,
+                    service: service.clone(),
                     event,
                     payload: payload.clone(),
                     subscription,
@@ -909,13 +878,7 @@ impl Inner {
         wire_prefix: Option<[u8; 8]>,
     ) {
         let NotificationLookup::Ready(handler, work, service_id) = self
-            .lookup_or_buffer_notification(
-                service.clone(),
-                event,
-                &payload,
-                subscription,
-                wire_prefix,
-            )
+            .lookup_or_buffer_notification(&service, event, &payload, subscription, wire_prefix)
         else {
             return;
         };

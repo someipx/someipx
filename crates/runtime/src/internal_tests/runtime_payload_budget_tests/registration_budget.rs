@@ -148,98 +148,15 @@ fn exhausted_response_data_queue_returns_terminal_resource_error_on_control_lane
 }
 
 #[test]
-fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
-    use someipx_protocol::id::DomainServiceKey;
-    use someipx_protocol::service::{AccessTokenState, FieldSpec, RegistrationKind};
-    use std::collections::{BTreeMap, BTreeSet};
+fn a1_registration_count_limit_overlap_and_field_rollback() {
+    use someipx_protocol::service::FieldSpec;
 
-    // Independent oracle: compute expected shard registry_lease.used() directly from live
-    // `ServiceRegistry::registrations` without calling production billing helpers.
-    let independent_registry_used = |rt: &Runtime, shard_idx: usize| -> usize {
-        let shard = rt.test_shard(shard_idx);
-        let mut handle_sum = 0usize;
-        let mut local_demands: BTreeMap<DomainServiceKey, BTreeSet<u16>> = BTreeMap::new();
-        for (&handle, reg) in shard.registry.registrations() {
-            let base = std::mem::size_of::<crate::shard::HandleMeta>()
-                + std::mem::size_of::<RegistrationKind>()
-                + 128;
-            let dyn_bytes = match &reg.kind {
-                RegistrationKind::Find(q) => q.domain.capacity(),
-                RegistrationKind::Provide(s) => s.domain.capacity() + s.domain.len(),
-                RegistrationKind::Use(s) => {
-                    let extra = if shard.registry.access_token(handle).is_some() {
-                        std::mem::size_of::<AccessTokenState>() + s.domain.len()
-                    } else {
-                        0
-                    };
-                    s.domain.capacity() + extra
-                }
-                RegistrationKind::Method { service, .. }
-                | RegistrationKind::Event { service, .. } => {
-                    service.domain.capacity() + service.domain.len()
-                }
-                RegistrationKind::Field { service, spec, .. } => {
-                    let copies = 1
-                        + usize::from(spec.getter.is_some())
-                        + usize::from(spec.setter.is_some())
-                        + usize::from(spec.notifier.is_some());
-                    service.domain.capacity() + copies * service.domain.len()
-                }
-                RegistrationKind::Subscribe {
-                    service,
-                    events,
-                    groups,
-                    ..
-                } => {
-                    if shard
-                        .handle_meta
-                        .get(&handle.raw())
-                        .is_some_and(|m| m.owner.role == crate::global::AppRole::Local)
-                        && !groups.is_empty()
-                    {
-                        local_demands
-                            .entry(service.clone())
-                            .or_default()
-                            .extend(groups.iter().copied());
-                    }
-                    service.domain.capacity()
-                        + events.len() * std::mem::size_of::<u16>()
-                        + groups.len() * 16
-                }
-            };
-            handle_sum += base + dyn_bytes;
-        }
-        let demand_bytes: usize = local_demands
-            .iter()
-            .map(|(svc, gs)| {
-                (std::mem::size_of::<DomainServiceKey>() + 64) + svc.domain.len() + gs.len() * 64
-            })
-            .sum();
-        handle_sum + demand_bytes
-    };
-
-    let assert_registry_matches = |rt: &Runtime, shard_idx: usize| {
-        let actual = rt.test_shard(shard_idx).registry_lease.used();
-        let expected = independent_registry_used(rt, shard_idx);
-        assert_eq!(actual, expected);
-    };
-
-    // 1. Checked arithmetic overflow rejects cleanly without wrapping.
-    assert!(crate::registry::checked_group_demand_bytes_for_counts(usize::MAX, 1, 1).is_none());
-    assert!(crate::registry::checked_group_demand_bytes_for_counts(1, usize::MAX, 1).is_none());
-    assert!(crate::registry::checked_group_demand_bytes_for_counts(1, 0, usize::MAX).is_none());
-
-    // 2. Same content with different input reserved capacities + long 128-byte domain:
-    //    - Via Command::*, `to_proto_service` clones exact `len()`, so spare input capacity is NOT retained.
-    //    - Via direct `alloc_kind` moving `RegistrationKind`, retained capacity IS billed and released symmetrically.
+    // 1. Exact registration count accounting across method/event/provide/access-token
+    //    handles, idempotent duplicate Release, and idempotent disconnect.
     let rt = Runtime::new(1);
     let (tx, _rx) = runtime_channel(64);
     let app = rt.attach("cap-test".into(), tx).unwrap();
-
     let exact_dom = "d".repeat(128);
-    let mut padded_dom = String::with_capacity(1024);
-    padded_dom.push_str(&exact_dom);
-    assert!(padded_dom.capacity() >= 1024);
 
     let Reply::Handle { handle: m1 } = rt
         .execute(
@@ -260,8 +177,7 @@ fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
     else {
         panic!()
     };
-    let used_exact = rt.test_sole_shard().registry_lease.used();
-    assert_registry_matches(&rt, 0);
+    assert_eq!(rt.global.registrations_used(), 1);
 
     let Reply::Handle { handle: m2 } = rt
         .execute(
@@ -269,7 +185,7 @@ fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
             2,
             Command::RegisterMethod {
                 service: ServiceKey {
-                    domain: padded_dom,
+                    domain: exact_dom.clone(),
                     service_id: 0x100,
                     instance_id: 1,
                     major: 1,
@@ -282,36 +198,8 @@ fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
     else {
         panic!()
     };
-    let used_both = rt.test_sole_shard().registry_lease.used();
-    assert_registry_matches(&rt, 0);
-    assert_eq!(
-        used_both - used_exact,
-        used_exact,
-        "Command::RegisterMethod clones exact domain len; spare input capacity must not inflate stored handle"
-    );
+    assert_eq!(rt.global.registrations_used(), 2);
 
-    // Direct alloc_kind carrying spare capacity inside `RegistrationKind` retains and bills actual capacity.
-    let mut retained_padded = String::with_capacity(512);
-    retained_padded.push_str("short");
-    let retained_cap = retained_padded.capacity();
-    let Reply::Handle { handle: direct_h } = rt
-        .alloc_kind(
-            app.id,
-            RegistrationKind::Event {
-                service: DomainServiceKey::new(retained_padded, 0x100, 1, 1),
-                event: 0x8001,
-            },
-            None,
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    let direct_delta = rt.test_sole_shard().registry_lease.used() - used_both;
-    assert_registry_matches(&rt, 0);
-    assert!(direct_delta >= retained_cap + "short".len());
-
-    // AcquireService accounts AccessTokenState + extra domain copy.
     let _ = rt
         .execute(
             app.id,
@@ -326,8 +214,8 @@ fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
             },
         )
         .unwrap();
-    let before_tok = rt.test_sole_shard().registry_lease.used();
-    assert_registry_matches(&rt, 0);
+    assert_eq!(rt.global.registrations_used(), 3);
+
     let Reply::Handle { handle: tok_h } = rt
         .execute(
             app.id,
@@ -347,11 +235,9 @@ fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
     else {
         panic!()
     };
-    let tok_delta = rt.test_sole_shard().registry_lease.used() - before_tok;
-    assert_registry_matches(&rt, 0);
-    assert!(tok_delta > std::mem::size_of::<AccessTokenState>() + 2 * 128);
+    assert_eq!(rt.global.registrations_used(), 4);
 
-    // Duplicate Release is idempotent and never double-releases.
+    // Duplicate Release is idempotent and never double-decrements registration count.
     rt.execute(app.id, 5, Command::Release { handle: tok_h })
         .unwrap();
     assert_eq!(
@@ -360,36 +246,46 @@ fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
             .code,
         ErrorCode::AlreadyReleased
     );
-    assert_eq!(rt.test_sole_shard().registry_lease.used(), before_tok);
-    rt.execute(app.id, 7, Command::Release { handle: direct_h })
+    assert_eq!(rt.global.registrations_used(), 3);
+    rt.execute(app.id, 7, Command::Release { handle: m1 })
         .unwrap();
-    rt.execute(app.id, 8, Command::Release { handle: m1 })
+    rt.execute(app.id, 8, Command::Release { handle: m2 })
         .unwrap();
-    rt.execute(app.id, 9, Command::Release { handle: m2 })
-        .unwrap();
+    assert_eq!(rt.global.registrations_used(), 1);
     rt.disconnect(&app);
     // Duplicate disconnect is idempotent.
     rt.disconnect(&app);
-    assert_eq!(rt.test_sole_shard().registry_lease.used(), 0);
-    assert_eq!(rt.global.registry_quota.leased(), 0);
+    assert_eq!(rt.global.registrations_used(), 0);
+    assert!(rt.test_sole_shard().registry.registrations().is_empty());
 
-    // 3. RegisterField multi-pool rollback: session_quota.memory succeeds, registry_quota fails ->
+    // 2. RegisterField multi-pool rollback: session_quota.memory succeeds, max_registrations fails ->
     //    session_quota.memory must roll back to 0!
     let tiny_reg = Runtime::with_config(
         2,
         RuntimeConfig {
-            registry_quota_bytes: 64,
-            quota_chunk_bytes: 64,
+            max_registrations: 1,
             max_session_memory_bytes: 4096,
             ..Default::default()
         },
     );
     let (ftx, _frx) = runtime_channel(16);
     let fapp = tiny_reg.attach("field-fail".into(), ftx).unwrap();
-    let err = tiny_reg
+    // Occupy the sole registration slot first.
+    tiny_reg
         .execute(
             fapp.id,
             1,
+            Command::RegisterMethod {
+                service: service(),
+                method: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(tiny_reg.global.registrations_used(), 1);
+    let err = tiny_reg
+        .execute(
+            fapp.id,
+            2,
             Command::RegisterField {
                 service: service(),
                 field: 1,
@@ -402,16 +298,17 @@ fn a1_registration_independent_oracle_capacity_variants_overlap_and_rollback() {
         )
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ResourceExhausted);
-    assert_eq!(err.resource_cause, Some(ResourceCause::SingleItemTooLarge));
+    assert_eq!(err.resource_cause, Some(ResourceCause::ItemsExhausted));
     assert_eq!(
         fapp.0.session_quota.memory_used(),
         0,
-        "retained Field payload must roll back when registry_quota rejects handle allocation"
+        "retained Field payload must roll back when max_registrations rejects handle allocation"
     );
-    assert_eq!(tiny_reg.global.registry_quota.leased(), 0);
+    assert_eq!(tiny_reg.global.registrations_used(), 1);
     tiny_reg.disconnect(&fapp);
+    assert_eq!(tiny_reg.global.registrations_used(), 0);
 
-    // 4. Overlapping subscriptions: S1={G1, G2}, S2={G2, G3}.
+    // 3. Overlapping subscriptions: S1={G1, G2}, S2={G2, G3}.
     //    S1 exits -> S1 handle + G1 freed, G2 + G3 stay; S2 exits -> G2 + G3 + service freed to 0.
     let iface = if cfg!(target_os = "macos") {
         "lo0"
@@ -470,7 +367,7 @@ groups=[2, 3]
     else {
         panic!()
     };
-    assert_registry_matches(&rt_ov, 0);
+    assert_eq!(rt_ov.global.registrations_used(), 1);
     let periods_after_s1 = rt_ov.service_group_demand_periods(&ov_svc);
     assert_eq!(
         periods_after_s1.keys().copied().collect::<Vec<_>>(),
@@ -491,7 +388,7 @@ groups=[2, 3]
     else {
         panic!()
     };
-    assert_registry_matches(&rt_ov, 0);
+    assert_eq!(rt_ov.global.registrations_used(), 2);
     let periods_both = rt_ov.service_group_demand_periods(&ov_svc);
     assert_eq!(
         periods_both.keys().copied().collect::<Vec<_>>(),
@@ -503,7 +400,7 @@ groups=[2, 3]
     rt_ov
         .execute(s1.id, 2, Command::Release { handle: h1 })
         .unwrap();
-    assert_registry_matches(&rt_ov, 0);
+    assert_eq!(rt_ov.global.registrations_used(), 1);
     let periods_after_h1_exit = rt_ov.service_group_demand_periods(&ov_svc);
     assert_eq!(
         periods_after_h1_exit.keys().copied().collect::<Vec<_>>(),
@@ -515,11 +412,9 @@ groups=[2, 3]
     rt_ov
         .execute(s2.id, 2, Command::Release { handle: h2 })
         .unwrap();
-    assert_eq!(rt_ov.test_sole_shard().registry_lease.used(), 0);
-    assert_eq!(rt_ov.global.registry_quota.leased(), 0);
+    assert_eq!(rt_ov.global.registrations_used(), 0);
     assert!(rt_ov.service_group_demand_periods(&ov_svc).is_empty());
 
-    // Confirm FieldSpec secondary copies are checked in independent oracle.
     let _ = FieldSpec {
         getter: Some(1),
         setter: Some(2),

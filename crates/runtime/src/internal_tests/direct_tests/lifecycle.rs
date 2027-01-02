@@ -580,18 +580,8 @@ fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
             .count()
             == 1
     );
-    {
-        let mut attachments = Vec::new();
-        r.test_sole_shard().maybe_propose_direct_for_token(
-            &r.global,
-            &caller.0,
-            token,
-            &service,
-            0,
-            &mut attachments,
-        );
-        assert!(attachments.is_empty());
-    }
+    r.test_sole_shard()
+        .maybe_propose_direct_for_token(&r.global, &caller.0, token, &service, 0);
     assert!(r.test_sole_shard().direct.grant_count() == 0);
 
     // Bringing the domain back online does not re-propose for a stale token incarnation
@@ -615,7 +605,7 @@ fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
     )
     .unwrap()
     .unwrap();
-    assert!(r.maybe_propose_direct_for_service(&service).is_empty());
+    r.maybe_propose_direct_for_service(&service);
     assert!(r.test_sole_shard().direct.grant_count() == 0);
 
     // A newly acquired token matching the new incarnation is eligible again once online.
@@ -633,10 +623,7 @@ fn offline_domain_revokes_and_suppresses_and_stale_epoch_tokens_are_skipped() {
     else {
         panic!("expected fresh token")
     };
-    for plan in r.maybe_propose_direct_for_service(&service) {
-        let pair = plan.socket_pair();
-        r.finish_direct_attachment(plan, pair);
-    }
+    r.maybe_propose_direct_for_service(&service);
     assert_eq!(r.test_sole_shard().direct.grant_count(), 1);
 }
 
@@ -646,7 +633,7 @@ fn direct_attach_holds_fds_until_ack_or_expiry() {
     let _ = drain_events(&mut prx);
     let _ = drain_events(&mut crx);
 
-    let (first_key, first_gen) = {
+    let first_key = {
         let shard = r.test_sole_shard();
         shard
             .direct
@@ -657,14 +644,14 @@ fn direct_attach_holds_fds_until_ack_or_expiry() {
                     .get(&k)
                     .is_some_and(|ep| ep.provider_fd.is_some() && ep.caller_fd.is_some())
             })
-            .map(|(&k, g)| (from_proto_grant_key(k), g.generation))
+            .map(|(&k, _)| from_proto_grant_key(k))
             .expect("channel-opening grant holds both socketpair fds")
     };
     let proto_first_key = to_proto_grant_key(first_key);
 
     // Wrong app cannot clear either fd.
     r.test_sole_shard()
-        .handle_direct_attach_ack(99999, first_key, first_gen);
+        .handle_direct_attach_ack(&r.global, 99999, first_key);
     {
         let shard = r.test_sole_shard();
         let ep = shard.direct_endpoints.get(&proto_first_key).unwrap();
@@ -674,7 +661,7 @@ fn direct_attach_holds_fds_until_ack_or_expiry() {
 
     // Provider ack clears only provider_fd; caller ack clears caller_fd.
     r.test_sole_shard()
-        .handle_direct_attach_ack(provider.id, first_key, first_gen);
+        .handle_direct_attach_ack(&r.global, provider.id, first_key);
     {
         let shard = r.test_sole_shard();
         let ep = shard.direct_endpoints.get(&proto_first_key).unwrap();
@@ -683,7 +670,7 @@ fn direct_attach_holds_fds_until_ack_or_expiry() {
     }
 
     r.test_sole_shard()
-        .handle_direct_attach_ack(caller.id, first_key, first_gen);
+        .handle_direct_attach_ack(&r.global, caller.id, first_key);
     {
         let shard = r.test_sole_shard();
         let ep = shard.direct_endpoints.get(&proto_first_key).unwrap();
@@ -722,4 +709,131 @@ fn direct_attach_holds_fds_until_ack_or_expiry() {
         assert_eq!(shard.direct.unacked_fd_count(), 0);
         assert_eq!(shard.direct.grant_count(), grant_count_before);
     }
+}
+
+#[test]
+fn direct_event_fanout_tracks_acked_direct_vs_centralized_and_sd() {
+    let (r, provider, mut prx, caller, mut crx, _, token) = setup_direct_runtime();
+    let service = sample_service();
+    let _ = drain_events(&mut prx);
+    let _ = drain_events(&mut crx);
+
+    r.execute(
+        provider.id,
+        10,
+        Command::RegisterEvent {
+            service: service.clone(),
+            event: 0x8001,
+        },
+    )
+    .unwrap();
+    let Reply::Handle { handle: _sub } = r
+        .execute(
+            caller.id,
+            10,
+            Command::SubscribeWithToken {
+                handle: token,
+                events: vec![0x8001],
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected subscription handle");
+    };
+
+    let ev_grant = drain_events(&mut prx)
+        .into_iter()
+        .find_map(|e| match e {
+            Event::DirectAttach { grant, .. } if grant.subscription.is_some() => Some(grant.key),
+            _ => None,
+        })
+        .expect("provider receives event DirectAttach");
+
+    // Before provider acknowledges attachment, DirectEventFanout(false) must NOT be sent.
+    assert!(
+        drain_events(&mut prx)
+            .iter()
+            .all(|e| !matches!(e, Event::DirectEventFanout { .. }))
+    );
+
+    // Provider ACK transitions has_non_direct -> false when only direct subscribers exist.
+    r.execute(provider.id, 11, Command::DirectAttachAck { key: ev_grant })
+        .unwrap();
+    assert!(drain_events(&mut prx).iter().any(|e| matches!(
+        e,
+        Event::DirectEventFanout {
+            event: 0x8001,
+            has_non_direct: false,
+            ..
+        }
+    )));
+
+    // Adding a centralized-only subscriber (unscoped Subscribe) flips has_non_direct -> true.
+    let (c2tx, _c2rx) = crate::runtime_channel(32);
+    let central = r
+        .attach_configured("central".into(), c2tx, &consumer_config("local"))
+        .unwrap();
+    let Reply::Handle {
+        handle: central_sub,
+    } = r
+        .execute(
+            central.id,
+            1,
+            Command::Subscribe {
+                service: service.clone(),
+                events: vec![0x8001],
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected central sub");
+    };
+    assert!(drain_events(&mut prx).iter().any(|e| matches!(
+        e,
+        Event::DirectEventFanout {
+            event: 0x8001,
+            has_non_direct: true,
+            ..
+        }
+    )));
+
+    // Releasing the centralized subscriber flips has_non_direct back -> false.
+    r.execute(
+        central.id,
+        2,
+        Command::Release {
+            handle: central_sub,
+        },
+    )
+    .unwrap();
+    assert!(drain_events(&mut prx).iter().any(|e| matches!(
+        e,
+        Event::DirectEventFanout {
+            event: 0x8001,
+            has_non_direct: false,
+            ..
+        }
+    )));
+
+    // Activating SD on the domain flips has_non_direct -> true; deactivating flips -> false.
+    r.set_sd_domain_active(&service.domain, true);
+    assert!(drain_events(&mut prx).iter().any(|e| matches!(
+        e,
+        Event::DirectEventFanout {
+            event: 0x8001,
+            has_non_direct: true,
+            ..
+        }
+    )));
+    r.set_sd_domain_active(&service.domain, false);
+    assert!(drain_events(&mut prx).iter().any(|e| matches!(
+        e,
+        Event::DirectEventFanout {
+            event: 0x8001,
+            has_non_direct: false,
+            ..
+        }
+    )));
 }

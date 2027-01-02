@@ -1,11 +1,12 @@
 //! Reactor-driven TLS; no blocking socket waits and no blocking-pool adapters.
 use openssl::ssl::{self, ErrorCode, ShutdownResult, Ssl, SslAcceptor, SslContext, SslRef};
 use std::{
+    cell::RefCell,
     future,
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    rc::Rc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -236,101 +237,16 @@ impl TlsStream {
     }
 }
 
-impl AsyncRead for TlsStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        with_stream_context(&mut self.0, cx, |s| {
-            loop {
-                unsafe { openssl_sys::ERR_clear_error() };
-                // SAFETY: `ssl_read_uninit` does not de-initialize `buf` and initializes `0..n`.
-                match s.ssl_read_uninit(unsafe { buf.unfilled_mut() }) {
-                    Ok(n) => {
-                        unsafe { buf.assume_init(n) };
-                        buf.advance(n);
-                        return Poll::Ready(Ok(()));
-                    }
-                    Err(ref e)
-                        if e.code() == ErrorCode::ZERO_RETURN
-                            || (e.code() == ErrorCode::SYSCALL && e.io_error().is_none()) =>
-                    {
-                        return Poll::Ready(Ok(()));
-                    }
-                    Err(ref e) if e.code() == ErrorCode::WANT_READ && e.io_error().is_none() => {}
-                    Err(ref e)
-                        if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) =>
-                    {
-                        return Poll::Pending;
-                    }
-                    Err(e) => return Poll::Ready(Err(ssl_to_io_error(e))),
-                }
-            }
-        })
-        .0
-    }
-}
-
-impl AsyncWrite for TlsStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        with_stream_context(&mut self.0, cx, |s| {
-            loop {
-                unsafe { openssl_sys::ERR_clear_error() };
-                match s.ssl_write(buf) {
-                    Ok(n) => return Poll::Ready(Ok(n)),
-                    Err(ref e) if e.code() == ErrorCode::WANT_READ && e.io_error().is_none() => {}
-                    Err(ref e)
-                        if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) =>
-                    {
-                        return Poll::Pending;
-                    }
-                    Err(e) => return Poll::Ready(Err(ssl_to_io_error(e))),
-                }
-            }
-        })
-        .0
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        with_stream_context(&mut self.0, cx, |s| match s.flush() {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
-            Err(e) => Poll::Ready(Err(e)),
-        })
-        .0
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let res = with_stream_context(&mut self.0, cx, |s| s.shutdown()).0;
-        match res {
-            Ok(ShutdownResult::Sent | ShutdownResult::Received) => {}
-            Err(ref e)
-                if e.code() == ErrorCode::ZERO_RETURN
-                    || (e.code() == ErrorCode::SYSCALL && e.io_error().is_none()) => {}
-            Err(ref e) if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) => {
-                return Poll::Pending;
-            }
-            Err(e) => return Poll::Ready(Err(ssl_to_io_error(e))),
-        }
-        Pin::new(&mut self.0.get_mut().stream).poll_shutdown(cx)
-    }
-}
-
 struct SharedTls<G> {
     // Field order matters: `ssl` drops before `_guard` so any `ClientId` lease
     // outlives the underlying TCP socket and TLS state.
     ssl: ssl::SslStream<AsyncBio>,
+    /// Reusable plaintext coalescing buffer for `poll_write_vectored`, capped
+    /// at `MAX_TLS_PLAIN_CHUNK` so multiple `IoSlice`s encrypt into one record.
+    plain_staging: Vec<u8>,
     /// Plaintext byte count already encrypted into `AsyncBio.outbound` by the
-    /// current `poll_write` operation and waiting for `outbound` to finish
-    /// flushing to `TcpStream`.
+    /// current `poll_write` / `poll_write_vectored` operation and waiting for
+    /// `outbound` to finish flushing to `TcpStream`.
     pending_accepted: usize,
     /// Set only if `SSL_write_ex` yielded `WANT_READ` (rare post-handshake read).
     write_waiting_on_read: bool,
@@ -341,14 +257,15 @@ struct SharedTls<G> {
 }
 
 pub struct TlsReadHalf<G = ()> {
-    shared: Arc<Mutex<SharedTls<G>>>,
+    shared: Rc<RefCell<SharedTls<G>>>,
 }
 
 pub struct TlsWriteHalf<G = ()> {
-    shared: Arc<Mutex<SharedTls<G>>>,
+    shared: Rc<RefCell<SharedTls<G>>>,
 }
 
-/// Split an established `TlsStream` into concurrent reader and writer halves.
+/// Split an established `TlsStream` into concurrent reader and writer halves
+/// sharing a single-reactor-thread `Rc<RefCell<_>>`.
 ///
 /// Outbound TLS records are encrypted atomically one `<= 16 KiB` record at a
 /// time into `AsyncBio.outbound` and flushed directly to `TcpStream`, so
@@ -357,8 +274,9 @@ pub struct TlsWriteHalf<G = ()> {
 /// and full-duplex TCP socket-buffer deadlocks under saturation.
 pub fn split_tls<G>(mut stream: TlsStream, guard: G) -> (TlsReadHalf<G>, TlsWriteHalf<G>) {
     stream.0.get_mut().buffer_writes = true;
-    let shared = Arc::new(Mutex::new(SharedTls {
+    let shared = Rc::new(RefCell::new(SharedTls {
         ssl: stream.0,
+        plain_staging: Vec::new(),
         pending_accepted: 0,
         write_waiting_on_read: false,
         shutdown_sent: false,
@@ -368,7 +286,7 @@ pub fn split_tls<G>(mut stream: TlsStream, guard: G) -> (TlsReadHalf<G>, TlsWrit
     }));
     (
         TlsReadHalf {
-            shared: Arc::clone(&shared),
+            shared: Rc::clone(&shared),
         },
         TlsWriteHalf { shared },
     )
@@ -376,12 +294,7 @@ pub fn split_tls<G>(mut stream: TlsStream, guard: G) -> (TlsReadHalf<G>, TlsWrit
 
 impl<G> Drop for TlsReadHalf<G> {
     fn drop(&mut self) {
-        let wake = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writer_waker
-            .take();
+        let wake = self.shared.borrow_mut().writer_waker.take();
         if let Some(waker) = wake {
             waker.wake();
         }
@@ -391,7 +304,7 @@ impl<G> Drop for TlsReadHalf<G> {
 impl<G> Drop for TlsWriteHalf<G> {
     fn drop(&mut self) {
         let wake = {
-            let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.shared.borrow_mut();
             state.write_waiting_on_read = false;
             state.reader_waker.take()
         };
@@ -407,7 +320,7 @@ impl<G> AsyncRead for TlsReadHalf<G> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.borrow_mut();
         if state.write_waiting_on_read {
             state.reader_waker = Some(cx.waker().clone());
             return Poll::Pending;
@@ -473,18 +386,34 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
+        self.poll_write_vectored(cx, &[IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut non_empty = bufs.iter().map(|s| &**s).filter(|s| !s.is_empty());
+        let Some(first) = non_empty.next() else {
+            return Poll::Ready(Ok(0));
+        };
+        let second = non_empty.next();
+
+        let mut state_guard = self.shared.borrow_mut();
+        let mut wake_reader = None;
+        let outcome = loop {
+            let state = &mut *state_guard;
             if state.ssl.get_ref().has_pending_outbound() {
                 match state.ssl.get_mut().poll_flush_outbound(cx) {
                     Poll::Pending => {
                         state.writer_waker = Some(cx.waker().clone());
-                        return Poll::Pending;
+                        break Poll::Pending;
                     }
                     Poll::Ready(Err(e)) => {
                         state.pending_accepted = 0;
                         state.writer_waker = None;
-                        return Poll::Ready(Err(e));
+                        break Poll::Ready(Err(e));
                     }
                     Poll::Ready(Ok(())) => {}
                 }
@@ -492,11 +421,45 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
             if state.pending_accepted > 0 {
                 let accepted = std::mem::replace(&mut state.pending_accepted, 0);
                 state.writer_waker = None;
-                return Poll::Ready(Ok(accepted));
+                break Poll::Ready(Ok(accepted));
             }
 
-            let chunk = &buf[..buf.len().min(MAX_TLS_PLAIN_CHUNK)];
-            let (outcome, polled_read, _) = with_stream_context(&mut state.ssl, cx, |s| {
+            // Zero-copy when a single non-empty slice or a full-record first slice
+            // is provided; otherwise coalesce consecutive slices up to one TLS
+            // record into `plain_staging` so header+payload share a single record.
+            let chunk: &[u8] = match second {
+                None => &first[..first.len().min(MAX_TLS_PLAIN_CHUNK)],
+                Some(_) if first.len() >= MAX_TLS_PLAIN_CHUNK => &first[..MAX_TLS_PLAIN_CHUNK],
+                Some(second_slice) => {
+                    let mut target = first
+                        .len()
+                        .saturating_add(second_slice.len())
+                        .min(MAX_TLS_PLAIN_CHUNK);
+                    if target < MAX_TLS_PLAIN_CHUNK {
+                        for slice in non_empty.clone() {
+                            target = target.saturating_add(slice.len()).min(MAX_TLS_PLAIN_CHUNK);
+                            if target == MAX_TLS_PLAIN_CHUNK {
+                                break;
+                            }
+                        }
+                    }
+                    state.plain_staging.clear();
+                    state.plain_staging.reserve(target);
+                    state.plain_staging.extend_from_slice(first);
+                    let mut remaining = MAX_TLS_PLAIN_CHUNK - first.len();
+                    for slice in std::iter::once(second_slice).chain(non_empty.clone()) {
+                        let take = slice.len().min(remaining);
+                        state.plain_staging.extend_from_slice(&slice[..take]);
+                        remaining -= take;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    &state.plain_staging
+                }
+            };
+
+            let (write_res, polled_read, _) = with_stream_context(&mut state.ssl, cx, |s| {
                 loop {
                     unsafe { openssl_sys::ERR_clear_error() };
                     match s.ssl_write(chunk) {
@@ -513,15 +476,13 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
                 }
             });
 
-            match outcome {
+            match write_res {
                 Poll::Ready(Ok(n)) => {
                     let was_waiting_read =
                         std::mem::replace(&mut state.write_waiting_on_read, false);
                     state.pending_accepted = n;
-                    if (was_waiting_read || polled_read)
-                        && let Some(waker) = state.reader_waker.take()
-                    {
-                        waker.wake();
+                    if was_waiting_read || polled_read {
+                        wake_reader = state.reader_waker.take().or(wake_reader);
                     }
                     // Loop to immediately flush `outbound` to `TcpStream` before returning `Ok(n)`.
                 }
@@ -529,28 +490,31 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
                     let was_waiting_read =
                         std::mem::replace(&mut state.write_waiting_on_read, false);
                     state.writer_waker = None;
-                    let wake_reader = if was_waiting_read || polled_read {
-                        state.reader_waker.take()
-                    } else {
-                        None
-                    };
-                    drop(state);
-                    if let Some(waker) = wake_reader {
-                        waker.wake();
+                    if was_waiting_read || polled_read {
+                        wake_reader = state.reader_waker.take().or(wake_reader);
                     }
-                    return Poll::Ready(Err(e));
+                    break Poll::Ready(Err(e));
                 }
                 Poll::Pending => {
                     state.write_waiting_on_read = true;
                     state.writer_waker = Some(cx.waker().clone());
-                    return Poll::Pending;
+                    break Poll::Pending;
                 }
             }
+        };
+        drop(state_guard);
+        if let Some(waker) = wake_reader {
+            waker.wake();
         }
+        outcome
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.borrow_mut();
         match state.ssl.get_mut().poll_flush_outbound(cx) {
             Poll::Pending => {
                 state.writer_waker = Some(cx.waker().clone());
@@ -564,7 +528,8 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.borrow_mut();
+        let mut wake_reader = None;
         if state.ssl.get_ref().has_pending_outbound() {
             match state.ssl.get_mut().poll_flush_outbound(cx) {
                 Poll::Pending => {
@@ -601,11 +566,9 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
                 }
                 Err(e) => {
                     state.write_waiting_on_read = false;
-                    let wake_reader = if polled_read {
-                        state.reader_waker.take()
-                    } else {
-                        None
-                    };
+                    if polled_read {
+                        wake_reader = state.reader_waker.take();
+                    }
                     drop(state);
                     if let Some(waker) = wake_reader {
                         waker.wake();
@@ -614,22 +577,37 @@ impl<G> AsyncWrite for TlsWriteHalf<G> {
                 }
             }
             state.write_waiting_on_read = false;
-            if polled_read && let Some(waker) = state.reader_waker.take() {
-                waker.wake();
+            if polled_read {
+                wake_reader = state.reader_waker.take();
             }
             if state.ssl.get_ref().has_pending_outbound() {
                 match state.ssl.get_mut().poll_flush_outbound(cx) {
                     Poll::Pending => {
                         state.writer_waker = Some(cx.waker().clone());
+                        drop(state);
+                        if let Some(waker) = wake_reader {
+                            waker.wake();
+                        }
                         return Poll::Pending;
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Err(e)) => {
+                        drop(state);
+                        if let Some(waker) = wake_reader {
+                            waker.wake();
+                        }
+                        return Poll::Ready(Err(e));
+                    }
                     Poll::Ready(Ok(())) => {}
                 }
             }
         }
         state.writer_waker = None;
-        Pin::new(&mut state.ssl.get_mut().stream).poll_shutdown(cx)
+        let res = Pin::new(&mut state.ssl.get_mut().stream).poll_shutdown(cx);
+        drop(state);
+        if let Some(waker) = wake_reader {
+            waker.wake();
+        }
+        res
     }
 }
 
@@ -694,10 +672,7 @@ pub async fn tls_accept(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        security::tls_acceptor,
-        security_material::{IdentityMaterial, TrustMaterial},
-    };
+    use crate::security_material::{IdentityMaterial, TrustMaterial, tls_acceptor};
     use foreign_types::ForeignType;
     use openssl::{
         asn1::Asn1Time,
@@ -846,6 +821,163 @@ mod tests {
                 b.unwrap();
                 c.unwrap();
                 d.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn split_tls_write_vectored_coalesces_and_preserves_exact_byte_accounting() {
+        let iface = if cfg!(target_os = "macos") {
+            "lo0"
+        } else if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            return;
+        };
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("localhost")
+            .ip("127.0.0.1")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert_pem = builder.build().to_pem().unwrap();
+        let key_pem = key.private_key_to_pem_pkcs8().unwrap();
+
+        let trust = TrustMaterial::from_pem(&cert_pem, None).unwrap();
+        let id = IdentityMaterial::from_pem(&cert_pem, &key_pem).unwrap();
+        let client_ctx = client_context(&trust, Some(&id)).unwrap();
+        let server_ctx = tls_acceptor(&id, None).unwrap();
+
+        let small_tuning = SocketTuning::new(
+            SocketBufferSizes {
+                receive: Some(4096),
+                send: Some(4096),
+            },
+            SocketQos::default(),
+        );
+        let raw_listener =
+            crate::bind_domain_tcp("127.0.0.1:0".parse().unwrap(), iface, small_tuning).unwrap();
+        raw_listener.set_nonblocking(true).unwrap();
+        let addr = raw_listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(raw_listener).unwrap();
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let server_accept = async {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    tls_accept(&server_ctx, sock, small_tuning, Duration::from_secs(3))
+                        .await
+                        .unwrap()
+                };
+                let client_connect = tls_connect_bound_with_context(
+                    "127.0.0.1:0".parse().unwrap(),
+                    iface,
+                    small_tuning,
+                    addr,
+                    "localhost",
+                    &client_ctx,
+                    Duration::from_secs(3),
+                );
+                let (s_tls, c_tls) = tokio::join!(server_accept, client_connect);
+                let (_c_rd, mut c_wr) = split_tls(c_tls.unwrap(), ());
+                let (mut s_rd, _s_wr) = split_tls(s_tls, ());
+
+                assert!(c_wr.is_write_vectored());
+                // Empty slices return 0 without staging.
+                assert_eq!(c_wr.write_vectored(&[]).await.unwrap(), 0);
+                assert_eq!(
+                    c_wr.write_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])])
+                        .await
+                        .unwrap(),
+                    0
+                );
+
+                // Build a deterministic stream exercising:
+                // 1) coalesced header + payload with interspersed empty slices (< 16 KiB)
+                // 2) coalesced slices spanning past MAX_TLS_PLAIN_CHUNK (16 KiB + 4 KiB)
+                // 3) single slice >= MAX_TLS_PLAIN_CHUNK (zero-copy direct pass)
+                let hdr = [0x11u8; 16];
+                let mid = [0x22u8; 100];
+                let tail = [0x33u8; 50];
+                let big_part = vec![0x44u8; MAX_TLS_PLAIN_CHUNK + 4096];
+                let huge_single = vec![0x55u8; MAX_TLS_PLAIN_CHUNK + 512];
+
+                let mut expected = Vec::new();
+                expected.extend_from_slice(&hdr);
+                expected.extend_from_slice(&mid);
+                expected.extend_from_slice(&tail);
+                expected.extend_from_slice(&hdr);
+                expected.extend_from_slice(&big_part);
+                expected.extend_from_slice(&huge_single);
+                let expected_len = expected.len();
+
+                let writer = tokio::task::spawn_local(async move {
+                    // 1) Coalesced small slices -> exact total 166 bytes in one call.
+                    let n = c_wr
+                        .write_vectored(&[
+                            IoSlice::new(&[]),
+                            IoSlice::new(&hdr),
+                            IoSlice::new(&[]),
+                            IoSlice::new(&mid),
+                            IoSlice::new(&tail),
+                        ])
+                        .await
+                        .unwrap();
+                    assert_eq!(n, hdr.len() + mid.len() + tail.len());
+
+                    // 2) Coalesced slices exceeding MAX_TLS_PLAIN_CHUNK under backpressure.
+                    let mut slices = [IoSlice::new(&hdr), IoSlice::new(&big_part)];
+                    let mut rem: &mut [IoSlice<'_>] = &mut slices;
+                    let mut sent = 0usize;
+                    while !rem.is_empty() {
+                        let n = c_wr.write_vectored(rem).await.unwrap();
+                        assert!(n > 0 && n <= MAX_TLS_PLAIN_CHUNK);
+                        sent += n;
+                        IoSlice::advance_slices(&mut rem, n);
+                    }
+                    assert_eq!(sent, hdr.len() + big_part.len());
+
+                    // 3) Single slice >= MAX_TLS_PLAIN_CHUNK (zero-copy direct chunking).
+                    let mut off = 0usize;
+                    while off < huge_single.len() {
+                        let n = c_wr
+                            .write_vectored(&[IoSlice::new(&huge_single[off..])])
+                            .await
+                            .unwrap();
+                        assert!(n > 0 && n <= MAX_TLS_PLAIN_CHUNK);
+                        off += n;
+                    }
+                    c_wr.shutdown().await.unwrap();
+                });
+
+                let reader = tokio::task::spawn_local(async move {
+                    let mut received = vec![0u8; expected_len];
+                    s_rd.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, expected);
+                    let mut eof = [0u8; 1];
+                    assert_eq!(s_rd.read(&mut eof).await.unwrap(), 0);
+                });
+
+                let (w, r) = tokio::join!(writer, reader);
+                w.unwrap();
+                r.unwrap();
             })
             .await;
     }

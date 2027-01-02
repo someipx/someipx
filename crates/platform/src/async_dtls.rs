@@ -28,6 +28,8 @@ const BIO_CTRL_DGRAM_SET_CONNECTED: libc::c_int = 32;
 const BIO_CTRL_DGRAM_GET_PEER: libc::c_int = 46;
 const BIO_FLAGS_WRITE: libc::c_int = 0x02;
 const BIO_FLAGS_SHOULD_RETRY: libc::c_int = 0x08;
+const DTLS_CTRL_GET_TIMEOUT: libc::c_int = 73;
+const DTLS_CTRL_HANDLE_TIMEOUT: libc::c_int = 74;
 const COOKIE_EPOCH_SECONDS: u64 = 60;
 const COOKIE_LEN: usize = 32;
 const LISTEN_BURST_LIMIT: usize = 16;
@@ -50,6 +52,18 @@ unsafe extern "C" {
 }
 fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+/// Extract an underlying OS I/O error when OpenSSL reported a syscall failure
+/// with an empty crypto error stack; otherwise return the crypto `ErrorStack`.
+fn dtls_syscall_error() -> Result<io::Error, ErrorStack> {
+    let os_err = io::Error::last_os_error();
+    let stack = ErrorStack::get();
+    if stack.errors().is_empty() && os_err.raw_os_error().is_some_and(|raw| raw != 0) {
+        Ok(os_err)
+    } else {
+        Err(stack)
+    }
 }
 
 struct BioAddrGuard(*mut BioAddr);
@@ -286,9 +300,7 @@ impl Listener {
                     break;
                 }
                 if code == ffi::SSL_ERROR_SYSCALL {
-                    let os_err = io::Error::last_os_error();
-                    let stack = ErrorStack::get();
-                    if stack.errors().is_empty()
+                    if let Ok(os_err) = dtls_syscall_error()
                         && matches!(
                             os_err.raw_os_error(),
                             Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL)
@@ -314,6 +326,7 @@ struct Inner {
     socket: AsyncFd<UdpSocket>,
     write_gate: tokio::sync::Semaphore,
     failed: Cell<bool>,
+    plaintext_budget: usize,
 }
 /// One shared native SSL association. Each SSL operation borrows only until it
 /// returns WANT_READ/WANT_WRITE; no RefCell guard survives an await.
@@ -393,12 +406,13 @@ impl Session {
             ffi::SSL_set_bio(ssl.as_ptr(), bio, bio);
         }
         ssl.set_mtu(mtu).map_err(error)?;
-        let session = Self {
+        let mut session = Self {
             inner: Rc::new(Inner {
                 ssl: RefCell::new(ssl),
                 socket: AsyncFd::new(socket)?,
                 write_gate: tokio::sync::Semaphore::new(1),
                 failed: Cell::new(false),
+                plaintext_budget: 0,
             }),
         };
         if let Err(err) = session
@@ -414,6 +428,10 @@ impl Session {
             }
             return Err(err);
         }
+        let budget = unsafe { DTLS_get_data_mtu(session.inner.ssl.borrow().as_ptr()) };
+        Rc::get_mut(&mut session.inner)
+            .expect("unique DTLS session during handshake")
+            .plaintext_budget = budget;
         Ok(session)
     }
     async fn perform(
@@ -421,9 +439,7 @@ impl Session {
         timeout: Duration,
         mut operation: impl FnMut(*mut ffi::SSL) -> i32,
     ) -> io::Result<usize> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DTLS deadline overflow"))?;
+        let mut deadline: Option<Instant> = None;
         loop {
             if self.inner.failed.get() {
                 return Err(io::Error::new(
@@ -431,62 +447,80 @@ impl Session {
                     "DTLS association interrupted during write",
                 ));
             }
-            let (result, code, timer) = {
+            let (code, timer) = {
                 let ssl = self.inner.ssl.borrow_mut();
                 let pointer = ssl.as_ptr();
                 unsafe {
                     ffi::ERR_clear_error();
                 }
                 let result = operation(pointer);
-                let code = if result > 0 {
-                    0
-                } else {
-                    unsafe { ffi::SSL_get_error(pointer, result) }
-                };
-                let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
-                let timer = if unsafe {
-                    ffi::SSL_ctrl(pointer, 73, 0, (&mut tv as *mut libc::timeval).cast())
-                } > 0
+                if result > 0 {
+                    return Ok(result as usize);
+                }
+                let code = unsafe { ffi::SSL_get_error(pointer, result) };
+                let timer = if code == ffi::SSL_ERROR_WANT_READ || code == ffi::SSL_ERROR_WANT_WRITE
                 {
-                    Some(
-                        Duration::from_secs(tv.tv_sec.max(0) as u64)
-                            + Duration::from_micros(tv.tv_usec.max(0) as u64),
-                    )
+                    let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+                    if unsafe {
+                        ffi::SSL_ctrl(
+                            pointer,
+                            DTLS_CTRL_GET_TIMEOUT,
+                            0,
+                            (&mut tv as *mut libc::timeval).cast(),
+                        )
+                    } > 0
+                    {
+                        Some(
+                            Duration::from_secs(tv.tv_sec.max(0) as u64)
+                                + Duration::from_micros(tv.tv_usec.max(0) as u64),
+                        )
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                (result, code, timer)
+                (code, timer)
             };
-            if result > 0 {
-                return Ok(result as usize);
-            }
             if code == ffi::SSL_ERROR_ZERO_RETURN {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DTLS closed"));
             }
             if code != ffi::SSL_ERROR_WANT_READ && code != ffi::SSL_ERROR_WANT_WRITE {
-                let stack = ErrorStack::get();
-                if code == ffi::SSL_ERROR_SYSCALL && stack.errors().is_empty() {
-                    let os_err = io::Error::last_os_error();
-                    if os_err.raw_os_error().is_some_and(|raw| raw != 0) {
-                        return Err(io::Error::new(
-                            os_err.kind(),
-                            format!("DTLS syscall error: {os_err}"),
-                        ));
+                if code == ffi::SSL_ERROR_SYSCALL {
+                    match dtls_syscall_error() {
+                        Ok(os_err) => {
+                            return Err(io::Error::new(
+                                os_err.kind(),
+                                format!("DTLS syscall error: {os_err}"),
+                            ));
+                        }
+                        Err(stack) => return Err(error(format!("DTLS failure {code}: {stack}"))),
                     }
                 }
-                return Err(error(format!("DTLS failure {code}: {stack}")));
+                return Err(error(format!("DTLS failure {code}: {}", ErrorStack::get())));
             }
             unsafe {
                 ffi::ERR_clear_error();
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            let deadline = match deadline {
+                Some(d) => d,
+                None => {
+                    let d = now.checked_add(timeout).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "DTLS deadline overflow")
+                    })?;
+                    deadline = Some(d);
+                    d
+                }
+            };
+            if now >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "DTLS operation deadline",
                 ));
             }
             let wake = timer
-                .map(|d| (Instant::now() + d.max(Duration::from_micros(1))).min(deadline))
+                .map(|d| (now + d.max(Duration::from_micros(1))).min(deadline))
                 .unwrap_or(deadline);
             let interest = if code == ffi::SSL_ERROR_WANT_READ {
                 Interest::READABLE
@@ -502,18 +536,14 @@ impl Session {
                 _=sleep_until(wake)=>{
                     if Instant::now()>=deadline{return Err(io::Error::new(io::ErrorKind::TimedOut,"DTLS operation deadline"));}
                     let ssl=self.inner.ssl.borrow_mut();
-                    if unsafe{ffi::SSL_ctrl(ssl.as_ptr(),74,0,std::ptr::null_mut())}<0{
-                        let stack = ErrorStack::get();
-                        if stack.errors().is_empty() {
-                            let os_err = io::Error::last_os_error();
-                            if os_err.raw_os_error().is_some_and(|raw| raw != 0) {
-                                return Err(io::Error::new(
-                                    os_err.kind(),
-                                    format!("DTLS timeout retransmit failed: {os_err}"),
-                                ));
-                            }
-                        }
-                        return Err(error(stack));
+                    if unsafe{ffi::SSL_ctrl(ssl.as_ptr(),DTLS_CTRL_HANDLE_TIMEOUT,0,std::ptr::null_mut())}<0{
+                        return Err(match dtls_syscall_error() {
+                            Ok(os_err) => io::Error::new(
+                                os_err.kind(),
+                                format!("DTLS timeout retransmit failed: {os_err}"),
+                            ),
+                            Err(stack) => error(stack),
+                        });
                     }
                     unsafe { ffi::ERR_clear_error() };
                 }
@@ -521,7 +551,7 @@ impl Session {
         }
     }
     pub fn plaintext_budget(&self) -> usize {
-        unsafe { DTLS_get_data_mtu(self.inner.ssl.borrow().as_ptr()) }
+        self.inner.plaintext_budget
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.socket.get_ref().local_addr()
@@ -545,17 +575,26 @@ impl Session {
         // A single writer retains the original bytes pointer and length across
         // every WANT retry. Reads may make protocol progress between retries;
         // they cannot substitute another SSL_write or its arguments.
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DTLS deadline overflow"))?;
-        let _permit = tokio::time::timeout_at(deadline, self.inner.write_gate.acquire())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DTLS writer deadline"))?
-            .map_err(error)?;
-        let timeout = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "DTLS writer deadline"))?;
+        let (_permit, remaining_timeout) = match self.inner.write_gate.try_acquire() {
+            Ok(permit) => (permit, timeout),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "DTLS deadline overflow")
+                })?;
+                let permit = tokio::time::timeout_at(deadline, self.inner.write_gate.acquire())
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DTLS writer deadline"))?
+                    .map_err(error)?;
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "DTLS writer deadline")
+                    })?;
+                (permit, remaining)
+            }
+            Err(e) => return Err(error(e)),
+        };
         struct WriteGuard<'a> {
             failed: &'a Cell<bool>,
             complete: bool,
@@ -572,7 +611,7 @@ impl Session {
             complete: false,
         };
         let result = self
-            .perform(timeout, |ssl| unsafe {
+            .perform(remaining_timeout, |ssl| unsafe {
                 ffi::SSL_write(ssl, bytes.as_ptr().cast(), bytes.len() as i32)
             })
             .await;
@@ -580,14 +619,18 @@ impl Session {
         result
     }
 
-    pub async fn receive(&self, timeout: Duration) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0u8; 16384];
-        let n = self
-            .perform(timeout, |ssl| unsafe {
-                ffi::SSL_read(ssl, bytes.as_mut_ptr().cast(), bytes.len() as i32)
-            })
-            .await?;
-        Ok(exact_received_buffer(bytes, n))
+    pub async fn receive_into(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DTLS receive buffer must be non-empty",
+            ));
+        }
+        let len = buf.len().min(i32::MAX as usize) as i32;
+        self.perform(timeout, |ssl| unsafe {
+            ffi::SSL_read(ssl, buf.as_mut_ptr().cast(), len)
+        })
+        .await
     }
 }
 impl Drop for Inner {
@@ -652,13 +695,6 @@ pub fn server_context(
     Ok(c.build())
 }
 
-// A datagram may survive as a shared Bytes slice inside TP reassembly.
-// Preserve only received bytes, not the 16 KiB SSL scratch allocation.
-fn exact_received_buffer(mut bytes: Vec<u8>, received: usize) -> Vec<u8> {
-    bytes.truncate(received);
-    bytes.into_boxed_slice().into_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,15 +732,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-    #[test]
-    fn received_datagrams_do_not_retain_ssl_scratch_capacity() {
-        for n in [0, 1, 1400, 16384] {
-            let exact = exact_received_buffer(vec![7; 16384], n);
-            assert_eq!(exact.len(), n);
-            assert_eq!(exact.capacity(), n);
-            assert!(exact.iter().all(|byte| *byte == 7));
         }
     }
     #[test]

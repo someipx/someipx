@@ -448,7 +448,9 @@ async fn tp_batch_connected_udp_receives_full_bursts_and_a_small_tail() {
             raw.set_nonblocking(true).unwrap();
             raw.connect(peer.local_addr().unwrap()).unwrap();
             peer.connect(raw.local_addr().unwrap()).unwrap();
+            let ctx = test_ctx();
             let mut connection = datagram(
+                ctx,
                 raw,
                 1416,
                 members,
@@ -539,7 +541,9 @@ async fn offloaded_udp_receiver_delivers_tp_and_writes_without_domain_pollin() {
             raw.set_nonblocking(true).unwrap();
             raw.connect(peer.local_addr().unwrap()).unwrap();
             peer.connect(raw.local_addr().unwrap()).unwrap();
+            let ctx = crate::context::WorkerContext::new(0, std::sync::Arc::clone(&daemon));
             let mut connection = datagram(
+                ctx,
                 raw,
                 1416,
                 members,
@@ -668,6 +672,7 @@ async fn offloaded_udp_rr_send_timestamp_precedes_fast_cross_core_reply() {
                 recoverable: true,
             });
             let mut connection = datagram(
+                ctx.clone(),
                 raw,
                 1416,
                 members,
@@ -782,7 +787,11 @@ fn udp_registration_failure_is_visible_and_local_retry_receives() {
         let port = peer.local_addr().unwrap().port();
         let other = definition(&ctx, if port == 12345 { 12346 } else { 12345 });
         let _first = acquire(other.clone(), Arc::new(other.interface)).unwrap();
-        let d = definition(&ctx, port);
+        let mut d = definition(&ctx, port);
+        d.interface.events.push(
+            serde_json::from_value(serde_json::json!({"id":32769,"transport":"udp","groups":[1]}))
+                .unwrap(),
+        );
         let service = Arc::new(d.interface.clone());
         let association = acquire(d.clone(), service.clone()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -843,6 +852,7 @@ async fn udp_registration_waits_for_worker_and_obeys_connect_deadline() {
         let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         raw.set_nonblocking(true).unwrap();
         datagram(
+            ctx.clone(),
             raw,
             1416,
             Default::default(),

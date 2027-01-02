@@ -11,7 +11,7 @@ pub use bytes::Bytes;
 use bytes::BytesMut;
 use protocol::{HEADER_BYTES, LENGTH_FIELD_OVERHEAD, PROTOCOL_VERSION, message_type, return_code};
 use std::fmt;
-pub use tp::{Reassembler, Segment, TpConfig, segment_parts};
+pub use tp::{FastBuildHasher, Reassembler, Segment, TpConfig, segment_parts};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Truncated,
@@ -133,22 +133,11 @@ impl Message {
         Ok(b)
     }
     pub fn decode(b: &[u8], max_payload: usize, policy: ReceiveReturnCode) -> Result<Self, Error> {
-        // Reject attacker-controlled lengths before the borrowed decoding
-        // API acquires an owned allocation.
-        if b.len() < HEADER_BYTES {
-            return Err(Error::Truncated);
+        let (mut m, payload) = Self::decode_borrowed(b, max_payload, policy)?;
+        if !payload.is_empty() {
+            m.payload = Bytes::copy_from_slice(payload);
         }
-        let len = u32::from_be_bytes(b[4..8].try_into().unwrap()) as usize;
-        if len < LENGTH_FIELD_OVERHEAD {
-            return Err(Error::Length);
-        }
-        if len - LENGTH_FIELD_OVERHEAD > max_payload {
-            return Err(Error::TooLarge);
-        }
-        if len.checked_add(LENGTH_FIELD_OVERHEAD) != Some(b.len()) {
-            return Err(Error::Length);
-        }
-        Self::decode_owned(Bytes::copy_from_slice(b), max_payload, policy)
+        Ok(m)
     }
     /// Decode a SOME/IP header and validate framing without allocating an owned
     /// payload buffer. Callers feeding TP reassembly can append the borrowed
@@ -375,6 +364,36 @@ impl TcpDecoder {
             policy,
         }
     }
+    fn parse_header(h: &[u8], policy: ReceiveReturnCode) -> Result<(Message, usize), Error> {
+        let n = u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize;
+        if n < LENGTH_FIELD_OVERHEAD {
+            return Err(Error::Length);
+        }
+        if h[12] != PROTOCOL_VERSION {
+            return Err(Error::Version);
+        }
+        let u = |i| u16::from_be_bytes([h[i], h[i + 1]]);
+        let service_id = u(0);
+        let method_id = u(2);
+        let return_code = h[15];
+        validate_type_and_return_code(h[14], policy.normalize(return_code, service_id, method_id))?;
+        let total = n
+            .checked_add(LENGTH_FIELD_OVERHEAD)
+            .ok_or(Error::TooLarge)?;
+        Ok((
+            Message {
+                service_id,
+                method_id,
+                client_id: u(8),
+                session_id: u(10),
+                interface_version: h[13],
+                message_type: h[14],
+                return_code,
+                payload: Bytes::new(),
+            },
+            total,
+        ))
+    }
     pub fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<Message>, Error> {
         if self.failed {
             return Err(Error::Length);
@@ -382,36 +401,54 @@ impl TcpDecoder {
         let mut out = Vec::new();
         let result = (|| {
             while !bytes.is_empty() {
-                let target = if self.buffer.len() < 16 {
-                    16
+                if self.buffer.is_empty() && bytes.len() >= HEADER_BYTES {
+                    let h = &bytes[..HEADER_BYTES];
+                    let (header, total) = match Self::parse_header(h, self.policy) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            self.buffer.extend_from_slice(h);
+                            return Err(err);
+                        }
+                    };
+                    // Reserve before allocating from a peer's advertised length.
+                    let reservation = match self.budget.try_reserve(total) {
+                        Ok(reservation) => reservation,
+                        Err(_) => {
+                            self.buffer.extend_from_slice(h);
+                            return Err(Error::ResourceExhausted);
+                        }
+                    };
+                    if total <= bytes.len() {
+                        // Direct fast-path: complete frame sits contiguously in `bytes`;
+                        // allocate only payload bytes and skip staging in `self.buffer`.
+                        let payload = if total > HEADER_BYTES {
+                            reservation.attach_vec(bytes[HEADER_BYTES..total].to_vec())
+                        } else {
+                            drop(reservation);
+                            Bytes::new()
+                        };
+                        out.push(Message { payload, ..header });
+                        bytes = &bytes[total..];
+                        continue;
+                    }
+                    let mut frame = BytesMut::with_capacity(total);
+                    frame.extend_from_slice(bytes);
+                    self.buffer = frame;
+                    self.reservation = Some(reservation);
+                    break;
+                }
+                let target = if self.buffer.len() < HEADER_BYTES {
+                    HEADER_BYTES
                 } else {
                     (u32::from_be_bytes(self.buffer[4..8].try_into().unwrap()) as usize)
-                        .checked_add(8)
+                        .checked_add(LENGTH_FIELD_OVERHEAD)
                         .ok_or(Error::TooLarge)?
                 };
                 let take = (target - self.buffer.len()).min(bytes.len());
                 self.buffer.extend_from_slice(&bytes[..take]);
                 bytes = &bytes[take..];
-                if self.buffer.len() == 16 && self.reservation.is_none() {
-                    let h = &self.buffer[..];
-                    let n = u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize;
-                    if n < LENGTH_FIELD_OVERHEAD {
-                        return Err(Error::Length);
-                    }
-                    if h[12] != 1 {
-                        return Err(Error::Version);
-                    }
-                    validate_type_and_return_code(
-                        h[14],
-                        self.policy.normalize(
-                            h[15],
-                            u16::from_be_bytes([h[0], h[1]]),
-                            u16::from_be_bytes([h[2], h[3]]),
-                        ),
-                    )?;
-                    let total = n
-                        .checked_add(LENGTH_FIELD_OVERHEAD)
-                        .ok_or(Error::TooLarge)?;
+                if self.buffer.len() == HEADER_BYTES && self.reservation.is_none() {
+                    let (_, total) = Self::parse_header(&self.buffer, self.policy)?;
                     // Reserve before allocating from a peer's advertised length.
                     let reservation = self
                         .budget
@@ -423,8 +460,9 @@ impl TcpDecoder {
                     self.reservation = Some(reservation);
                 }
                 if self.reservation.is_some() {
-                    let total =
-                        (u32::from_be_bytes(self.buffer[4..8].try_into().unwrap()) as usize) + 8;
+                    let total = (u32::from_be_bytes(self.buffer[4..8].try_into().unwrap())
+                        as usize)
+                        + LENGTH_FIELD_OVERHEAD;
                     if self.buffer.len() == total {
                         let bytes = self
                             .reservation
@@ -441,7 +479,7 @@ impl TcpDecoder {
             Ok(()) => Ok(out),
             Err(error) => {
                 self.failed = true;
-                self.buffer = BytesMut::from(&self.buffer[..self.buffer.len().min(16)]);
+                self.buffer = BytesMut::from(&self.buffer[..self.buffer.len().min(HEADER_BYTES)]);
                 self.reservation = None;
                 self.valid_prefix = out;
                 Err(error)
@@ -795,6 +833,41 @@ mod shared_payload_tests {
         let messages = decoder.push(&encoded[17..]).unwrap();
         assert_eq!(messages[0].payload.as_ptr(), pointer);
         assert_eq!(messages[0], original);
+    }
+    #[test]
+    fn message_decode_and_tcp_fast_path_allocate_payload_only() {
+        let mut empty = message();
+        empty.payload = Bytes::new();
+        let empty_raw = empty.encode().unwrap();
+        let decoded_empty = Message::decode(&empty_raw, 1024, Default::default()).unwrap();
+        assert_eq!(decoded_empty, empty);
+        assert!(decoded_empty.payload.is_empty());
+
+        let mut small = message();
+        small.payload = Bytes::from_static(b"payload-only");
+        let small_raw = small.encode().unwrap();
+        let decoded_small = Message::decode(&small_raw, 1024, Default::default()).unwrap();
+        assert_eq!(decoded_small, small);
+        assert_eq!(
+            decoded_small.payload.try_into_mut().unwrap().capacity(),
+            b"payload-only".len()
+        );
+
+        let batch = [
+            empty_raw.as_slice(),
+            small_raw.as_slice(),
+            empty_raw.as_slice(),
+        ]
+        .concat();
+        let budget = ByteBudget::new(256);
+        let mut decoder = TcpDecoder::with_budget(budget.clone(), Default::default());
+        let frames = decoder.push(&batch).unwrap();
+        assert_eq!(frames, vec![empty.clone(), small, empty]);
+        assert!(decoder.buffer.is_empty());
+        assert_eq!(budget.used(), small_raw.len());
+        drop(frames);
+        assert_eq!(budget.used(), 0);
+        decoder.finish().unwrap();
     }
 }
 

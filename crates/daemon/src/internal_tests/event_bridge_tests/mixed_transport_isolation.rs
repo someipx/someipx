@@ -89,19 +89,16 @@ async fn mixed_transport_eventgroup_reverse_udp_loss_and_unregister_block_actual
                     16,
                 )
                 .unwrap();
-                driver.set_offered_group_specs(
-                    wire_key,
-                    BTreeMap::from([(
-                        1,
-                        OfferedGroupSpec {
-                            transports: BTreeSet::from([
-                                ProviderTransport::Udp,
-                                ProviderTransport::Tcp,
-                            ]),
-                            has_udp_field: false,
-                        },
-                    )]),
-                );
+                driver.sync_offered_group_specs(BTreeMap::from([(
+                    (wire_key, 1),
+                    OfferedGroupSpec {
+                        transports: BTreeSet::from([
+                            ProviderTransport::Udp,
+                            ProviderTransport::Tcp,
+                        ]),
+                        has_udp_field: false,
+                    },
+                )]));
                 driver
                     .provide(
                         wire_key,
@@ -124,7 +121,7 @@ async fn mixed_transport_eventgroup_reverse_udp_loss_and_unregister_block_actual
                         },
                     )
                     .unwrap();
-                driver.set_service_udp_ready(wire_key, true);
+                driver.sync_service_udp_ready(BTreeMap::from([(wire_key, true)]));
                 driver.sync_provider_associations(
                     ctx.gateway().active_associations_for_domain(&domain.name),
                 );
@@ -237,7 +234,7 @@ async fn mixed_transport_eventgroup_reverse_udp_loss_and_unregister_block_actual
                         false,
                         &[NotificationTarget {
                             address: tcp_peer,
-                            failures: vec![failure.clone()],
+                            participants: vec![failure.clone()],
                         }],
                         &validity,
                     )
@@ -266,7 +263,7 @@ async fn mixed_transport_eventgroup_reverse_udp_loss_and_unregister_block_actual
                     !queued_tcp.scope_valid_for_test(),
                     "queued TCP job must become invalid on {mode} before SD poll"
                 );
-                assert!(!(failure.valid)());
+                assert!(!failure.is_valid());
                 let (mut client_stream, mut server_stream) = tokio::io::duplex(256);
                 crate::async_gateway::flush_stream_job_for_test(&mut server_stream, queued_tcp)
                     .await
@@ -405,19 +402,18 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                 16,
             )
             .unwrap();
+            let mut group_specs = BTreeMap::new();
+            let mut udp_ready = BTreeMap::new();
             for wk in [wire_a, wire_b] {
-                driver.set_offered_group_specs(
-                    wk,
-                    BTreeMap::from([(
-                        1,
-                        OfferedGroupSpec {
-                            transports: BTreeSet::from([
-                                ProviderTransport::Udp,
-                                ProviderTransport::Tcp,
-                            ]),
-                            has_udp_field: false,
-                        },
-                    )]),
+                group_specs.insert(
+                    (wk, 1),
+                    OfferedGroupSpec {
+                        transports: BTreeSet::from([
+                            ProviderTransport::Udp,
+                            ProviderTransport::Tcp,
+                        ]),
+                        has_udp_field: false,
+                    },
                 );
                 driver
                     .provide(
@@ -441,8 +437,10 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                         },
                     )
                     .unwrap();
-                driver.set_service_udp_ready(wk, true);
+                udp_ready.insert(wk, true);
             }
+            driver.sync_offered_group_specs(group_specs);
+            driver.sync_service_udp_ready(udp_ready);
             driver.sync_provider_associations(
                 ctx.gateway().active_associations_for_domain(&domain.name),
             );
@@ -573,7 +571,7 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                     false,
                     &[NotificationTarget {
                         address: target_a,
-                        failures: vec![fail_a.clone()],
+                        participants: vec![fail_a.clone()],
                     }],
                     &val_a,
                 )
@@ -593,8 +591,8 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                 &shared_tcp_writer,
                 10,
             );
-            assert!((fail_a.valid)());
-            assert!((fail_b.valid)());
+            assert!(fail_a.is_valid());
+            assert!(fail_b.is_valid());
             assert!(job_a_refresh.scope_valid_for_test());
             crate::async_gateway::flush_datagram_job_for_test(job_a_refresh)
                 .await
@@ -614,7 +612,7 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                     false,
                     &[NotificationTarget {
                         address: target_a,
-                        failures: vec![fail_a.clone()],
+                        participants: vec![fail_a.clone()],
                     }],
                     &val_a,
                 )
@@ -627,7 +625,7 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                     false,
                     &[NotificationTarget {
                         address: target_b,
-                        failures: vec![fail_b.clone()],
+                        participants: vec![fail_b.clone()],
                     }],
                     &val_b,
                 )
@@ -641,9 +639,9 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                 &shared_tcp_writer,
                 10,
             );
-            assert!(!(fail_a.valid)());
+            assert!(!fail_a.is_valid());
             assert!(!job_a_filtered.scope_valid_for_test());
-            assert!((fail_b.valid)());
+            assert!(fail_b.is_valid());
             assert!(job_b_kept.scope_valid_for_test());
 
             crate::async_gateway::flush_datagram_job_for_test(job_a_filtered)
@@ -661,8 +659,9 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
             assert_eq!(&buf[..4], &[0x56, 0x78, 0x80, 0x01]);
             assert_eq!(&buf[16..n_b], &[0x55; 16]);
 
-            // 3. Replacing ONLY Service A with TCP gen 11 (while shared gen-10 TCP writer is still
-            // alive for Service B) must revoke ONLY Service A, keeping Service B delivering!
+            // 3. Taking over the TCP peer with a newer connection generation (gen 11)
+            // retires the entire gen-10 TCP connection, revoking both Service A and Service B
+            // so stale notifications drop without transmitting on the wire.
             ctx.gateway().register_for_test(
                 &both,
                 tcp_peer,
@@ -679,7 +678,7 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                     false,
                     &[NotificationTarget {
                         address: target_a,
-                        failures: vec![fail_a2.clone()],
+                        participants: vec![fail_a2.clone()],
                     }],
                     &val_a,
                 )
@@ -692,12 +691,12 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                     false,
                     &[NotificationTarget {
                         address: target_b,
-                        failures: vec![fail_b.clone()],
+                        participants: vec![fail_b.clone()],
                     }],
                     &val_b,
                 )
                 .unwrap();
-            let job_b_isolated = shared_udp_queue.try_recv().unwrap();
+            let job_b_replaced = shared_udp_queue.try_recv().unwrap();
 
             let (tcp_writer_11, _tcp_queue_11) = crate::async_gateway::Writer::channel_for_test();
             ctx.gateway().register_for_test(
@@ -707,10 +706,10 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                 &tcp_writer_11,
                 11,
             );
-            assert!(!(fail_a2.valid)());
+            assert!(!fail_a2.is_valid());
             assert!(!job_a_replaced.scope_valid_for_test());
-            assert!((fail_b.valid)());
-            assert!(job_b_isolated.scope_valid_for_test());
+            assert!(!fail_b.is_valid());
+            assert!(!job_b_replaced.scope_valid_for_test());
 
             crate::async_gateway::flush_datagram_job_for_test(job_a_replaced)
                 .await
@@ -719,13 +718,13 @@ async fn mixed_transport_same_generation_refresh_and_shared_writer_unrelated_ser
                 rx_a.recv_from(&mut buf).map_err(|e| e.kind()),
                 Err(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
             ));
-            crate::async_gateway::flush_datagram_job_for_test(job_b_isolated)
+            crate::async_gateway::flush_datagram_job_for_test(job_b_replaced)
                 .await
                 .unwrap();
-            let (n_b2, _) = rx_b.recv_from(&mut buf).unwrap();
-            assert_eq!(n_b2, 32);
-            assert_eq!(&buf[..4], &[0x56, 0x78, 0x80, 0x01]);
-            assert_eq!(&buf[16..n_b2], &[0x66; 16]);
+            assert!(matches!(
+                rx_b.recv_from(&mut buf).map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+            ));
         })
         .await;
 }

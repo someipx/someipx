@@ -146,33 +146,20 @@ impl EventgroupDemandPeriod {
     }
 }
 
-/// Monotonic generation of one consumer-side SD `WantedSubscription` slot.
+/// Monotonic identifier for a consumer-side SOME/IP-SD subscription attempt.
 ///
-/// Correlates [`crate::sd::SdEvent::Subscription`] and
-/// [`crate::sd::SdEvent::MulticastEndpoint`] completions with the exact SD
-/// subscription slot that produced them so late `Closed`/ACK/NACK events
-/// from a retired demand period never affect a replacement subscription.
+/// Assigned from a single strictly increasing sequence on [`crate::sd::SdMachine`].
+/// A new `subscribe()` call allocates an initial `SdAttemptId` identifying the
+/// subscription slot, and every replacement attempt within that slot (Offer
+/// replacement, Field initial-value re-subscription, NACK, InvalidAck, TTL
+/// expiry, remote loss, or unsubscribe) allocates a strictly larger `SdAttemptId`.
+/// Because a replacement subscription never overlaps with a still-closing slot,
+/// every attempt of a retired slot stays strictly below the replacement slot's
+/// initial `SdAttemptId`, isolating both retired slots and superseded attempts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SdSubscriptionGeneration(pub u64);
+pub struct SdAttemptId(pub u64);
 
-impl SdSubscriptionGeneration {
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-}
-
-/// Monotonic attempt counter within one [`SdSubscriptionGeneration`].
-///
-/// Advances strictly whenever `SdMachine` starts a replacement subscription
-/// attempt (Offer replacement, Field initial-value re-subscription, NACK,
-/// InvalidAck, TTL expiry, remote loss, or unsubscribe) while keeping the same
-/// physical [`SdSubscriptionGeneration`], isolating pre-ACK samples across
-/// superseded attempts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SdSubscriptionAttempt(pub u64);
-
-impl SdSubscriptionAttempt {
+impl SdAttemptId {
     #[inline]
     pub const fn raw(self) -> u64 {
         self.0
@@ -251,22 +238,6 @@ impl ProviderRegistration {
     #[inline]
     pub const fn generation(self) -> u64 {
         self.generation
-    }
-}
-
-/// Unique monotonic identifier for one prepared outbound SD transmit attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TransmitId(u64);
-
-impl TransmitId {
-    #[inline]
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
     }
 }
 

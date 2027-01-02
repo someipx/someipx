@@ -323,7 +323,7 @@ fn global_centralized_memory_bounds_multi_session_calls_and_publications_and_cro
         RuntimeConfig {
             worker_count: 2,
             max_sessions: 16,
-            registry_quota_bytes: 64 * 1024,
+            max_registrations: 1024,
             calls_quota_bytes: 8 * 1024, // 8 KiB global centralized ceiling
             max_session_memory_bytes: 6 * 1024, // 6 KiB per-session ceiling
             max_session_pending_calls: 32,
@@ -544,7 +544,7 @@ fn global_centralized_memory_bounds_multi_session_calls_and_publications_and_cro
         RuntimeConfig {
             worker_count: 4,
             max_sessions: 16,
-            registry_quota_bytes: 256 * 1024,
+            max_registrations: 1024,
             calls_quota_bytes: 256 * 1024,
             max_session_memory_bytes: 4096, // 4 KiB strict per-session ceiling
             max_session_pending_calls: 64,
@@ -690,7 +690,7 @@ fn global_centralized_memory_bounds_multi_session_calls_and_publications_and_cro
             );
             while let Ok(ServerMessage::Event(Event::Invocation { token, .. })) = peer_rx.try_recv()
             {
-                let _ = rt2.handle(
+                rt2.handle(
                     &peer_prov,
                     Request {
                         id: token,

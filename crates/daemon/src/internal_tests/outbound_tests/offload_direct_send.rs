@@ -748,3 +748,65 @@ async fn offloaded_udp_tp_separation_time_us_remains_enforced() {
         })
         .await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn rr_only_udp_associations_stay_local_with_multiple_workers() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let harness = OffloadTestHarness::start(2);
+            let peer1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port1 = peer1.local_addr().unwrap().port();
+            let peer2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port2 = peer2.local_addr().unwrap().port();
+            let (stop1, _, t1) = spawn_udp_echo_thread(peer1);
+            let (stop2, _, t2) = spawn_udp_echo_thread(peer2);
+
+            let first = harness.outbound_rr_only(0x1111, port1);
+            let second = harness.outbound_rr_only(0x2222, port2);
+
+            let r1 = first
+                .call(
+                    None,
+                    1,
+                    b"rr-1".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let r2 = second
+                .call(
+                    None,
+                    1,
+                    b"rr-2".to_vec(),
+                    None,
+                    false,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(r1.payload.as_ref(), b"rr-1");
+            assert_eq!(r2.payload.as_ref(), b"rr-2");
+
+            assert!(
+                udp_handle_of(&first).is_local(),
+                "first RR-only UDP association must stay local"
+            );
+            assert!(
+                udp_handle_of(&second).is_local(),
+                "second RR-only UDP association without UDP events must also stay local"
+            );
+
+            drop((first, second));
+            stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+            stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+            t1.join().unwrap();
+            t2.join().unwrap();
+            harness.shutdown();
+        })
+        .await;
+}

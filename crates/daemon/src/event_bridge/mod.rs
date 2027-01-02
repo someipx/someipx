@@ -2,9 +2,6 @@
 //! and `someipx_protocol::subscription` ledgers.
 //! Protocol references use AUTOSAR Foundation R24-11 SOME/IP Service Discovery Protocol.
 
-#[path = "../secure_events.rs"]
-mod secure_events;
-
 mod bridge;
 mod publication;
 mod receiver;
@@ -21,9 +18,9 @@ use crate::remote::Route;
 #[cfg(test)]
 use bridge::LiveSubscription;
 #[cfg(test)]
-use receiver::Receiver;
+use receiver::{Receiver, ReceiverSocket};
 #[cfg(test)]
-use someipx_protocol::id::{EventgroupDemandPeriod, SdSubscriptionGeneration};
+use someipx_protocol::id::{EventgroupDemandPeriod, SdAttemptId};
 #[cfg(test)]
 use someipx_protocol::sd::{
     SdEvent, SdMachine, SdSubscriptionAttemptState, SubscriptionState as WireState,
@@ -35,11 +32,9 @@ use someipx_runtime::limits::*;
 #[cfg(test)]
 use someipx_wire::sd::OptionValue;
 #[cfg(test)]
-use std::collections::BTreeSet;
-#[cfg(test)]
 use std::net::SocketAddr;
 
-use crate::async_gateway::NotificationFailure;
+use crate::async_gateway::NotificationParticipant;
 use someipx_config::{Domain, ServiceKey, Transport};
 use someipx_ipc::{ServiceKey as ApiService, SubscriptionState};
 use someipx_protocol::id::{
@@ -50,10 +45,13 @@ use someipx_protocol::service::SubscriptionStatus;
 use someipx_protocol::subscription::EventMemberSpec;
 use someipx_protocol::time::MonoTime;
 use someipx_transport::discovery::DiscoveryDriver;
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::rc::Rc;
 
-type ReceiverSocket = secure_events::Receiver;
 type Group = (ServiceKey, u16);
+type DomainIntents = BTreeMap<ServiceKey, BTreeSet<u16>>;
+type DomainSubscribers = BTreeMap<ServiceKey, BTreeMap<HandleId, Vec<u16>>>;
 
 // All transport receivers share these group decisions during one pass, so a
 // new Field consumer requests initial values once even in a mixed group.
@@ -62,7 +60,7 @@ struct SubscriptionPass<'a> {
         Group,
         (
             someipx_protocol::id::EventgroupDemandPeriod,
-            someipx_protocol::id::SdSubscriptionGeneration,
+            someipx_protocol::id::SdAttemptId,
             Option<someipx_protocol::sd::SdSubscriptionAttemptState>,
         ),
     >,
@@ -232,25 +230,11 @@ fn notification_failure(
     service: &someipx_ipc::ServiceKey,
     registration: ProviderRegistration,
     driver: &DiscoveryDriver,
-) -> Option<NotificationFailure> {
+) -> Option<NotificationParticipant> {
     let validity = driver.provider_subscription_validity(registration)?;
-    let deps = driver.provider_subscription_deps(registration)?;
-    let liveness = gateway.capture_transport_liveness(domain, service, &deps)?;
-    let signals = liveness
-        .iter()
-        .map(crate::async_gateway::LivenessFlag::notifier)
-        .collect();
-    let failure = validity.clone();
-    Some(NotificationFailure {
-        valid: Rc::new(move || {
-            validity.is_valid()
-                && liveness
-                    .iter()
-                    .all(crate::async_gateway::LivenessFlag::is_alive)
-        }),
-        fail: Rc::new(move || failure.fail()),
-        signals,
-    })
+    let info = driver.provider_subscription_info(registration)?;
+    let liveness = gateway.capture_transport_liveness(domain, service, &info)?;
+    Some(NotificationParticipant::Dynamic { validity, liveness })
 }
 
 #[cfg(test)]

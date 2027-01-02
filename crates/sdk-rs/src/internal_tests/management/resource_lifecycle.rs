@@ -29,8 +29,9 @@ fn rejected_field_release_keeps_registration_and_setter_for_retry() {
         ErrorCode::ResourceExhausted
     );
     let book = mock.app.inner.book.lock();
-    assert!(book.fields.contains_key(&(service(), field())));
-    assert!(book.requests.contains_key(&(service(), 3)));
+    assert!(book.fields.contains(service(), field()));
+    assert!(book.fields.setter_handler(service(), 3).is_some());
+    assert!(!book.requests.contains_key(&(service(), 3)));
     drop(book);
     assert_eq!(
         register_field(&mock.app).unwrap_err().code,
@@ -288,7 +289,7 @@ fn timed_out_release_can_finish_then_retry_confirms_already_released() {
             .book
             .lock()
             .fields
-            .contains_key(&(service(), field()))
+            .contains(service(), field())
     );
     let _ = allow_reply_tx.send(());
     reply_sent_rx
@@ -401,7 +402,7 @@ fn late_failure_cannot_remove_a_replacement_watch() {
         respond(peer, request.id, Ok(reply));
     });
     let inner = &mock.app.inner;
-    let serial = || inner.book.lock().watches[&service()].serial;
+    let serial = || inner.discovery.lock().lanes[&service()].serial;
     let first = mock.app.watch_service(service().into(), |_| {}).unwrap();
     let retired = serial();
     mock.app.stop_watch_service(&first).unwrap();
@@ -412,16 +413,25 @@ fn late_failure_cannot_remove_a_replacement_watch() {
             let _ = tx.send(notice);
         })
         .unwrap();
-    inner.discovery_changed(
-        service(),
-        retired,
-        discovery::DiscoveryNotice::Failed(err(ErrorCode::Unavailable, "retired watch")),
-    );
-    inner.discovery_changed(
-        service(),
-        serial(),
-        discovery::DiscoveryNotice::Unavailable(service()),
-    );
+    {
+        let mut discovery = inner.discovery.lock();
+        inner.discovery_changed_locked(
+            &mut discovery,
+            service(),
+            retired,
+            discovery::DiscoveryNotice::Failed(err(ErrorCode::Unavailable, "retired watch")),
+        );
+    }
+    {
+        let current_serial = serial();
+        let mut discovery = inner.discovery.lock();
+        inner.discovery_changed_locked(
+            &mut discovery,
+            service(),
+            current_serial,
+            discovery::DiscoveryNotice::Unavailable(service()),
+        );
+    }
     assert!(
         matches!(rx.recv_timeout(TEST_WAIT).unwrap(), ServiceAvailability::Unavailable(id) if id == service())
     );

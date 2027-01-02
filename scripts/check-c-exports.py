@@ -6,8 +6,6 @@ import subprocess
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-import sys
-subprocess.run([sys.executable, str(root / "scripts/generate-c-stubs.py"), "--check"], check=True)
 header = (root / 'crates/sdk-c/include/someipx.h').read_text()
 expected = set(re.findall(r'\bint32_t\s+(sx_\w+)\s*\(', header))
 if platform.system() == 'Darwin':

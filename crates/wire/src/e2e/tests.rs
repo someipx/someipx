@@ -439,6 +439,29 @@ fn scatter_gather_all_12_profiles_match_legacy_concat_and_strip_zero_copy() {
             // Scatter-gather path must produce byte-for-byte identical output.
             let sg = c.protect_with_prefix(p_opt.as_ref(), body, stamp).unwrap();
             assert_eq!(sg.as_slice(), expected_wire, "{profile:?} offset={offset}");
+            assert_eq!(c.header_range(sg.len()), Ok(at..at + hdr_len));
+            assert_eq!(c.header_range(at + hdr_len - 1), Err(Error::Length));
+
+            // Zero-copy stack header protection matches protect_with_prefix at offset 0
+            // and rejects non-zero payload offsets cleanly.
+            if at == 0 {
+                let (hdr_buf, len) = c
+                    .protect_header_at_zero(p_opt.as_ref(), body, stamp)
+                    .unwrap();
+                assert_eq!(len, hdr_len);
+                assert_eq!(&hdr_buf[..len], &expected_wire[..hdr_len], "{profile:?}");
+                assert_eq!(&expected_wire[hdr_len..], body, "{profile:?}");
+                let wrong_prefix = is_method.then_some(prefix);
+                assert_eq!(
+                    c.protect_header_at_zero(wrong_prefix.as_ref(), body, stamp),
+                    Err(Error::Configuration)
+                );
+            } else {
+                assert_eq!(
+                    c.protect_header_at_zero(p_opt.as_ref(), body, stamp),
+                    Err(Error::Configuration)
+                );
+            }
 
             let expected_kind = is_method.then_some(MethodKind::Request);
             assert_eq!(c.inspect(&legacy, expected_kind), Ok(stamp));

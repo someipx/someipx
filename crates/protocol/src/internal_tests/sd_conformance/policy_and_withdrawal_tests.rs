@@ -37,14 +37,17 @@ fn stop_offer_before_first_offer_cancels_queued_finds_but_keeps_interest() {
         )
     };
     h.receive(pkt(offer.clone()), peer_a(), 1, false).unwrap();
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     assert!(!h.m.outbound.iter().any(|p| {
         p.packet
             .entries
             .iter()
             .any(|e| e.kind == entry_type::FIND_SERVICE)
     }));
-    assert_eq!(h.m.finds, vec![(0x1234, 1, 1, 0)]);
+    assert_eq!(
+        h.m.finds.keys().copied().collect::<Vec<_>>(),
+        vec![FindQuery::from_tuple((0x1234, 1, 1, 0))]
+    );
     offer.ttl = 1;
     h.receive(pkt(offer), peer_a(), 2, false).unwrap();
     assert!(matches!(h.m.next_event(), Some(SdEvent::Available(_))));
@@ -93,7 +96,7 @@ fn stopped_loss_reason_survives_event_pressure_and_a_later_timer_tick() {
         Err(SdError::ResourceExhausted)
     );
     assert_eq!(h.m.remote_losses[&key()], RemoteLoss::Withdrawn);
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     while h.m.next_event().is_some() {}
     h.tick().unwrap();
     assert!(matches!(
@@ -102,8 +105,11 @@ fn stopped_loss_reason_survives_event_pressure_and_a_later_timer_tick() {
     ));
     assert!(h.m.remote.is_empty());
     assert!(h.m.remote_losses.is_empty());
-    assert!(h.m.find_schedule.is_empty());
-    assert!(h.m.finds.contains(&(0x1234, 1, 1, 0)));
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
+    assert!(
+        h.m.finds
+            .contains_key(&FindQuery::from_tuple((0x1234, 1, 1, 0)))
+    );
 }
 
 #[test]
@@ -186,7 +192,7 @@ fn no_unicast_flag_keeps_existing_reboot_detection_but_cannot_refresh_offer() {
     assert!(h.m.next_event().is_none());
     h.receive(pkt(offer, false), peer_a(), 1, false).unwrap();
     assert!(!h.m.remote.contains_key(&key()));
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     assert!(matches!(
         h.m.next_event(),
         Some(SdEvent::Unavailable { .. })
@@ -476,7 +482,7 @@ fn active_sd_rejects_unicast_or_zero_multicast_port_without_side_effects() {
         h.m.configure_find(None, h.now, &mut h.sampler).unwrap();
         h.m.find(h.now, key().service, 1, 1, 0, &mut h.sampler)
             .unwrap();
-        assert!(h.m.find_schedule.is_empty() && h.m.outbound.is_empty());
+        assert!(h.m.finds.values().all(|f| f.schedule.is_none()) && h.m.outbound.is_empty());
     }
 }
 

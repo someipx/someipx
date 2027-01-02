@@ -17,7 +17,10 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     ptr, slice,
-    sync::{Arc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,16 +28,14 @@ thread_local! {
     pub(crate) static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
-#[derive(Default)]
-pub(crate) struct Counts {
-    pub(crate) active: usize,
-    pub(crate) pending: usize,
-    pub(crate) closed: bool,
-}
+const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+const CLOSING_BIT: usize = 1usize << (usize::BITS - 2);
+const COUNT_MASK: usize = !(CLOSED_BIT | CLOSING_BIT);
 
 #[derive(Default)]
 pub(crate) struct Gate {
-    pub(crate) counts: Mutex<Counts>,
+    state: AtomicUsize,
+    wait_lock: Mutex<usize>,
     changed: Condvar,
 }
 
@@ -50,53 +51,97 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        let mut c = self.0.counts.lock();
-        c.pending = c.pending.saturating_sub(1);
-        self.0.changed.notify_all();
+        self.0.decrement();
     }
 }
 
 impl Gate {
     pub(crate) fn enter(&self) -> Option<Callback<'_>> {
-        let mut c = self.counts.lock();
-        if c.closed {
+        let prev = self.state.fetch_add(1, Ordering::AcqRel);
+        if prev & CLOSED_BIT != 0 {
+            self.state.fetch_sub(1, Ordering::Release);
             return None;
         }
-        c.active += 1;
         Some(Callback(self, IN_CALLBACK.replace(true)))
     }
 
     pub(crate) fn pending(self: &Arc<Self>) -> Pending {
-        let mut c = self.counts.lock();
-        c.pending += 1;
+        self.state.fetch_add(1, Ordering::AcqRel);
         Pending(self.clone())
+    }
+
+    fn decrement(&self) {
+        let prev = self.state.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!((prev & COUNT_MASK) >= 1, "gate underflow");
+        if (prev & CLOSING_BIT != 0) && ((prev & COUNT_MASK) == 1) {
+            // Pair with `close()` holding `wait_lock` while setting `CLOSING_BIT`
+            // so a zero transition cannot miss a sleeping waiter.
+            let _guard = self.wait_lock.lock();
+            self.changed.notify_all();
+        }
+    }
+
+    fn try_mark_closed(&self, state: usize) -> bool {
+        debug_assert!((state & COUNT_MASK) == 0);
+        self.state
+            .compare_exchange(state, CLOSED_BIT, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub(crate) fn close(&self, timeout: Duration) -> bool {
         let Some(end) = Instant::now().checked_add(timeout) else {
             return false;
         };
-        let mut c = self.counts.lock();
-        while c.pending != 0 || c.active != 0 {
-            let Some(remaining) = end.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            let result = self.changed.wait_for(&mut c, remaining);
-            if result.timed_out() && (c.pending != 0 || c.active != 0) {
-                return false;
-            }
+        let cur = self.state.load(Ordering::Acquire);
+        if cur & CLOSED_BIT != 0 {
+            return true;
         }
-        c.closed = true;
-        true
+        if cur == 0 && self.try_mark_closed(0) {
+            return true;
+        }
+
+        let mut waiters = self.wait_lock.lock();
+        *waiters += 1;
+        self.state.fetch_or(CLOSING_BIT, Ordering::AcqRel);
+        let closed = loop {
+            let state = self.state.load(Ordering::Acquire);
+            if state & CLOSED_BIT != 0 {
+                break true;
+            }
+            if (state & COUNT_MASK) == 0 {
+                if self.try_mark_closed(state) {
+                    break true;
+                }
+                continue;
+            }
+            let Some(remaining) = end.checked_duration_since(Instant::now()) else {
+                break false;
+            };
+            if self.changed.wait_for(&mut waiters, remaining).timed_out() {
+                let state = self.state.load(Ordering::Acquire);
+                break (state & CLOSED_BIT != 0)
+                    || ((state & COUNT_MASK) == 0 && self.try_mark_closed(state));
+            }
+        };
+        *waiters -= 1;
+        if *waiters == 0 {
+            self.state.fetch_and(!CLOSING_BIT, Ordering::Release);
+        } else if closed {
+            self.changed.notify_all();
+        }
+        closed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CLOSED_BIT != 0
     }
 }
 
 impl Drop for Callback<'_> {
     fn drop(&mut self) {
         IN_CALLBACK.set(self.1);
-        let mut c = self.0.counts.lock();
-        c.active -= 1;
-        self.0.changed.notify_all();
+        self.0.decrement();
     }
 }
 
@@ -226,15 +271,10 @@ impl InputStaging {
                 self.rejections
                     .record_recovered(ResourceKind::CInputStaging, ResourceReason::BytesExhausted);
             }
-            Payload::from(
-                reservation
-                    .attach(Payload::from(unsafe { slice::from_raw_parts(p, n) }).into_bytes()),
-            )
+            Payload::from(reservation.attach_vec(unsafe { slice::from_raw_parts(p, n) }.to_vec()))
         })
     }
 }
-
-pub(crate) type StreamingPendingMap = Arc<Mutex<HashMap<u16, Weak<Mutex<Vec<Pending>>>>>>;
 
 impl From<SxServiceId> for ServiceId {
     fn from(service: SxServiceId) -> Self {
@@ -411,50 +451,75 @@ pub(crate) fn response_value(
     })
 }
 
+#[inline]
+pub(crate) fn format_peer(peer: std::net::SocketAddr, buf: &mut [u8; 64]) -> &[u8] {
+    use std::io::Write;
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let written = write!(cursor, "{peer}");
+    debug_assert!(written.is_ok());
+    let len = cursor.position() as usize;
+    &buf[..len]
+}
+
 pub(crate) fn call_handler(
     gate: &Gate,
     staging: &Arc<InputStaging>,
     handler: RequestHandler,
     user: usize,
-    request: ApplicationRequest,
+    mut request: ApplicationRequest,
 ) -> HandlerResult {
-    let (kind, transport, caller, peer, client, session) = match &request.context.origin {
-        RequestOrigin::Unknown => (0, 0, String::new(), String::new(), 0, 0),
-        RequestOrigin::Local {
-            application,
-            session_id,
-        } => (1, 0, application.clone(), String::new(), 0, *session_id),
-        RequestOrigin::Network {
-            peer,
-            transport,
-            client_id,
-            session_id,
-        } => (
-            2,
-            *transport as u8,
-            String::new(),
-            peer.to_string(),
-            *client_id,
-            u64::from(*session_id),
-        ),
-    };
+    // Move payload and origin out before moving `request` into `SxResponse`.
+    // That avoids cloning `request` (preserving `ResponseCap`'s inline
+    // `ACTIVE_SLOTS` fast path) and keeps buffers borrowed by `SxAppRequest`
+    // strictly disjoint from `&mut response`.
+    let payload = std::mem::take(&mut request.payload);
+    let origin = std::mem::replace(&mut request.context.origin, RequestOrigin::Unknown);
+    let e2e = e2e_status(request.e2e);
+    let service = service(request.service);
+    let method = request.method;
+    let daemon_boot = request.context.daemon_boot;
+    let trace_id = request.context.trace_id;
+    let deadline_unix_ms = request.context.deadline_unix_ms;
+
+    let mut peer_buf = [0u8; 64];
+    let (kind, transport, caller, peer, client, session): (u8, u8, &[u8], &[u8], u16, u64) =
+        match &origin {
+            RequestOrigin::Unknown => (0, 0, &[], &[], 0, 0),
+            RequestOrigin::Local {
+                application,
+                session_id,
+            } => (1, 0, application.as_bytes(), &[], 0, *session_id),
+            RequestOrigin::Network {
+                peer,
+                transport,
+                client_id,
+                session_id,
+            } => (
+                2,
+                *transport as u8,
+                &[],
+                format_peer(*peer, &mut peer_buf),
+                *client_id,
+                u64::from(*session_id),
+            ),
+        };
     let mut response = SxResponse {
         value: None,
-        request: request.clone(),
+        request,
         deferred: false,
         staging: staging.clone(),
     };
     if let Some(_active) = gate.enter() {
         let input = SxAppRequest {
-            e2e: e2e_status(request.e2e),
-            service: service(request.service),
-            method: request.method,
-            data: request.payload.as_slice().as_ptr(),
-            len: request.payload.len(),
+            e2e,
+            service,
+            method,
+            data: payload.as_slice().as_ptr(),
+            len: payload.len(),
             context: SxRequestContext {
-                daemon_boot: request.context.daemon_boot,
-                trace_id: request.context.trace_id,
-                deadline_unix_ms: request.context.deadline_unix_ms,
+                daemon_boot,
+                trace_id,
+                deadline_unix_ms,
                 origin_kind: kind,
                 transport,
                 client_id: client,
@@ -477,14 +542,12 @@ pub(crate) fn call_handler(
 pub(crate) fn attach_publish_completion(
     publication: someipx_sdk::Publish,
     pending: Pending,
-    completion: Option<CompletionHandler>,
+    completion: CompletionHandler,
     user: usize,
 ) {
     publication.on_complete(move |result| {
         let pending = pending;
-        if let Some(_active) = pending.gate().enter()
-            && let Some(completion) = completion
-        {
+        if let Some(_active) = pending.gate().enter() {
             unsafe { completion(user as *mut c_void, result.err().map_or(0, status)) };
         }
     });
@@ -521,39 +584,16 @@ pub(crate) unsafe fn submit_call_with(
             )
             .map_err(status)?
     } else {
-        let inflight = entry
-            .streaming_pending
-            .lock()
-            .get(&method)
-            .and_then(Weak::upgrade);
-        if let Some(inflight) = inflight {
-            inflight.lock().push(a.gate.pending());
-            match a.app.call_with(
+        a.app
+            .call_with(
                 &entry.token,
                 method,
                 bytes,
                 Duration::from_millis(timeout_ms),
                 context,
                 None::<fn(MethodResult)>,
-            ) {
-                Ok(id) => id,
-                Err(error) => {
-                    inflight.lock().pop();
-                    return Err(status(error));
-                }
-            }
-        } else {
-            a.app
-                .call_with(
-                    &entry.token,
-                    method,
-                    bytes,
-                    Duration::from_millis(timeout_ms),
-                    context,
-                    None::<fn(MethodResult)>,
-                )
-                .map_err(status)?
-        }
+            )
+            .map_err(status)?
     };
     unsafe { *out = id };
     Ok(())
@@ -622,7 +662,6 @@ pub(crate) fn deliver_watch_availability(
                     release_grant: false,
                     borrowed: true,
                     subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                    streaming_pending: Arc::new(Mutex::new(HashMap::new())),
                 });
             }
             ServiceAvailability::Unavailable(id) => {
@@ -723,18 +762,18 @@ pub(crate) fn post_method(
     completion: Option<CompletionHandler>,
     user: *mut c_void,
 ) -> Result<u64, i32> {
-    let pending = a.gate.pending();
-    let user = user as usize;
-    a.app
-        .call_with(
-            &entry.token,
-            method,
-            payload,
-            Duration::from_millis(timeout_ms),
-            0,
-            Some(move |result: MethodResult| {
-                let pending = pending;
-                if let Some(completion) = completion {
+    if let Some(completion) = completion {
+        let pending = a.gate.pending();
+        let user = user as usize;
+        a.app
+            .call_with(
+                &entry.token,
+                method,
+                payload,
+                Duration::from_millis(timeout_ms),
+                0,
+                Some(move |result: MethodResult| {
+                    let pending = pending;
                     let result = match result.outcome {
                         RequestOutcome::Sent => 0,
                         RequestOutcome::Failed(e) => status(e),
@@ -743,10 +782,21 @@ pub(crate) fn post_method(
                     if let Some(_active) = pending.gate().enter() {
                         unsafe { completion(user as *mut c_void, result) };
                     }
-                }
-            }),
-        )
-        .map_err(status)
+                }),
+            )
+            .map_err(status)
+    } else {
+        a.app
+            .call_with(
+                &entry.token,
+                method,
+                payload,
+                Duration::from_millis(timeout_ms),
+                0,
+                Some(|_: MethodResult| {}),
+            )
+            .map_err(status)
+    }
 }
 
 pub(crate) fn start_watch(

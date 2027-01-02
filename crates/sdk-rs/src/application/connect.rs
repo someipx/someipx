@@ -1,10 +1,10 @@
 //! Application connection, interface parsing, dispatcher startup, and shutdown.
 use super::super::{Client, Command, Error, ErrorCode, Event};
 use super::{
-    Application, Book, Config, ControlState, ControlTransition, Inner, SdkPools, ServiceId, direct,
-    e2e, err, flush_file, local_cause,
+    AdminLock, Application, Book, Config, ControlState, ControlTransition, Inner, PublicationQueue,
+    SdkPools, ServiceId, build_service_ids, direct, e2e, err, flush_file, local_cause,
 };
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 use someipx_config::{ConfigDocument, ServiceContract};
 use someipx_observability as app_log;
 use std::{
@@ -18,6 +18,40 @@ use std::{
 };
 
 impl Application {
+    async fn run_connect_attempt(
+        endpoint: PathBuf,
+        name: String,
+        config: Config,
+        pools: Arc<SdkPools>,
+    ) -> Result<Self, Error> {
+        let timeout = config.control_timeout;
+        let result = tokio::time::timeout(
+            timeout,
+            Self::connect_impl(
+                endpoint.clone(),
+                name.clone(),
+                config.into_text(),
+                timeout,
+                pools,
+            ),
+        )
+        .await
+        .map_err(|_| err(ErrorCode::Timeout, "connect deadline elapsed"))
+        .and_then(|r| r);
+        if let Err(e) = &result {
+            app_log::warn(
+                "sdk.connect",
+                format_args!(
+                    "app={name:?} endpoint={endpoint:?} stage=initialization_failed error={:?} reason={}",
+                    e.code,
+                    local_cause(e)
+                ),
+            );
+            flush_file().await;
+        }
+        result
+    }
+
     /// Async first-class entry. Connects to the daemon at `endpoint`, attaches the
     /// configuration and arms discovery. Initialization completes once; there is no
     /// half-initialized object.
@@ -29,37 +63,17 @@ impl Application {
         config.apply_logging()?;
         let endpoint = endpoint.as_ref().to_owned();
         let name = name.into();
-        let timeout = config.control_timeout;
-        let workers = config.workers;
-        let pools = SdkPools::new(workers, config.thread_start_hook.clone())?;
+        let pools = SdkPools::new(config.workers, config.thread_start_hook.clone())?;
         let connect_pools = pools.clone();
-        let handle = pools.io.handle()?;
-        let result = handle
-            .spawn(async move {
-                let connect = Self::connect_impl(
-                    endpoint.clone(),
-                    name.clone(),
-                    config.into_text(),
-                    timeout,
-                    connect_pools,
-                );
-                let result = tokio::time::timeout(timeout, connect)
-                    .await
-                    .map_err(|_| err(ErrorCode::Timeout, "connect deadline elapsed"))
-                    .and_then(|r| r);
-                if let Err(e) = &result {
-                    app_log::warn(
-                        "sdk.connect",
-                        format_args!(
-                            "app={name:?} endpoint={endpoint:?} stage=initialization_failed error={:?} reason={}",
-                            e.code,
-                            local_cause(e)
-                        ),
-                    );
-                    flush_file().await;
-                }
-                result
-            })
+        let result = pools
+            .io
+            .handle()?
+            .spawn(Self::run_connect_attempt(
+                endpoint,
+                name,
+                config,
+                connect_pools,
+            ))
             .await
             .map_err(|_| err(ErrorCode::Disconnected, "connect task stopped"))?;
         if result.is_err() {
@@ -76,36 +90,15 @@ impl Application {
         config: Config,
     ) -> Result<Self, Error> {
         config.apply_logging()?;
-        let path = endpoint.as_ref().to_owned();
+        let endpoint = endpoint.as_ref().to_owned();
         let name = name.into();
         let timeout = config.control_timeout;
         let pools = SdkPools::new(config.workers, config.thread_start_hook.clone())?;
         let connect_pools = pools.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         pools.io.handle()?.spawn(async move {
-            let connect = Self::connect_impl(
-                path.clone(),
-                name.clone(),
-                config.into_text(),
-                timeout,
-                connect_pools,
-            );
-            let result = tokio::time::timeout(timeout, connect)
-                .await
-                .map_err(|_| err(ErrorCode::Timeout, "connect deadline elapsed"))
-                .and_then(|r| r);
-            if let Err(e) = &result {
-                app_log::warn(
-                    "sdk.connect",
-                    format_args!(
-                        "app={name:?} endpoint={path:?} stage=initialization_failed error={:?} reason={}",
-                        e.code,
-                        local_cause(e)
-                    ),
-                );
-                flush_file().await;
-            }
-            let _ = tx.try_send(result);
+            let _ =
+                tx.try_send(Self::run_connect_attempt(endpoint, name, config, connect_pools).await);
         });
         // The connection still has its original deadline; allow the failure record
         // to finish writing before a short-lived blocking caller can exit.
@@ -240,7 +233,7 @@ impl Application {
             pools.clone(),
         ));
         static IDENTITIES: AtomicU64 = AtomicU64::new(1);
-        let loss_reservation = Mutex::new(Some(pools.diagnostics.reserve_loss()?));
+        let service_ids = build_service_ids(&interfaces);
         let e2e_configs = e2e::build_config_map(&interfaces);
         let e2e = Mutex::new(e2e::E2eState::default());
         {
@@ -248,6 +241,7 @@ impl Application {
             state.set_client_ids(client.local_client_id(), client.e2e_client_ids().clone());
             state.set_remote_services(remote_services);
         }
+        let closed_now = client.is_closed();
         let inner = Arc::new(Inner {
             discovery: Mutex::new(Default::default()),
             control_timeout,
@@ -255,21 +249,22 @@ impl Application {
             name,
             config: Mutex::new(Some(config)),
             client: RwLock::new(client.clone()),
+            active_client_closed: AtomicBool::new(closed_now),
             last_session: Mutex::new(session),
             control: AtomicU8::new(ControlState::Online as u8),
             control_transition: Mutex::new(ControlTransition::default()),
             shutdown_tx,
             pools,
+            publications: PublicationQueue::new(),
             direct,
             interfaces,
+            service_ids,
             e2e_configs,
             e2e,
             field_serial: Mutex::new(()),
             identity: IDENTITIES.fetch_add(1, Ordering::Relaxed),
             book: Mutex::new(Book::default()),
-            administration: Mutex::new(()),
-            loss_reservation,
-            changed: Condvar::new(),
+            administration: AdminLock::default(),
             closed: AtomicBool::new(false),
         });
         inner.direct.bind_app(client.clone());
@@ -280,11 +275,22 @@ impl Application {
     pub(super) fn attach_client_loop(inner: &Arc<Inner>, client: Arc<Client>) -> Result<(), Error> {
         let weak = Arc::downgrade(inner);
         let _ = client.inner.application.set(weak.clone());
+        if client.is_closed() {
+            inner.note_client_failed(&client.inner);
+        }
         let runtime = inner.pools.io.handle()?;
         runtime.spawn(client.clone().run_deadlines());
+        let mut shutdown = inner.shutdown_tx.subscribe();
         runtime.spawn(async move {
+            if *shutdown.borrow() {
+                return;
+            }
             loop {
-                let event = client.next_event_async(Duration::from_secs(1)).await;
+                let event = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    event = client.next_event_async() => event,
+                };
                 let Some(inner) = weak.upgrade() else { break };
                 if inner.closed.load(Ordering::Acquire) {
                     break;
@@ -295,7 +301,6 @@ impl Application {
                         break;
                     }
                     Ok(event) => inner.dispatch(&client.inner, event),
-                    Err(e) if e.code == ErrorCode::Timeout => {}
                     Err(error) => {
                         inner.connection_closed(&client, error);
                         break;
@@ -306,18 +311,24 @@ impl Application {
         Ok(())
     }
 
+    fn start_shutdown(&self) -> Result<Option<tokio::runtime::Handle>, Error> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match self.inner.pools.io.handle() {
+            Ok(h) => Ok(Some(h)),
+            Err(_) if self.inner.closed.load(Ordering::Acquire) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Stop communication and fail in-flight requests. Idempotent. `shutdown` does
     /// not force user callbacks to finish; Rust closures are reclaimed when safe.
     pub async fn shutdown(&self) -> Result<(), Error> {
-        if self.inner.closed.load(Ordering::Acquire) {
+        let Some(handle) = self.start_shutdown()? else {
             return Ok(());
-        }
-        let app = self.clone();
-        let handle = match self.inner.pools.io.handle() {
-            Ok(h) => h,
-            Err(_) if self.inner.closed.load(Ordering::Acquire) => return Ok(()),
-            Err(e) => return Err(e),
         };
+        let app = self.clone();
         match handle
             .spawn(async move { app.shutdown_inner().await })
             .await
@@ -378,16 +389,11 @@ impl Application {
 
     /// Blocking convenience wrapper for [`Application::shutdown`]. Safe from any thread.
     pub fn shutdown_blocking(&self) -> Result<(), Error> {
-        if self.inner.closed.load(Ordering::Acquire) {
+        let Some(handle) = self.start_shutdown()? else {
             return Ok(());
-        }
+        };
         let app = self.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let handle = match self.inner.pools.io.handle() {
-            Ok(h) => h,
-            Err(_) if self.inner.closed.load(Ordering::Acquire) => return Ok(()),
-            Err(e) => return Err(e),
-        };
         handle.spawn(async move {
             let _ = tx.try_send(app.shutdown_inner().await);
         });
@@ -419,8 +425,5 @@ impl Application {
             token.0.alive.store(false, Ordering::Release);
         }
         *book = Book::default();
-        drop(book);
-        self.inner.loss_reservation.lock().take();
-        self.inner.changed.notify_all();
     }
 }

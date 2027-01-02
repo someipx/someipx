@@ -172,46 +172,70 @@ impl ProfileConfig {
         }
         Ok(())
     }
-    fn header(&self, len: usize) -> Result<std::ops::Range<usize>, Error> {
-        self.validate().map_err(|_| Error::Configuration)?;
-        let (a, b) = self.bounds().unwrap();
-        if !(a / 8..=b / 8).contains(&(len as u64)) {
-            return Err(Error::Length);
+    /// Cheap hot-path header offset and length check avoiding redundant full
+    /// `validate()` re-checks while staying panic-free on arbitrary configs.
+    #[inline]
+    fn header_bounds(&self, len: usize) -> Result<std::ops::Range<usize>, Error> {
+        let (a, b) = self.bounds().ok_or(Error::Configuration)?;
+        if !self.offset.is_multiple_of(8)
+            || !a.is_multiple_of(8)
+            || !b.is_multiple_of(8)
+            || (self.profile == Profile::P22 && self.data_id_list.is_none())
+        {
+            return Err(Error::Configuration);
         }
         let off = (self.offset / 8) as usize;
-        Ok(off..off + self.profile.header_bytes())
+        let end = off
+            .checked_add(self.profile.header_bytes())
+            .ok_or(Error::Configuration)?;
+        if !(a / 8..=b / 8).contains(&(len as u64)) || end > len {
+            return Err(Error::Length);
+        }
+        Ok(off..end)
     }
-    fn crc_parts(&self, prefix: &[u8], body: &[u8], counter: u32) -> u64 {
+    fn crc_scatter(
+        &self,
+        prefix: &[u8],
+        before_crc: &[u8],
+        after_crc: &[u8],
+        tail: &[u8],
+        counter: u32,
+    ) -> u64 {
         use Profile::*;
-        let (pos, width) = self.profile.crc_field();
-        let at = (self.offset / 8) as usize - prefix.len();
-        let i = at + pos;
-        let (a, b) = (&body[..i], &body[i + width..]);
         let id = self.data_id.unwrap_or(0) as u16;
         match self.profile {
-            P04 | P04m | P44 | P44m | P08 | P08m => crc::crc32(&[prefix, a, b]),
-            P07 | P07m => crc::crc64(&[prefix, a, b]),
+            P04 | P04m | P44 | P44m | P08 | P08m => {
+                crc::crc32(&[prefix, before_crc, after_crc, tail])
+            }
+            P07 | P07m => crc::crc64(&[prefix, before_crc, after_crc, tail]),
             // PRS_E2E_00406, PRS_E2E_00427: implicit IDs follow the data in profile byte order.
-            P05 => crc::crc16(&[prefix, a, b, &id.to_le_bytes()]),
-            P06 => crc::crc16(&[prefix, a, b, &id.to_be_bytes()]),
+            P05 => crc::crc16(&[prefix, before_crc, after_crc, tail, &id.to_le_bytes()]),
+            P06 => crc::crc16(&[prefix, before_crc, after_crc, tail, &id.to_be_bytes()]),
             P11 => {
                 let id_prefix = if self.data_id_mode == Some(DataIdMode::Nibble) {
                     [id as u8, 0]
                 } else {
                     id.to_le_bytes()
                 };
-                crc::crc8(&[&id_prefix, prefix, a, b], false)
+                crc::crc8(&[&id_prefix, prefix, before_crc, after_crc, tail], false)
             }
             P22 => crc::crc8(
                 &[
                     prefix,
-                    a,
-                    b,
+                    before_crc,
+                    after_crc,
+                    tail,
                     &[self.data_id_list.unwrap()[counter as usize]],
                 ],
                 true,
             ),
         }
+    }
+    fn crc_parts(&self, prefix: &[u8], body: &[u8], counter: u32) -> u64 {
+        let (pos, width) = self.profile.crc_field();
+        let at = (self.offset / 8) as usize - prefix.len();
+        let i = at + pos;
+        self.crc_scatter(prefix, &body[..i], &body[i + width..], &[], counter)
     }
     fn crc(&self, frame: &[u8], counter: u32) -> u64 {
         self.crc_parts(&[], frame, counter)
@@ -271,7 +295,7 @@ impl ProfileConfig {
     /// PRS_E2E_00875, 00887, 00901 and 00906: each profile has a fixed field order.
     pub fn protect(&self, frame: &mut [u8], stamp: Stamp) -> Result<(), Error> {
         let length = frame.len();
-        let range = self.header(length)?;
+        let range = self.header_bounds(length)?;
         self.fill_header(&mut frame[range.clone()], length, stamp)?;
         let crc = self.crc(frame, stamp.counter);
         self.write_crc(&mut frame[range], crc);
@@ -290,6 +314,19 @@ impl ProfileConfig {
             .checked_sub(self.prefix_len())
             .ok_or(Error::Configuration)
     }
+    /// Byte range of the E2E header inside a SOME/IP payload (excluding the
+    /// 8-byte Ordinary Profile prefix) when `payload_len` is long enough to
+    /// contain it.
+    pub fn header_range(&self, payload_len: usize) -> Result<std::ops::Range<usize>, Error> {
+        let at = self.business_offset()?;
+        let end = at
+            .checked_add(self.profile.header_bytes())
+            .ok_or(Error::Length)?;
+        if end > payload_len {
+            return Err(Error::Length);
+        }
+        Ok(at..end)
+    }
     /// Business payload bounds for an already validated member declaration.
     pub fn business_lengths(&self) -> Option<std::ops::RangeInclusive<u64>> {
         let (lo, hi) = self.bounds()?;
@@ -300,11 +337,44 @@ impl ProfileConfig {
         let size = len
             .checked_add(self.prefix_len() + self.profile.header_bytes())
             .ok_or(Error::Length)?;
-        self.header(size)?;
+        self.header_bounds(size)?;
         if self.business_offset()? > len {
             return Err(Error::Length);
         }
         Ok(())
+    }
+    /// Compute the protected E2E header on the stack without copying `body`
+    /// when the E2E header sits at payload offset 0 (Method Profile `offset == 0`
+    /// bits or Ordinary Profile `offset == 64` bits). Returns `(header_buf, header_len)`.
+    pub fn protect_header_at_zero(
+        &self,
+        prefix: Option<&[u8; 8]>,
+        body: &[u8],
+        stamp: Stamp,
+    ) -> Result<([u8; 24], usize), Error> {
+        if prefix.is_some() == self.profile.method() || self.business_offset()? != 0 {
+            return Err(Error::Configuration);
+        }
+        let prefix_bytes = prefix.map_or(&[][..], |p| p.as_slice());
+        let hdr_len = self.profile.header_bytes();
+        let out_len = body.len().checked_add(hdr_len).ok_or(Error::Length)?;
+        let total_len = prefix_bytes
+            .len()
+            .checked_add(out_len)
+            .ok_or(Error::Length)?;
+        self.header_bounds(total_len)?;
+        let mut hdr = [0u8; 24];
+        self.fill_header(&mut hdr[..hdr_len], total_len, stamp)?;
+        let (pos, width) = self.profile.crc_field();
+        let crc = self.crc_scatter(
+            prefix_bytes,
+            &hdr[..pos],
+            &hdr[pos + width..hdr_len],
+            body,
+            stamp.counter,
+        );
+        self.write_crc(&mut hdr[..hdr_len], crc);
+        Ok((hdr, hdr_len))
     }
     /// Protect a payload using scatter-gather CRC without concatenating the
     /// 8-byte Ordinary Profile prefix and payload into a temporary buffer.
@@ -329,7 +399,7 @@ impl ProfileConfig {
             .len()
             .checked_add(out_len)
             .ok_or(Error::Length)?;
-        self.header(total_len)?;
+        self.header_bounds(total_len)?;
         let mut out = Vec::with_capacity(out_len);
         out.extend_from_slice(&body[..at]);
         out.resize(at + hdr_len, 0);
@@ -350,21 +420,15 @@ impl ProfileConfig {
         expected: Option<MethodKind>,
     ) -> Result<(usize, usize, Stamp), ProfileCheckStatus> {
         let err = ProfileCheckStatus::Error;
-        let is_method = self.profile.method();
-        if prefix.is_some() == is_method {
+        if prefix.is_some() == self.profile.method() {
             return Err(err);
         }
-        let at = self.business_offset().map_err(|_| err)?;
-        let hdr_len = self.profile.header_bytes();
-        let end = at.checked_add(hdr_len).ok_or(err)?;
-        if end > data.len() {
-            return Err(err);
-        }
+        let range = self.header_range(data.len()).map_err(|_| err)?;
         let prefix_bytes = prefix.map_or(&[][..], |p| p.as_slice());
         let total_len = prefix_bytes.len().checked_add(data.len()).ok_or(err)?;
-        self.header(total_len).map_err(|_| err)?;
-        let stamp = self.inspect_parts(prefix_bytes, data, at..end, total_len, expected)?;
-        Ok((at, end, stamp))
+        self.header_bounds(total_len).map_err(|_| err)?;
+        let stamp = self.inspect_parts(prefix_bytes, data, range.clone(), total_len, expected)?;
+        Ok((range.start, range.end, stamp))
     }
     pub fn protect_message(&self, message: &mut crate::Message, stamp: Stamp) -> Result<(), Error> {
         let prefix = (!self.profile.method()).then(|| message.protection_prefix());
@@ -391,22 +455,22 @@ impl ProfileConfig {
             None
         };
         let data = &message.payload;
-        let Ok(at) = self.business_offset() else {
+        let Ok(range) = self.header_range(data.len()) else {
             return (Default::default(), Err(ProfileCheckStatus::Error));
         };
-        let end = at + self.profile.header_bytes();
-        if end > data.len() {
-            return (Default::default(), Err(ProfileCheckStatus::Error));
-        }
-        let stamp = self
-            .inspect_with_prefix(prefix.as_ref(), data, expected)
-            .map(|(_, _, stamp)| stamp);
-        let body = if at == 0 {
-            data.slice(end..)
+        let prefix_bytes = prefix.as_ref().map_or(&[][..], |p| p.as_slice());
+        let stamp = match prefix_bytes.len().checked_add(data.len()) {
+            Some(total_len) if self.header_bounds(total_len).is_ok() => {
+                self.inspect_parts(prefix_bytes, data, range.clone(), total_len, expected)
+            }
+            _ => Err(ProfileCheckStatus::Error),
+        };
+        let body = if range.start == 0 {
+            data.slice(range.end..)
         } else {
             let mut bytes = Vec::with_capacity(data.len() - self.profile.header_bytes());
-            bytes.extend_from_slice(&data[..at]);
-            bytes.extend_from_slice(&data[end..]);
+            bytes.extend_from_slice(&data[..range.start]);
+            bytes.extend_from_slice(&data[range.end..]);
             bytes.into()
         };
         (body, stamp)
@@ -447,7 +511,7 @@ impl ProfileConfig {
             || id.is_some_and(|v| Some(v) != self.data_id)
             || c > p.counter_max()
             || (self.data_id_mode == Some(DataIdMode::Nibble)
-                && h[1] >> 4 != (self.data_id.unwrap() >> 8) as u8)
+                && self.data_id.is_none_or(|id| h[1] >> 4 != (id >> 8) as u8))
         {
             return Err(err);
         }
@@ -482,7 +546,7 @@ impl ProfileConfig {
         expected: Option<MethodKind>,
     ) -> Result<Stamp, ProfileCheckStatus> {
         let range = self
-            .header(frame.len())
+            .header_bounds(frame.len())
             .map_err(|_| ProfileCheckStatus::Error)?;
         self.inspect_parts(&[], frame, range, frame.len(), expected)
     }

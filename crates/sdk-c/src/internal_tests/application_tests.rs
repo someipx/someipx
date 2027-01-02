@@ -171,9 +171,10 @@ fn callback_drain_timeout_preserves_gate_for_retry() {
     let gate = Arc::new(Gate::default());
     let pending = gate.pending();
     assert!(!gate.close(Duration::from_millis(1)));
-    assert!(!gate.counts.lock().closed);
+    assert!(!gate.is_closed());
     drop(pending);
     assert!(gate.close(Duration::from_millis(1)));
+    assert!(gate.is_closed());
     assert!(gate.enter().is_none());
 }
 #[test]
@@ -206,25 +207,79 @@ fn dropping_unrun_completion_closure_unblocks_gate_without_invoking_callback() {
 #[test]
 fn dropping_streaming_result_handler_releases_unrun_pending_guards() {
     let gate = Arc::new(Gate::default());
-    let inflight = Arc::new(Mutex::new(Vec::<Pending>::new()));
-    let weak = Arc::downgrade(&inflight);
-    let handler: Box<dyn Fn() + Send> = Box::new(move || {
-        let _pending = inflight.lock().pop();
+    let active_registration = gate.pending();
+    let handler: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _active = active_registration.gate().enter();
     });
-    let active = weak.upgrade().unwrap();
-    {
-        let mut guards = active.lock();
-        guards.push(gate.pending());
-        guards.push(gate.pending());
-        guards.push(gate.pending());
-    }
-    drop(active);
-    handler();
-    assert!(!gate.close(Duration::from_millis(5)));
-    // Dropping the registered handler releases any unrun streaming pending guards.
+    let call_one = handler.clone();
+    let call_two = handler.clone();
+    // Simulate `finish_close` clearing the registration table while two calls
+    // still hold cloned references to the shared handler.
     drop(handler);
+    call_one();
+    drop(call_one);
+    assert!(!gate.close(Duration::from_millis(5)));
+    // Dropping the last unrun streaming call drops the handler closure and
+    // releases its `Pending` guard so `close()` unblocks.
+    drop(call_two);
     assert!(gate.close(Duration::from_millis(50)));
     assert!(gate.enter().is_none());
+}
+#[test]
+fn format_peer_fits_ipv4_and_scoped_ipv6_on_stack_without_allocation() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    let mut buf = [0u8; 64];
+    let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 254), 30509));
+    assert_eq!(format_peer(v4, &mut buf), b"192.168.1.254:30509");
+
+    let v6 = SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(
+            0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+        ),
+        65535,
+        0,
+        u32::MAX,
+    ));
+    let expected = v6.to_string();
+    assert_eq!(format_peer(v6, &mut buf), expected.as_bytes());
+}
+#[test]
+fn atomic_gate_fast_path_and_concurrent_enter_close_stress() {
+    use std::sync::Barrier;
+    // Empty gate closes immediately on fast path and is idempotent.
+    let empty = Gate::default();
+    assert!(empty.close(Duration::from_millis(0)));
+    assert!(empty.is_closed());
+    assert!(empty.close(Duration::from_millis(0)));
+    assert!(empty.enter().is_none());
+
+    // Concurrent callbacks + close never lose wakeups or admit after close.
+    for _ in 0..32 {
+        let gate = Arc::new(Gate::default());
+        let barrier = Arc::new(Barrier::new(5));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let gate = gate.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..64 {
+                    if let Some(_cb) = gate.enter() {
+                        std::hint::black_box(1);
+                    } else {
+                        break;
+                    }
+                }
+            }));
+        }
+        barrier.wait();
+        assert!(gate.close(Duration::from_secs(1)));
+        assert!(gate.is_closed());
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(gate.enter().is_none());
+    }
 }
 #[test]
 fn concurrent_double_release_wins_once_and_keeps_inflight_users_valid() {

@@ -13,7 +13,7 @@ use super::writer::{AssociationGuard, WriteJob, WriteScope, Writer, stream_write
 use super::writer_datagram::datagram_writer_inner;
 use super::{Table, key};
 use crate::context::WorkerContext;
-use crate::stream_send::RcTcpWrite;
+use crate::stream_send::RcTcpStream;
 use someipx_config::{EffectiveProvidedService, Transport};
 use someipx_ipc::{Reply, ServerMessage};
 use someipx_runtime::limits::*;
@@ -29,45 +29,48 @@ use tokio::{
     task::JoinSet,
 };
 
-pub(super) enum Received<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
-}
-
-impl Received<'_> {
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
-        }
-    }
-
-    pub(super) fn into_bytes(self) -> bytes::Bytes {
-        match self {
-            Self::Borrowed(bytes) => bytes::Bytes::copy_from_slice(bytes),
-            Self::Owned(bytes) => bytes.into(),
-        }
-    }
-}
+const DTLS_RECV_BUFFER_BYTES: usize = 16 * 1024;
 
 pub(super) enum Reader {
-    Stream(Box<dyn AsyncRead + Unpin>, SocketAddr),
-    Tcp(Rc<tokio::net::TcpStream>, SocketAddr),
+    Stream {
+        read: Box<dyn AsyncRead + Unpin>,
+        peer: SocketAddr,
+        direct_tcp: Option<Rc<tokio::net::TcpStream>>,
+    },
     Udp(Rc<tokio::net::UdpSocket>),
     #[cfg(unix)]
     Dtls(someipx_platform::async_dtls::Session, SocketAddr),
 }
 
 enum ReceiveChunk<'a> {
-    Single(Received<'a>, SocketAddr),
-    UdpBatch(usize),
+    Single(&'a [u8], SocketAddr),
+    UdpReadable,
 }
 
 impl Reader {
+    pub(super) fn tcp(stream: Rc<tokio::net::TcpStream>, peer: SocketAddr) -> Self {
+        Self::Stream {
+            read: Box::new(RcTcpStream(stream.clone())),
+            peer,
+            direct_tcp: Some(stream),
+        }
+    }
+
+    pub(super) fn stream<R: AsyncRead + Unpin + 'static>(read: R, peer: SocketAddr) -> Self {
+        Self::Stream {
+            read: Box::new(read),
+            peer,
+            direct_tcp: None,
+        }
+    }
+
     fn direct_responder(&self) -> DirectResponder {
         match self {
             Self::Udp(socket) => DirectResponder::Udp(socket.clone()),
-            Self::Tcp(stream, _) => DirectResponder::Tcp(stream.clone()),
+            Self::Stream {
+                direct_tcp: Some(stream),
+                ..
+            } => DirectResponder::Tcp(stream.clone()),
             _ => DirectResponder::None,
         }
     }
@@ -79,53 +82,29 @@ impl Reader {
         }
     }
 
-    async fn receive<'a>(
-        &mut self,
-        buffer: &'a mut [u8],
-        udp_batch: &mut Option<someipx_transport::datagram::UdpRecvBatch>,
-    ) -> io::Result<ReceiveChunk<'a>> {
+    async fn receive<'a>(&mut self, buffer: &'a mut [u8]) -> io::Result<ReceiveChunk<'a>> {
         match self {
-            Self::Stream(read, peer) => {
-                let n = read.read(buffer).await?;
-                if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed"));
-                }
-                Ok(ReceiveChunk::Single(
-                    Received::Borrowed(&buffer[..n]),
-                    *peer,
-                ))
-            }
-            Self::Tcp(stream, peer) => loop {
-                match stream.try_read(buffer) {
+            Self::Stream { read, peer, .. } => loop {
+                match read.read(buffer).await {
                     Ok(0) => {
                         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed"));
                     }
-                    Ok(n) => {
-                        return Ok(ReceiveChunk::Single(
-                            Received::Borrowed(&buffer[..n]),
-                            *peer,
-                        ));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        stream.readable().await?;
-                    }
+                    Ok(n) => return Ok(ReceiveChunk::Single(&buffer[..n], *peer)),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
                 }
             },
             Self::Udp(socket) => {
-                let n = udp_batch
-                    .as_mut()
-                    .expect("UDP reader allocates receive batch")
-                    .recv_from_batch(socket, 16)
-                    .await?;
-                Ok(ReceiveChunk::UdpBatch(n))
+                socket.readable().await?;
+                Ok(ReceiveChunk::UdpReadable)
             }
             #[cfg(unix)]
-            Self::Dtls(session, peer) => Ok(ReceiveChunk::Single(
-                Received::Owned(session.receive(IDLE_CONNECTION_TIMEOUT).await?),
-                *peer,
-            )),
+            Self::Dtls(session, peer) => {
+                let n = session
+                    .receive_into(buffer, IDLE_CONNECTION_TIMEOUT)
+                    .await?;
+                Ok(ReceiveChunk::Single(&buffer[..n], *peer))
+            }
         }
     }
 }
@@ -329,13 +308,12 @@ pub(super) async fn connection_registered(
     let mut input = if matches!(incoming, Reader::Udp(_)) {
         Vec::new()
     } else if datagram {
-        // DTLS must receive an entire datagram in one read.
-        vec![0; 65536]
+        // DTLS record plaintext fits within 16 KiB (RFC 6347 / RFC 9147).
+        vec![0u8; DTLS_RECV_BUFFER_BYTES]
     } else {
-        vec![0; TCP_READ_BYTES]
+        vec![0u8; TCP_READ_BYTES]
     };
-    let mut udp_batch =
-        matches!(incoming, Reader::Udp(_)).then(someipx_transport::datagram::UdpRecvBatch::new);
+    let mut udp_last_was_short = false;
     let mut decoder = TcpDecoder::new(someipx_ipc::IPC_QUEUE_BYTES, receive_return_code);
     let receiver = diagnostic.clone();
     let receive_budget = someipx_wire::ByteBudget::new(TP_RECEIVER_BYTES);
@@ -438,7 +416,7 @@ pub(super) async fn connection_registered(
                 }
                 break;
             },
-            data = incoming.receive(&mut input, &mut udp_batch) => {
+            data = incoming.receive(&mut input) => {
                 let chunk = match data {
                     Ok(chunk) => chunk,
                     Err(error) => {
@@ -449,8 +427,11 @@ pub(super) async fn connection_registered(
                     }
                 };
                 match chunk {
-                    ReceiveChunk::UdpBatch(batch_len) => {
-                        if dispatcher.handle_udp_batch(&services, &incoming, &mut udp_batch, batch_len) {
+                    ReceiveChunk::UdpReadable => {
+                        let Reader::Udp(socket) = &incoming else {
+                            unreachable!("UdpReadable only emitted by Reader::Udp");
+                        };
+                        if dispatcher.handle_udp_readable(&services, socket, &mut udp_last_was_short) {
                             break;
                         }
                     }
@@ -492,7 +473,7 @@ pub(super) async fn tcp_connection(
     let write_active = writer.active.clone();
     let write_error = writer.last_error.clone();
     tasks.spawn_local(stream_writer_inner(
-        RcTcpWrite(stream.clone()),
+        RcTcpStream(stream.clone()),
         writes,
         write_active,
         false,
@@ -512,7 +493,7 @@ pub(super) async fn tcp_connection(
             receive_return_code,
             diagnostic,
         },
-        Reader::Tcp(stream, peer),
+        Reader::tcp(stream, peer),
         writer,
         Some(pre_registered),
     )
@@ -578,7 +559,7 @@ pub(super) async fn tls_connection(
             receive_return_code,
             diagnostic,
         },
-        Reader::Stream(Box::new(read), peer),
+        Reader::stream(read, peer),
         writer,
         Some((registry_guard, initial_services)),
     )

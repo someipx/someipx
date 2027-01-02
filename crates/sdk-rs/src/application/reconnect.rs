@@ -1,9 +1,9 @@
 //! Control-plane disconnect handling, reconnect/reconcile loop, token retirement, and data loss.
 use super::super::{Client, Command, Error, ErrorCode, Reply, ServiceKey};
 use super::{
-    Application, ControlState, FieldAccessors, FieldBinding, Inner, OfferBinding,
-    RECONNECT_BACKOFF, RETIRED_SUBSCRIPTIONS, ReconnectEnd, ServiceId, ServiceToken,
-    SubscriptionStatus, cleanup_handle, err, key, local_cause,
+    Application, ControlState, FieldAccessors, Inner, OfferBinding, RECONNECT_BACKOFF,
+    ReconnectEnd, ServiceId, ServiceToken, SubscriptionStatus, cleanup_handle, err, key,
+    local_cause,
 };
 use someipx_observability as app_log;
 use someipx_protocol::field::FieldRegistrationId;
@@ -33,22 +33,14 @@ type RestoredRegistrations = (
 impl Inner {
     /// Resolve a daemon service key back to the canonical configured `ServiceId`
     /// (recovering the minor the wire key does not carry).
+    #[inline]
     pub(super) fn ident(&self, key: &ServiceKey) -> ServiceId {
-        self.interfaces
-            .iter()
-            .find(|(id, config)| {
-                id.service_id == key.service_id
-                    && id.instance_id == key.instance_id
-                    && id.major == key.major
-                    && config.domain == key.domain
-            })
-            .map(|(id, _)| *id)
-            .unwrap_or(ServiceId {
-                service_id: key.service_id,
-                instance_id: key.instance_id,
-                major: key.major,
-                minor: 0,
-            })
+        self.service_ids.get(key).copied().unwrap_or(ServiceId {
+            service_id: key.service_id,
+            instance_id: key.instance_id,
+            major: key.major,
+            minor: 0,
+        })
     }
 
     pub(super) fn connection_closed(self: &Arc<Self>, failed_client: &Arc<Client>, error: Error) {
@@ -76,7 +68,6 @@ impl Inner {
                 self.direct.on_control_disconnect(&error);
                 drop(transition);
                 failed_client.inner.fail();
-                self.changed.notify_all();
             }
             ControlState::Online => {
                 self.set_control(&transition, ControlState::Offline);
@@ -113,49 +104,25 @@ impl Inner {
             self.forget_token(&token);
         }
         self.close_discovery(Some(error.clone()));
-        let watchers: Vec<_> = self
-            .book
-            .lock()
-            .watches
-            .iter()
-            .map(|(service, w)| (*service, w.serial))
-            .collect();
-        for (service, serial) in watchers {
-            self.fail_watch(service, serial, error.clone());
-        }
         // Clear daemon-boot-specific control handles (retain local registrations)
         // and advance session binding so queued pre-disconnect operations can never
         // match a replacement daemon session even if numeric handles repeat.
-        let detached_fields: Vec<(ServiceId, FieldAccessors, FieldRegistrationId)> = {
+        {
             let mut book = self.book.lock();
             book.advance_session_binding();
             book.offers.clear();
             book.publications.clear();
-            book.fields.clear();
+            book.fields.detach_all();
             book.retired_subscriptions.clear();
             book.early_notifications.clear();
-            for (_, _, _, handle, _) in book.field_setters.values_mut() {
-                *handle = 0;
-            }
-            book.local_fields
-                .iter()
-                .map(|(&(svc, acc), &reg_id)| (svc, acc, reg_id))
-                .collect()
-        };
-        // Previous daemon local session IDs and daemon field handles are invalid
-        // after disconnect and may be reused after daemon restart.
-        {
-            let mut e2e = self.e2e.lock();
-            e2e.release_local_server_rx();
-            for (svc, acc, reg_id) in detached_fields {
-                let _ = e2e.detach_field_handle(svc, acc, reg_id);
-            }
         }
+        // Previous daemon local session IDs are invalid after disconnect and
+        // may be reused after daemon restart.
+        self.e2e.lock().release_local_server_rx();
         failed_client.inner.fail();
         for (handler, work) in subscriptions {
             self.deliver_subscription(handler, SubscriptionStatus::Failed(error.clone()), work);
         }
-        self.changed.notify_all();
     }
 
     fn spawn_reconnect(self: &Arc<Self>) {
@@ -268,15 +235,9 @@ impl Inner {
 
     fn snapshot_registrations(&self) -> ReconnectSnapshot {
         let book = self.book.lock();
-        let methods = book
-            .requests
-            .keys()
-            .filter(|k| !book.field_setters.contains_key(*k))
-            .copied()
-            .collect();
         ReconnectSnapshot {
-            methods,
-            fields: book.local_fields.clone(),
+            methods: book.requests.keys().copied().collect(),
+            fields: book.fields.snapshot(),
             offers: book.local_offers.clone(),
         }
     }
@@ -300,7 +261,7 @@ impl Inner {
         let mut field_handles = Vec::with_capacity(snapshot.fields.len());
         for (&(service, accessors), &reg_id) in &snapshot.fields {
             let field_id = self.field_index(service, accessors)?;
-            let cached = self.e2e.lock().get_field_value(service, accessors);
+            let cached = self.book.lock().fields.get_value(service, accessors);
             let (initial, initial_wire_prefix) =
                 self.prepare_field_initial(service, accessors, cached.as_ref())?;
             let cmd = Command::RegisterField {
@@ -317,16 +278,16 @@ impl Inner {
             };
             field_handles.push(((service, accessors), reg_id, handle));
         }
-        // Refresh setter handles and rebind tracker daemon handles under a
-        // fresh `SessionBindingId` before Provide so an immediate incoming
-        // setter invocation on the new session gets the new binding while
-        // any pre-disconnect token remains permanently invalidated.
+        // Rebind Field daemon handles under a fresh `SessionBindingId` before
+        // Provide so an immediate incoming setter invocation on the new session
+        // gets the new binding while pre-disconnect tokens remain invalidated.
         let mut rebound_fields = Vec::with_capacity(field_handles.len());
         {
             let mut book = self.book.lock();
-            let mut e2e = self.e2e.lock();
             for &((service, accessors), reg_id, handle) in &field_handles {
-                let Some(binding_id) = e2e.rebind_field_handle(service, accessors, reg_id, handle)
+                let Some(binding_id) = book
+                    .fields
+                    .rebind_handle(service, accessors, reg_id, handle)
                 else {
                     return Err(err(
                         ErrorCode::StaleHandle,
@@ -334,14 +295,6 @@ impl Inner {
                     ));
                 };
                 rebound_fields.push(((service, accessors), reg_id, binding_id, handle));
-                if let Some(method) = accessors.setter
-                    && let Some(entry) = book.field_setters.get_mut(&(service, method))
-                    && entry.0 == accessors
-                    && entry.1 == reg_id
-                {
-                    entry.2 = binding_id;
-                    entry.3 = handle;
-                }
             }
         }
         let mut offered = HashMap::new();
@@ -371,50 +324,17 @@ impl Inner {
             && self.control() == ControlState::Reconciling
             && !new_client.is_closed();
         let mut book = self.book.lock();
-        let field_setter_count = field_handles
-            .iter()
-            .filter(|((_, accessors), _, _, _)| accessors.setter.is_some())
-            .count();
         let current = current
             && book.local_offers == snapshot.offers
-            && book.local_fields == snapshot.fields
-            && book.requests.len() == handles.len() + field_setter_count
-            && handles
-                .iter()
-                .all(|(k, _)| book.requests.contains_key(k) && !book.field_setters.contains_key(k))
-            && field_handles
-                .iter()
-                .all(|((service, accessors), reg_id, _, _)| {
-                    accessors.setter.is_none_or(|method| {
-                        book.requests.contains_key(&(*service, method))
-                            && book
-                                .field_setters
-                                .get(&(*service, method))
-                                .is_some_and(|(a, r, _, _, _)| a == accessors && r == reg_id)
-                    })
-                });
+            && book.fields.matches_snapshot(&snapshot.fields)
+            && book.requests.len() == handles.len()
+            && handles.iter().all(|(k, _)| book.requests.contains_key(k));
         if current {
             let session_binding = book.advance_session_binding();
             for (k, h) in handles {
                 book.requests.get_mut(&k).unwrap().0 = h;
             }
-            book.fields.clear();
-            for ((service, accessors), reg_id, binding_id, h) in field_handles {
-                book.fields.insert(
-                    (service, accessors),
-                    FieldBinding {
-                        reg_id,
-                        binding_id,
-                        handle: h,
-                    },
-                );
-                if let Some(method) = accessors.setter {
-                    book.requests.get_mut(&(service, method)).unwrap().0 = h;
-                    let entry = book.field_setters.get_mut(&(service, method)).unwrap();
-                    entry.2 = binding_id;
-                    entry.3 = h;
-                }
-            }
+            book.fields.commit_rebound(&field_handles);
             book.offers.clear();
             for (service, handle) in offered {
                 let offer_period = book.allocate_offer_generation();
@@ -512,7 +432,6 @@ impl Inner {
                 }
                 continue;
             }
-            inner.changed.notify_all();
             new_client.inner.info(
                 "sdk.session",
                 format_args!(
@@ -543,23 +462,10 @@ impl Inner {
                     .on_control_disconnect(&err(ErrorCode::Disconnected, reason));
                 let mut book = self.book.lock();
                 book.advance_session_binding();
-                for (_, _, _, handle, _) in book.field_setters.values_mut() {
-                    *handle = 0;
-                }
-                let detached: Vec<_> = book
-                    .local_fields
-                    .iter()
-                    .map(|(&(svc, acc), &reg_id)| (svc, acc, reg_id))
-                    .collect();
-                drop(book);
-                let mut e2e = self.e2e.lock();
-                for (svc, acc, reg_id) in detached {
-                    let _ = e2e.detach_field_handle(svc, acc, reg_id);
-                }
+                book.fields.detach_all();
             }
         }
         client.inner.fail();
-        self.changed.notify_all();
     }
 
     pub(super) fn retire_token(&self, token: &ServiceToken) {
@@ -594,10 +500,7 @@ impl Inner {
             book.subscriptions.remove(handle);
             book.subscription_reported.remove(handle);
             book.early_notifications.remove(handle);
-            book.retired_subscriptions.push_back(*handle);
-        }
-        while book.retired_subscriptions.len() > RETIRED_SUBSCRIPTIONS {
-            book.retired_subscriptions.pop_front();
+            book.retired_subscriptions.insert(*handle);
         }
         drop(book);
         let mut e2e = self.e2e.lock();
@@ -629,8 +532,7 @@ impl Inner {
         );
         let app = self.clone();
         let handler = self.book.lock().data_loss.clone();
-        let reservation = self.loss_reservation.lock().take();
-        let diagnostics = self.pools.diagnostics.clone();
+        let control_threads = self.pools.control_threads.clone();
         Some(move || {
             app.direct.shutdown_all();
             app.finish_disconnect(
@@ -642,12 +544,9 @@ impl Inner {
             );
             // The callback can query the app immediately; it must see the
             // disconnect and its retired tokens, not race the reporting thread.
-            if let (Some(handler), Some(reservation)) = (handler, reservation) {
-                diagnostics.enqueue(
-                    Arc::as_ptr(&handler) as *const () as usize,
-                    reservation,
-                    move || handler(dropped),
-                );
+            // Runs as a single-shot 1-slot bypass directly on `control_threads`.
+            if let Some(handler) = handler {
+                control_threads.enqueue_bypass(move || handler(dropped));
             }
         })
     }

@@ -511,42 +511,23 @@ impl IntegratedWorld {
         )
     }
 
-    pub(super) fn update_effective_groups(
-        &mut self,
-        mode: u8,
-        reject_budget: bool,
-    ) -> Result<(), WorldFailure> {
+    pub(super) fn update_effective_groups(&mut self, mode: u8) -> Result<(), WorldFailure> {
         let dom = main_domain_key();
         let (map, members) = effective_groups_spec_for_mode(mode);
 
         let mut actions = Vec::new();
-        let updates = self
-            .ecu_b
+        self.ecu_b
             .registry
             .set_effective_event_groups(BTreeMap::from([(dom, map)]), &mut actions);
         self.ecu_b.event_members = members;
-        // Independent oracle computes expected group admission / rejection strictly from
-        // raw inputs `(mode, reject_budget)` without reading `upd.added_groups` from SUT!
-        self.oracle.apply_effective_groups(mode, reject_budget);
+        // Independent oracle computes expected group updates strictly from raw `mode`.
+        self.oracle.apply_effective_groups(mode);
 
-        for upd in updates {
-            if reject_budget && !upd.added_groups.is_empty() {
-                self.ecu_b
-                    .registry
-                    .reject_subscription_group_expansion(upd.handle, &mut actions);
-            } else {
-                self.ecu_b.registry.apply_subscription_group_additions(
-                    upd.handle,
-                    upd.added_groups,
-                    &mut actions,
-                );
-            }
-        }
         self.record_trace(
             "ecu-b",
             format!("eff_groups:mode={mode}"),
             "update_effective_groups",
-            format!("reject_budget={reject_budget}"),
+            format!("mode={mode}"),
         )
     }
 }

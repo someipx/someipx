@@ -6,21 +6,23 @@ use someipx_ipc::ServiceKey;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
+
 const TRACKED: usize = 4096;
-const METADATA_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TP_FAILURES: usize = 64;
 const UNSET_QUEUE: usize = usize::MAX;
 
 struct QueueTelemetry {
     items: AtomicUsize,
     bytes: AtomicUsize,
 }
+
 impl QueueTelemetry {
     fn new() -> Self {
         Self {
@@ -28,6 +30,7 @@ impl QueueTelemetry {
             bytes: AtomicUsize::new(UNSET_QUEUE),
         }
     }
+
     fn load(&self) -> (Option<usize>, Option<usize>) {
         let items = self.items.load(Ordering::Relaxed);
         let bytes = self.bytes.load(Ordering::Relaxed);
@@ -37,6 +40,7 @@ impl QueueTelemetry {
         )
     }
 }
+
 type Key = (
     String,
     &'static str,
@@ -45,6 +49,27 @@ type Key = (
     Option<SocketAddr>,
     Option<SocketAddr>,
 );
+
+fn normalized_local(role: &str, local: Option<SocketAddr>) -> Option<SocketAddr> {
+    if matches!(role, "outbound" | "static_control") {
+        local.map(|mut p| {
+            p.set_port(0);
+            p
+        })
+    } else {
+        local
+    }
+}
+
+fn identity_matches_key(identity: &Identity, key: &Key) -> bool {
+    identity.role == key.1
+        && identity.transport == key.2
+        && identity.peer == key.4
+        && normalized_local(identity.role, identity.local) == key.5
+        && identity.domain == key.0
+        && identity.services == key.3
+}
+
 #[derive(Clone, Debug)]
 pub struct Identity {
     pub domain: String,
@@ -56,18 +81,8 @@ pub struct Identity {
     /// True only where an explicit local intent can establish this association again.
     pub recoverable: bool,
 }
+
 impl Identity {
-    fn weight(&self) -> usize {
-        512usize
-            .saturating_add(self.domain.capacity())
-            .saturating_add(self.services.capacity() * std::mem::size_of::<ServiceKey>())
-            .saturating_add(
-                self.services
-                    .iter()
-                    .map(|s| s.domain.capacity())
-                    .sum::<usize>(),
-            )
-    }
     fn key(&self) -> Key {
         (
             self.domain.clone(),
@@ -75,17 +90,11 @@ impl Identity {
             self.transport,
             self.services.clone(),
             self.peer,
-            if matches!(self.role, "outbound" | "static_control") {
-                self.local.map(|mut p| {
-                    p.set_port(0);
-                    p
-                })
-            } else {
-                self.local
-            },
+            normalized_local(self.role, self.local),
         )
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -96,7 +105,8 @@ pub enum State {
     Closed,
     Retired,
 }
-#[derive(Serialize)]
+
+#[derive(Clone, Serialize)]
 pub struct UdpBuffers {
     pub receive_requested_bytes: u32,
     pub send_requested_bytes: u32,
@@ -114,7 +124,6 @@ struct UdpDiagnostics {
 struct Entry {
     udp: Option<UdpDiagnostics>,
     identity: Identity,
-    weight: usize,
     session: Option<u64>,
     state: State,
     since: Instant,
@@ -123,25 +132,142 @@ struct Entry {
     datagram_budget: Option<someipx_wire::ByteBudget>,
     error: Option<String>,
 }
+
+#[derive(Serialize)]
+struct ClosedEntry {
+    id: u64,
+    domain: String,
+    services: Vec<ServiceKey>,
+    services_truncated: usize,
+    session_id: Option<u64>,
+    role: &'static str,
+    transport: &'static str,
+    local: Option<SocketAddr>,
+    local_bind_address: Option<IpAddr>,
+    peer: Option<SocketAddr>,
+    state: State,
+    state_age_ms: u128,
+    incarnation: u64,
+    socket_ready: bool,
+    queue_items: Option<usize>,
+    queue_bytes: Option<usize>,
+    datagram_retained_bytes: Option<usize>,
+    error_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_buffers: Option<Option<UdpBuffers>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_socket_drops: Option<Option<u32>>,
+}
+
+#[derive(Serialize)]
+struct TpFailureEntry {
+    unix_millis: u128,
+    connection_id: Option<u64>,
+    domain: Option<String>,
+    role: Option<&'static str>,
+    peer: Option<SocketAddr>,
+    service: u16,
+    method: u16,
+    client_id: u16,
+    session_id: u16,
+    reason: &'static str,
+    superseded_by_session: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct FaultSnapshot<'a> {
+    domain: &'a str,
+    connection_id: Option<u64>,
+    role: &'static str,
+    transport: &'static str,
+    local: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    error_kind: &'a str,
+    services: &'a [ServiceKey],
+    services_truncated: usize,
+    unresolved_ms: u128,
+}
+
 impl Entry {
-    fn snapshot(&self, id: u64) -> serde_json::Value {
+    fn snapshot(&self, id: u64) -> ClosedEntry {
         let (queue_items, queue_bytes) = self.queue.load();
-        let mut record = serde_json::json!({"id":id,"domain":self.identity.domain,"services":self.identity.services.iter().take(64).collect::<Vec<_>>(),"services_truncated":self.identity.services.len().saturating_sub(64),
-            "session_id":self.session,"role":self.identity.role,"transport":self.identity.transport,"local":self.identity.local.filter(|p|p.port()!=0),"local_bind_address":self.identity.local.filter(|p|p.port()==0).map(|p|p.ip()),"peer":self.identity.peer,"state":self.state,
-            "state_age_ms":self.since.elapsed().as_millis(),"incarnation":self.incarnation,"socket_ready":self.state==State::Ready,
-            "queue_items":queue_items,"queue_bytes":queue_bytes,"datagram_retained_bytes":self.datagram_budget.as_ref().map(|b| b.used()),"error_kind":self.error});
-        if let Some(udp) = &self.udp {
-            record["udp_buffers"] = serde_json::json!(udp.buffers);
-            record["udp_socket_drops"] = serde_json::json!((udp.drops)());
+        let (udp_buffers, udp_socket_drops) = match &self.udp {
+            Some(udp) => (Some(udp.buffers.clone()), Some((udp.drops)())),
+            None => (None, None),
+        };
+        ClosedEntry {
+            id,
+            domain: self.identity.domain.clone(),
+            services: self.identity.services.iter().take(64).cloned().collect(),
+            services_truncated: self.identity.services.len().saturating_sub(64),
+            session_id: self.session,
+            role: self.identity.role,
+            transport: self.identity.transport,
+            local: self.identity.local.filter(|p| p.port() != 0),
+            local_bind_address: self
+                .identity
+                .local
+                .filter(|p| p.port() == 0)
+                .map(|p| p.ip()),
+            peer: self.identity.peer,
+            state: self.state,
+            state_age_ms: self.since.elapsed().as_millis(),
+            incarnation: self.incarnation,
+            socket_ready: self.state == State::Ready,
+            queue_items,
+            queue_bytes,
+            datagram_retained_bytes: self.datagram_budget.as_ref().map(|b| b.used()),
+            error_kind: self.error.clone(),
+            udp_buffers,
+            udp_socket_drops,
         }
-        record
+    }
+
+    fn into_closed(mut self, id: u64) -> ClosedEntry {
+        if self.state != State::Failed {
+            self.state = State::Closed;
+            self.since = Instant::now();
+        }
+        let (queue_items, queue_bytes) = self.queue.load();
+        let services_truncated = self.identity.services.len().saturating_sub(64);
+        self.identity.services.truncate(64);
+        let (udp_buffers, udp_socket_drops) = match self.udp {
+            Some(udp) => (Some(udp.buffers), Some((udp.drops)())),
+            None => (None, None),
+        };
+        ClosedEntry {
+            id,
+            domain: self.identity.domain,
+            services: self.identity.services,
+            services_truncated,
+            session_id: self.session,
+            role: self.identity.role,
+            transport: self.identity.transport,
+            local: self.identity.local.filter(|p| p.port() != 0),
+            local_bind_address: self
+                .identity
+                .local
+                .filter(|p| p.port() == 0)
+                .map(|p| p.ip()),
+            peer: self.identity.peer,
+            state: self.state,
+            state_age_ms: self.since.elapsed().as_millis(),
+            incarnation: self.incarnation,
+            socket_ready: self.state == State::Ready,
+            queue_items,
+            queue_bytes,
+            datagram_retained_bytes: self.datagram_budget.as_ref().map(|b| b.used()),
+            error_kind: self.error,
+            udp_buffers,
+            udp_socket_drops,
+        }
     }
 }
+
 struct Fault {
     since: Instant,
     domain: String,
     services: Vec<ServiceKey>,
-    weight: usize,
     connection_id: Option<u64>,
     role: &'static str,
     transport: &'static str,
@@ -149,6 +275,7 @@ struct Fault {
     peer: Option<SocketAddr>,
     error: String,
 }
+
 #[derive(Default, Serialize)]
 struct Metrics {
     registered_objects: u64,
@@ -165,9 +292,6 @@ struct Metrics {
     abandoned_recoveries: u64,
     affected_service_observations: u64,
     affected_domain_observations: u64,
-    omitted_registrations: u64,
-    omitted_faults: u64,
-    omitted_updates: u64,
     history_evicted: u64,
     interface_outages: u64,
     interface_abandoned: u64,
@@ -175,60 +299,41 @@ struct Metrics {
     interface_recovery_total_ms: u64,
     interface_recovery_max_ms: u64,
 }
+
 #[derive(Default)]
 struct Book {
     next: u64,
     entries: BTreeMap<u64, Entry>,
-    recent: VecDeque<serde_json::Value>,
-    recent_tp_failures: VecDeque<serde_json::Value>,
+    recent: VecDeque<ClosedEntry>,
+    recent_tp_failures: VecDeque<TpFailureEntry>,
     faults: BTreeMap<Key, Fault>,
     metrics: Metrics,
-    omitted_active: usize,
-    entry_bytes: usize,
-    fault_bytes: usize,
-    recent_bytes: usize,
     domains: BTreeMap<String, bool>,
     outages: BTreeMap<String, Instant>,
     flight_recorder: Option<Arc<crate::flight_recorder::FlightRecorder>>,
 }
+
 impl Book {
     // Service membership can change without changing the failed physical
     // association. Move its index and preserve the first failure's clock.
-    fn move_fault(&mut self, old: &Key, new: Key, services: Vec<ServiceKey>) -> bool {
-        let Some(fault) = self.faults.get(old) else {
-            return true;
+    fn move_fault(&mut self, old: &Key, new: Key, services: Vec<ServiceKey>) {
+        let Some(mut fault) = self.faults.remove(old) else {
+            return;
         };
-        let weight = fault_weight(&new.0, &services);
-        let released = fault.weight
-            + if old != &new {
-                self.faults.get(&new).map_or(0, |f| f.weight)
-            } else {
-                0
-            };
-        if !services.is_empty()
-            && weight > METADATA_BYTES.saturating_sub(self.fault_bytes.saturating_sub(released))
-        {
-            return false;
-        }
-        let mut fault = self.faults.remove(old).unwrap();
-        self.fault_bytes = self.fault_bytes.saturating_sub(fault.weight);
         if services.is_empty() {
             self.metrics.abandoned_recoveries = self.metrics.abandoned_recoveries.saturating_add(1);
-            return true;
+            return;
         }
-        if let Some(existing) = self.faults.remove(&new) {
-            self.fault_bytes = self.fault_bytes.saturating_sub(existing.weight);
-            if existing.since < fault.since {
-                fault = existing;
-            }
+        if let Some(existing) = self.faults.remove(&new)
+            && existing.since < fault.since
+        {
+            fault = existing;
         }
         fault.services = services;
         fault.domain = new.0.clone();
-        fault.weight = weight;
-        self.fault_bytes += weight;
         self.faults.insert(new, fault);
-        true
     }
+
     fn forget_member(&mut self, service: &ServiceKey, matches: impl Fn(&Fault) -> bool) {
         let affected: Vec<_> = self
             .faults
@@ -240,89 +345,73 @@ impl Book {
             let services: Vec<_> = old.3.iter().filter(|s| *s != service).cloned().collect();
             let mut new = old.clone();
             new.3 = services.clone();
-            // Removing metadata cannot exceed the previous bounded storage.
             self.move_fault(&old, new, services.clone());
             for entry in self
                 .entries
                 .values_mut()
-                .filter(|e| e.identity.key() == old)
+                .filter(|e| identity_matches_key(&e.identity, &old))
             {
                 entry.identity.services = services.clone();
-                entry.weight = entry.identity.weight();
             }
         }
-        self.entry_bytes = self.entries.values().map(|e| e.weight).sum();
     }
 }
-fn fault_weight(domain: &String, services: &[ServiceKey]) -> usize {
-    1024usize.saturating_add(domain.capacity()).saturating_add(
-        services
-            .iter()
-            .map(|s| s.domain.capacity() + std::mem::size_of::<ServiceKey>())
-            .sum::<usize>()
-            * 2,
-    )
+
+#[derive(Default)]
+struct MonitorInner {
+    book: Mutex<Book>,
+    has_faults: AtomicBool,
 }
+
+impl MonitorInner {
+    #[inline]
+    fn sync_faults(&self, book: &Book) {
+        self.has_faults
+            .store(!book.faults.is_empty(), Ordering::Release);
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct Monitor(Arc<Mutex<Book>>);
+pub struct Monitor(Arc<MonitorInner>);
+
 #[derive(Clone)]
 pub struct Connection(Arc<Lease>);
+
 struct Lease {
     monitor: Monitor,
     id: Option<u64>,
     queue: Option<Arc<QueueTelemetry>>,
 }
+
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut b = self.monitor.0.lock();
-        if let Some(id) = self.id {
-            if let Some(mut e) = b.entries.remove(&id) {
-                b.entry_bytes = b.entry_bytes.saturating_sub(e.weight);
-                if e.state != State::Failed {
-                    e.state = State::Closed;
-                    e.since = Instant::now();
-                }
-                let record = e.snapshot(id);
-                b.recent_bytes = b
-                    .recent_bytes
-                    .saturating_add(serde_json::to_vec(&record).map_or(usize::MAX, |v| v.len()));
-                b.recent.push_back(record);
-                while b.recent.len() > DIAGNOSTIC_OBJECTS
-                    || b.recent_bytes > crate::limits::DIAGNOSTIC_BYTES / 2
-                {
-                    if let Some(record) = b.recent.pop_front() {
-                        b.recent_bytes = b
-                            .recent_bytes
-                            .saturating_sub(serde_json::to_vec(&record).map_or(0, |v| v.len()));
-                        b.metrics.history_evicted = b.metrics.history_evicted.saturating_add(1);
-                    } else {
-                        break;
-                    }
-                }
-
-                b.metrics.released_objects = b.metrics.released_objects.saturating_add(1);
+        let Some(id) = self.id else {
+            return;
+        };
+        let mut b = self.monitor.0.book.lock();
+        if let Some(entry) = b.entries.remove(&id) {
+            let record = entry.into_closed(id);
+            b.recent.push_back(record);
+            while b.recent.len() > DIAGNOSTIC_OBJECTS {
+                b.recent.pop_front();
+                b.metrics.history_evicted = b.metrics.history_evicted.saturating_add(1);
             }
-        } else {
-            b.omitted_active = b.omitted_active.saturating_sub(1);
+            b.metrics.released_objects = b.metrics.released_objects.saturating_add(1);
         }
     }
 }
+
 impl Monitor {
     pub fn with_flight_recorder(recorder: Arc<crate::flight_recorder::FlightRecorder>) -> Self {
         let monitor = Self::default();
-        monitor.0.lock().flight_recorder = Some(recorder);
+        monitor.0.book.lock().flight_recorder = Some(recorder);
         monitor
     }
 
     pub fn register(&self, identity: Identity) -> Connection {
-        let mut b = self.0.lock();
-        let weight = identity.weight();
+        let mut b = self.0.book.lock();
         let mut omitted_info = None;
-        let (id, queue) = if b.entries.len() < TRACKED
-            && b.next < u64::MAX
-            && weight <= METADATA_BYTES.saturating_sub(b.entry_bytes)
-        {
-            b.entry_bytes += weight;
+        let (id, queue) = if b.entries.len() < TRACKED && b.next < u64::MAX {
             b.next += 1;
             let id = b.next;
             let queue = Arc::new(QueueTelemetry::new());
@@ -330,7 +419,6 @@ impl Monitor {
                 id,
                 Entry {
                     identity,
-                    weight,
                     session: None,
                     state: State::Connecting,
                     since: Instant::now(),
@@ -344,25 +432,22 @@ impl Monitor {
             b.metrics.registered_objects = b.metrics.registered_objects.saturating_add(1);
             (Some(id), Some(queue))
         } else {
-            b.omitted_active += 1;
-            b.metrics.omitted_registrations = b.metrics.omitted_registrations.saturating_add(1);
             omitted_info = Some((
                 identity.domain,
                 identity.role,
                 identity.transport,
                 b.entries.len(),
-                b.entry_bytes,
             ));
             (None, None)
         };
         drop(b);
-        if let Some((domain, role, transport, entries, entry_bytes)) = omitted_info {
+        if let Some((domain, role, transport, entries)) = omitted_info {
             static OMIT_RATE: someipx_observability::RateLimiter =
                 someipx_observability::RateLimiter::protocol();
             if let Some(suppressed) = OMIT_RATE.check() {
                 log::warn!(
                     target: "network.connection",
-                    "event=monitor_registration_omitted domain={domain} role={role} transport={transport} active={entries} bytes={entry_bytes}{}",
+                    "event=monitor_registration_omitted domain={domain} role={role} transport={transport} active={entries}{}",
                     someipx_observability::Suppressed(suppressed)
                 );
             }
@@ -373,45 +458,59 @@ impl Monitor {
             queue,
         }))
     }
+
     /// Called on explicit withdrawal of the last local use, not on a failed attempt.
     pub fn forget_service(&self, service: &ServiceKey) {
-        let mut b = self.0.lock();
+        let mut b = self.0.book.lock();
         b.forget_member(service, |_| true);
+        self.0.sync_faults(&b);
     }
+
     pub fn forget_outbound(&self, service: &ServiceKey, transport: &str, peer: Option<SocketAddr>) {
-        let mut b = self.0.lock();
+        let mut b = self.0.book.lock();
         b.forget_member(service, |f| {
             f.role == "outbound" && f.transport == transport && f.peer == peer
         });
+        self.0.sync_faults(&b);
     }
+
     pub fn forget_unused_outbound(
         &self,
         service: &ServiceKey,
         transport: &str,
         method_peers: &BTreeSet<SocketAddr>,
     ) {
-        let mut b = self.0.lock();
+        let mut b = self.0.book.lock();
         b.forget_member(service, |f| {
             f.role == "outbound"
                 && f.transport == transport
                 && f.peer.is_none_or(|peer| !method_peers.contains(&peer))
         });
+        self.0.sync_faults(&b);
     }
+
     pub fn forget_multicast(&self, service: &ServiceKey) {
-        let mut b = self.0.lock();
+        let mut b = self.0.book.lock();
         b.forget_member(service, |f| f.role == "event_multicast");
+        self.0.sync_faults(&b);
     }
+
+    #[inline]
     pub fn healthy(&self, service: &ServiceKey) -> bool {
-        let b = self.0.lock();
+        if !self.0.has_faults.load(Ordering::Acquire) {
+            return true;
+        }
+        let b = self.0.book.lock();
         !b.faults.values().any(|f| {
             f.domain == service.domain && (f.services.is_empty() || f.services.contains(service))
         })
     }
+
     pub fn forget_domain(&self, domain: &str) {
-        let mut b = self.0.lock();
+        let mut b = self.0.book.lock();
         let before = b.faults.len();
         b.faults.retain(|_, f| f.domain != domain);
-        b.fault_bytes = b.faults.values().map(|f| f.weight).sum();
+        self.0.sync_faults(&b);
         b.metrics.abandoned_recoveries = b
             .metrics
             .abandoned_recoveries
@@ -421,10 +520,10 @@ impl Monitor {
             b.metrics.interface_abandoned = b.metrics.interface_abandoned.saturating_add(1);
         }
     }
+
     pub fn domain_state(&self, domain: &str, online: bool) {
-        let mut b = self.0.lock();
+        let mut b = self.0.book.lock();
         if b.domains.len() >= TRACKED && !b.domains.contains_key(domain) {
-            b.metrics.omitted_faults = b.metrics.omitted_faults.saturating_add(1);
             return;
         }
         let previous = b.domains.insert(domain.into(), online);
@@ -440,19 +539,53 @@ impl Monitor {
             b.metrics.interface_recovery_max_ms = b.metrics.interface_recovery_max_ms.max(ms);
         }
     }
+
     pub fn snapshot(&self) -> serde_json::Value {
-        let b = self.0.lock();
-        let mut budget = crate::limits::DIAGNOSTIC_BYTES / 2;
-        let active = bounded(b.entries.iter().map(|(id, e)| e.snapshot(*id)), &mut budget);
-        let faults:Vec<_>=b.faults.values().take(DIAGNOSTIC_OBJECTS).map(|f|serde_json::json!({"domain":f.domain,"connection_id":f.connection_id,"role":f.role,"transport":f.transport,"local":f.local,"peer":f.peer,"error_kind":f.error,"services":f.services.iter().take(64).collect::<Vec<_>>(),"services_truncated":f.services.len().saturating_sub(64),"unresolved_ms":f.since.elapsed().as_millis()})).collect();
-        let recent = bounded(b.recent.iter().cloned(), &mut budget);
-        let faults = bounded(faults.into_iter(), &mut budget);
-        serde_json::json!({"active":active,"recent_closed":recent,"recent_closed_truncated":b.recent.len().saturating_sub(recent.len()),"active_count":b.entries.len()+b.omitted_active,"tracked_metadata_bytes":b.entry_bytes,"fault_metadata_bytes":b.fault_bytes,"metadata_budget_bytes":METADATA_BYTES,
-            "truncated":b.entries.len().saturating_sub(active.len())+b.omitted_active,
-            "health":{"status":if b.omitted_active>0 || b.metrics.omitted_faults>0 || b.metrics.omitted_updates>0 {"unknown"} else if b.faults.is_empty(){"healthy"}else{"degraded"},"unresolved":b.faults.len(),"affected":faults,"affected_truncated":b.faults.len().saturating_sub(faults.len()),"coverage_complete":b.omitted_active==0 && b.metrics.omitted_faults==0 && b.metrics.omitted_updates==0,"metrics_complete":b.metrics.omitted_registrations==0 && b.metrics.omitted_faults==0 && b.metrics.omitted_updates==0},
-            "recent_tp_failures":b.recent_tp_failures,"metrics":b.metrics,"recovery_in_progress":b.faults.len(),"interface_recovery_in_progress":b.outages.len(),"semantics":"process-lifetime cumulative; recovery=first observed failure to successful re-establishment of the same intended association; socket ready does not prove peer liveness; null queue fields are not measured"})
+        let b = self.0.book.lock();
+        let active: Vec<ClosedEntry> = b
+            .entries
+            .iter()
+            .take(DIAGNOSTIC_OBJECTS)
+            .map(|(id, e)| e.snapshot(*id))
+            .collect();
+        let faults: Vec<FaultSnapshot<'_>> = b
+            .faults
+            .values()
+            .take(DIAGNOSTIC_OBJECTS)
+            .map(|f| FaultSnapshot {
+                domain: &f.domain,
+                connection_id: f.connection_id,
+                role: f.role,
+                transport: f.transport,
+                local: f.local,
+                peer: f.peer,
+                error_kind: &f.error,
+                services: &f.services[..f.services.len().min(64)],
+                services_truncated: f.services.len().saturating_sub(64),
+                unresolved_ms: f.since.elapsed().as_millis(),
+            })
+            .collect();
+        serde_json::json!({
+            "active": active,
+            "recent_closed": b.recent,
+            "recent_closed_truncated": 0usize,
+            "active_count": b.entries.len(),
+            "truncated": b.entries.len().saturating_sub(active.len()),
+            "health": {
+                "status": if b.faults.is_empty() { "healthy" } else { "degraded" },
+                "unresolved": b.faults.len(),
+                "affected": faults,
+                "affected_truncated": b.faults.len().saturating_sub(faults.len()),
+            },
+            "recent_tp_failures": b.recent_tp_failures,
+            "metrics": b.metrics,
+            "recovery_in_progress": b.faults.len(),
+            "interface_recovery_in_progress": b.outages.len(),
+            "semantics": "process-lifetime cumulative; recovery=first observed failure to successful re-establishment of the same intended association; socket ready does not prove peer liveness; null queue fields are not measured"
+        })
     }
 }
+
 impl Connection {
     /// The sampler runs under the monitor lock. It must be nonblocking and
     /// must not retain the socket or call back into the monitor.
@@ -461,7 +594,7 @@ impl Connection {
         buffers: Option<UdpBuffers>,
         drops: impl Fn() -> Option<u32> + Send + Sync + 'static,
     ) {
-        let mut book = self.0.monitor.0.lock();
+        let mut book = self.0.monitor.0.book.lock();
         if let Some(entry) = self.0.id.and_then(|id| book.entries.get_mut(&id)) {
             entry.udp = Some(UdpDiagnostics {
                 buffers,
@@ -473,16 +606,17 @@ impl Connection {
     /// Read the receiver's actual reservations at snapshot time, including
     /// completed payloads still owned by a downstream consumer.
     pub fn observe_datagram_budget(&self, budget: &someipx_wire::ByteBudget) {
-        let mut book = self.0.monitor.0.lock();
+        let mut book = self.0.monitor.0.book.lock();
         if let Some(entry) = self.0.id.and_then(|id| book.entries.get_mut(&id)) {
             entry.datagram_budget = Some(budget.clone());
         }
     }
+
     pub fn decode_failure(&self, error: &someipx_wire::Error) {
         static RATE: someipx_observability::KeyedRateLimiter<4> =
             someipx_observability::KeyedRateLimiter::data_path();
         let (conn, domain, role, transport, peer) = {
-            let book = self.0.monitor.0.lock();
+            let book = self.0.monitor.0.book.lock();
             let identity = self
                 .0
                 .id
@@ -518,6 +652,7 @@ impl Connection {
             ),
         }
     }
+
     pub fn reassembly_failure(
         &self,
         source: Option<SocketAddr>,
@@ -530,7 +665,7 @@ impl Connection {
             someipx_observability::KeyedRateLimiter::protocol();
         use someipx_wire::tp::ReassemblyFailure;
         let (recorder, flight_domain, log_payload) = {
-            let mut book = self.0.monitor.0.lock();
+            let mut book = self.0.monitor.0.book.lock();
             let mut superseded_by = None;
             let mut wire_error: Option<someipx_wire::Error> = None;
             let (reason, reason_idx) = match failure {
@@ -555,26 +690,39 @@ impl Connection {
             };
             let entry = self.0.id.and_then(|k| book.entries.get(&k));
             let peer = source.or_else(|| entry.and_then(|e| e.identity.peer));
-            let domain = entry.map_or_else(|| "-".to_owned(), |e| e.identity.domain.clone());
-            let role = entry.map_or("-", |e| e.identity.role);
+            let entry_domain = entry.map(|e| e.identity.domain.clone());
+            let entry_role = entry.map(|e| e.identity.role);
+            let role = entry_role.unwrap_or("-");
             let role_idx = match role {
                 "inbound" => 0usize,
                 "outbound" => 1,
                 "event_multicast" | "notification" => 2,
                 _ => 3,
             };
-            let event = serde_json::json!({"unix_millis":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
-                "connection_id":self.0.id,"domain":entry.map(|e|&e.identity.domain),"role":entry.map(|e|e.identity.role),
-                "peer":peer,"service":id.service,"method":id.method,
-                "client_id":id.client,"session_id":id.session,"reason":reason,"superseded_by_session":superseded_by});
+            let event = TpFailureEntry {
+                unix_millis: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                connection_id: self.0.id,
+                domain: entry_domain.clone(),
+                role: entry_role,
+                peer,
+                service: id.service,
+                method: id.method,
+                client_id: id.client,
+                session_id: id.session,
+                reason,
+                superseded_by_session: superseded_by,
+            };
             let recorder = book.flight_recorder.clone();
-            let flight_domain = entry.map(|e| e.identity.domain.clone());
-            if book.recent_tp_failures.len() == 64 {
+            if book.recent_tp_failures.len() == MAX_TP_FAILURES {
                 book.recent_tp_failures.pop_front();
             }
             book.recent_tp_failures.push_back(event);
             let log_payload = RATE.check(role_idx * 4 + reason_idx).map(|suppressed| {
                 let conn = self.0.id.unwrap_or(0);
+                let domain = entry_domain.as_deref().unwrap_or("-");
                 let mut msg =
                     format!("event=reassembly_failed conn={conn} domain={domain} role={role}");
                 if let Some(peer) = peer {
@@ -618,7 +766,7 @@ impl Connection {
                 }
                 detail
             });
-            (recorder.zip(detail), flight_domain, log_payload)
+            (recorder.zip(detail), entry_domain, log_payload)
         };
         if let Some((recorder, detail)) = recorder {
             recorder.record(
@@ -640,14 +788,15 @@ impl Connection {
     }
 
     pub fn session(&self, session: u64, role: &'static str) {
-        let mut b = self.0.monitor.0.lock();
+        let mut b = self.0.monitor.0.book.lock();
         if let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) {
             e.session = Some(session);
             e.identity.role = role;
         }
     }
+
     pub fn abandon(&self) {
-        let mut b = self.0.monitor.0.lock();
+        let mut b = self.0.monitor.0.book.lock();
         let Some(key) = self
             .0
             .id
@@ -656,17 +805,19 @@ impl Connection {
         else {
             return;
         };
-        if let Some(f) = b.faults.remove(&key) {
-            b.fault_bytes = b.fault_bytes.saturating_sub(f.weight);
+        if b.faults.remove(&key).is_some() {
+            self.0.monitor.0.sync_faults(&b);
             b.metrics.abandoned_recoveries = b.metrics.abandoned_recoveries.saturating_add(1);
         }
     }
+
     pub fn retired(&self) {
         self.change(State::Retired);
     }
+
     pub fn scope_from(&self, other: &Self) {
         let services = {
-            let b = other.0.monitor.0.lock();
+            let b = other.0.monitor.0.book.lock();
             other
                 .0
                 .id
@@ -677,21 +828,23 @@ impl Connection {
             self.services(services);
         }
     }
+
     pub fn handshaking(&self) {
         self.change(State::Handshaking);
     }
+
     fn change(&self, state: State) {
-        let mut b = self.0.monitor.0.lock();
+        let mut b = self.0.monitor.0.book.lock();
         if let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) {
             e.state = state;
             e.since = Instant::now();
         }
     }
+
     pub fn services(&self, services: Vec<ServiceKey>) {
-        let mut b = self.0.monitor.0.lock();
+        let mut b = self.0.monitor.0.book.lock();
         let Some(id) = self.0.id else { return };
         let Some(e) = b.entries.get(&id) else { return };
-        let old = e.weight;
         let old_key = e.identity.key();
         let mut identity = e.identity.clone();
         identity.services = services;
@@ -700,30 +853,23 @@ impl Connection {
         {
             identity.domain = first.domain.clone();
         }
-        let weight = identity.weight();
-        if weight > METADATA_BYTES.saturating_sub(b.entry_bytes.saturating_sub(old)) {
-            b.metrics.omitted_updates = b.metrics.omitted_updates.saturating_add(1);
-            return;
+        b.move_fault(&old_key, identity.key(), identity.services.clone());
+        self.0.monitor.0.sync_faults(&b);
+        if let Some(e) = b.entries.get_mut(&id) {
+            e.identity = identity;
         }
-        if !b.move_fault(&old_key, identity.key(), identity.services.clone()) {
-            b.metrics.omitted_updates = b.metrics.omitted_updates.saturating_add(1);
-            return;
-        }
-        b.entry_bytes = b.entry_bytes - old + weight;
-        let e = b.entries.get_mut(&id).unwrap();
-        e.identity = identity;
-        e.weight = weight;
     }
+
     pub fn ready(&self, local: Option<SocketAddr>, peer: Option<SocketAddr>) {
-        let mut b = self.0.monitor.0.lock();
+        let mut b = self.0.monitor.0.book.lock();
         let Some(e) = self.0.id.and_then(|id| b.entries.get_mut(&id)) else {
             return;
         };
         if let Some(local) = local {
-            e.identity.local = Some(local)
+            e.identity.local = Some(local);
         }
         if let Some(peer) = peer {
-            e.identity.peer = Some(peer)
+            e.identity.peer = Some(peer);
         }
         let key = e.identity.key();
         if e.state != State::Ready {
@@ -733,7 +879,7 @@ impl Connection {
         e.state = State::Ready;
         e.error = None;
         let recovered_log = if let Some(f) = b.faults.remove(&key) {
-            b.fault_bytes = b.fault_bytes.saturating_sub(f.weight);
+            self.0.monitor.0.sync_faults(&b);
             let ms = f.since.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let mut msg = format!(
                 "recovered id={} failed_id={} domain={} role={} transport={}",
@@ -764,6 +910,7 @@ impl Connection {
             );
         }
     }
+
     fn format_failed_log(id: u64, e: &Entry, kind: io::ErrorKind) -> String {
         let mut msg = format!(
             "failed id={id} domain={} role={} transport={}",
@@ -807,7 +954,7 @@ impl Connection {
         static OMIT_FAULT_RATE: someipx_observability::RateLimiter =
             someipx_observability::RateLimiter::protocol();
         let (log_payload, omitted_fault) = {
-            let mut b = self.0.monitor.0.lock();
+            let mut b = self.0.monitor.0.book.lock();
             let Some(id) = self.0.id else {
                 drop(b);
                 if let Some(suppressed) = FAIL_RATE.check(15) {
@@ -871,18 +1018,13 @@ impl Connection {
                 .saturating_add(u64::from(!domain.is_empty()));
             let mut omitted_fault = None;
             if recoverable && !b.faults.contains_key(&key) {
-                let weight = fault_weight(&domain, &services);
-                if b.faults.len() < TRACKED
-                    && weight <= METADATA_BYTES.saturating_sub(b.fault_bytes)
-                {
-                    b.fault_bytes += weight;
+                if b.faults.len() < TRACKED {
                     b.faults.insert(
                         key,
                         Fault {
                             since: Instant::now(),
                             domain,
                             services,
-                            weight,
                             connection_id: self.0.id,
                             role,
                             transport,
@@ -891,9 +1033,9 @@ impl Connection {
                             error: format!("{kind:?}"),
                         },
                     );
+                    self.0.monitor.0.sync_faults(&b);
                 } else {
-                    b.metrics.omitted_faults = b.metrics.omitted_faults.saturating_add(1);
-                    omitted_fault = Some((domain, role, transport, b.faults.len(), b.fault_bytes));
+                    omitted_fault = Some((domain, role, transport, b.faults.len()));
                 }
             }
             (log_payload, omitted_fault)
@@ -905,16 +1047,17 @@ impl Connection {
                 someipx_observability::Suppressed(suppressed)
             );
         }
-        if let Some((domain, role, transport, faults, fault_bytes)) = omitted_fault
+        if let Some((domain, role, transport, faults)) = omitted_fault
             && let Some(suppressed) = OMIT_FAULT_RATE.check()
         {
             log::warn!(
                 target: "network.connection",
-                "event=monitor_fault_omitted domain={domain} role={role} transport={transport} faults={faults} bytes={fault_bytes}{}",
+                "event=monitor_fault_omitted domain={domain} role={role} transport={transport} faults={faults}{}",
                 someipx_observability::Suppressed(suppressed)
             );
         }
     }
+
     pub fn queue(&self, items: usize, bytes: Option<usize>) {
         if let Some(queue) = &self.0.queue {
             queue
@@ -927,21 +1070,7 @@ impl Connection {
         }
     }
 }
-fn bounded(
-    values: impl Iterator<Item = serde_json::Value>,
-    budget: &mut usize,
-) -> Vec<serde_json::Value> {
-    let mut out = Vec::new();
-    for value in values.take(DIAGNOSTIC_OBJECTS) {
-        let cost = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
-        if cost > *budget {
-            break;
-        }
-        *budget -= cost;
-        out.push(value);
-    }
-    out
-}
+
 #[cfg(test)]
 #[path = "internal_tests/connections_tests.rs"]
 mod tests;

@@ -1,7 +1,4 @@
-use crate::id::{
-    EventgroupDemandPeriod, HandleId, ProviderTransport, SdSubscriptionAttempt,
-    SdSubscriptionGeneration,
-};
+use crate::id::{EventgroupDemandPeriod, HandleId, ProviderTransport, SdAttemptId};
 use crate::service::SubscriptionStatus;
 use crate::time::MonoDuration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,14 +82,14 @@ pub fn selected_groups_and_transports(
 }
 
 /// Authoritative binding of one dynamic consumer eventgroup to its continuous
-/// [`EventgroupDemandPeriod`], active [`SdSubscriptionGeneration`], current
-/// protocol [`SdSubscriptionAttempt`], and whether that attempt is eligible to
+/// [`EventgroupDemandPeriod`], initial subscription slot [`SdAttemptId`],
+/// current protocol [`SdAttemptId`], and whether that attempt is eligible to
 /// buffer pre-ACK samples (`SdMachine::subscription_attempt_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupSubscriptionBinding {
     pub demand_period: EventgroupDemandPeriod,
-    pub sd_generation: SdSubscriptionGeneration,
-    pub attempt: SdSubscriptionAttempt,
+    pub subscription: SdAttemptId,
+    pub attempt: SdAttemptId,
     pub pre_ack_eligible: bool,
 }
 
@@ -102,10 +99,9 @@ pub(super) struct PendingSampleMeta {
     /// admitted. Never empty while retained; intersected with live consumers on
     /// sync and flush so later consumers can never inherit pre-existing samples.
     pub(super) recipients: BTreeSet<HandleId>,
-    /// Exact `(group -> (sd_generation, attempt))` pairs whose `Subscribe`
-    /// attempt had completed wire transmission and was actively awaiting ACK
-    /// when this sample was admitted.
-    pub(super) admitted_groups: BTreeMap<u16, (SdSubscriptionGeneration, SdSubscriptionAttempt)>,
+    /// Exact `(group -> attempt)` pairs whose `Subscribe` attempt had completed
+    /// wire transmission and was actively awaiting ACK when this sample was admitted.
+    pub(super) admitted_groups: BTreeMap<u16, SdAttemptId>,
 }
 
 /// Deterministic actions emitted by [`super::ConsumerGroupLedger`] for the driver to execute.

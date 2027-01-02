@@ -434,7 +434,7 @@ fn passive_find_retains_intent_accepts_offer_and_never_searches_on_ttl_expiry() 
     let mut h = Harness::provided(32);
     h.auto_flush = false;
     h.m.find(h.now, 0x1234, 1, 1, 0, &mut h.sampler).unwrap();
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     h.m.configure_find(
         Some(FindTiming {
             initial_min_ms: 0,
@@ -454,14 +454,17 @@ fn passive_find_retains_intent_accepts_offer_and_never_searches_on_ttl_expiry() 
             .any(|e| e.kind == entry_type::FIND_SERVICE)
     }));
     h.m.configure_find(None, h.now, &mut h.sampler).unwrap();
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     assert!(!h.m.outbound.iter().any(|p| {
         p.packet
             .entries
             .iter()
             .any(|e| e.kind == entry_type::FIND_SERVICE)
     }));
-    assert_eq!(h.m.finds, vec![(0x1234, 1, 1, 0)]);
+    assert_eq!(
+        h.m.finds.keys().copied().collect::<Vec<_>>(),
+        vec![FindQuery::from_tuple((0x1234, 1, 1, 0))]
+    );
     let mut offer = Entry::service(entry_type::OFFER_SERVICE, 0x1234, 1, 1, 0, 1);
     offer.first_count = 1;
     h.receive(
@@ -481,14 +484,17 @@ fn passive_find_retains_intent_accepts_offer_and_never_searches_on_ttl_expiry() 
         h.m.next_event(),
         Some(SdEvent::Unavailable { .. })
     ));
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     assert!(!h.m.outbound.iter().any(|p| {
         p.packet
             .entries
             .iter()
             .any(|e| e.kind == entry_type::FIND_SERVICE)
     }));
-    assert_eq!(h.m.finds, vec![(0x1234, 1, 1, 0)]);
+    assert_eq!(
+        h.m.finds.keys().copied().collect::<Vec<_>>(),
+        vec![FindQuery::from_tuple((0x1234, 1, 1, 0))]
+    );
 }
 
 #[test]
@@ -512,10 +518,17 @@ fn cancelling_coalesced_entries_preserves_each_remaining_timer_identity() {
             (1, SentTimer::Offer(key(), 1, OfferTrigger::Scheduled)),
             (
                 2,
-                SentTimer::Find((7, 1, 1, 0), 1, (MonoTime::ZERO, 0, 100, 1)),
+                SentTimer::Find(
+                    FindQuery::from_tuple((7, 1, 1, 0)),
+                    FindSchedule {
+                        deadline: MonoTime::ZERO,
+                        sent: 0,
+                        base_ms: 100,
+                        repetitions: 1,
+                    },
+                ),
             ),
         ],
-        in_flight: None,
     };
     pending.retain_entries(|_, entry| entry.kind != entry_type::SUBSCRIBE_EVENTGROUP);
     assert_eq!(
@@ -527,7 +540,7 @@ fn cancelling_coalesced_entries_preserves_each_remaining_timer_identity() {
     assert_eq!(pending.timers.len(), 1);
     assert!(matches!(
         pending.timers[0],
-        (0, SentTimer::Find((7, 1, 1, 0), 1, _))
+        (0, SentTimer::Find(q, _)) if q == FindQuery::from_tuple((7, 1, 1, 0))
     ));
 }
 
@@ -550,7 +563,7 @@ fn scheduled_packets_advance_only_after_send_and_retry_without_phase_loss() {
     h.tick().unwrap();
     assert!(h.m.offered[&key()].schedule.in_initial_wait());
     assert_eq!(h.m.offered[&key()].schedule.deadline(), None);
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     let queued = h.m.outbound.len();
     h.tick().unwrap();
     assert_eq!(h.m.outbound.len(), queued);
@@ -568,7 +581,7 @@ fn scheduled_packets_advance_only_after_send_and_retry_without_phase_loss() {
     assert!(h.flush().is_err());
     assert!(h.m.offered[&key()].schedule.in_initial_wait());
     assert!(h.m.offered[&key()].schedule.deadline().is_some());
-    assert_eq!(h.m.find_schedule.values().next().unwrap().1, 0);
+    assert_eq!(h.m.finds.values().find_map(|f| f.schedule).unwrap().sent, 0);
     h.advance_ms(500);
     h.tick().unwrap();
     let start = h.now;
@@ -578,10 +591,14 @@ fn scheduled_packets_advance_only_after_send_and_retry_without_phase_loss() {
         Some(start.saturating_add(MonoDuration::from_millis(1000).unwrap()))
     );
     assert_eq!(
-        h.m.find_schedule.values().next().unwrap().0,
+        h.m.finds
+            .values()
+            .find_map(|f| f.schedule)
+            .unwrap()
+            .deadline,
         start.saturating_add(MonoDuration::from_millis(100).unwrap())
     );
-    assert_eq!(h.m.find_schedule.values().next().unwrap().1, 1);
+    assert_eq!(h.m.finds.values().find_map(|f| f.schedule).unwrap().sent, 1);
 }
 
 #[test]

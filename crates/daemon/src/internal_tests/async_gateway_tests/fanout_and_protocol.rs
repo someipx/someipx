@@ -539,7 +539,7 @@ async fn ordinary_fanout_passes_publisher_session_and_crc_verbatim() {
     let (_runtime, _, _, _, validity) = publication_fixture(service.clone());
     let targets = [30001, 30002].map(|port| NotificationTarget {
         address: SocketAddr::from(([127, 0, 0, 1], port)),
-        failures: vec![],
+        participants: vec![],
     });
     let registry = GatewayRegistry::default();
     let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
@@ -611,7 +611,7 @@ fn udp_fanout_resumes_with_first_rejected_target() {
     let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
     let targets = [30001, 30002, 30003].map(|port| NotificationTarget {
         address: SocketAddr::from(([127, 0, 0, 1], port)),
-        failures: vec![],
+        participants: vec![],
     });
     registry.register(
         &[svc],
@@ -678,7 +678,7 @@ fn fanout_keeps_healthy_writer_when_first_queue_is_full() {
     let (healthy, mut second) = Writer::channel(Binding::from_fn(|| true));
     let peers = ["127.0.0.1:30001", "127.0.0.1:30002"].map(|s| NotificationTarget {
         address: s.parse().unwrap(),
-        failures: Vec::new(),
+        participants: Vec::new(),
     });
     for (writer, target) in [(&full, &peers[0]), (&healthy, &peers[1])] {
         registry.register(
@@ -825,7 +825,7 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
                     &message,
                     &[NotificationTarget {
                         address: peer,
-                        failures: Vec::new()
+                        participants: Vec::new()
                     }],
                     Some(transport.clone()),
                     &publication_fixture(service_key.clone()).4
@@ -854,5 +854,95 @@ fn notification_readiness_is_revoked_before_registry_cleanup() {
                 "a new connection at the same endpoint must carry a distinct association generation"
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fixed_session_e2e_udp_notifications_use_direct_send_and_preserve_session_id() {
+    let svc: EffectiveProvidedService = serde_json::from_value(serde_json::json!({
+        "domain":"e2e-direct-udp","service_id":4660,"instance_id":1,"major":1,
+        "events":[{"id":32769,"transport":"udp","groups":[1]}]
+    }))
+    .unwrap();
+    let service = key(&svc);
+    let (_runtime, _, _, _, validity) = publication_fixture(service.clone());
+    let sender_sock = Rc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    sender_sock.writable().await.unwrap();
+    let rx1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rx2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let targets = [
+        NotificationTarget {
+            address: rx1.local_addr().unwrap(),
+            participants: vec![NotificationParticipant::Static],
+        },
+        NotificationTarget {
+            address: rx2.local_addr().unwrap(),
+            participants: vec![NotificationParticipant::Static],
+        },
+    ];
+    let registry = GatewayRegistry::default();
+    let (writer, mut queue) = Writer::channel(Binding::from_fn(|| true));
+    registry.register(
+        std::slice::from_ref(&svc),
+        sender_sock.local_addr().unwrap(),
+        &Transport::Udp,
+        &writer,
+        Some(sender_sock),
+        1416,
+        0,
+        99,
+    );
+    let mut sample = notification(vec![0xAB; 32]);
+    sample.session_id = 0x1337;
+    // Single-target fixed-session direct send.
+    registry
+        .notify(
+            true,
+            &service,
+            &sample,
+            &targets[..1],
+            Some(Transport::Udp),
+            &validity,
+        )
+        .unwrap();
+    assert!(
+        queue.try_recv().is_err(),
+        "single-target fixed-session E2E UDP must use direct fast path"
+    );
+    assert_eq!(writer.notification_session.get(), 1);
+    let mut buf = [0u8; 128];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), rx1.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let got = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+    assert_eq!(got.session_id, 0x1337);
+    assert_eq!(got.payload.as_ref(), &[0xAB; 32]);
+
+    // Multi-target fixed-session direct fan-out (uses sendmmsg on Linux).
+    sample.session_id = 0x2468;
+    registry
+        .notify(
+            true,
+            &service,
+            &sample,
+            &targets,
+            Some(Transport::Udp),
+            &validity,
+        )
+        .unwrap();
+    assert!(
+        queue.try_recv().is_err(),
+        "multi-target fixed-session E2E UDP must use direct fast path"
+    );
+    assert_eq!(writer.notification_session.get(), 1);
+    for rx in [&rx1, &rx2] {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), rx.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let got = Message::decode(&buf[..n], usize::MAX, Default::default()).unwrap();
+        assert_eq!(got.session_id, 0x2468);
+        assert_eq!(got.payload.as_ref(), &[0xAB; 32]);
     }
 }

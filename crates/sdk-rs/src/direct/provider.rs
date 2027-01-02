@@ -2,262 +2,69 @@
 
 use super::*;
 
-pub(super) type RetainedFfHandle = (GrantKey, u64, Arc<AtomicUsize>);
-
-pub(super) struct ProviderMethodEntry {
-    pub(super) generation: u64,
-    pub(super) gate: Arc<AtomicBool>,
-}
-
-pub(super) struct ProviderSlotResources {
-    pub(super) key: GrantKey,
-    pub(super) service: ServiceId,
-    pub(super) methods: HashMap<u16, ProviderMethodEntry>,
+pub(super) struct ProviderState {
+    pub(super) core: DirectProviderCore,
+    pub(super) service: Option<ServiceId>,
     // Grant-wide RR gate flipped false on any slot close (including peer EOF or
     // caller detach) so queued RR work does not run after its caller is gone.
     pub(super) gate: Arc<AtomicBool>,
-    // Flipped false only on authority/provider/daemon revocation (`stop_offer`,
-    // `unregister_request_handler`, `on_control_disconnect`, or hard daemon
-    // `DirectDetach`), allowing already-transmitted Fire-and-Forget requests to
-    // complete when the caller closes its token/socket immediately after send.
+    // Flipped false only on hard authority/provider/daemon revocation
+    // (`stop_offer`, `unregister_request_handler`, `on_control_disconnect`, or
+    // hard daemon `DirectDetach`), allowing already-transmitted Fire-and-Forget
+    // requests to complete when the caller closes its token/socket immediately.
     pub(super) authority_gate: Arc<AtomicBool>,
-    // Number of admitted FF tasks currently queued or executing for this grant
-    // generation. A peer-detached slot retains its authority gate only while
-    // `active_ff > 0` and reaps it immediately when the last task finishes.
-    pub(super) active_ff: Arc<AtomicUsize>,
-}
-
-pub(super) struct RetainedAuthorityGate {
-    key: GrantKey,
-    service: ServiceId,
-    methods: HashSet<u16>,
-    gate: Arc<AtomicBool>,
-    active_ff: Arc<AtomicUsize>,
-}
-
-struct FfWorkGuard {
-    conn: Weak<DirectConnection>,
-    generation: u64,
-    active_ff: Arc<AtomicUsize>,
-}
-
-impl Drop for FfWorkGuard {
-    fn drop(&mut self) {
-        if self.active_ff.fetch_sub(1, Ordering::AcqRel) == 1
-            && let Some(conn) = self.conn.upgrade()
-        {
-            let reaped_key = conn.provider.lock().reap_finished_ff_gate(self.generation);
-            if let Some(key) = reaped_key
-                && let Some(manager) = conn.manager.upgrade()
-            {
-                manager.unregister_ff_draining(key, self.generation);
-            }
-        }
-    }
-}
-
-impl ProviderSlotResources {
-    pub(super) fn new(key: GrantKey, service: ServiceId, method_ids: &HashSet<u16>) -> Self {
-        let mut methods = HashMap::with_capacity(method_ids.len());
-        for &m in method_ids {
-            methods.insert(
-                m,
-                ProviderMethodEntry {
-                    generation: 1,
-                    gate: Arc::new(AtomicBool::new(true)),
-                },
-            );
-        }
-        Self {
-            key,
-            service,
-            methods,
-            gate: Arc::new(AtomicBool::new(true)),
-            authority_gate: Arc::new(AtomicBool::new(true)),
-            active_ff: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    pub(super) fn close_peer_detached(&self) {
-        self.gate.store(false, Ordering::Release);
-    }
-
-    pub(super) fn close_all(&self) {
-        self.gate.store(false, Ordering::Release);
-        self.authority_gate.store(false, Ordering::Release);
-        for entry in self.methods.values() {
-            entry.gate.store(false, Ordering::Release);
-        }
-    }
-}
-
-pub(super) struct ProviderState {
-    pub(super) core: DirectProviderCore,
-    pub(super) slot_resources: Option<(u64, ProviderSlotResources)>,
-    // Retain authority gate of a peer-detached 1:1 slot ONLY while admitted FF
-    // work for that generation is still queued or running (`active_ff > 0`),
-    // so hard authority revocation overrides in-flight FF work without leaking
-    // entries when idle or after work completes.
-    pub(super) retained_authority_gate: Option<(u64, RetainedAuthorityGate)>,
 }
 
 impl ProviderState {
     pub(super) fn new() -> Self {
         Self {
             core: DirectProviderCore::new(),
-            slot_resources: None,
-            retained_authority_gate: None,
+            service: None,
+            gate: Arc::new(AtomicBool::new(true)),
+            authority_gate: Arc::new(AtomicBool::new(true)),
         }
     }
 
     pub(super) fn install_slot(
         &mut self,
-        generation: u64,
         key: GrantKey,
         service: ServiceId,
         method_ids: &HashSet<u16>,
     ) {
         self.core.install_slot(
-            generation,
             to_proto_grant_key(key),
             method_ids.iter().copied().collect(),
         );
-        self.slot_resources = Some((
-            generation,
-            ProviderSlotResources::new(key, service, method_ids),
-        ));
+        self.service = Some(service);
     }
 
-    pub(super) fn close_peer_detached(&mut self, generation: u64) -> bool {
-        if !self.core.close_peer_detached(generation) {
+    pub(super) fn close_peer_detached(&mut self) -> bool {
+        if !self.core.close_peer_detached() {
             return false;
         }
-        if let Some((g, res)) = self.slot_resources.as_ref()
-            && *g == generation
-        {
-            res.close_peer_detached();
-        }
+        self.gate.store(false, Ordering::Release);
         true
     }
 
-    fn retain_if_ff_active(
-        &mut self,
-        generation: u64,
-        res: ProviderSlotResources,
-    ) -> Option<RetainedFfHandle> {
-        res.close_peer_detached();
-        if res.active_ff.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let key = res.key;
-        let methods: HashSet<u16> = res.methods.keys().copied().collect();
-        let active_ff = Arc::clone(&res.active_ff);
-        self.retained_authority_gate = Some((
-            generation,
-            RetainedAuthorityGate {
-                key,
-                service: res.service,
-                methods,
-                gate: res.authority_gate,
-                active_ff: res.active_ff,
-            },
-        ));
-        // Re-check after insert to close any concurrent race with `FfWorkGuard::drop`.
-        if active_ff.load(Ordering::Acquire) == 0 {
-            self.retained_authority_gate = None;
-            None
-        } else {
-            Some((key, generation, active_ff))
-        }
-    }
-
-    pub(super) fn reap_finished_ff_gate(&mut self, generation: u64) -> Option<GrantKey> {
-        if self
-            .retained_authority_gate
-            .as_ref()
-            .is_some_and(|(g, entry)| {
-                *g == generation && entry.active_ff.load(Ordering::Acquire) == 0
-            })
-        {
-            self.retained_authority_gate
-                .take()
-                .map(|(_, entry)| entry.key)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn revoke_retained_generation(&mut self, generation: u64) -> Option<GrantKey> {
-        if self
-            .retained_authority_gate
-            .as_ref()
-            .is_some_and(|(g, _)| *g == generation)
-        {
-            self.retained_authority_gate.take().map(|(_, entry)| {
-                entry.gate.store(false, Ordering::Release);
-                entry.key
-            })
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn revoke_retained_provider(
-        &mut self,
-        service: ServiceId,
-        methods: Option<&[u16]>,
-    ) -> Option<(GrantKey, u64)> {
-        let matches = self
-            .retained_authority_gate
-            .as_ref()
-            .is_some_and(|(_, entry)| {
-                entry.service == service
-                    && methods.is_none_or(|ms| ms.iter().any(|m| entry.methods.contains(m)))
-            });
-        if matches {
-            let (generation, entry) = self.retained_authority_gate.take()?;
-            entry.gate.store(false, Ordering::Release);
-            Some((entry.key, generation))
-        } else {
-            None
-        }
-    }
-
     pub(super) fn close_all_gates(&mut self) {
-        if let Some((_, res)) = self.slot_resources.as_ref() {
-            res.close_all();
-        }
-        if let Some((_, entry)) = self.retained_authority_gate.take() {
-            entry.gate.store(false, Ordering::Release);
-        }
+        self.gate.store(false, Ordering::Release);
+        self.authority_gate.store(false, Ordering::Release);
     }
 
-    pub(super) fn fail_all(
-        &mut self,
-        peer_closed: bool,
-    ) -> (Option<(u64, GrantKey)>, Option<RetainedFfHandle>) {
-        let key = self
-            .core
-            .fail_all(peer_closed)
-            .map(|(g, k)| (g, from_proto_grant_key(k)));
-        let mut retained = None;
-        if let Some((generation, res)) = self.slot_resources.take() {
-            if peer_closed {
-                retained = self.retain_if_ff_active(generation, res);
-            } else {
-                res.close_all();
-            }
+    pub(super) fn fail_all(&mut self, peer_closed: bool) -> Option<GrantKey> {
+        self.gate.store(false, Ordering::Release);
+        if !peer_closed {
+            self.authority_gate.store(false, Ordering::Release);
         }
-        if !peer_closed && let Some((_, entry)) = self.retained_authority_gate.take() {
-            entry.gate.store(false, Ordering::Release);
-        }
-        (key, retained)
+        self.core.fail_all(peer_closed).map(from_proto_grant_key)
     }
 }
 
 impl DirectConnection {
-    pub(super) fn handle_cancel(&self, generation: u64, op_id: u64) {
-        self.provider.lock().core.record_cancel(generation, op_id);
+    pub(super) fn handle_cancel(&self, op_id: u64) {
+        if let Some(provider) = &self.provider {
+            provider.lock().core.record_cancel(op_id);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -265,7 +72,6 @@ impl DirectConnection {
         self: &Arc<Self>,
         ff: bool,
         app: &Arc<Inner>,
-        generation: u64,
         op_id: u64,
         method: u16,
         deadline: LocalDeadline,
@@ -274,6 +80,15 @@ impl DirectConnection {
         rejection: Option<ByteBudgetRejection>,
         payload_len: usize,
     ) {
+        let Some(provider_mutex) = &self.provider else {
+            self.send_provider_error(
+                ff,
+                op_id,
+                return_code::NOT_READY,
+                SdkReplyFailure::HandlerMissing,
+            );
+            return;
+        };
         // Reject unsupported/mismatched cross-process clock domains before admission.
         let expired_check = if deadline.kind != LocalDeadline::current_clock() {
             None
@@ -282,22 +97,9 @@ impl DirectConnection {
         };
 
         // Lock order: provider -> book (never reverse!).
-        let (
-            grant_key,
-            service,
-            gate,
-            authority_gate,
-            ff_guard,
-            method_entry,
-            handler_opt,
-            reject_code,
-        ) = {
-            let mut provider = self.provider.lock();
-            let Some((_, res)) = provider
-                .slot_resources
-                .as_ref()
-                .filter(|(g, _)| *g == generation)
-            else {
+        let (grant_key, service, gate, authority_gate, handler_opt, reject_code) = {
+            let mut provider = provider_mutex.lock();
+            let Some(service) = provider.service else {
                 drop(provider);
                 static PROV_SLOT_RATE: someipx_observability::RateLimiter =
                     someipx_observability::RateLimiter::data_path();
@@ -305,34 +107,27 @@ impl DirectConnection {
                     someipx_observability::warn(
                         "sdk.direct",
                         format_args!(
-                            "boot={} session={} app={} peer={} generation={generation} operation={op_id} method=0x{method:04x} stage=provider_reject reason=slot_missing{}",
+                            "boot={} session={} app={} peer={} operation={op_id} method=0x{method:04x} stage=provider_reject reason=slot_missing{}",
                             self.owner_boot,
                             self.owner_session,
                             self.owner_app,
-                            self.peer_app,
+                            self.grant.peer.application,
                             someipx_observability::Suppressed(suppressed)
                         ),
                     );
                 }
                 self.send_provider_error(
                     ff,
-                    generation,
                     op_id,
                     return_code::NOT_READY,
                     SdkReplyFailure::HandlerMissing,
                 );
                 return;
             };
-            let service = res.service;
-            let gate = res.gate.clone();
-            let authority_gate = res.authority_gate.clone();
-            let active_ff = res.active_ff.clone();
-            let method_entry = res
-                .methods
-                .get(&method)
-                .map(|m| (m.generation, m.gate.clone()));
+            let gate = provider.gate.clone();
+            let authority_gate = provider.authority_gate.clone();
             let (handler_opt, handler_available) =
-                if rejection.is_none() && expired_check == Some(false) && method_entry.is_some() {
+                if rejection.is_none() && expired_check == Some(false) {
                     let book = app.book.lock();
                     if let Some(offer_generation) = book.admitted_offer_generation(service) {
                         let h = book
@@ -348,7 +143,6 @@ impl DirectConnection {
                     (None, false)
                 };
             match provider.core.admit_request(
-                generation,
                 op_id,
                 method,
                 ff,
@@ -356,30 +150,14 @@ impl DirectConnection {
                 rejection.is_some(),
                 handler_available,
             ) {
-                DirectProviderAdmit::Admit { key } => {
-                    // Increment `active_ff` while still holding `provider.lock()`
-                    // so a concurrent `detach_slot` cannot observe `active_ff == 0`.
-                    let ff_guard = if ff {
-                        active_ff.fetch_add(1, Ordering::AcqRel);
-                        Some(FfWorkGuard {
-                            conn: Arc::downgrade(self),
-                            generation,
-                            active_ff,
-                        })
-                    } else {
-                        None
-                    };
-                    (
-                        from_proto_grant_key(key),
-                        service,
-                        gate,
-                        authority_gate,
-                        ff_guard,
-                        method_entry,
-                        handler_opt,
-                        None,
-                    )
-                }
+                DirectProviderAdmit::Admit { key } => (
+                    from_proto_grant_key(key),
+                    service,
+                    gate,
+                    authority_gate,
+                    handler_opt,
+                    None,
+                ),
                 DirectProviderAdmit::DropSilent => return,
                 DirectProviderAdmit::Reject { return_code: code } => {
                     if expired_check.is_none() {
@@ -389,11 +167,11 @@ impl DirectConnection {
                             someipx_observability::warn(
                                 "sdk.direct",
                                 format_args!(
-                                    "boot={} session={} app={} peer={} generation={generation} operation={op_id} method=0x{method:04x} stage=provider_reject reason=clock_domain_mismatch{}",
+                                    "boot={} session={} app={} peer={} operation={op_id} method=0x{method:04x} stage=provider_reject reason=clock_domain_mismatch{}",
                                     self.owner_boot,
                                     self.owner_session,
                                     self.owner_app,
-                                    self.peer_app,
+                                    self.grant.peer.application,
                                     someipx_observability::Suppressed(suppressed)
                                 ),
                             );
@@ -407,8 +185,6 @@ impl DirectConnection {
                         service,
                         gate,
                         authority_gate,
-                        None,
-                        None,
                         None,
                         Some(code),
                     )
@@ -438,7 +214,6 @@ impl DirectConnection {
             }
             self.send_provider_error(
                 ff,
-                generation,
                 op_id,
                 code,
                 if rejection.is_some() {
@@ -460,12 +235,9 @@ impl DirectConnection {
             );
         }
 
-        let (Some((method_gen, method_gate)), Some((handler, offer_generation))) =
-            (method_entry, handler_opt)
-        else {
+        let Some((handler, offer_generation)) = handler_opt else {
             self.send_provider_error(
                 ff,
-                generation,
                 op_id,
                 return_code::NOT_READY,
                 SdkReplyFailure::HandlerMissing,
@@ -476,7 +248,6 @@ impl DirectConnection {
         let Some(manager) = self.manager.upgrade() else {
             self.send_provider_error(
                 ff,
-                generation,
                 op_id,
                 return_code::NOT_READY,
                 SdkReplyFailure::CallbackCapacity,
@@ -520,7 +291,6 @@ impl DirectConnection {
                 );
                 self.send_provider_error(
                     ff,
-                    generation,
                     op_id,
                     return_code::NOT_READY,
                     SdkReplyFailure::CallbackCapacity,
@@ -534,8 +304,8 @@ impl DirectConnection {
         let (payload, e2e, reply_protection) =
             if let Some(cfg) = app.e2e_configs.get(&(service, method)) {
                 let origin = super::super::e2e::origin_key(&someipx_ipc::RequestOrigin::Local {
-                    application: self.peer_app.clone(),
-                    session_id: self.peer_session.id,
+                    application: self.grant.peer.application.clone(),
+                    session_id: self.grant.peer.session.id,
                 });
                 match super::super::e2e::verify_request(
                     &app.e2e,
@@ -556,7 +326,6 @@ impl DirectConnection {
                     } => {
                         if !ff {
                             self.send_direct_reply_raw(
-                                generation,
                                 op_id,
                                 message_type,
                                 return_code,
@@ -580,11 +349,12 @@ impl DirectConnection {
 
         let target = DirectReplyTarget {
             conn: self.clone(),
-            generation,
+            key: grant_key,
             operation_id: op_id,
+            deadline,
         };
         let control_timeout = app.control_timeout;
-        let peer_app = self.peer_app.clone();
+        let peer_app = self.grant.peer.application.clone();
         let owner_boot = self.owner_boot;
         let conn = self.clone();
         let weak_app = Arc::downgrade(app);
@@ -592,7 +362,6 @@ impl DirectConnection {
             Arc::as_ptr(&handler) as *const () as usize,
             reservation,
             move || {
-                let _ff_guard = ff_guard;
                 // Fast check before taking locks for final admission.
                 let authority_ok = authority_gate.load(Ordering::Acquire)
                     && conn.session_authority_gate.load(Ordering::Acquire);
@@ -604,19 +373,8 @@ impl DirectConnection {
                 if !active_ok {
                     conn.send_provider_error(
                         ff,
-                        generation,
                         op_id,
                         return_code::NOT_READY,
-                        SdkReplyFailure::HandlerMissing,
-                    );
-                    return;
-                }
-                if !method_gate.load(Ordering::Acquire) {
-                    conn.send_provider_error(
-                        ff,
-                        generation,
-                        op_id,
-                        return_code::UNKNOWN_METHOD,
                         SdkReplyFailure::HandlerMissing,
                     );
                     return;
@@ -624,34 +382,17 @@ impl DirectConnection {
                 let Some(app) = weak_app.upgrade() else {
                     return;
                 };
+                let Some(provider_mutex) = &conn.provider else {
+                    return;
+                };
                 // Final admission under the shared provider -> book guard right
                 // before invoking user code, then release internal locks first.
                 let final_decision = {
-                    let provider = conn.provider.lock();
+                    let provider = provider_mutex.lock();
                     let expired = deadline.is_expired() != Some(false);
-                    let method_gate_ok = provider
-                        .slot_resources
-                        .as_ref()
-                        .filter(|(g, _)| *g == generation)
-                        .map(|(_, res)| {
-                            res.methods.get(&method).is_some_and(|m| {
-                                m.generation == method_gen
-                                    && Arc::ptr_eq(&m.gate, &method_gate)
-                                    && m.gate.load(Ordering::Acquire)
-                            })
-                        })
-                        .unwrap_or(ff && method_gate.load(Ordering::Acquire));
                     if !ff && conn.closed.load(Ordering::Acquire) {
                         DirectProviderFinalAdmit::Reject {
                             return_code: return_code::NOT_READY,
-                        }
-                    } else if !method_gate_ok {
-                        if ff {
-                            DirectProviderFinalAdmit::DropSilent
-                        } else {
-                            DirectProviderFinalAdmit::Reject {
-                                return_code: return_code::UNKNOWN_METHOD,
-                            }
                         }
                     } else {
                         let handler_still_admitted = app.book.lock().request_still_admitted(
@@ -661,7 +402,6 @@ impl DirectConnection {
                             &handler,
                         );
                         provider.core.final_admit(
-                            generation,
                             to_proto_grant_key(grant_key),
                             op_id,
                             method,
@@ -676,13 +416,7 @@ impl DirectConnection {
                 match final_decision {
                     DirectProviderFinalAdmit::Execute => {}
                     DirectProviderFinalAdmit::Reject { return_code: code } => {
-                        conn.send_provider_error(
-                            ff,
-                            generation,
-                            op_id,
-                            code,
-                            SdkReplyFailure::HandlerMissing,
-                        );
+                        conn.send_provider_error(ff, op_id, code, SdkReplyFailure::HandlerMissing);
                         return;
                     }
                     DirectProviderFinalAdmit::DropSilent => return,
@@ -707,7 +441,7 @@ impl DirectConnection {
                         context: someipx_ipc::RequestContext {
                             origin: someipx_ipc::RequestOrigin::Local {
                                 application: peer_app,
-                                session_id: conn.peer_session.id,
+                                session_id: conn.grant.peer.session.id,
                             },
                             daemon_boot: owner_boot,
                             trace_id: op_id,
@@ -725,7 +459,6 @@ impl DirectConnection {
     #[allow(clippy::too_many_arguments)]
     fn send_direct_reply_raw(
         self: &Arc<Self>,
-        generation: u64,
         op_id: u64,
         message_type: u8,
         return_code: u8,
@@ -736,7 +469,6 @@ impl DirectConnection {
     ) {
         let mut head_buf = [0u8; 64];
         match encode_direct_reply_head(
-            generation,
             op_id,
             message_type,
             return_code,
@@ -753,7 +485,6 @@ impl DirectConnection {
                     DirectHead(head_buf, len),
                     payload,
                     QueuedOp::None,
-                    generation,
                     None,
                     false,
                     stage,
@@ -769,11 +500,11 @@ impl DirectConnection {
                             someipx_observability::warn(
                                 "sdk.direct",
                                 format_args!(
-                                    "boot={} session={} app={} peer={} generation={generation} operation={op_id} stage={stage} rc=0x{return_code:02x} error={:?}{}",
+                                    "boot={} session={} app={} peer={} operation={op_id} stage={stage} rc=0x{return_code:02x} error={:?}{}",
                                     self.owner_boot,
                                     self.owner_session,
                                     self.owner_app,
-                                    self.peer_app,
+                                    self.grant.peer.application,
                                     error.code,
                                     someipx_observability::Suppressed(suppressed)
                                 ),
@@ -789,11 +520,11 @@ impl DirectConnection {
                     someipx_observability::warn(
                         "sdk.direct",
                         format_args!(
-                            "boot={} session={} app={} peer={} generation={generation} operation={op_id} stage={stage} reason=reply_head_encode_failed error={error}{}",
+                            "boot={} session={} app={} peer={} operation={op_id} stage={stage} reason=reply_head_encode_failed error={error}{}",
                             self.owner_boot,
                             self.owner_session,
                             self.owner_app,
-                            self.peer_app,
+                            self.grant.peer.application,
                             someipx_observability::Suppressed(suppressed)
                         ),
                     );
@@ -805,7 +536,6 @@ impl DirectConnection {
     pub(super) fn send_provider_error(
         self: &Arc<Self>,
         ff: bool,
-        generation: u64,
         op_id: u64,
         code: u8,
         cause: SdkReplyFailure,
@@ -814,7 +544,6 @@ impl DirectConnection {
             return;
         }
         self.send_direct_reply_raw(
-            generation,
             op_id,
             message_type::ERROR,
             code,

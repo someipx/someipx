@@ -106,7 +106,7 @@ class Encoder:
             self.number('B',fields.get('include_direct',False))
         elif name=='Cancel': self.number('Q',fields['operation']); self.number('B',fields.get('deadline_elapsed',False))
         elif name=='DirectDetach':
-            self.grant_key(fields['key']); self.number('Q',fields['generation']); self.error(fields['reason'])
+            self.grant_key(fields['key']); self.error(fields['reason'])
         elif name in ('PauseDomain','ResumeDomain'):
             self.string(fields['domain'])
         if wire_prefix is not None:
@@ -168,7 +168,7 @@ class Decoder:
     def control_resource_ref(self):
         return dict(session=self.session(), handle=self.number('Q'))
     def direct_grant(self):
-        return dict(key=self.grant_key(),generation=self.number('Q'),role=self.direct_role(),
+        return dict(key=self.grant_key(),role=self.direct_role(),
                     service=self.key(),minor=self.number('I'),
                     methods=[self.number('H') for _ in range(self.number('I'))],
                     fire_and_forget=[self.number('H') for _ in range(self.number('I'))],
@@ -225,7 +225,8 @@ class Decoder:
         if tag==6: return {'Gap':dict(dropped=self.number('Q'))}
         if tag==7: return {'Closed':dict(reason=self.error())}
         if tag==11: return {'DirectAttach':dict(grant=self.direct_grant())}
-        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),generation=self.number('Q'),reason=self.error())}
+        if tag==13: return {'DirectDetach':dict(key=self.grant_key(),reason=self.error())}
+        if tag==14: return {'DirectEventFanout':dict(service=self.key(),event=self.number('H'),has_non_direct=bool(self.number('B')))}
         raise AssertionError(('event tag',tag))
 
 def read(stream):

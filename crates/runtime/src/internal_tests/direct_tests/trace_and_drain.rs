@@ -104,16 +104,14 @@ fn trace_include_direct_suspends_method_grants_and_restores_on_finish_and_drop()
     let revoked_grant = drain_events(&mut crx)
         .into_iter()
         .find_map(|e| match e {
-            Event::DirectDetach {
-                key, generation, ..
-            } => Some((key, generation)),
+            Event::DirectDetach { key, .. } => Some(key),
             _ => None,
         })
         .expect("caller must receive DirectDetach");
     assert!(
         drain_events(&mut prx)
             .iter()
-            .any(|e| matches!(e, Event::DirectDetach { key, generation, .. } if (*key, *generation) == revoked_grant))
+            .any(|e| matches!(e, Event::DirectDetach { key, .. } if *key == revoked_grant))
     );
     // Late detach for already-revoked grant is a clean idempotent no-op.
     assert!(
@@ -121,8 +119,7 @@ fn trace_include_direct_suspends_method_grants_and_restores_on_finish_and_drop()
             cons.id,
             3,
             Command::DirectDetach {
-                key: revoked_grant.0,
-                generation: revoked_grant.1,
+                key: revoked_grant,
                 reason: Error::new(ErrorCode::StaleHandle, "already revoked"),
             },
         )
@@ -130,7 +127,8 @@ fn trace_include_direct_suspends_method_grants_and_restores_on_finish_and_drop()
     );
     assert!(drain_events(&mut prx).is_empty());
     // No new method direct grants proposed while paused.
-    assert!(r.maybe_propose_direct_for_service(&service).is_empty());
+    r.maybe_propose_direct_for_service(&service);
+    assert_eq!(active_grants(), 1);
 
     let _summary = window.finish();
     assert_eq!(
@@ -149,35 +147,19 @@ fn trace_include_direct_suspends_method_grants_and_restores_on_finish_and_drop()
             .any(|e| matches!(e, Event::DirectAttach { .. }))
     );
 
-    // 2) Raced finish_direct_attachment: a plan created before pause must be
-    //    dropped without emitting DirectAttach once pause activates.
-    let revoked_before_race = r.revoke_direct_grants(
-        {
-            let service = service.clone();
-            move |info| info.service == &service && info.subscription.is_none()
-        },
-        "prep race",
-    );
-    assert_eq!(revoked_before_race, 1);
+    // 2) Early Drop (client SIGKILL/EOF): pause blocks new method grants and RAII Drop restores immediately.
+    let early = r.start_request_trace(0x1234, 1, 30, true).unwrap();
     let _ = drain_events(&mut crx);
     let _ = drain_events(&mut prx);
-    let raced_plans = r.maybe_propose_direct_for_service(&service);
-    assert_eq!(raced_plans.len(), 1);
-    let early = r.start_request_trace(0x1234, 1, 30, true).unwrap();
-    for plan in raced_plans {
-        let pair = plan.socket_pair();
-        r.finish_direct_attachment(plan, pair);
-    }
+    r.maybe_propose_direct_for_service(&service);
     assert!(
         drain_events(&mut crx)
             .iter()
             .all(|e| !matches!(e, Event::DirectAttach { .. })),
-        "raced finish_direct_attachment must not emit DirectAttach while service is trace-paused"
+        "propose must not emit DirectAttach while service is trace-paused"
     );
     assert_eq!(active_grants(), 1);
-    let _ = drain_events(&mut prx);
 
-    // 3) Early Drop (client SIGKILL/EOF): RAII Drop restores method direct grant immediately.
     drop(early);
     assert_eq!(
         active_grants(),
@@ -261,6 +243,9 @@ fn b3_direct_grant_partial_delivery_rollback_fd_reclaim_and_zero_centralized_cha
                 },
             )
             .unwrap();
+        // Drain the Service availability event from caller's 1-slot control queue so
+        // AcquireService can initially attach a direct grant cleanly.
+        while crx.try_recv().is_ok() {}
         let _ = r
             .execute(
                 caller.id,
@@ -271,15 +256,9 @@ fn b3_direct_grant_partial_delivery_rollback_fd_reclaim_and_zero_centralized_cha
                 },
             )
             .unwrap();
-        // Pause & resume domain to obtain the planned DirectAttachment before delivery.
-        assert!(r.pause_domain(&svc.domain));
-        while crx.try_recv().is_ok() {}
-        while prx.try_recv().is_ok() {}
-
-        let (resumed, plans) = r.resume_domain(&svc.domain);
-        assert!(resumed);
-        assert_eq!(plans.len(), 1);
-        // Drain any Service state event queued by resume_domain, then fill caller's 1-slot Control lane.
+        // Revoke current grant, drain both queues, fill caller's 1-slot Control lane,
+        // then re-propose inline: Provider receives DirectAttach, Caller fails -> rollback!
+        assert_eq!(r.revoke_all_direct_grants("prep rollback"), 1);
         while crx.try_recv().is_ok() {}
         while prx.try_recv().is_ok() {}
         ctx.try_send(ServerMessage::Result {
@@ -287,10 +266,7 @@ fn b3_direct_grant_partial_delivery_rollback_fd_reclaim_and_zero_centralized_cha
             result: Ok(Reply::Accepted),
         })
         .unwrap();
-        for plan in plans {
-            let pair = plan.socket_pair();
-            r.finish_direct_attachment(plan, pair);
-        }
+        r.maybe_propose_direct_for_service(&svc);
 
         // Partial delivery failure rolled back: 0 active grants, 0 direct_endpoints (FDs dropped),
         // provider received DirectAttach followed by rollback DirectDetach, and 0 calls_quota used.
@@ -366,7 +342,7 @@ fn b3_direct_grant_partial_delivery_rollback_fd_reclaim_and_zero_centralized_cha
         assert_eq!(r.test_sole_shard().direct.grant_count(), 0);
         assert_eq!(r.test_sole_shard().direct_endpoints.len(), 0);
         assert_eq!(r.global.calls_quota.leased(), 0);
-        assert_eq!(r.global.registry_quota.leased(), 0);
+        assert_eq!(r.global.registrations_used(), 0);
     }
 }
 

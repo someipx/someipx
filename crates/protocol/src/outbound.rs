@@ -8,6 +8,7 @@ use crate::call::{
     CallEventReject, CallMode, CallSlotState, ReplyKind, SendGate, SendProgress, TerminalKind,
 };
 use crate::time::{FineMonoTime, MonoDuration, MonoTime};
+use someipx_wire::FastBuildHasher;
 use someipx_wire::protocol::message_type;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -285,9 +286,9 @@ pub struct OutboundAssociationCore {
     next_session_id: u32,
     next_job_id: u64,
     epoch: u64,
-    ordinary_e2e_highest: HashMap<OrdinaryE2eStreamKey, u16>,
+    ordinary_e2e_highest: HashMap<OrdinaryE2eStreamKey, u16, FastBuildHasher>,
     retired_epochs: VecDeque<(MonoTime, u64)>,
-    pending: HashMap<OutboundPendingKey, OutboundPendingEntry>,
+    pending: HashMap<OutboundPendingKey, OutboundPendingEntry, FastBuildHasher>,
 }
 
 impl OutboundAssociationCore {
@@ -298,9 +299,9 @@ impl OutboundAssociationCore {
             next_session_id: initial_next_session.max(1),
             next_job_id: 1,
             epoch: 1,
-            ordinary_e2e_highest: HashMap::new(),
+            ordinary_e2e_highest: HashMap::with_hasher(FastBuildHasher::new()),
             retired_epochs: VecDeque::new(),
-            pending: HashMap::new(),
+            pending: HashMap::with_hasher(FastBuildHasher::new()),
         }
     }
 
@@ -525,38 +526,11 @@ impl OutboundAssociationCore {
         }
     }
 
-    /// Pure correlation gate shared between normal responses (`on_response`) and
-    /// body-rejected responses (`on_rejected`).
-    pub fn check_response_match(
-        &self,
+    fn check_entry_match(
+        entry: &OutboundPendingEntry,
         header: &OutboundWireHeader,
         received_at: FineMonoTime,
     ) -> Result<(), ResponseMismatch> {
-        let key = header.pending_key();
-        let Some(entry) = self.pending.get(&key) else {
-            if self.pending.keys().any(|k| {
-                k.session_id == header.session_id
-                    && k.service_id == header.service_id
-                    && k.method_id == header.method_id
-            }) {
-                return Err(ResponseMismatch::ClientId);
-            }
-            if self.pending.keys().any(|k| {
-                k.client_id == header.client_id
-                    && k.session_id == header.session_id
-                    && k.method_id == header.method_id
-            }) {
-                return Err(ResponseMismatch::ServiceId);
-            }
-            if self.pending.keys().any(|k| {
-                k.client_id == header.client_id
-                    && k.session_id == header.session_id
-                    && k.service_id == header.service_id
-            }) {
-                return Err(ResponseMismatch::MethodId);
-            }
-            return Err(ResponseMismatch::NoPendingSession);
-        };
         match entry.slot.check_reply_gate(Some(received_at)) {
             Ok(()) => {}
             Err(CallEventReject::BeforeSendCompleted) => {
@@ -575,6 +549,45 @@ impl OutboundAssociationCore {
             return Err(ResponseMismatch::InterfaceVersion);
         }
         Ok(())
+    }
+
+    /// Classify why a response whose `(service, method, client, session)` key
+    /// is absent from `pending` failed to match, in a single pass preserving
+    /// `ClientId > ServiceId > MethodId > NoPendingSession` priority.
+    fn classify_missing_key(&self, header: &OutboundWireHeader) -> ResponseMismatch {
+        let mut mismatch = ResponseMismatch::NoPendingSession;
+        for k in self.pending.keys() {
+            if k.session_id != header.session_id {
+                continue;
+            }
+            if k.service_id == header.service_id && k.method_id == header.method_id {
+                return ResponseMismatch::ClientId;
+            }
+            if k.client_id == header.client_id {
+                if k.method_id == header.method_id {
+                    mismatch = ResponseMismatch::ServiceId;
+                } else if k.service_id == header.service_id
+                    && mismatch == ResponseMismatch::NoPendingSession
+                {
+                    mismatch = ResponseMismatch::MethodId;
+                }
+            }
+        }
+        mismatch
+    }
+
+    /// Pure correlation gate shared between normal responses (`on_response`) and
+    /// body-rejected responses (`on_rejected`).
+    pub fn check_response_match(
+        &self,
+        header: &OutboundWireHeader,
+        received_at: FineMonoTime,
+    ) -> Result<(), ResponseMismatch> {
+        let key = header.pending_key();
+        let Some(entry) = self.pending.get(&key) else {
+            return Err(self.classify_missing_key(header));
+        };
+        Self::check_entry_match(entry, header, received_at)
     }
 
     /// Evaluate and commit an inbound SOME/IP response using the shared
@@ -615,10 +628,13 @@ impl OutboundAssociationCore {
         received_at: FineMonoTime,
         decision_now: FineMonoTime,
     ) -> OutboundRejectedDecision {
-        if self.check_response_match(header, received_at).is_err() {
+        let key = header.pending_key();
+        let Some(entry) = self.pending.get(&key) else {
+            return OutboundRejectedDecision::Orphan;
+        };
+        if Self::check_entry_match(entry, header, received_at).is_err() {
             return OutboundRejectedDecision::Orphan;
         }
-        let key = header.pending_key();
         let mut entry = self.pending.remove(&key).unwrap();
         let (terminal, _) = entry
             .slot
@@ -638,25 +654,34 @@ impl OutboundAssociationCore {
         now: FineMonoTime,
         abandoned_keys: &[OutboundPendingKey],
     ) -> Vec<(OutboundPendingKey, u64)> {
-        let mut to_remove: Vec<(FineMonoTime, OutboundPendingKey)> = self
-            .pending
-            .iter()
-            .filter_map(|(&key, entry)| {
-                let expired = entry.slot.is_expired_at(now) || abandoned_keys.contains(&key);
-                expired.then_some((entry.deadline, key))
-            })
-            .collect();
-        to_remove.sort_unstable();
-        let mut out = Vec::with_capacity(to_remove.len());
-        for (_, key) in to_remove {
+        let mut removed: Vec<(FineMonoTime, OutboundPendingKey, u64)> =
+            Vec::with_capacity(abandoned_keys.len());
+        for &key in abandoned_keys {
             if let Some(mut entry) = self.pending.remove(&key) {
                 let _ = entry
                     .slot
                     .decide_terminal(TerminalKind::Timeout, now, false);
-                out.push((key, entry.job_id));
+                removed.push((entry.deadline, key, entry.job_id));
             }
         }
-        out
+        let expired_keys: Vec<OutboundPendingKey> = self
+            .pending
+            .iter()
+            .filter_map(|(&key, entry)| entry.slot.is_expired_at(now).then_some(key))
+            .collect();
+        for key in expired_keys {
+            if let Some(mut entry) = self.pending.remove(&key) {
+                let _ = entry
+                    .slot
+                    .decide_terminal(TerminalKind::Timeout, now, false);
+                removed.push((entry.deadline, key, entry.job_id));
+            }
+        }
+        removed.sort_unstable_by_key(|&(deadline, key, _)| (deadline, key));
+        removed
+            .into_iter()
+            .map(|(_, key, job_id)| (key, job_id))
+            .collect()
     }
 
     /// Fail all pending requests on transport error/disconnect in deterministic
@@ -778,5 +803,82 @@ mod tests {
                 terminal: TerminalKind::AcceptedSend,
             }
         );
+    }
+
+    #[test]
+    fn outbound_core_expire_pending_and_mismatch_priority_are_exact() {
+        let mut core = OutboundAssociationCore::new(1, 64, 16);
+        let (k1, j1) = core.allocate_request_ids(0x1000, 1, 0x0010, None).unwrap();
+        let (k2, j2) = core.allocate_request_ids(0x1000, 2, 0x0010, None).unwrap();
+        let (k3, j3) = core.allocate_request_ids(0x2000, 1, 0x0010, None).unwrap();
+        let t10 = FineMonoTime::from_nanos(10_000);
+        let t20 = FineMonoTime::from_nanos(20_000);
+        let t30 = FineMonoTime::from_nanos(30_000);
+        core.insert_pending(k1, j1, 1, false, t30, Some(FineMonoTime::ZERO));
+        core.insert_pending(k2, j2, 1, false, t10, Some(FineMonoTime::ZERO));
+        core.insert_pending(k3, j3, 1, false, t20, Some(FineMonoTime::ZERO));
+
+        // Single-pass mismatch classification preserves ClientId > ServiceId > MethodId > NoPendingSession.
+        let hdr_client = OutboundWireHeader {
+            service_id: k1.service_id,
+            method_id: k1.method_id,
+            client_id: 0x0099,
+            session_id: k1.session_id,
+            interface_version: 1,
+            message_type: message_type::RESPONSE,
+            return_code: 0,
+        };
+        assert_eq!(
+            core.check_response_match(&hdr_client, FineMonoTime::from_nanos(1)),
+            Err(ResponseMismatch::ClientId)
+        );
+        let hdr_service = OutboundWireHeader {
+            service_id: 0x9999,
+            method_id: k1.method_id,
+            client_id: k1.client_id,
+            session_id: k1.session_id,
+            interface_version: 1,
+            message_type: message_type::RESPONSE,
+            return_code: 0,
+        };
+        assert_eq!(
+            core.check_response_match(&hdr_service, FineMonoTime::from_nanos(1)),
+            Err(ResponseMismatch::ServiceId)
+        );
+        let hdr_method = OutboundWireHeader {
+            service_id: k1.service_id,
+            method_id: 0x9999,
+            client_id: k1.client_id,
+            session_id: k1.session_id,
+            interface_version: 1,
+            message_type: message_type::RESPONSE,
+            return_code: 0,
+        };
+        assert_eq!(
+            core.check_response_match(&hdr_method, FineMonoTime::from_nanos(1)),
+            Err(ResponseMismatch::MethodId)
+        );
+        let hdr_none = OutboundWireHeader {
+            session_id: 0x9999,
+            ..hdr_method
+        };
+        assert_eq!(
+            core.check_response_match(&hdr_none, FineMonoTime::from_nanos(1)),
+            Err(ResponseMismatch::NoPendingSession)
+        );
+        assert_eq!(
+            core.on_rejected(
+                &hdr_none,
+                FineMonoTime::from_nanos(1),
+                FineMonoTime::from_nanos(1)
+            ),
+            OutboundRejectedDecision::Orphan
+        );
+
+        // expire_pending removes abandoned (including duplicates / overlap with expired) and
+        // expired entries in deterministic ascending (deadline, key) order.
+        let removed = core.expire_pending(t20, &[k1, k1, k2]);
+        assert_eq!(removed, vec![(k2, j2), (k3, j3), (k1, j1)]);
+        assert!(core.is_pending_empty());
     }
 }

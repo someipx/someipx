@@ -132,13 +132,10 @@ impl DatagramWrite for TargetedDatagrams {
         Ok(bytes.len())
     }
 }
-fn counted_failure(count: &Rc<Cell<usize>>) -> NotificationFailure {
-    let live = count.clone();
-    let count = count.clone();
-    NotificationFailure {
-        valid: Rc::new(move || live.get() == 0),
-        fail: Rc::new(move || count.set(count.get() + 1)),
-        signals: Vec::new(),
+fn counted_failure(count: &Rc<Cell<usize>>) -> NotificationParticipant {
+    NotificationParticipant::Test {
+        flag: None,
+        fail_count: count.clone(),
     }
 }
 struct FastDatagrams {

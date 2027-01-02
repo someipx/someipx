@@ -49,16 +49,16 @@ impl Route {
     }
 }
 struct Binding {
-    ctx: Rc<crate::context::WorkerContext>,
     domain: Domain,
-    network_generation: u64,
+    network: crate::host::NetworkGeneration,
     interest_period: u64,
     profile: Option<SecurityProfile>,
     security: Option<crate::endpoint_pool::SecurityContexts>,
 }
 impl Binding {
+    #[inline]
     fn current(&self) -> bool {
-        self.ctx.host().generation(&self.domain) == Some(self.network_generation)
+        self.network.is_live()
             && self
                 .security
                 .as_ref()
@@ -283,9 +283,22 @@ async fn service_worker(
     }
     let _registration = registration;
     next += 1;
+    let service = Rc::new(service);
+    let policy = crate::host::receive_return_code(domain);
     let sequence = Rc::new(Cell::new(next));
     let last_ready = Rc::new(Cell::new(None::<bool>));
     let mut routed = route.borrow().clone();
+    let mut ordinary_methods: Vec<u16> = routed
+        .interface
+        .methods
+        .iter()
+        .filter(|m| {
+            m.e2e
+                .as_ref()
+                .is_some_and(|c| !c.protection.profile.method())
+        })
+        .map(|m| m.id)
+        .collect();
     let mut transport = crate::outbound::Outbound::new(
         ctx.clone(),
         routed.clone(),
@@ -316,6 +329,17 @@ async fn service_worker(
                 calls.abort_all();
                 while calls.join_next().await.is_some() {}
                 routed = route.borrow().clone();
+                ordinary_methods = routed
+                    .interface
+                    .methods
+                    .iter()
+                    .filter(|m| {
+                        m.e2e
+                            .as_ref()
+                            .is_some_and(|c| !c.protection.profile.method())
+                    })
+                    .map(|m| m.id)
+                    .collect();
                 last_ready.set(None);
                 transport = crate::outbound::Outbound::new(ctx.clone(), routed.clone(), domain, binding.security.clone());
             },
@@ -323,14 +347,13 @@ async fn service_worker(
                 let Some(message)=message else{break};
                 let ServerMessage::Event(Event::Invocation{token,method,payload,fire_and_forget,wire_prefix,..})=message else{continue};
                 if calls.len()>=REMOTE_CONCURRENT_CALLS {runtime.fail_request(token,Error::new(ErrorCode::ResourceExhausted,"remote service concurrent request limit"));continue;}
-                let runtime=Arc::clone(&runtime);let call_session=session.clone();let transport=transport.clone();let service=service.clone();let sequence=sequence.clone();let binding=binding.clone();let last_ready=last_ready.clone();
-                let ordinary=routed.interface.member_e2e(method).is_some_and(|c|!c.protection.profile.method());
-                let policy=crate::host::receive_return_code(domain);
+                let call_session=session.clone();let transport=transport.clone();let service=service.clone();let sequence=sequence.clone();let binding=binding.clone();let last_ready=last_ready.clone();
+                let ordinary=!ordinary_methods.is_empty() && ordinary_methods.contains(&method);
                 let guard = ForwardedCall { runtime: Arc::clone(&runtime), token, completed: false };
                 calls.spawn_local(async move{
                     let mut guard = guard;
-                    let Some(remaining)=runtime.request_remaining(token)else{guard.completed = true; return};
-                    let result=transport.call(Some((Arc::clone(&runtime),token)),method,payload,wire_prefix,fire_and_forget,remaining).await;
+                    let Some(remaining)=guard.runtime.request_remaining(token)else{guard.completed = true; return};
+                    let result=transport.call(Some((Arc::clone(&guard.runtime),token)),method,payload,wire_prefix,fire_and_forget,remaining).await;
                     // Capture the raw wire prefix BEFORE receive_return_code normalization
                     // so Ordinary Profile tamper detection (e.g. 0xc0 -> 0x00) stays intact.
                     let result=result.map(|reply|reply.map(|message|{
@@ -339,12 +362,13 @@ async fn service_worker(
                         (message.message_type,return_code,reply_prefix,Payload::from(message.payload))
                     }));
                     let dispatch = || {
+                        let runtime = &guard.runtime;
                         let ok = result.is_ok();
                         if last_ready.get() != Some(ok)
                             && binding.current()
                             && runtime.used_service_period(&service) == Some(interest_period)
                         {
-                            runtime.set_transport_ready(service, ok);
+                            runtime.set_transport_ready((*service).clone(), ok);
                             last_ready.set(Some(ok));
                         }
                         if fire_and_forget {
@@ -365,9 +389,6 @@ async fn service_worker(
                                 return;
                             }
                         };
-                        if !runtime.request_pending(token) {
-                            return;
-                        }
                         let id = sequence.get();
                         let Some(next) = id.checked_add(1) else {
                             runtime.fail_request(
@@ -504,7 +525,7 @@ pub fn start(
                 let Some(domain) = effective.domains.get(&key.domain).cloned() else {
                     continue;
                 };
-                let Some(network_generation) = ctx.host().generation(&domain) else {
+                let Some(network) = ctx.host().handle(&domain) else {
                     continue;
                 };
                 let profile = remote
@@ -573,9 +594,8 @@ pub fn start(
                     .unwrap_or_else(|| remote.interface.clone());
                 let interest_period = used[&key];
                 let binding = Rc::new(Binding {
-                    ctx: ctx.clone(),
                     domain,
-                    network_generation,
+                    network,
                     interest_period,
                     profile,
                     security,
@@ -656,9 +676,11 @@ mod tests {
         let interest_period = runtime.used_service_period(&service).unwrap();
         let route = Route::from_config(&doc.remote_services[0]).unwrap();
         let binding = Rc::new(Binding {
-            ctx: ctx.clone(),
             domain: doc.domains[0].clone(),
-            network_generation: ctx.host().generation(&doc.domains[0]).unwrap_or(0),
+            network: ctx
+                .host()
+                .handle(&doc.domains[0])
+                .unwrap_or_else(crate::host::NetworkGeneration::inactive),
             interest_period,
             profile: None,
             security: None,

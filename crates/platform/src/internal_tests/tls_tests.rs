@@ -1,4 +1,4 @@
-use super::security::*;
+use super::security_material::tls_acceptor;
 use openssl::{
     asn1::Asn1Time,
     bn::BigNum,
@@ -12,6 +12,16 @@ use openssl::{
 };
 use someipx_config::{SocketQos, SocketTuning};
 use std::time::Duration;
+
+#[cfg(unix)]
+async fn dtls_recv(
+    session: &super::async_dtls::Session,
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = [0u8; 4096];
+    let n = session.receive_into(&mut buf, timeout).await?;
+    Ok(buf[..n].to_vec())
+}
 #[cfg(target_os = "macos")]
 fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Private>) {
     use std::os::fd::{AsRawFd, BorrowedFd};
@@ -48,12 +58,12 @@ fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Priv
                 listener.set_nonblocking(true).unwrap();
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let target = listener.local_addr().unwrap();
-                let acceptor = super::security::tls_acceptor(&identity, None).unwrap();
+                let acceptor = tls_acceptor(&identity, None).unwrap();
                 let context = super::async_security::client_context(&trust, None).unwrap();
                 let server = async {
                     let (stream, _) = listener.accept().await.unwrap();
                     super::tests::assert_bound(&stream, local);
-                    let mut tls = super::async_security::tls_accept(
+                    let tls = super::async_security::tls_accept(
                         &acceptor,
                         stream,
                         SocketTuning::new(buffers.tcp(), SocketQos::default()),
@@ -70,12 +80,13 @@ fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Priv
                             .unwrap(),
                         tcp_send
                     );
+                    let (mut rd, mut wr) = super::async_security::split_tls(tls, ());
                     let mut byte = [0];
-                    tls.read_exact(&mut byte).await.unwrap();
-                    tls.write_all(&byte).await.unwrap();
+                    rd.read_exact(&mut byte).await.unwrap();
+                    wr.write_all(&byte).await.unwrap();
                 };
                 let client = async {
-                    let mut tls = super::async_security::tls_connect_bound_with_context(
+                    let tls = super::async_security::tls_connect_bound_with_context(
                         local,
                         "lo0",
                         SocketTuning::new(buffers.tcp(), SocketQos::default()),
@@ -93,9 +104,10 @@ fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Priv
                             .unwrap(),
                         tcp_send
                     );
-                    tls.write_all(&[7]).await.unwrap();
+                    let (mut rd, mut wr) = super::async_security::split_tls(tls, ());
+                    wr.write_all(&[7]).await.unwrap();
                     let mut byte = [0];
-                    tls.read_exact(&mut byte).await.unwrap();
+                    rd.read_exact(&mut byte).await.unwrap();
                     assert_eq!(byte, [7]);
                 };
                 tokio::join!(server, client);
@@ -130,7 +142,7 @@ fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Priv
                     let socket = unsafe { BorrowedFd::borrow_raw(fd) };
                     super::tests::assert_bound(&socket, local);
                     assert_eq!(buffer_sizes(&socket2::SockRef::from(&socket)), udp_buffers);
-                    let bytes = dtls.receive(Duration::from_secs(2)).await.unwrap();
+                    let bytes = dtls_recv(&dtls, Duration::from_secs(2)).await.unwrap();
                     dtls.send(&bytes, Duration::from_secs(2)).await.unwrap();
                 };
                 let client = async {
@@ -155,7 +167,7 @@ fn verify_macos_async_bound_security(cert: &X509, key: &PKey<openssl::pkey::Priv
                     super::tests::assert_bound(&socket, local);
                     assert_eq!(buffer_sizes(&socket2::SockRef::from(&socket)), udp_buffers);
                     dtls.send(&[9], Duration::from_secs(2)).await.unwrap();
-                    assert_eq!(dtls.receive(Duration::from_secs(2)).await.unwrap(), [9]);
+                    assert_eq!(dtls_recv(&dtls, Duration::from_secs(2)).await.unwrap(), [9]);
                 };
                 tokio::join!(server, client);
             }
@@ -222,7 +234,7 @@ fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
             let addr = listener.local_addr().unwrap();
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();
-                let mut tls = super::async_security::tls_accept(
+                let tls = super::async_security::tls_accept(
                     &acceptor,
                     stream,
                     SocketTuning::new(buffers.tcp(), SocketQos::default()),
@@ -230,13 +242,14 @@ fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
                 )
                 .await
                 .unwrap();
+                let (mut rd, mut wr) = super::async_security::split_tls(tls, ());
                 let mut bytes = [0; 4];
-                tls.read_exact(&mut bytes).await.unwrap();
+                rd.read_exact(&mut bytes).await.unwrap();
                 assert_eq!(&bytes, b"test");
-                tls.write_all(b"okay").await.unwrap();
+                wr.write_all(b"okay").await.unwrap();
             };
             let client = async {
-                let mut tls = super::async_security::tls_connect_bound_with_context(
+                let tls = super::async_security::tls_connect_bound_with_context(
                     local,
                     interface,
                     SocketTuning::new(buffers.tcp(), SocketQos::default()),
@@ -247,9 +260,10 @@ fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
                 )
                 .await
                 .unwrap();
-                tls.write_all(b"test").await.unwrap();
+                let (mut rd, mut wr) = super::async_security::split_tls(tls, ());
+                wr.write_all(b"test").await.unwrap();
                 let mut response = [0; 4];
-                tls.read_exact(&mut response).await.unwrap();
+                rd.read_exact(&mut response).await.unwrap();
                 assert_eq!(&response, b"okay");
             };
             tokio::join!(server, client);
@@ -310,7 +324,9 @@ fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
                     .await
                     .unwrap();
                     assert_eq!(
-                        association.receive(Duration::from_secs(2)).await.unwrap(),
+                        dtls_recv(&association, Duration::from_secs(2))
+                            .await
+                            .unwrap(),
                         b"datagram"
                     );
                     association
@@ -341,7 +357,9 @@ fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
                         .await
                         .unwrap();
                     assert_eq!(
-                        association.receive(Duration::from_secs(2)).await.unwrap(),
+                        dtls_recv(&association, Duration::from_secs(2))
+                            .await
+                            .unwrap(),
                         b"secure"
                     );
                 };
@@ -392,7 +410,7 @@ fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
                         .await
                         .unwrap();
                     assert_eq!(
-                        client.receive(Duration::from_secs(2)).await.unwrap(),
+                        dtls_recv(&client, Duration::from_secs(2)).await.unwrap(),
                         b"verified"
                     );
                 };
@@ -421,7 +439,7 @@ fn verified_tls_and_dtls_roundtrip_and_hostname_rejection() {
                     .await
                     .unwrap();
                     assert_eq!(
-                        server.receive(Duration::from_secs(2)).await.unwrap(),
+                        dtls_recv(&server, Duration::from_secs(2)).await.unwrap(),
                         b"cookie-ok"
                     );
                     server
@@ -756,10 +774,12 @@ fn mtls_tls_and_dtls_enforce_client_cert_ca_expiry_crl_and_allowed_names() {
                 };
                 let (sr, cr) = tokio::join!(srv, cli);
                 if *expect_ok {
-                    let (mut s, mut c) = (sr.expect(label), cr.expect(label));
-                    c.write_all(b"hi").await.unwrap();
+                    let (s, c) = (sr.expect(label), cr.expect(label));
+                    let (mut s_rd, _s_wr) = super::async_security::split_tls(s, ());
+                    let (_c_rd, mut c_wr) = super::async_security::split_tls(c, ());
+                    c_wr.write_all(b"hi").await.unwrap();
                     let mut buf = [0u8; 2];
-                    s.read_exact(&mut buf).await.unwrap();
+                    s_rd.read_exact(&mut buf).await.unwrap();
                     assert_eq!(&buf, b"hi", "tls {label}");
                 } else {
                     assert!(sr.is_err(), "tls server should reject {label}");
@@ -803,7 +823,7 @@ fn mtls_tls_and_dtls_enforce_client_cert_ca_expiry_crl_and_allowed_names() {
                         let (s, c) = (dsr.expect(label), dcr.expect(label));
                         c.send(b"ok", Duration::from_secs(2)).await.unwrap();
                         assert_eq!(
-                            s.receive(Duration::from_secs(2)).await.unwrap(),
+                            dtls_recv(&s, Duration::from_secs(2)).await.unwrap(),
                             b"ok",
                             "dtls {label}"
                         );

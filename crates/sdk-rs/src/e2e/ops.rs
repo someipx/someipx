@@ -1,16 +1,15 @@
 //! Per-stream TX request/notification protection and lock-free RX verification.
 use super::super::{Payload, ServiceId};
 use super::{
-    E2E_RATE, E2eState, OriginKey, PendingReplyCheck, PreparedRequest, RATE_CLIENT_EVENT_CHECK,
+    E2eState, OriginKey, PendingReplyCheck, PreparedRequest, RATE_CLIENT_EVENT_CHECK,
     RATE_CLIENT_REPLY_CHECK, RATE_SERVER_RX_CHECK, ReplyProtection, ServerRxOutcome,
-    TxCounterState, TxStream, make_prefix, reply::protect_error_reply, strip_header,
-    strip_header_best_effort, validate_ordinary_prefix,
+    TxCounterState, TxStream, log_e2e_failure, make_prefix, reply::protect_error_reply,
+    strip_header, strip_header_best_effort, validate_ordinary_prefix,
 };
 use parking_lot::Mutex;
 use someipx_config::{E2eConfig, E2eErrorPolicy};
 use someipx_ipc::ErrorCode;
 use someipx_ipc::protocol::{message_type, return_code};
-use someipx_observability::{self as app_log, Level, Suppressed};
 use someipx_wire::e2e::{E2eStatus, MethodHeader, MethodKind, ProfileCheckStatus, Stamp};
 use std::sync::Arc;
 
@@ -58,13 +57,7 @@ impl TxStreamGuard<'_> {
                     "payload outside configured E2E length",
                 )
             })?;
-        let is_method = cfg.protection.profile.method();
-        let msg_type = if ff {
-            message_type::REQUEST_NO_RETURN
-        } else {
-            message_type::REQUEST
-        };
-        if is_method {
+        let (wire_prefix, stamp) = if cfg.protection.profile.method() {
             let source_id = cfg.source_id.ok_or_else(|| {
                 super::super::err(
                     ErrorCode::InvalidConfig,
@@ -72,29 +65,16 @@ impl TxStreamGuard<'_> {
                 )
             })?;
             let counter = self.state.next_counter(&cfg.protection);
-            let stamp = Stamp {
-                counter,
-                method: Some(MethodHeader {
-                    kind: MethodKind::Request,
-                    source_id,
-                }),
-            };
-            let out = cfg
-                .protection
-                .protect_with_prefix(None, payload.as_slice(), stamp)
-                .map_err(|_| {
-                    super::super::err(
-                        ErrorCode::InvalidMessage,
-                        "payload outside configured E2E length",
-                    )
-                })?;
-            let check = (!ff).then(|| PendingReplyCheck {
-                token_handle,
-                method,
-                cfg: Arc::clone(cfg),
-                request_stamp: stamp,
-            });
-            Ok((None, Payload::from(out), check))
+            (
+                None,
+                Stamp {
+                    counter,
+                    method: Some(MethodHeader {
+                        kind: MethodKind::Request,
+                        source_id,
+                    }),
+                },
+            )
         } else {
             let client_id = self.client_id.ok_or_else(|| {
                 super::super::err(
@@ -102,33 +82,94 @@ impl TxStreamGuard<'_> {
                     "missing E2E Client ID lease for remote domain",
                 )
             })?;
+            let msg_type = if ff {
+                message_type::REQUEST_NO_RETURN
+            } else {
+                message_type::REQUEST
+            };
             let counter = self.state.next_counter(&cfg.protection);
             let session_id = self.state.next_session();
-            let wire_prefix = make_prefix(
-                client_id,
-                session_id,
-                service.major,
-                msg_type,
-                return_code::OK,
-            );
-            let stamp = Stamp::ordinary(counter);
-            let out = cfg
-                .protection
-                .protect_with_prefix(Some(&wire_prefix), payload.as_slice(), stamp)
-                .map_err(|_| {
-                    super::super::err(
-                        ErrorCode::InvalidMessage,
-                        "payload outside configured E2E length",
-                    )
-                })?;
-            let check = (!ff).then(|| PendingReplyCheck {
-                token_handle,
-                method,
-                cfg: Arc::clone(cfg),
-                request_stamp: stamp,
-            });
-            Ok((Some(wire_prefix), Payload::from(out), check))
-        }
+            (
+                Some(make_prefix(
+                    client_id,
+                    session_id,
+                    service.major,
+                    msg_type,
+                    return_code::OK,
+                )),
+                Stamp::ordinary(counter),
+            )
+        };
+        let out = cfg
+            .protection
+            .protect_with_prefix(wire_prefix.as_ref(), payload.as_slice(), stamp)
+            .map_err(|_| {
+                super::super::err(
+                    ErrorCode::InvalidMessage,
+                    "payload outside configured E2E length",
+                )
+            })?;
+        let check = (!ff).then(|| PendingReplyCheck {
+            token_handle,
+            method,
+            cfg: Arc::clone(cfg),
+            request_stamp: stamp,
+        });
+        Ok((wire_prefix, Payload::from(out), check))
+    }
+
+    /// Protect an outbound Event or Field Notifier notification under this
+    /// stream's lock so counter allocation and downstream enqueue stay ordered.
+    pub(in crate::engine::application) fn prepare_notification(
+        &mut self,
+        service: ServiceId,
+        cfg: &E2eConfig,
+        payload: Payload,
+    ) -> Result<(Option<[u8; 8]>, Payload), super::super::Error> {
+        cfg.protection
+            .validate_business_length(payload.len())
+            .map_err(|_| {
+                super::super::err(
+                    ErrorCode::InvalidMessage,
+                    "payload outside configured E2E length",
+                )
+            })?;
+        let counter = self.state.next_counter(&cfg.protection);
+        let session_id = self.state.next_session();
+        let wire_prefix = make_prefix(
+            0,
+            session_id,
+            service.major,
+            message_type::NOTIFICATION,
+            return_code::OK,
+        );
+        let out = cfg
+            .protection
+            .protect_with_prefix(
+                Some(&wire_prefix),
+                payload.as_slice(),
+                Stamp::ordinary(counter),
+            )
+            .map_err(|_| {
+                super::super::err(
+                    ErrorCode::InvalidMessage,
+                    "payload outside configured E2E length",
+                )
+            })?;
+        Ok((Some(wire_prefix), Payload::from(out)))
+    }
+}
+
+/// Resolve the per-stream TX handle for an Event or Field Notifier under a
+/// brief `E2eState` lock without advancing any counter.
+pub(in crate::engine::application) fn prepare_notification_tx(
+    state: &Mutex<E2eState>,
+    service: ServiceId,
+    event: u16,
+) -> PreparedTx {
+    PreparedTx {
+        stream: state.lock().tx_stream(service, event),
+        client_id: None,
     }
 }
 
@@ -209,23 +250,16 @@ pub(in crate::engine::application) fn inspect_reply(
         None
     } else {
         let Some(p) = validate_ordinary_prefix(wire_prefix, service.major, msg_type) else {
-            let profile = ProfileCheckStatus::Error;
-            if let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_REPLY_CHECK) {
-                app_log::emit(
-                    Level::Warn,
-                    "sdk.e2e",
-                    format_args!(
-                        "event=reply_check_failed reason=invalid_prefix svc=0x{:04x} inst=0x{:04x} major={} method=0x{:04x} profile={:?}{}",
-                        service.service_id,
-                        service.instance_id,
-                        service.major,
-                        check.method,
-                        check.cfg.protection.profile,
-                        Suppressed(suppressed)
-                    ),
-                );
-            }
-            return (Payload::new(), profile);
+            log_e2e_failure(
+                RATE_CLIENT_REPLY_CHECK,
+                "reply_check_failed",
+                service,
+                format_args!(
+                    "reason=invalid_prefix method=0x{:04x} profile={:?}",
+                    check.method, check.cfg.protection.profile
+                ),
+            );
+            return (Payload::new(), ProfileCheckStatus::Error);
         };
         Some(p)
     };
@@ -253,20 +287,14 @@ pub(in crate::engine::application) fn inspect_reply(
         }
         _ => ProfileCheckStatus::Error,
     };
-    if profile != ProfileCheckStatus::Ok
-        && let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_REPLY_CHECK)
-    {
-        app_log::emit(
-            Level::Warn,
-            "sdk.e2e",
+    if profile != ProfileCheckStatus::Ok {
+        log_e2e_failure(
+            RATE_CLIENT_REPLY_CHECK,
+            "reply_check_failed",
+            service,
             format_args!(
-                "event=reply_check_failed svc=0x{:04x} inst=0x{:04x} major={} method=0x{:04x} profile={:?} check={profile:?}{}",
-                service.service_id,
-                service.instance_id,
-                service.major,
-                check.method,
-                check.cfg.protection.profile,
-                Suppressed(suppressed)
+                "method=0x{:04x} profile={:?} check={profile:?}",
+                check.method, check.cfg.protection.profile
             ),
         );
     }
@@ -308,59 +336,6 @@ pub(in crate::engine::application) fn verify_reply(
     (body, status)
 }
 
-fn invalid_request_prefix_outcome(
-    service: ServiceId,
-    cfg: &Arc<E2eConfig>,
-    method: u16,
-    ff: bool,
-) -> ServerRxOutcome {
-    if let Some(suppressed) = E2E_RATE.check(RATE_SERVER_RX_CHECK) {
-        let action = if cfg.on_error == E2eErrorPolicy::Reply {
-            if ff { "drop" } else { "reject" }
-        } else {
-            "deliver"
-        };
-        app_log::emit(
-            Level::Warn,
-            "sdk.e2e",
-            format_args!(
-                "event=request_check_failed reason=invalid_prefix svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} ff={ff} profile={:?} action={action}{}",
-                service.service_id,
-                service.instance_id,
-                service.major,
-                cfg.protection.profile,
-                Suppressed(suppressed)
-            ),
-        );
-    }
-    if cfg.on_error == E2eErrorPolicy::Reply {
-        if ff {
-            return ServerRxOutcome::Drop;
-        }
-        return ServerRxOutcome::Reject {
-            message_type: message_type::ERROR,
-            return_code: return_code::E2E,
-            wire_prefix: None,
-            payload: Payload::new(),
-        };
-    }
-    ServerRxOutcome::Deliver {
-        payload: Payload::new(),
-        e2e: Some(E2eStatus {
-            profile: ProfileCheckStatus::Error,
-            state: None,
-        }),
-        reply_ctx: Some(Box::new(ReplyProtection {
-            cfg: Arc::clone(cfg),
-            service,
-            req_stamp: None,
-            req_prefix: None,
-            commit_allowed: false,
-            field: None,
-        })),
-    }
-}
-
 /// Verify an incoming server request (RR or FF). CRC verification, `source_hint`,
 /// zero-copy stripping, and any error-reply protection run 100% outside `Mutex<E2eState>`.
 #[allow(clippy::too_many_arguments)]
@@ -380,56 +355,76 @@ pub(in crate::engine::application) fn verify_request(
         message_type::REQUEST
     };
     let is_method = cfg.protection.profile.method();
-    let prefix = if is_method {
-        None
+    let (prefix, invalid_prefix) = if is_method {
+        (None, false)
     } else {
-        let Some(p) = validate_ordinary_prefix(wire_prefix, service.major, default_type) else {
-            return invalid_request_prefix_outcome(service, cfg, method, ff);
-        };
-        Some(p)
+        match validate_ordinary_prefix(wire_prefix, service.major, default_type) {
+            Some(p) => (Some(p), false),
+            None => (None, true),
+        }
     };
-    let expected = is_method.then_some(MethodKind::Request);
-    let (body, stamp) =
-        match cfg
-            .protection
-            .inspect_with_prefix(prefix.as_ref(), payload.as_slice(), expected)
-        {
-            Ok((at, end, s)) => (strip_header(&payload, at, end), Some(s)),
-            Err(_) => (strip_header_best_effort(cfg, &payload), None),
-        };
-    let source_hint = if stamp.is_none() {
-        cfg.protection.source_hint(payload.as_slice())
+    let (body, stamp, profile, sm_state) = if invalid_prefix {
+        (Payload::new(), None, ProfileCheckStatus::Error, None)
     } else {
-        None
+        let expected = is_method.then_some(MethodKind::Request);
+        let (body, stamp) =
+            match cfg
+                .protection
+                .inspect_with_prefix(prefix.as_ref(), payload.as_slice(), expected)
+            {
+                Ok((at, end, s)) => (strip_header(&payload, at, end), Some(s)),
+                Err(_) => (strip_header_best_effort(cfg, &payload), None),
+            };
+        let source_hint = if stamp.is_none() {
+            cfg.protection.source_hint(payload.as_slice())
+        } else {
+            None
+        };
+        let (profile, sm_state) =
+            state
+                .lock()
+                .check_server_rx(service, method, origin, cfg, stamp, source_hint);
+        (body, stamp, profile, sm_state)
     };
-    let (profile, sm_state) =
-        state
-            .lock()
-            .check_server_rx(service, method, origin, cfg, stamp, source_hint);
-    if !profile.accepted()
-        && let Some(suppressed) = E2E_RATE.check(RATE_SERVER_RX_CHECK)
-    {
+    if !profile.accepted() {
         let action = if cfg.on_error == E2eErrorPolicy::Reply {
             if ff { "drop" } else { "reject" }
         } else {
             "deliver"
         };
-        app_log::emit(
-            Level::Warn,
-            "sdk.e2e",
-            format_args!(
-                "event=request_check_failed svc=0x{:04x} inst=0x{:04x} major={} method=0x{method:04x} ff={ff} profile={:?} check={profile:?} action={action}{}",
-                service.service_id,
-                service.instance_id,
-                service.major,
-                cfg.protection.profile,
-                Suppressed(suppressed)
-            ),
-        );
+        if invalid_prefix {
+            log_e2e_failure(
+                RATE_SERVER_RX_CHECK,
+                "request_check_failed",
+                service,
+                format_args!(
+                    "reason=invalid_prefix method=0x{method:04x} ff={ff} profile={:?} action={action}",
+                    cfg.protection.profile
+                ),
+            );
+        } else {
+            log_e2e_failure(
+                RATE_SERVER_RX_CHECK,
+                "request_check_failed",
+                service,
+                format_args!(
+                    "method=0x{method:04x} ff={ff} profile={:?} check={profile:?} action={action}",
+                    cfg.protection.profile
+                ),
+            );
+        }
     }
     if cfg.on_error == E2eErrorPolicy::Reply && !profile.accepted() {
         if ff {
             return ServerRxOutcome::Drop;
+        }
+        if invalid_prefix {
+            return ServerRxOutcome::Reject {
+                message_type: message_type::ERROR,
+                return_code: return_code::E2E,
+                wire_prefix: None,
+                payload: Payload::new(),
+            };
         }
         let code = match profile {
             ProfileCheckStatus::Repeated => return_code::E2E_REPEATED,
@@ -472,40 +467,9 @@ pub(in crate::engine::application) fn prepare_notification(
     event: u16,
     payload: Payload,
 ) -> Result<(Option<[u8; 8]>, Payload), super::super::Error> {
-    cfg.protection
-        .validate_business_length(payload.len())
-        .map_err(|_| {
-            super::super::err(
-                ErrorCode::InvalidMessage,
-                "payload outside configured E2E length",
-            )
-        })?;
-    let tx = state.lock().tx_stream(service, event);
-    let mut guard = tx.state.lock();
-    let counter = guard.next_counter(&cfg.protection);
-    let session_id = guard.next_session();
-    let wire_prefix = make_prefix(
-        0,
-        session_id,
-        service.major,
-        message_type::NOTIFICATION,
-        return_code::OK,
-    );
-    let out = cfg
-        .protection
-        .protect_with_prefix(
-            Some(&wire_prefix),
-            payload.as_slice(),
-            Stamp::ordinary(counter),
-        )
-        .map_err(|_| {
-            super::super::err(
-                ErrorCode::InvalidMessage,
-                "payload outside configured E2E length",
-            )
-        })?;
-    drop(guard);
-    Ok((Some(wire_prefix), Payload::from(out)))
+    prepare_notification_tx(state, service, event)
+        .lock()
+        .prepare_notification(service, cfg, payload)
 }
 
 /// Verify an incoming Event or Field Notifier notification for one subscription:
@@ -526,23 +490,22 @@ pub(in crate::engine::application) fn verify_notification(
         let Some(p) =
             validate_ordinary_prefix(wire_prefix, service.major, message_type::NOTIFICATION)
         else {
-            if let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_EVENT_CHECK) {
-                app_log::emit(
-                    Level::Warn,
-                    "sdk.e2e",
-                    format_args!(
-                        "event=notification_check_failed reason=invalid_prefix svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} sub={subscription_handle} profile={:?}{}",
-                        service.service_id,
-                        service.instance_id,
-                        service.major,
-                        cfg.protection.profile,
-                        Suppressed(suppressed)
-                    ),
-                );
-            }
-            let status = state
-                .lock()
-                .step_event_error(service, subscription_handle, event, cfg);
+            log_e2e_failure(
+                RATE_CLIENT_EVENT_CHECK,
+                "notification_check_failed",
+                service,
+                format_args!(
+                    "reason=invalid_prefix event_id=0x{event:04x} sub={subscription_handle} profile={:?}",
+                    cfg.protection.profile
+                ),
+            );
+            let status = state.lock().step_event_rx(
+                service,
+                subscription_handle,
+                event,
+                cfg,
+                Err(ProfileCheckStatus::Error),
+            );
             return (Payload::new(), Some(status));
         };
         Some(p)
@@ -558,20 +521,14 @@ pub(in crate::engine::application) fn verify_notification(
     let status = state
         .lock()
         .step_event_rx(service, subscription_handle, event, cfg, stamp_res);
-    if !status.profile.accepted()
-        && let Some(suppressed) = E2E_RATE.check(RATE_CLIENT_EVENT_CHECK)
-    {
-        app_log::emit(
-            Level::Warn,
-            "sdk.e2e",
+    if !status.profile.accepted() {
+        log_e2e_failure(
+            RATE_CLIENT_EVENT_CHECK,
+            "notification_check_failed",
+            service,
             format_args!(
-                "event=notification_check_failed svc=0x{:04x} inst=0x{:04x} major={} event_id=0x{event:04x} sub={subscription_handle} profile={:?} check={:?}{}",
-                service.service_id,
-                service.instance_id,
-                service.major,
-                cfg.protection.profile,
-                status.profile,
-                Suppressed(suppressed)
+                "event_id=0x{event:04x} sub={subscription_handle} profile={:?} check={:?}",
+                cfg.protection.profile, status.profile
             ),
         );
     }

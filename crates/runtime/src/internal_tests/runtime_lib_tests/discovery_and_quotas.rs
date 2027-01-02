@@ -85,10 +85,16 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         key.domain = format!("removed-{index}");
         // Unknown/withdrawn traffic must not create permanent false rows.
         r.discovery_status(key.clone(), false);
-        assert!(r.test_sole_shard().registry.discovery_map().is_empty());
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .discovery_entries()
+                .next()
+                .is_none()
+        );
         r.discovered(key.clone(), 0, true).unwrap();
         r.discovery_status(key.clone(), true);
-        assert_eq!(r.test_sole_shard().registry.discovery_map().len(), 1);
+        assert_eq!(r.test_sole_shard().registry.discovery_entries().count(), 1);
         let method = handle(
             r.execute(
                 owner.id,
@@ -130,7 +136,7 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
             r.test_sole_shard()
                 .registry
                 .suspended_services()
-                .contains(&to_proto_service(&key)),
+                .any(|s| s == crate::registry::as_service_ref(&key)),
             "temporary outage preserves an active Use"
         );
         r.execute(owner.id, 5, Command::Release { handle: method })
@@ -140,29 +146,55 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         r.discovered(key.clone(), 0, false).unwrap();
         r.discovery_status(key.clone(), false);
         r.forget_domain(&key.domain);
-        assert!(r.test_sole_shard().registry.discovery_map().is_empty());
         assert!(
             r.test_sole_shard()
                 .registry
-                .transport_ready_map()
-                .is_empty()
+                .discovery_entries()
+                .next()
+                .is_none()
         );
-        assert!(r.test_sole_shard().registry.found().is_empty());
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .transport_ready_entries()
+                .next()
+                .is_none()
+        );
+        assert!(r.test_sole_shard().registry.found().next().is_none());
         assert!(
             r.test_sole_shard()
                 .registry
                 .service_incarnations()
-                .is_empty()
+                .next()
+                .is_none()
         );
-        assert!(r.test_sole_shard().registry.suspended_services().is_empty());
-        assert!(r.test_sole_shard().registry.live_services().is_empty());
-        assert!(r.test_sole_shard().registry.service_interests().is_empty());
-        assert_eq!(r.test_sole_shard().registry.offline_domains().len(), 1);
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .suspended_services()
+                .next()
+                .is_none()
+        );
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .live_services()
+                .next()
+                .is_none()
+        );
+        assert!(
+            r.test_sole_shard()
+                .registry
+                .service_interests()
+                .next()
+                .is_none()
+        );
+        assert_eq!(r.test_sole_shard().registry.offline_domains().count(), 1);
         assert!(
             r.test_sole_shard()
                 .registry
                 .offline_domains()
-                .contains("still-configured")
+                .any(|d| d == "still-configured")
         );
         assert_eq!(
             r.connections().snapshot()["interface_recovery_in_progress"],
@@ -171,7 +203,13 @@ fn retired_service_and_domain_state_does_not_accumulate_history() {
         while rx.try_recv().is_ok() {}
     }
     r.forget_domain("still-configured");
-    assert!(r.test_sole_shard().registry.offline_domains().is_empty());
+    assert!(
+        r.test_sole_shard()
+            .registry
+            .offline_domains()
+            .next()
+            .is_none()
+    );
     assert!(r.test_sole_shard().registry.registrations().is_empty());
 }
 #[test]
@@ -272,11 +310,11 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
     assert_eq!(error.code, ErrorCode::ResourceExhausted);
     assert!(events.try_recv().is_err());
     assert!(
-        !runtime
+        runtime
             .test_sole_shard()
             .registry
-            .found()
-            .contains_key(&to_proto_service(&target))
+            .found_minor(crate::registry::as_service_ref(&target))
+            .is_none()
     );
     // A later Find cannot report a rejected announcement either.
     invoke(
@@ -295,8 +333,8 @@ fn discovery_admission_and_find_replay_share_one_bounded_current_version() {
     assert!(events.try_recv().is_err());
     let (released, minor) = {
         let shard = runtime.test_sole_shard();
-        let (k, v) = shard.registry.found().first_key_value().unwrap();
-        (from_proto_service(k), *v)
+        let (k, v) = shard.registry.found().next().unwrap();
+        (crate::registry::from_proto_service_ref(k), v)
     };
     runtime.discovered(released, minor, false).unwrap();
     runtime.discovered(target.clone(), 2, true).unwrap();
@@ -608,10 +646,16 @@ fn centralized_calls_scale_past_old_counts_and_enforce_byte_budget() {
     );
 }
 #[test]
-fn registry_scales_past_old_counts_and_enforces_byte_budget() {
-    let r = Runtime::new(1);
-    let (a, _) = app(&r, "a");
-    let mut handles = Vec::with_capacity(4097);
+fn registry_scales_past_old_counts_and_enforces_registration_limit() {
+    let r = Runtime::with_config(
+        1,
+        RuntimeConfig {
+            max_registrations: 4097,
+            ..RuntimeConfig::default()
+        },
+    );
+    let (a, _rx) = app(&r, "cap");
+    let mut handles = Vec::new();
     for _ in 0..4097 {
         let Reply::Handle { handle } = r
             .alloc_kind(
@@ -626,55 +670,31 @@ fn registry_scales_past_old_counts_and_enforces_byte_budget() {
         handles.push(handle);
     }
     assert_eq!(r.test_sole_shard().registry.registrations().len(), 4097);
-    let used = r.test_sole_shard().registry_lease.used();
-    let leased = r.global.registry_quota.leased();
-    assert!(used > 0 && used < REGISTRY_MEMORY_BYTES);
-    let saved_reserved = r.test_sole_shard().registry_lease.reserved();
-    // Exhaust both the shard's remaining slack and the global ceiling so the next alloc fails.
-    r.global
-        .registry_quota
-        .set_leased_for_test(REGISTRY_MEMORY_BYTES);
-    let slack = saved_reserved - used;
-    let mut filler = Vec::new();
-    while r.test_sole_shard().registry_lease.used() + 64 <= saved_reserved {
-        if let Ok(Reply::Handle { handle }) = r.alloc_kind(
-            a.id,
-            RegistrationKind::Use(to_proto_service(&service())),
-            None,
-        ) {
-            filler.push(handle);
-        } else {
-            break;
-        }
-    }
-    let _ = slack;
-    assert_eq!(
-        r.alloc_kind(
+    assert_eq!(r.global.registrations_used(), 4097);
+    let err = r
+        .alloc_kind(
             a.id,
             RegistrationKind::Use(to_proto_service(&service())),
             None,
         )
-        .unwrap_err()
-        .code,
-        ErrorCode::ResourceExhausted
-    );
-    r.global.registry_quota.set_leased_for_test(leased);
-    for h in filler.into_iter().chain(handles) {
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ResourceExhausted);
+    assert_eq!(err.resource_cause, Some(ResourceCause::ItemsExhausted));
+    for h in handles {
         assert!(r.remove_resource(h, "test_release"));
     }
-    assert_eq!(r.test_sole_shard().registry_lease.used(), 0);
-    assert_eq!(r.global.registry_quota.leased(), 0);
-    // Verify disconnect also returns registry bytes to zero.
+    assert_eq!(r.test_sole_shard().registry.registrations().len(), 0);
+    assert_eq!(r.global.registrations_used(), 0);
+    // Verify disconnect also returns registrations_used to zero.
     r.alloc_kind(
         a.id,
         RegistrationKind::Use(to_proto_service(&service())),
         None,
     )
     .unwrap();
-    assert!(r.test_sole_shard().registry_lease.used() > 0);
+    assert_eq!(r.global.registrations_used(), 1);
     r.disconnect(&a);
-    assert_eq!(r.test_sole_shard().registry_lease.used(), 0);
-    assert_eq!(r.global.registry_quota.leased(), 0);
+    assert_eq!(r.global.registrations_used(), 0);
 }
 #[test]
 fn callback_probe_history_is_bounded_independently() {
@@ -763,8 +783,8 @@ fn session_queue_distinguishes_items_bytes_oversize_and_isolates_recovery() {
     let err = r.try_send(&slow, small_invocation(999)).unwrap_err();
     assert_eq!(err.code, ErrorCode::ResourceExhausted);
     assert_eq!(err.resource_cause, Some(ResourceCause::ItemsExhausted));
-    assert!(slow.0.rejections.has_active());
-    assert!(!healthy.0.rejections.has_active());
+    assert!(slow.0.queue_rejections.has_active());
+    assert!(!healthy.0.queue_rejections.has_active());
 
     // Sending to a healthy session or the slow session's control lane must not clear it.
     r.try_send(&healthy, small_invocation(1)).unwrap();
@@ -776,13 +796,13 @@ fn session_queue_distinguishes_items_bytes_oversize_and_isolates_recovery() {
         },
     )
     .unwrap();
-    assert!(slow.0.rejections.has_active());
+    assert!(slow.0.queue_rejections.has_active());
 
     // Draining slow's data lane and succeeding clears only slow's rejection.
     let mut slow_rx = slow_rx;
     while slow_rx.try_recv().is_ok() {}
     r.try_send(&slow, small_invocation(1000)).unwrap();
-    assert!(!slow.0.rejections.has_active());
+    assert!(!slow.0.queue_rejections.has_active());
 
     // Large payloads hit BytesExhausted; > SESSION_QUEUE_BYTES hits SingleItemTooLarge.
     let (bytes_tx, bytes_rx) = runtime_channel(SESSION_QUEUE_ITEMS);

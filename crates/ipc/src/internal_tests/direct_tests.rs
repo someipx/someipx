@@ -1,5 +1,6 @@
 use super::*;
 use crate::MAX_FRAME;
+use tokio::io::AsyncWriteExt;
 
 fn sample_deadline() -> LocalDeadline {
     LocalDeadline {
@@ -8,10 +9,22 @@ fn sample_deadline() -> LocalDeadline {
     }
 }
 
+async fn write_direct_test_frame(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    msg: &DirectMessage,
+    max_payload: usize,
+) -> io::Result<()> {
+    let (head, payload) = encode_direct_frame(msg, max_payload)?;
+    writer.write_all(head.as_slice()).await?;
+    if !payload.is_empty() {
+        writer.write_all(&payload).await?;
+    }
+    Ok(())
+}
+
 fn all_messages() -> Vec<DirectMessage> {
     vec![
         DirectMessage::Request {
-            generation: 3,
             operation_id: 1001,
             method: 0x0042,
             flags: 0,
@@ -20,7 +33,6 @@ fn all_messages() -> Vec<DirectMessage> {
             payload: Bytes::from_static(b"hello").into(),
         },
         DirectMessage::Request {
-            generation: 3,
             operation_id: 1002,
             method: 0x0043,
             flags: FLAG_WIRE_PREFIX,
@@ -29,7 +41,6 @@ fn all_messages() -> Vec<DirectMessage> {
             payload: Bytes::from_static(b"e2e-req").into(),
         },
         DirectMessage::Reply {
-            generation: 3,
             operation_id: 1001,
             message_type: 0x80,
             return_code: 0,
@@ -39,7 +50,6 @@ fn all_messages() -> Vec<DirectMessage> {
             payload: Bytes::from_static(b"world").into(),
         },
         DirectMessage::Reply {
-            generation: 3,
             operation_id: 1002,
             message_type: 0x80,
             return_code: 0,
@@ -49,37 +59,24 @@ fn all_messages() -> Vec<DirectMessage> {
             payload: Bytes::from_static(b"e2e-rep").into(),
         },
         DirectMessage::Reply {
-            generation: 3,
             operation_id: 1001,
             message_type: 0x81,
             return_code: 0x02,
-            flags: FLAG_CONFIRM | FLAG_FAILURE_CAUSE,
+            flags: FLAG_FAILURE_CAUSE,
             failure_cause: Some(5),
             wire_prefix: None,
             payload: Payload::new(),
         },
         DirectMessage::Reply {
-            generation: 3,
             operation_id: 1003,
             message_type: 0x81,
             return_code: 0x0d,
-            flags: FLAG_CONFIRM | FLAG_FAILURE_CAUSE | FLAG_WIRE_PREFIX,
+            flags: FLAG_FAILURE_CAUSE | FLAG_WIRE_PREFIX,
             failure_cause: Some(6),
             wire_prefix: Some([0, 9, 0, 10, 1, 1, 0x81, 0x0d]),
             payload: Payload::new(),
         },
-        DirectMessage::ReplyAck {
-            generation: 3,
-            operation_id: 1001,
-            status: ReplyAckStatus::StaleHandle,
-        },
-        DirectMessage::ReplyAck {
-            generation: 3,
-            operation_id: 1002,
-            status: ReplyAckStatus::ResourceExhausted,
-        },
         DirectMessage::Cancel {
-            generation: 3,
             operation_id: 1001,
             deadline_elapsed: true,
         },
@@ -99,32 +96,32 @@ fn roundtrip_wire_sizes() {
         match &msg {
             DirectMessage::Request {
                 wire_prefix: None, ..
-            } => assert_eq!(raw_head.len(), 44),
+            } => assert_eq!(raw_head.len(), 36),
             DirectMessage::Request {
                 wire_prefix: Some(_),
                 ..
-            } => assert_eq!(raw_head.len(), 52),
+            } => assert_eq!(raw_head.len(), 44),
             DirectMessage::Reply {
                 failure_cause: None,
                 wire_prefix: None,
+                ..
+            } => assert_eq!(raw_head.len(), 28),
+            DirectMessage::Reply {
+                failure_cause: None,
+                wire_prefix: Some(_),
                 ..
             } => assert_eq!(raw_head.len(), 36),
             DirectMessage::Reply {
-                failure_cause: None,
-                wire_prefix: Some(_),
-                ..
-            } => assert_eq!(raw_head.len(), 44),
-            DirectMessage::Reply {
                 failure_cause: Some(_),
                 wire_prefix: None,
                 ..
-            } => assert_eq!(raw_head.len(), 37),
+            } => assert_eq!(raw_head.len(), 29),
             DirectMessage::Reply {
                 failure_cause: Some(_),
                 wire_prefix: Some(_),
                 ..
-            } => assert_eq!(raw_head.len(), 45),
-            _ => {}
+            } => assert_eq!(raw_head.len(), 37),
+            DirectMessage::Cancel { .. } => assert_eq!(raw_head.len(), 28),
         }
     }
 }
@@ -133,11 +130,10 @@ fn roundtrip_wire_sizes() {
 fn stack_head_encoder_matches_frame_encoder_and_rejects_bad_headers() {
     let mut buf = [0u8; 64];
     let req_len =
-        encode_direct_request_head(2, 3, 4, 0, sample_deadline(), None, 10, &mut buf).unwrap();
-    assert_eq!(req_len, 44);
+        encode_direct_request_head(3, 4, 0, sample_deadline(), None, 10, &mut buf).unwrap();
+    assert_eq!(req_len, 36);
     assert!(
         encode_direct_request_head(
-            2,
             3,
             4,
             0,
@@ -151,12 +147,12 @@ fn stack_head_encoder_matches_frame_encoder_and_rejects_bad_headers() {
         )
         .is_err()
     );
-    let rep_len = encode_direct_reply_head(2, 3, 0x80, 0, 0, None, None, 10, &mut buf).unwrap();
-    assert_eq!(rep_len, 36);
+    let rep_len = encode_direct_reply_head(3, 0x80, 0, 0, None, None, 10, &mut buf).unwrap();
+    assert_eq!(rep_len, 28);
 
-    // Reject invalid deadline clock kind, non-zero reserved byte, and invalid ACK/revoke codes.
+    // Reject invalid deadline clock kind, non-zero reserved byte, and invalid cancel byte.
     let mut req_body = [0u8; REQUEST_BODY_LEN];
-    req_body[18] = 99;
+    req_body[10] = 99;
     let req_hdr = DirectHeader {
         kind: KIND_REQUEST,
         flags: 0,
@@ -164,19 +160,19 @@ fn stack_head_encoder_matches_frame_encoder_and_rejects_bad_headers() {
         payload_len: 0,
     };
     assert!(decode_direct_frame(req_hdr, &req_body, Bytes::new()).is_err());
-    req_body[18] = LocalClockKind::Monotonic as u8;
-    req_body[19] = 1;
+    req_body[10] = LocalClockKind::Monotonic as u8;
+    req_body[11] = 1;
     assert!(decode_direct_frame(req_hdr, &req_body, Bytes::new()).is_err());
 
-    let mut ack_body = [0u8; REPLY_ACK_BODY_LEN];
-    ack_body[16] = 99;
-    let ack_hdr = DirectHeader {
-        kind: KIND_REPLY_ACK,
+    let mut cancel_body = [0u8; CANCEL_BODY_LEN];
+    cancel_body[8] = 2;
+    let cancel_hdr = DirectHeader {
+        kind: KIND_CANCEL,
         flags: 0,
-        body_len: REPLY_ACK_BODY_LEN,
+        body_len: CANCEL_BODY_LEN,
         payload_len: 0,
     };
-    assert!(decode_direct_frame(ack_hdr, &ack_body, Bytes::new()).is_err());
+    assert!(decode_direct_frame(cancel_hdr, &cancel_body, Bytes::new()).is_err());
 
     let mut bad_hdr = [0u8; 16];
     write_header(
@@ -215,7 +211,6 @@ async fn budgeted_reader_drains_oversize_payload_without_blocking_control_frames
     let (mut writer, mut reader) = tokio::io::duplex(4096);
     let buffers = ReceiveBuffers::new(1024);
     let big = DirectMessage::Request {
-        generation: 1,
         operation_id: 1,
         method: 1,
         flags: 0,
@@ -224,23 +219,21 @@ async fn budgeted_reader_drains_oversize_payload_without_blocking_control_frames
         payload: vec![7u8; 2048].into(),
     };
     let cancel = DirectMessage::Cancel {
-        generation: 1,
         operation_id: 1,
         deadline_elapsed: false,
     };
     let write = async {
-        write_direct_frame_async(&mut writer, &big, MAX_FRAME)
+        write_direct_test_frame(&mut writer, &big, MAX_FRAME)
             .await
             .unwrap();
-        write_direct_frame_async(&mut writer, &cancel, MAX_FRAME)
+        write_direct_test_frame(&mut writer, &cancel, MAX_FRAME)
             .await
             .unwrap();
     };
     let read = async {
-        let first = read_direct_frame_budgeted(&mut reader, &buffers, MAX_FRAME, |_, _| ())
+        let first = read_direct_frame_budgeted(&mut reader, &buffers, MAX_FRAME)
             .await
             .unwrap();
-        assert_eq!(first.reply_mark, None);
         assert_eq!(
             first.rejection,
             Some(ByteBudgetRejection {
@@ -251,7 +244,7 @@ async fn budgeted_reader_drains_oversize_payload_without_blocking_control_frames
         );
         assert_eq!(first.payload_len, 2048);
         assert_eq!(buffers.used(), 0);
-        let second = read_direct_frame_budgeted(&mut reader, &buffers, MAX_FRAME, |_, _| ())
+        let second = read_direct_frame_budgeted(&mut reader, &buffers, MAX_FRAME)
             .await
             .unwrap();
         assert!(second.rejection.is_none());
@@ -263,7 +256,6 @@ async fn budgeted_reader_drains_oversize_payload_without_blocking_control_frames
 #[tokio::test]
 async fn budgeted_reply_preserves_the_usage_before_draining() {
     use std::{future::Future, task::Poll};
-    use tokio::io::AsyncWriteExt;
 
     let buffers = ReceiveBuffers::new(1024);
     let retained = buffers
@@ -272,11 +264,10 @@ async fn budgeted_reply_preserves_the_usage_before_draining() {
         .unwrap()
         .unwrap();
     let reply = DirectMessage::Reply {
-        generation: 1,
         operation_id: 1,
         message_type: crate::protocol::message_type::RESPONSE,
         return_code: crate::protocol::return_code::OK,
-        flags: FLAG_CONFIRM,
+        flags: 0,
         failure_cause: None,
         wire_prefix: None,
         payload: vec![7; 512].into(),
@@ -284,31 +275,19 @@ async fn budgeted_reply_preserves_the_usage_before_draining() {
     let (head, payload) = encode_direct_frame(&reply, MAX_FRAME).unwrap();
     let (mut writer, mut reader) = tokio::io::duplex(4096);
     writer.write_all(head.as_slice()).await.unwrap();
-    // The full metadata is available, so this poll captures reply_mark and
-    // reaches the byte budget check before the missing payload arrives.
-    let hook_seen = std::cell::Cell::new(None);
     let first = {
-        let mut frame = std::pin::pin!(read_direct_frame_budgeted(
-            &mut reader,
-            &buffers,
-            MAX_FRAME,
-            |generation, op| {
-                hook_seen.set(Some((generation, op)));
-                false
-            },
-        ));
+        let mut frame =
+            std::pin::pin!(read_direct_frame_budgeted(&mut reader, &buffers, MAX_FRAME,));
         std::future::poll_fn(|cx| {
             assert!(frame.as_mut().poll(cx).is_pending());
             Poll::Ready(())
         })
         .await;
-        assert_eq!(hook_seen.get(), Some((1, 1)));
         drop(retained);
         assert_eq!(buffers.used(), 0);
         writer.write_all(&payload).await.unwrap();
         frame.await.unwrap()
     };
-    assert_eq!(first.reply_mark, Some(false));
     assert_eq!(
         first.rejection,
         Some(ByteBudgetRejection {
@@ -321,13 +300,12 @@ async fn budgeted_reply_preserves_the_usage_before_draining() {
     assert_eq!(buffers.used(), 0);
 
     // The same frame can be admitted now, at the right stream boundary.
-    write_direct_frame_async(&mut writer, &reply, MAX_FRAME)
+    write_direct_test_frame(&mut writer, &reply, MAX_FRAME)
         .await
         .unwrap();
-    let next = read_direct_frame_budgeted(&mut reader, &buffers, MAX_FRAME, |_, _| true)
+    let next = read_direct_frame_budgeted(&mut reader, &buffers, MAX_FRAME)
         .await
         .unwrap();
-    assert_eq!(next.reply_mark, Some(true));
     assert!(next.rejection.is_none());
     assert_eq!(next.message, reply);
     assert_eq!(buffers.used(), 512);
@@ -339,7 +317,6 @@ async fn budgeted_reply_preserves_the_usage_before_draining() {
 async fn payload_is_shared_zero_copy_on_encode_and_decode() {
     let payload = Bytes::from_static(b"zero-copy");
     let msg = DirectMessage::Request {
-        generation: 1,
         operation_id: 9,
         method: 2,
         flags: 0,
@@ -364,15 +341,13 @@ async fn payload_is_shared_zero_copy_on_encode_and_decode() {
 #[test]
 fn request_flag_one_way_roundtrips_and_rejects_unknown_bits() {
     let mut buf = [0u8; 64];
-    let len =
-        encode_direct_request_head(7, 9, 2, FLAG_ONE_WAY, sample_deadline(), None, 0, &mut buf)
-            .unwrap();
+    let len = encode_direct_request_head(9, 2, FLAG_ONE_WAY, sample_deadline(), None, 0, &mut buf)
+        .unwrap();
     let hdr = decode_direct_header(&buf[..16].try_into().unwrap(), MAX_FRAME).unwrap();
     let decoded = decode_direct_frame(hdr, &buf[16..len], Bytes::new()).unwrap();
     assert!(matches!(
         decoded,
         DirectMessage::Request {
-            generation: 7,
             operation_id: 9,
             method: 2,
             flags,
@@ -381,8 +356,16 @@ fn request_flag_one_way_roundtrips_and_rejects_unknown_bits() {
         } if flags == FLAG_ONE_WAY
     ));
     assert!(
-        encode_direct_request_head(7, 9, 2, FLAG_CONFIRM, sample_deadline(), None, 0, &mut buf,)
-            .is_err()
+        encode_direct_request_head(
+            9,
+            2,
+            FLAG_FAILURE_CAUSE,
+            sample_deadline(),
+            None,
+            0,
+            &mut buf
+        )
+        .is_err()
     );
 }
 
@@ -390,7 +373,7 @@ fn request_flag_one_way_roundtrips_and_rejects_unknown_bits() {
 fn budgeted_direct_read_future_stays_compact_without_inline_discard_buffer() {
     let mut reader = tokio::io::empty();
     let budget = ReceiveBuffers::new(1024);
-    let fut = read_direct_frame_budgeted(&mut reader, &budget, MAX_FRAME, |_, _| ());
+    let fut = read_direct_frame_budgeted(&mut reader, &budget, MAX_FRAME);
     assert!(
         std::mem::size_of_val(&fut) < 2048,
         "read_direct_frame_budgeted future unexpectedly large: {} bytes",

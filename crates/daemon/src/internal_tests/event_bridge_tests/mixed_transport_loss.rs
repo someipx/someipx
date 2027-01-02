@@ -92,19 +92,16 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
                 16,
             )
             .unwrap();
-            driver.set_offered_group_specs(
-                wire_key,
-                BTreeMap::from([(
-                    1,
-                    OfferedGroupSpec {
-                        transports: BTreeSet::from([
-                            ProviderTransport::Udp,
-                            ProviderTransport::Tcp,
-                        ]),
-                        has_udp_field: false,
-                    },
-                )]),
-            );
+            driver.sync_offered_group_specs(BTreeMap::from([(
+                (wire_key, 1),
+                OfferedGroupSpec {
+                    transports: BTreeSet::from([
+                        ProviderTransport::Udp,
+                        ProviderTransport::Tcp,
+                    ]),
+                    has_udp_field: false,
+                },
+            )]));
             driver
                 .provide(
                     wire_key,
@@ -127,7 +124,7 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
                     },
                 )
                 .unwrap();
-            driver.set_service_udp_ready(wire_key, true);
+            driver.sync_service_udp_ready(BTreeMap::from([(wire_key, true)]));
             driver.sync_provider_associations(
                 ctx.gateway().active_associations_for_domain(&domain.name),
             );
@@ -186,7 +183,7 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
             let reg = subs[0].0;
             let failure = notification_failure(ctx.gateway(), &domain.name, &api_key, reg, &driver)
                 .expect("live mixed-transport registration must produce failure handle");
-            assert!((failure.valid)());
+            assert!(failure.is_valid());
 
             // 1. Enqueue a UDP notification while the mixed-transport subscription is live.
             let (prov_tx, mut prov_rx) = someipx_runtime::runtime_channel(32);
@@ -269,7 +266,7 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
                     false,
                     &[NotificationTarget {
                         address: udp_target,
-                        failures: vec![failure.clone()],
+                        participants: vec![failure.clone()],
                     }],
                     &validity,
                 )
@@ -297,7 +294,7 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
                 "queued UDP notification must become invalid immediately on sibling TCP association loss before SD poll"
             );
             assert!(
-                !(failure.valid)(),
+                !failure.is_valid(),
                 "cached target validity must immediately report false on sibling TCP association loss"
             );
             assert!(
@@ -342,7 +339,7 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
                     false,
                     &[NotificationTarget {
                         address: tcp_peer,
-                        failures: vec![failure2.clone()],
+                        participants: vec![failure2.clone()],
                     }],
                     &validity,
                 )
@@ -359,7 +356,7 @@ async fn mixed_transport_eventgroup_association_loss_cancels_queued_sibling_noti
                 !queued_tcp.scope_valid_for_test(),
                 "queued TCP notification must become invalid immediately on sibling UDP endpoint loss before SD poll"
             );
-            assert!(!(failure2.valid)());
+            assert!(!failure2.is_valid());
         })
         .await;
 }
@@ -455,16 +452,13 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
         16,
     )
     .unwrap();
-    driver.set_offered_group_specs(
-        wire_key,
-        BTreeMap::from([(
-            1,
-            OfferedGroupSpec {
-                transports: BTreeSet::from([ProviderTransport::Udp, ProviderTransport::Tcp]),
-                has_udp_field: false,
-            },
-        )]),
-    );
+    driver.sync_offered_group_specs(BTreeMap::from([(
+        (wire_key, 1),
+        OfferedGroupSpec {
+            transports: BTreeSet::from([ProviderTransport::Udp, ProviderTransport::Tcp]),
+            has_udp_field: false,
+        },
+    )]));
     driver
         .provide(
             wire_key,
@@ -487,7 +481,7 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
             },
         )
         .unwrap();
-    driver.set_service_udp_ready(wire_key, true);
+    driver.sync_service_udp_ready(BTreeMap::from([(wire_key, true)]));
     driver.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
 
     let mut sub_entry =
@@ -596,7 +590,7 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
             false,
             &[NotificationTarget {
                 address: udp_target,
-                failures: vec![failure10.clone()],
+                participants: vec![failure10.clone()],
             }],
             &validity,
         )
@@ -624,7 +618,7 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
         "queued UDP job must be invalid immediately before SD sync (retire_first={retire_first})"
     );
     assert!(
-        !(failure10.valid)(),
+        !failure10.is_valid(),
         "cached failure handle must be invalid immediately before SD sync (retire_first={retire_first})"
     );
 
@@ -657,7 +651,7 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
     assert_ne!(reg10, reg11);
     let failure11 = notification_failure(ctx.gateway(), &domain.name, &api_key, reg11, &driver)
         .expect("re-subscribed gen-11 registration must resolve");
-    assert!((failure11.valid)());
+    assert!(failure11.is_valid());
 
     let fresh_udp_msg = someipx_wire::Message {
         service_id: 0x1234,
@@ -676,7 +670,7 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
             false,
             &[NotificationTarget {
                 address: udp_target,
-                failures: vec![failure11.clone()],
+                participants: vec![failure11.clone()],
             }],
             &validity,
         )
@@ -708,7 +702,7 @@ async fn run_mixed_transport_tcp_replacement_order(retire_first: bool) {
             false,
             &[NotificationTarget {
                 address: tcp_peer,
-                failures: vec![failure11],
+                participants: vec![failure11],
             }],
             &validity,
         )

@@ -1,7 +1,7 @@
 //! Per-shard centralized call table lifecycle, transport completion, and expiry.
 
 use super::PendingCallResources;
-use crate::Runtime;
+use crate::file_diagnostics::{self, RegisteredHandlerInfo};
 use crate::global::{AppRole, GlobalState};
 use crate::limits::CALLBACK_PROBE_HISTORY;
 use crate::shard::DomainShard;
@@ -34,9 +34,7 @@ impl DomainShard {
                 _ => {}
             }
         }
-        let token = record.token;
-        self.calls.insert(record);
-        self.call_resources.insert(token, resources);
+        self.calls.insert_with_meta(record, resources);
     }
 
     #[cfg(test)]
@@ -84,9 +82,9 @@ impl DomainShard {
         &mut self,
         global: &GlobalState,
         record: &CentralizedCallRecord,
+        res: &mut PendingCallResources,
         abort_field_setter: bool,
-    ) -> Option<PendingCallResources> {
-        let mut res = self.call_resources.remove(&record.token)?;
+    ) {
         if abort_field_setter && let Some(field_handle) = record.field_handle {
             self.registry.abort_field_setter(field_handle, record.token);
         }
@@ -99,17 +97,16 @@ impl DomainShard {
             .admission
             .lock()
             .remove_in_flight(record.operation);
-        Some(res)
     }
 
-    /// Remove a call from both the protocol table and execution resources.
+    /// Remove a call from the protocol table and release its inline resources.
     pub(crate) fn remove_call(
         &mut self,
         global: &GlobalState,
         token: u64,
     ) -> Option<(CentralizedCallRecord, PendingCallResources)> {
-        let rec = self.calls.remove_raw(token)?;
-        let res = self.release_call_resources(global, &rec, true)?;
+        let (rec, mut res) = self.calls.remove_raw(token)?;
+        self.release_call_resources(global, &rec, &mut res, true);
         Some((rec, res))
     }
 
@@ -175,11 +172,14 @@ impl DomainShard {
         } else {
             &resources.site
         };
-        let registered = if result.as_ref().err().and_then(Runtime::call_reason)
+        let registered = if result
+            .as_ref()
+            .err()
+            .and_then(file_diagnostics::error_reason)
             == Some("no_handler")
             && let Some(service) = &site.service
         {
-            Some(self.registered_handler_json(service, site.method))
+            self.registered_handler_info(service, site.method)
         } else {
             None
         };
@@ -195,21 +195,17 @@ impl DomainShard {
         );
     }
 
-    pub(crate) fn registered_handler_json(
+    pub(crate) fn registered_handler_info(
         &self,
         service: &ServiceKey,
         method: u16,
-    ) -> serde_json::Value {
-        self.registered_handler(service, method).map_or(
-            serde_json::Value::Null,
-            |(handle, owner)| {
-                serde_json::json!({
-                    "handle": handle,
-                    "session": owner.id(),
-                    "providing": self.provider(&owner, service),
-                })
-            },
-        )
+    ) -> Option<RegisteredHandlerInfo> {
+        self.registered_handler(service, method)
+            .map(|(handle, owner)| RegisteredHandlerInfo {
+                handle,
+                session: owner.id(),
+                providing: self.provider(&owner, service),
+            })
     }
 
     pub(crate) fn complete_send(
@@ -219,7 +215,7 @@ impl DomainShard {
         outcome: Result<(), Error>,
     ) {
         let now = global.mono_now();
-        let Some(term) = self.calls.complete_send(token, outcome.is_ok(), now) else {
+        let Some(mut term) = self.calls.complete_send(token, outcome.is_ok(), now) else {
             log::debug!(
                 target: "runtime.operation",
                 "boot={} trace_id={token} event=orphan_complete_send ok={}",
@@ -228,9 +224,7 @@ impl DomainShard {
             );
             return;
         };
-        let Some(res) = self.release_call_resources(global, &term.record, true) else {
-            return;
-        };
+        self.release_call_resources(global, &term.record, &mut term.meta, true);
         let reply = if term.terminal == TerminalKind::Timeout {
             Err(GlobalState::err(
                 ErrorCode::Timeout,
@@ -239,24 +233,23 @@ impl DomainShard {
         } else {
             outcome.map(|()| Reply::Accepted)
         };
-        self.finish_call(global, &term.record, &res, reply, "transport");
+        self.finish_call(global, &term.record, &term.meta, reply, "transport");
         self.refresh_service_interests(global);
     }
 
     pub(crate) fn fail_request(&mut self, global: &GlobalState, token: u64, error: Error) {
         let now = global.mono_now();
-        if let Some(term) = self
-            .calls
-            .fail_call(token, TerminalKind::TransportFailed, now, true)
+        if let Some(mut term) =
+            self.calls
+                .fail_call(token, TerminalKind::TransportFailed, now, true)
         {
-            if let Some(res) = self.release_call_resources(global, &term.record, true) {
-                let err = if term.terminal == TerminalKind::Timeout {
-                    GlobalState::err(ErrorCode::Timeout, "request deadline expired")
-                } else {
-                    error
-                };
-                self.finish_call(global, &term.record, &res, Err(err), "transport");
-            }
+            self.release_call_resources(global, &term.record, &mut term.meta, true);
+            let err = if term.terminal == TerminalKind::Timeout {
+                GlobalState::err(ErrorCode::Timeout, "request deadline expired")
+            } else {
+                error
+            };
+            self.finish_call(global, &term.record, &term.meta, Err(err), "transport");
         } else {
             log::debug!(
                 target: "runtime.operation",
@@ -272,23 +265,22 @@ impl DomainShard {
         let now_mono = global.mono_from_instant(now);
         let expired = self.calls.expire_at(now_mono);
         let had_expired = !expired.is_empty();
-        for term in expired {
-            if let Some(res) = self.release_call_resources(global, &term.record, true) {
-                self.finish_call(
-                    global,
-                    &term.record,
-                    &res,
-                    Err(GlobalState::err(
-                        ErrorCode::Timeout,
-                        "deadline elapsed; execution may have occurred",
-                    )),
-                    if term.record.is_send_only() {
-                        "await_local_send"
-                    } else {
-                        "await_reply"
-                    },
-                );
-            }
+        for mut term in expired {
+            self.release_call_resources(global, &term.record, &mut term.meta, true);
+            self.finish_call(
+                global,
+                &term.record,
+                &term.meta,
+                Err(GlobalState::err(
+                    ErrorCode::Timeout,
+                    "deadline elapsed; execution may have occurred",
+                )),
+                if term.record.is_send_only() {
+                    "await_local_send"
+                } else {
+                    "await_reply"
+                },
+            );
         }
         self.expire_direct_attach_fds(now_mono);
         if had_expired || self.uncovered_remote_interests {

@@ -66,8 +66,7 @@ impl SimWorld {
             0 => {
                 // Acknowledge (valid, duplicate, or wrong peer) or detach an active direct grant.
                 for idx in 0..self.apps.len() {
-                    if let Some((&key, grant)) = self.apps[idx].direct_grants.iter().next() {
-                        let generation = grant.generation;
+                    if let Some(&key) = self.apps[idx].direct_grants.keys().next() {
                         let roll = rng.range(4);
                         if roll == 0 && self.apps.len() > 1 {
                             // Wrong-participant DirectAttachAck must be safely ignored.
@@ -77,7 +76,7 @@ impl SimWorld {
                                 &self.runtime,
                                 &self.apps[other].handle,
                                 op,
-                                Command::DirectAttachAck { key, generation },
+                                Command::DirectAttachAck { key },
                             );
                         } else if roll <= 2 {
                             let op = self.apps[idx].next_op();
@@ -85,7 +84,7 @@ impl SimWorld {
                                 &self.runtime,
                                 &self.apps[idx].handle,
                                 op,
-                                Command::DirectAttachAck { key, generation },
+                                Command::DirectAttachAck { key },
                             );
                         } else {
                             self.apps[idx].direct_grants.remove(&key);
@@ -96,7 +95,6 @@ impl SimWorld {
                                 op,
                                 Command::DirectDetach {
                                     key,
-                                    generation,
                                     reason: Error::new(
                                         ErrorCode::Cancelled,
                                         "simulated peer detach",
@@ -134,15 +132,9 @@ impl SimWorld {
                 }
             }
             4 => {
-                // Exercise simulated socketpair failure during attachment plan finish.
+                // Exercise domain resume re-proposing local direct grants.
                 let dom_idx = rng.range(self.contracts.domains.len());
-                let (_, plans) = self.runtime.resume_domain(&self.contracts.domains[dom_idx]);
-                for plan in plans {
-                    self.runtime.finish_direct_attachment(
-                        plan,
-                        Err(std::io::Error::other("simulated socketpair failure")),
-                    );
-                }
+                let _ = self.runtime.resume_domain(&self.contracts.domains[dom_idx]);
             }
             _ => {
                 self.allow_direct.store(true, Ordering::Release);
@@ -356,11 +348,7 @@ impl SimWorld {
                 assert!(self.runtime.is_domain_paused(&dom));
             }
             1 => {
-                let (_changed, plans) = self.runtime.resume_domain(&dom);
-                for plan in plans {
-                    let pair = plan.socket_pair();
-                    self.runtime.finish_direct_attachment(plan, pair);
-                }
+                let _ = self.runtime.resume_domain(&dom);
                 assert!(!self.runtime.is_domain_paused(&dom));
             }
             2 => self.runtime.set_domain_online(&dom, false),
@@ -404,7 +392,13 @@ impl SimWorld {
                         Ok(Reply::Handle { handle }) => allocated.push(handle),
                         Err(err)
                             if err.code == ErrorCode::ResourceExhausted
-                                && err.resource_cause == Some(ResourceCause::BytesExhausted) =>
+                                && matches!(
+                                    err.resource_cause,
+                                    Some(
+                                        ResourceCause::ItemsExhausted
+                                            | ResourceCause::BytesExhausted
+                                    )
+                                ) =>
                         {
                             self.ledger.quota_rejections += 1;
                             hit_saturation = true;
@@ -453,11 +447,7 @@ impl SimWorld {
 
         // 2. Resume/online all domains and withdraw any discovered remote entries.
         for dom in self.contracts.domains.clone() {
-            let (_, plans) = self.runtime.resume_domain(&dom);
-            for plan in plans {
-                let pair = plan.socket_pair();
-                self.runtime.finish_direct_attachment(plan, pair);
-            }
+            let _ = self.runtime.resume_domain(&dom);
             self.runtime.set_domain_online(&dom, true);
         }
         for svc in self.discovered_remotes.drain().collect::<Vec<_>>() {
@@ -519,12 +509,9 @@ impl SimWorld {
         assert_eq!(snap.discovered_count, 0, "leaked discovered service count");
 
         assert_eq!(
-            snap.registry_quota.global_leased_bytes, 0,
-            "registry ShardedQuota leaked leased bytes after drain: {snap:?}"
+            snap.registrations_used, 0,
+            "registrations_used leaked after drain: {snap:?}"
         );
-        assert_eq!(snap.registry_quota.total_shard_reserved_bytes, 0);
-        assert_eq!(snap.registry_quota.total_shard_used_bytes, 0);
-        assert_eq!(snap.registry_quota.exact_live_charged_bytes, 0);
 
         assert_eq!(
             snap.calls_quota.global_leased_bytes, 0,

@@ -1,14 +1,14 @@
-//! Runtime-level call callbacks, deadline expiry, diagnostics reason mapping,
-//! and operation context construction.
+//! Runtime-level call callbacks, deadline expiry, and single-clock operation
+//! context construction.
 
 use super::{CallSite, OperationContext, check_reply_header};
 #[cfg(test)]
 use super::{CommandTarget, classify_command};
 use crate::Runtime;
-use crate::file_diagnostics::CommandIdentity;
+use crate::file_diagnostics::{self, CommandIdentity, FailureDetails, SubscriptionFailure};
 use crate::global::{AppRole, GlobalState, SessionHandle, SessionRecord};
 use crate::limits::MAX_REACTORS;
-use crate::registry::{from_proto_service, to_proto_service, validate_declared_interface};
+use crate::registry::{as_service_ref, from_proto_service, validate_declared_interface};
 use crate::shard::decode_shard_id;
 
 use someipx_ipc::*;
@@ -81,14 +81,14 @@ impl Runtime {
         self.request_remaining(token).is_some()
     }
 
-    pub fn record_failure(&self, kind: &'static str, details: serde_json::Value) {
+    pub fn record_subscription_failure(&self, failure: SubscriptionFailure) {
         self.global
-            .record_failure_on_shard(MAX_REACTORS, kind, details);
+            .record_failure_on_shard(MAX_REACTORS, FailureDetails::Subscription(failure));
     }
 
     pub fn outbound_identity(&self, token: u64, origin: RequestOrigin) {
         if let Some(s) = decode_shard_id(token, self.shards.len())
-            && let Some(res) = self.shards[s].lock().call_resources.get_mut(&token)
+            && let Some(res) = self.shards[s].lock().calls.get_meta_mut(token)
         {
             res.site.outbound = Some(origin);
             res.site.progress.last_confirmed = "wire_id_assigned";
@@ -97,7 +97,7 @@ impl Runtime {
 
     pub fn outbound_dispatched(&self, token: u64, origin: RequestOrigin, written: bool) {
         if let Some(s) = decode_shard_id(token, self.shards.len())
-            && let Some(res) = self.shards[s].lock().call_resources.get_mut(&token)
+            && let Some(res) = self.shards[s].lock().calls.get_meta_mut(token)
         {
             res.site.outbound = Some(origin);
             res.site.progress.last_confirmed = if written {
@@ -110,19 +110,31 @@ impl Runtime {
 
     pub fn outbound_written(&self, token: u64) {
         if let Some(s) = decode_shard_id(token, self.shards.len())
-            && let Some(res) = self.shards[s].lock().call_resources.get_mut(&token)
+            && let Some(res) = self.shards[s].lock().calls.get_meta_mut(token)
         {
             res.site.progress.last_confirmed = "transport_write_complete";
         }
     }
 
     /// Expire timed-out calls and unacked direct FDs on a single shard.
+    /// Skips locking the shard and sampling the clock when the shard has no
+    /// pending deadlines or uncovered remote interests.
     pub fn expire_shard(&self, shard_index: usize) {
-        self.expire_shard_at(shard_index, self.global.now());
+        if shard_index < self.shards.len()
+            && self.shards[shard_index]
+                .has_pending_deadlines
+                .load(Ordering::Acquire)
+        {
+            self.expire_shard_at(shard_index, self.global.now());
+        }
     }
 
     pub(crate) fn expire_shard_at(&self, shard_index: usize, now: Instant) {
-        if shard_index < self.shards.len() {
+        if shard_index < self.shards.len()
+            && self.shards[shard_index]
+                .has_pending_deadlines
+                .load(Ordering::Acquire)
+        {
             self.shards[shard_index].lock().expire_at(&self.global, now);
         }
     }
@@ -157,95 +169,6 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn call_reason(e: &Error) -> Option<&'static str> {
-        match e.message.as_str() {
-            "no method handler" => Some("no_handler"),
-            "service unavailable" | "service temporarily unavailable" => {
-                Some("service_unavailable")
-            }
-            "service incarnation changed; find again" => Some("service_changed"),
-            "application receive queue exhausted" => Some("handler_queue_full"),
-            "response queue byte/item budget" => Some("response_queue_full"),
-            "deadline elapsed before dispatch" => Some("deadline_before_dispatch"),
-            "deadline elapsed; execution may have occurred" => Some("deadline_elapsed"),
-            "local send deadline expired; delivery may have occurred" => {
-                Some("local_send_deadline")
-            }
-            "request deadline expired" => Some("request_deadline"),
-            "handler disconnected; execution may have occurred" => Some("handler_disconnected"),
-            "invalid or owned method" => Some("method_already_owned"),
-            "invalid or owned event" => Some("event_already_owned"),
-            "service withdrawn; remote execution may have occurred" => Some("service_withdrawn"),
-            "network domain offline; remote execution may have occurred" => Some("domain_offline"),
-            "network domain paused; remote execution may have occurred" => Some("domain_paused"),
-            "daemon stopping; execution may have occurred" => Some("daemon_stopping"),
-            "SDK wait deadline elapsed" => Some("caller_deadline"),
-            "SDK deadline elapsed before dispatch" => Some("caller_deadline_before_dispatch"),
-            "cancelled before dispatch" => Some("cancelled_before_dispatch"),
-            "cancelled wait; remote execution may continue" => Some("caller_cancelled"),
-            "field uninitialized" => Some("field_uninitialized"),
-            "getter payload must be empty" => Some("invalid_getter_payload"),
-            "handler released" => Some("handler_released"),
-            "per-session pending centralized call limit" => Some("session_pending_limit"),
-            "per-session centralized memory limit" => Some("session_memory_limit"),
-            "centralized pending call byte budget" => Some("centralized_call_budget"),
-            "centralized memory byte budget" => Some("centralized_memory_budget"),
-            "registry memory byte budget" => Some("registry_memory_budget"),
-            "daemon IPC receive byte budget" => Some("ipc_receive_capacity"),
-            "late reply" => Some("late_reply"),
-            "completed/FF request" => Some("no_pending_request"),
-            "network domain or service unavailable" => Some("network_unavailable"),
-            "remote service concurrent request limit" => Some("remote_pending_limit"),
-            "method requires an interface declaration" => Some("method_not_declared"),
-            "publisher has no active provide" => Some("publisher_not_providing"),
-            "retained Field byte budget" => Some("field_cache_capacity"),
-            "remote route or invocation owner released" => Some("remote_route_released"),
-            "operation is outside this application's declared interface" => {
-                Some("outside_declared_interface")
-            }
-            "call mode differs from interface" => Some("wrong_call_mode"),
-            "field setter busy" => Some("field_setter_busy"),
-            "service token required for this session" => Some("service_token_required"),
-            "status busy" => Some("status_busy"),
-            "E2E Client ID prefix exhausted" => Some("e2e_client_id_exhausted"),
-            "local Client ID space exhausted" => Some("local_client_id_exhausted"),
-            "grant generation mismatch" => Some("grant_generation_mismatch"),
-            "not grant participant" => Some("not_grant_participant"),
-            "publisher" => Some("stale_publisher"),
-            "field" => Some("stale_field"),
-            "subscription" => Some("stale_subscription"),
-            "token" => Some("stale_token"),
-            "resource handle" => Some("stale_resource"),
-            "service access token" => Some("stale_service_token"),
-            "remote interest period ended" => Some("remote_interest_ended"),
-            msg if msg.starts_with("local transport failed:") => {
-                if msg.contains("outbound payload quota") {
-                    Some("outbound_payload_quota")
-                } else if msg.contains("outbound request queue full") {
-                    Some("outbound_queue_full")
-                } else if msg.contains("connection write queue full") {
-                    Some("outbound_write_queue_full")
-                } else if msg.contains("retired transport quota") {
-                    Some("outbound_retired_quota")
-                } else if msg.contains("client id pool exhausted") {
-                    Some("outbound_client_id_exhausted")
-                } else if msg.contains("client security context is no longer current") {
-                    Some("security_context_rotated")
-                } else if msg.contains("gateway sequence exhausted") {
-                    Some("gateway_sequence_exhausted")
-                } else if msg.contains("RR transport returned no response") {
-                    Some("remote_no_response")
-                } else if msg.contains("already pending") {
-                    Some("outbound_session_conflict")
-                } else {
-                    Some("remote_transport_failed")
-                }
-            }
-            msg if msg.contains("wire_prefix") || msg.contains("E2E") => Some("e2e_prefix_error"),
-            _ => None,
-        }
-    }
-
     pub(super) fn log_operation_failure(
         boot: u64,
         app: u64,
@@ -259,7 +182,7 @@ impl Runtime {
         let Some(suppressed) = OP_ERR_RATE.check() else {
             return;
         };
-        let reason = Self::call_reason(error).unwrap_or("unspecified");
+        let reason = file_diagnostics::error_reason(error).unwrap_or("unspecified");
         if action.is_empty() {
             log::warn!(
                 target: "runtime.operation",
@@ -308,6 +231,8 @@ impl Runtime {
         }
     }
 
+    /// Construct operation context using at most ONE monotonic clock read and
+    /// zero `SystemTime::now()` syscalls.
     pub(crate) fn make_operation_context(
         &self,
         session: &SessionRecord,
@@ -322,6 +247,22 @@ impl Runtime {
         };
         let has_authorizer = self.global.authorizer_gen.load(Ordering::Acquire) != 0;
         let needs_origin = has_authorizer || timeout_ms.is_some();
+        let (deadline, deadline_mono, deadline_local, deadline_unix_ms) =
+            if let Some(timeout) = timeout_ms {
+                let dur = Duration::from_millis(timeout);
+                let now = self.global.now();
+                let mono = self.global.mono_from_instant(now);
+                let local = LocalDeadline::from_timeout(dur);
+                let unix_ms = local.map_or(0, |d| d.advisory_unix_ms_unchecked());
+                (
+                    now.checked_add(dur),
+                    Some(mono.saturating_add(MonoDuration::saturating_from_millis(timeout))),
+                    local,
+                    unix_ms,
+                )
+            } else {
+                (None, None, None, 0)
+            };
         OperationContext {
             dispatch: Default::default(),
             sampled: false,
@@ -329,7 +270,7 @@ impl Runtime {
             request: RequestContext {
                 origin: origin.unwrap_or_else(|| RequestOrigin::Local {
                     application: if needs_origin {
-                        session.name.clone()
+                        session.name.to_string()
                     } else {
                         String::new()
                     },
@@ -337,30 +278,15 @@ impl Runtime {
                 }),
                 daemon_boot: self.global.boot,
                 trace_id: 0,
-                deadline_local: timeout_ms.and_then(|timeout| {
-                    LocalDeadline::from_timeout(Duration::from_millis(timeout))
-                }),
-                deadline_unix_ms: timeout_ms.map_or(0, |timeout| {
-                    (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64)
-                        .saturating_add(timeout)
-                }),
+                deadline_local,
+                deadline_unix_ms,
             },
-            deadline: timeout_ms.map(|timeout| {
-                self.global
-                    .now()
-                    .checked_add(Duration::from_millis(timeout))
-                    .unwrap()
-            }),
-            deadline_mono: timeout_ms.map(|timeout| {
-                self.global
-                    .mono_now()
-                    .saturating_add(MonoDuration::saturating_from_millis(timeout))
-            }),
+            deadline,
+            deadline_mono,
+            timeout_is_zero: timeout_ms == Some(0),
+            crossed_mailbox: false,
             cancel_epoch0: 0,
+            failed_call_service: None,
         }
     }
 
@@ -431,11 +357,7 @@ impl Runtime {
         let s = self.shard_for_domain(&svc.domain);
         let mut shard = self.shards[s].lock();
         shard.refresh_service_interests_if_needed(&self.global);
-        shard
-            .registry
-            .service_interests()
-            .get(&to_proto_service(svc))
-            == Some(&RemoteInterestPeriod(period))
+        shard.registry.service_interest(as_service_ref(svc)) == Some(RemoteInterestPeriod(period))
     }
 
     pub(super) fn execute_cancel_command(
@@ -492,17 +414,17 @@ impl Runtime {
         {
             let mut shard = self.shards[s].lock();
             let now_mono = self.global.mono_now();
-            if let Some(term) = shard.calls.cancel_by_caller_op(
+            if let Some(mut term) = shard.calls.cancel_by_caller_op(
                 SessionId(record.id()),
                 op,
                 deadline_elapsed,
                 now_mono,
-            ) && let Some(res) = shard.release_call_resources(&self.global, &term.record, true)
-            {
+            ) {
+                shard.release_call_resources(&self.global, &term.record, &mut term.meta, true);
                 shard.finish_call(
                     &self.global,
                     &term.record,
-                    &res,
+                    &term.meta,
                     Err(if deadline_elapsed {
                         GlobalState::err(ErrorCode::Timeout, "SDK wait deadline elapsed")
                     } else {
@@ -665,22 +587,20 @@ impl Runtime {
                     "completed/FF request",
                 ))
             }
-            Command::DirectAttachAck { key, generation } => {
+            Command::DirectAttachAck { key } => {
                 log::debug!(
                     target: "runtime.direct",
-                    "boot={} app={} grant={} gen={generation} event=forged_attach_ack_ignored",
+                    "boot={} app={} grant={} event=forged_attach_ack_ignored",
                     self.global.boot,
                     record.id(),
                     key.grant_id
                 );
                 Ok(None)
             }
-            Command::DirectDetach {
-                key, generation, ..
-            } => {
+            Command::DirectDetach { key, .. } => {
                 log::debug!(
                     target: "runtime.direct",
-                    "boot={} app={} grant={} gen={generation} event=forged_detach_ignored",
+                    "boot={} app={} grant={} event=forged_detach_ignored",
                     self.global.boot,
                     record.id(),
                     key.grant_id
@@ -728,26 +648,12 @@ impl Runtime {
                     context.cancel_epoch0 = session.0.cancel_epoch.load(Ordering::Acquire);
                     adm.record_in_flight_call(operation, s as u8);
                 }
-                let mut attachments = Vec::new();
-                let res = {
-                    let mut shard = self.shards[s].lock();
-                    context.request.trace_id = shard.next_id();
-                    let res = shard.execute_context(
-                        &self.global,
-                        &session.0,
-                        operation,
-                        c,
-                        &context,
-                        &mut attachments,
-                    );
-                    if is_call && !matches!(res, Ok(None)) {
-                        session.0.admission.lock().remove_in_flight(operation);
-                    }
-                    res
-                };
-                for plan in attachments {
-                    let pair = plan.socket_pair();
-                    self.finish_direct_attachment(plan, pair);
+                let mut shard = self.shards[s].lock();
+                context.request.trace_id = shard.next_id();
+                let res =
+                    shard.execute_context(&self.global, &session.0, operation, c, &mut context);
+                if is_call && !matches!(res, Ok(None)) {
+                    session.0.admission.lock().remove_in_flight(operation);
                 }
                 res
             }

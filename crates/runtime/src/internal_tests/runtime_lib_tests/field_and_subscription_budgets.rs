@@ -249,14 +249,13 @@ fn subscription_group_set_is_budgeted_before_admission_and_reclaimed_on_release_
         major: 1,
     };
 
-    // 1. Small registry quota (1024 B) MUST reject a first-command Subscribe spanning 1024 groups
-    // without mutating demand periods or leaking registry bytes.
+    // 1. Tight registration ceiling (`max_registrations = 1`) admits 1 subscription and rejects
+    // a second subscription without mutating demand periods or leaking registration count.
     let doc_many = make_doc(&groups_1024);
     let tight = Runtime::with_config(
         1,
         RuntimeConfig {
-            registry_quota_bytes: 1024,
-            quota_chunk_bytes: 128,
+            max_registrations: 1,
             ..RuntimeConfig::default()
         },
     );
@@ -275,29 +274,66 @@ fn subscription_group_set_is_budgeted_before_admission_and_reclaimed_on_release_
             },
         },
     );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        ServerMessage::Result {
-            id: 1,
-            result: Err(Error {
-                code: ErrorCode::ResourceExhausted,
-                resource_cause: Some(ResourceCause::SingleItemTooLarge),
-                ..
-            }),
-            ..
+    let mut got_handle = false;
+    while let Ok(msg) = rx.try_recv() {
+        if matches!(
+            msg,
+            ServerMessage::Result {
+                id: 1,
+                result: Ok(Reply::Handle { .. }),
+            }
+        ) {
+            got_handle = true;
         }
-    ));
-    assert!(tight.service_group_demand_periods(&svc).is_empty());
+    }
+    assert!(got_handle, "first subscription must succeed under cap=1");
+    assert_eq!(tight.service_group_demand_periods(&svc).len(), 1024);
+    tight.handle(
+        &s,
+        Request {
+            id: 2,
+            session: Some(s.session()),
+            command: Command::Subscribe {
+                service: svc.clone(),
+                events: vec![32769],
+            },
+        },
+    );
+    let mut got_exhausted = false;
+    while let Ok(msg) = rx.try_recv() {
+        if matches!(
+            msg,
+            ServerMessage::Result {
+                id: 2,
+                result: Err(Error {
+                    code: ErrorCode::ResourceExhausted,
+                    resource_cause: Some(ResourceCause::ItemsExhausted),
+                    ..
+                }),
+            }
+        ) {
+            got_exhausted = true;
+        }
+    }
+    assert!(
+        got_exhausted,
+        "second subscription must fail with ItemsExhausted"
+    );
     let Reply::Snapshot { value } = tight.observer_snapshot(1).unwrap() else {
         panic!()
     };
-    assert_eq!(value["capacity"]["registry_bytes_used"].as_u64(), Some(0));
+    assert_eq!(value["capacity"]["registrations_used"].as_u64(), Some(1));
+    assert_eq!(value["capacity"]["registrations_limit"].as_u64(), Some(1));
     tight.disconnect(&s);
     assert!(tight.service_group_demand_periods(&svc).is_empty());
+    let Reply::Snapshot { value } = tight.observer_snapshot(2).unwrap() else {
+        panic!()
+    };
+    assert_eq!(value["capacity"]["registrations_used"].as_u64(), Some(0));
 
-    // 2. Compare per-subscription registry byte charge for 1 group vs 1024 groups and
-    // verify exact symmetric return to baseline on release and disconnect.
-    let measure = |groups: &[u16]| -> u64 {
+    // 2. Verify exact registration count tracking and symmetric group demand reclamation
+    // across 1-group and 1024-group subscriptions.
+    for groups in [&[1u16][..], &groups_1024[..]] {
         let doc = make_doc(groups);
         let rt = Runtime::new(1);
         let (tx, mut rx) = crate::runtime_channel(64);
@@ -306,7 +342,7 @@ fn subscription_group_set_is_budgeted_before_admission_and_reclaimed_on_release_
             let Reply::Snapshot { value } = rt.observer_snapshot(1).unwrap() else {
                 panic!()
             };
-            value["capacity"]["registry_bytes_used"].as_u64().unwrap()
+            value["capacity"]["registrations_used"].as_u64().unwrap()
         };
         let before = used();
         let mut handles = Vec::new();
@@ -334,8 +370,8 @@ fn subscription_group_set_is_budgeted_before_admission_and_reclaimed_on_release_
             }
         }
         assert_eq!(handles.len(), 4);
+        assert_eq!(used() - before, 4);
         assert_eq!(rt.service_group_demand_periods(&svc).len(), groups.len());
-        let during = used();
         // Release 3 handles explicitly, disconnect the 4th.
         for (idx, h) in handles.iter().take(3).enumerate() {
             rt.handle(
@@ -347,17 +383,10 @@ fn subscription_group_set_is_budgeted_before_admission_and_reclaimed_on_release_
                 },
             );
         }
+        assert_eq!(used() - before, 1);
         assert_eq!(rt.service_group_demand_periods(&svc).len(), groups.len());
         rt.disconnect(&s);
         assert_eq!(used(), before);
         assert!(rt.service_group_demand_periods(&svc).is_empty());
-        during - before
-    };
-
-    let charge_1 = measure(&[1]);
-    let charge_1024 = measure(&groups_1024);
-    assert!(
-        charge_1024 > charge_1,
-        "1024-group subscriptions ({charge_1024}) must charge strictly more than 1-group ({charge_1})"
-    );
+    }
 }

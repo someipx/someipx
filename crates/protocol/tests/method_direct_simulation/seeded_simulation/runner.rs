@@ -134,55 +134,85 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                 // Direct grant propose / ack / revoke / direct call submit.
                 if world.active_direct_grants.is_empty() || rng.bool_pct(35) {
                     let m = 1 + (rng.range(2) as u16);
-                    let outcome = world.direct_coord.propose_for_token(DirectProposalInput {
-                        issuer_boot: 1,
-                        auth_gen: world.auth_gen,
-                        platform_supports_direct: true,
-                        stopping: false,
-                        domain_offline: false,
-                        local_available: true,
-                        method_paused: false,
-                        caller: SessionId(1),
-                        provider: SessionId(2),
-                        caller_is_local_alive: true,
-                        provider_is_sole_local_alive: true,
-                        both_have_peer_identity: true,
-                        service: svc("ecu", 0x3000, 1),
-                        minor: 0,
-                        token_resource: res_ref(1, 10),
-                        provider_resource: res_ref(2, 20),
-                        candidates: vec![DirectCandidate {
-                            member: DirectGrantMember::Method {
-                                id: m,
-                                fire_and_forget: m == 2,
-                            },
-                            policy_allowed: true,
-                        }],
-                    });
-                    for plan in outcome.plans {
-                        let pair_outcome = if rng.bool_pct(15) {
-                            DirectPairOutcome::Failed
-                        } else {
-                            DirectPairOutcome::Created
-                        };
-                        let at = world
-                            .clock
-                            .now()
-                            .saturating_add(MonoDuration::from_micros(5));
-                        world.queue.schedule(
-                            at,
-                            SimEv::DirectFinish {
-                                key: plan.key,
-                                generation: plan.generation,
-                                auth_gen: plan.auth_gen,
-                                outcome: pair_outcome,
-                            },
+                    let outcome = world.direct_coord.propose_for_token(
+                        DirectProposalInput {
+                            issuer_boot: 1,
+                            platform_supports_direct: true,
+                            stopping: false,
+                            domain_offline: false,
+                            local_available: true,
+                            method_paused: false,
+                            caller: SessionId(1),
+                            provider: SessionId(2),
+                            caller_is_local_alive: true,
+                            provider_is_sole_local_alive: true,
+                            both_have_peer_identity: true,
+                            service: svc("ecu", 0x3000, 1),
+                            minor: 0,
+                            token_resource: res_ref(1, 10),
+                            provider_resource: res_ref(2, 20),
+                            candidates: vec![DirectCandidate {
+                                member: DirectGrantMember::Method {
+                                    id: m,
+                                    fire_and_forget: m == 2,
+                                },
+                                policy_allowed: true,
+                            }],
+                        },
+                        world.clock.now(),
+                        MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS),
+                    );
+                    for issued in outcome.issued {
+                        if rng.bool_pct(15) {
+                            let _ = world
+                                .direct_coord
+                                .on_attach_delivery_failed(issued.key, None);
+                            world.record_trace(
+                                step,
+                                "direct",
+                                format!("grant={}", issued.key.grant_id),
+                                "attach",
+                                "pair_failed",
+                            );
+                            continue;
+                        }
+                        if world.direct_submit.is_closed()
+                            || world.direct_submit.grant_key().is_some()
+                        {
+                            let (_, call_ids) = world.direct_submit.fail_all();
+                            for id in call_ids {
+                                *world.submitted_direct.entry(id).or_insert(0) += 1;
+                            }
+                            world.direct_submit = DirectSubmitCore::new(16 * 1024, 128);
+                            world.direct_provider = DirectProviderCore::new();
+                            world.active_direct_grants.clear();
+                        }
+                        world.direct_submit.install_grant(
+                            issued.key,
+                            Some(DirectCallerSlot {
+                                key: issued.key,
+                                token_handle: HandleId(10),
+                                methods: BTreeSet::from([1, 2]),
+                                fire_and_forget: BTreeSet::from([2]),
+                                active: true,
+                            }),
+                        );
+                        world
+                            .direct_provider
+                            .install_slot(issued.key, BTreeSet::from([1, 2]));
+                        world.active_direct_grants.push(issued.key);
+                        world.record_trace(
+                            step,
+                            "direct",
+                            format!("grant={}", issued.key.grant_id),
+                            "attach",
+                            "delivered",
                         );
                     }
                     replay.push(step, world.clock.now(), "propose_direct");
                 } else if rng.bool_pct(55) {
                     let idx = rng.range(world.active_direct_grants.len());
-                    let (gkey, grant_gen) = world.active_direct_grants[idx];
+                    let gkey = world.active_direct_grants[idx];
                     let op = world.next_op;
                     world.next_op += 1;
                     let dl = world
@@ -191,12 +221,12 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                         .saturating_add(MonoDuration::from_micros(300));
                     if world
                         .direct_submit
-                        .admit_call(op, gkey, grant_gen, dl, rng.bool_pct(30))
+                        .admit_call(op, gkey, dl, rng.bool_pct(30))
                         .is_ok()
                     {
                         world.submitted_direct.insert(op, 0);
                         if rng.bool_pct(85) {
-                            world.direct_submit.mark_call_sent(op, grant_gen);
+                            world.direct_submit.mark_call_sent(op);
                         }
                         let reply_at = world.clock.now().saturating_add(MonoDuration::from_micros(
                             rng.range_inclusive_u64(10, 350),
@@ -204,7 +234,6 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                         world.queue.schedule(
                             reply_at,
                             SimEv::DirectReply {
-                                generation: grant_gen,
                                 op_id: op,
                                 msg_type: message_type::RESPONSE,
                                 rc: return_code::OK,
@@ -218,59 +247,25 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
                         }
                         replay.push(step, world.clock.now(), format!("submit_direct op={op}"));
                     }
-                    // Also exercise deferred ReplyAck lifecycle so pending_acks is
-                    // populated across revocations and final teardown.
-                    let ack_op = world.next_op;
-                    world.next_op += 1;
-                    if world.direct_submit.admit_ack(ack_op, grant_gen).is_ok() {
-                        world.submitted_direct_acks.insert(ack_op, 0);
-                        if rng.bool_pct(80) {
-                            world.direct_submit.mark_ack_sent(ack_op, grant_gen);
-                        }
-                        if rng.bool_pct(65) {
-                            let ack_at = world.clock.now().saturating_add(
-                                MonoDuration::from_micros(rng.range_inclusive_u64(10, 350)),
-                            );
-                            world.queue.schedule(
-                                ack_at,
-                                SimEv::DirectReplyAck {
-                                    generation: grant_gen,
-                                    op_id: ack_op,
-                                    status: DirectAckStatus::Accepted,
-                                },
-                            );
-                        }
-                    }
                 } else {
                     let idx = rng.range(world.active_direct_grants.len());
-                    let (gkey, grant_gen) = world.active_direct_grants.remove(idx);
+                    let gkey = world.active_direct_grants.remove(idx);
                     if rng.bool_pct(50) {
-                        let _ = world
-                            .direct_coord
-                            .handle_attach_ack(SessionId(1), gkey, grant_gen);
-                        let _ = world
-                            .direct_coord
-                            .handle_attach_ack(SessionId(2), gkey, grant_gen);
+                        let _ = world.direct_coord.handle_attach_ack(SessionId(1), gkey);
+                        let _ = world.direct_coord.handle_attach_ack(SessionId(2), gkey);
                     }
-                    let _ = world.direct_coord.revoke_scope(
-                        DirectRevokeScope::Grant {
-                            key: gkey,
-                            generation: grant_gen,
-                        },
-                        DirectDetachCode::Cancelled,
-                    );
-                    let (_, call_ids, ack_ids) = world.direct_submit.fail_all();
+                    let _ = world
+                        .direct_coord
+                        .revoke_scope(DirectRevokeScope::Grant(gkey), DirectDetachCode::Cancelled);
+                    let (_, call_ids) = world.direct_submit.fail_all();
                     for id in call_ids {
                         *world.submitted_direct.entry(id).or_insert(0) += 1;
-                    }
-                    for id in ack_ids {
-                        *world.submitted_direct_acks.entry(id).or_insert(0) += 1;
                     }
                     let _ = world.direct_provider.fail_all(false);
                     replay.push(
                         step,
                         world.clock.now(),
-                        format!("revoke_direct gen={grant_gen}"),
+                        format!("revoke_direct grant={}", gkey.grant_id),
                     );
                 }
             }
@@ -363,16 +358,13 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
     let _ = world
         .direct_coord
         .revoke_scope(DirectRevokeScope::All, DirectDetachCode::Disconnected);
-    let (_, remaining_direct_calls, remaining_direct_acks) = world.direct_submit.fail_all();
+    let (_, remaining_direct_calls) = world.direct_submit.fail_all();
     for id in remaining_direct_calls {
         *world.submitted_direct.entry(id).or_insert(0) += 1;
     }
-    for id in remaining_direct_acks {
-        *world.submitted_direct_acks.entry(id).or_insert(0) += 1;
-    }
     let _ = world.direct_provider.fail_all(false);
 
-    // Every submitted call and ACK MUST have terminated exactly once.
+    // Every submitted call MUST have terminated exactly once.
     for (&tok, &cnt) in &world.submitted_central {
         replay.assert_or_report(
             cnt == 1,
@@ -383,12 +375,6 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
         replay.assert_or_report(
             cnt == 1,
             format!("direct call op={op} terminated {cnt} times"),
-        );
-    }
-    for (&op, &cnt) in &world.submitted_direct_acks {
-        replay.assert_or_report(
-            cnt == 1,
-            format!("direct ack op={op} terminated {cnt} times"),
         );
     }
 
@@ -440,17 +426,13 @@ fn run_seeded_stage4_simulation(seed: u64, steps: usize, tie_order: TieOrder) ->
     );
     replay.assert_or_report(
         world.direct_submit.is_empty(),
-        "leaked direct submit slots, pending calls, or pending acks",
+        "leaked direct submit slots or pending calls",
     );
-    let (rem_key, rem_calls, rem_acks) = world.direct_submit.fail_all();
+    let (rem_key, rem_calls) = world.direct_submit.fail_all();
     replay.assert_or_report(rem_key.is_none(), "leaked direct grant key after fail_all");
     replay.assert_or_report(
         rem_calls.is_empty(),
         format!("leaked direct calls after fail_all: {rem_calls:?}"),
-    );
-    replay.assert_or_report(
-        rem_acks.is_empty(),
-        format!("leaked direct acks after fail_all: {rem_acks:?}"),
     );
     replay.assert_or_report(
         world.direct_provider.is_empty(),
@@ -517,15 +499,14 @@ fn independent_process_fifo_replay_produces_identical_normalized_trace() {
 }
 
 #[test]
-fn direct_submit_fail_all_drains_both_calls_and_acks_independently() {
-    // Case 1: Both pending calls and pending ACKs non-empty -> fail_all drains both and is idempotent.
-    let mut sub = DirectSubmitCore::new(4096, 128, 64);
+fn direct_submit_fail_all_drains_calls_idempotently() {
+    let mut sub = DirectSubmitCore::new(4096, 128);
     let key = DirectGrantKey {
         issuer_boot: 1,
         grant_id: 99,
     };
     assert!(sub.install_grant(
-        1,
+        key,
         Some(DirectCallerSlot {
             key,
             token_handle: HandleId(5),
@@ -535,58 +516,15 @@ fn direct_submit_fail_all_drains_both_calls_and_acks_independently() {
         }),
     ));
     assert!(
-        sub.admit_call(10, key, 1, MonoTime::from_micros(500), false)
+        sub.admit_call(10, key, MonoTime::from_micros(500), false)
             .is_ok()
     );
-    assert!(sub.admit_ack(20, 1).is_ok());
     assert!(!sub.is_empty());
-    let (drained_key, calls, acks) = sub.fail_all();
-    assert_eq!(drained_key, Some((1, key)));
+    let (drained_key, calls) = sub.fail_all();
+    assert_eq!(drained_key, Some(key));
     assert_eq!(calls, vec![10]);
-    assert_eq!(acks, vec![20]);
     assert!(sub.is_empty());
     assert_eq!(sub.pending_bytes(), 0);
-    let (rem_key, rem_calls, rem_acks) = sub.fail_all();
-    assert!(rem_key.is_none() && rem_calls.is_empty() && rem_acks.is_empty());
-
-    // Case 2: Only pending ACKs non-empty (provider-side grant) -> fail_all drains ACKs cleanly.
-    let mut sub_ack = DirectSubmitCore::new(4096, 128, 64);
-    assert!(sub_ack.install_grant(2, None));
-    assert!(sub_ack.admit_ack(30, 2).is_ok());
-    assert!(!sub_ack.is_empty());
-    let (drained_key, calls, acks) = sub_ack.fail_all();
-    assert!(drained_key.is_none());
-    assert!(calls.is_empty());
-    assert_eq!(acks, vec![30]);
-    assert!(sub_ack.is_empty());
-    assert_eq!(sub_ack.pending_bytes(), 0);
-    let (rem_key, rem_calls, rem_acks) = sub_ack.fail_all();
-    assert!(rem_key.is_none() && rem_calls.is_empty() && rem_acks.is_empty());
-
-    // Case 3: Only pending calls non-empty -> fail_all drains calls cleanly.
-    let mut sub_call = DirectSubmitCore::new(4096, 128, 64);
-    assert!(sub_call.install_grant(
-        3,
-        Some(DirectCallerSlot {
-            key,
-            token_handle: HandleId(6),
-            methods: BTreeSet::from([1]),
-            fire_and_forget: BTreeSet::new(),
-            active: true,
-        }),
-    ));
-    assert!(
-        sub_call
-            .admit_call(40, key, 3, MonoTime::from_micros(500), false)
-            .is_ok()
-    );
-    assert!(!sub_call.is_empty());
-    let (drained_key, calls, acks) = sub_call.fail_all();
-    assert_eq!(drained_key, Some((3, key)));
-    assert_eq!(calls, vec![40]);
-    assert!(acks.is_empty());
-    assert!(sub_call.is_empty());
-    assert_eq!(sub_call.pending_bytes(), 0);
-    let (rem_key, rem_calls, rem_acks) = sub_call.fail_all();
-    assert!(rem_key.is_none() && rem_calls.is_empty() && rem_acks.is_empty());
+    let (rem_key, rem_calls) = sub.fail_all();
+    assert!(rem_key.is_none() && rem_calls.is_empty());
 }

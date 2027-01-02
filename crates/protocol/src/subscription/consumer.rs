@@ -3,8 +3,8 @@ use super::types::{
     PendingSampleMeta, STATIC_FIELD_CACHE_BYTES, STATIC_FIELD_CACHE_ENTRY_BYTES,
 };
 use crate::id::{
-    EventgroupDemandPeriod, HandleId, ProviderTransport, RemoteInterestPeriod,
-    SdSubscriptionAttempt, SdSubscriptionGeneration, SubscriptionPeriod,
+    EventgroupDemandPeriod, HandleId, ProviderTransport, RemoteInterestPeriod, SdAttemptId,
+    SubscriptionPeriod,
 };
 use crate::sd::SdSubscriptionAttemptState;
 use crate::service::SubscriptionStatus;
@@ -16,8 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Correlates:
 /// - Service-level `RemoteInterestPeriod` and `SubscriptionPeriod`,
 /// - Per-group `EventgroupDemandPeriod` (from [`crate::service::ServiceRegistry`]),
-/// - Per-group `SdSubscriptionGeneration`, `SdSubscriptionAttempt`, and pre-ACK
-///   eligibility (from [`crate::sd::SdMachine`]),
+/// - Per-group `SdAttemptId` and pre-ACK eligibility (from [`crate::sd::SdMachine`]),
 /// - Pre-ACK sample admission, Field initial-value requests, cache capacity, and recovery.
 #[derive(Debug, Clone)]
 pub struct ConsumerGroupLedger {
@@ -162,16 +161,12 @@ impl ConsumerGroupLedger {
     }
 
     /// Check whether a multicast endpoint update belongs to the active SD
-    /// subscription generation for `group`.
+    /// subscription for `group`.
     #[inline]
-    pub fn accepts_multicast_endpoint(
-        &self,
-        group: u16,
-        generation: SdSubscriptionGeneration,
-    ) -> bool {
+    pub fn accepts_multicast_endpoint(&self, group: u16, attempt: SdAttemptId) -> bool {
         self.group_bindings
             .get(&group)
-            .is_some_and(|b| b.sd_generation == generation)
+            .is_some_and(|b| attempt >= b.subscription)
     }
 
     pub fn mark_multicast_failed(&mut self, group: u16) {
@@ -187,15 +182,28 @@ impl ConsumerGroupLedger {
         self.active.remove(&group);
     }
 
-    pub(super) fn strip_group_from_pending(
+    pub(super) fn strip_pending_group(
         &mut self,
         group: u16,
+        keep_attempt: Option<SdAttemptId>,
         actions: &mut Vec<ConsumerAction>,
     ) {
         let mut dropped = Vec::new();
         self.pending_samples.retain(|event_id, meta| {
-            meta.admitted_groups.remove(&group);
-            if meta.admitted_groups.is_empty() {
+            let strip = match keep_attempt {
+                None => meta.admitted_groups.remove(&group).is_some(),
+                Some(attempt)
+                    if meta
+                        .admitted_groups
+                        .get(&group)
+                        .is_some_and(|&a| a != attempt) =>
+                {
+                    meta.admitted_groups.remove(&group);
+                    true
+                }
+                Some(_) => false,
+            };
+            if strip && meta.admitted_groups.is_empty() {
                 dropped.push(*event_id);
                 false
             } else {
@@ -207,83 +215,67 @@ impl ConsumerGroupLedger {
         }
     }
 
-    fn strip_stale_attempt_from_pending(
+    fn retire_group_state(&mut self, group: u16, actions: &mut Vec<ConsumerAction>) {
+        self.active.remove(&group);
+        self.field_subscribers.remove(&group);
+        self.initial_consumers.remove(&group);
+        self.failed_multicast.remove(&group);
+        self.retry_initial_at.remove(&group);
+        actions.push(ConsumerAction::DropMulticast { group });
+        self.strip_pending_group(group, None, actions);
+    }
+
+    fn apply_attempt_state(
         &mut self,
         group: u16,
-        generation: SdSubscriptionGeneration,
-        attempt: SdSubscriptionAttempt,
+        attempt_state: Option<SdSubscriptionAttemptState>,
         actions: &mut Vec<ConsumerAction>,
     ) {
-        let mut dropped = Vec::new();
-        self.pending_samples.retain(|event_id, meta| {
-            if meta
-                .admitted_groups
-                .get(&group)
-                .is_some_and(|&(g, a)| g != generation || a != attempt)
-            {
-                meta.admitted_groups.remove(&group);
-                if meta.admitted_groups.is_empty() {
-                    dropped.push(*event_id);
-                    return false;
+        let Some(binding) = self.group_bindings.get_mut(&group) else {
+            return;
+        };
+        match attempt_state {
+            Some(st) => {
+                let attempt_changed = binding.attempt != st.attempt;
+                binding.attempt = st.attempt;
+                binding.pre_ack_eligible = st.pre_ack_eligible;
+                if attempt_changed {
+                    self.strip_pending_group(group, Some(st.attempt), actions);
                 }
             }
-            true
-        });
-        if !dropped.is_empty() {
-            actions.push(ConsumerAction::DropPendingSamples { event_ids: dropped });
+            None => {
+                binding.pre_ack_eligible = false;
+                self.strip_pending_group(group, None, actions);
+            }
         }
     }
 
     /// Bind a dynamic group to its current `(EventgroupDemandPeriod,
-    /// SdSubscriptionGeneration, SdSubscriptionAttemptState)` from
+    /// subscription SdAttemptId, SdSubscriptionAttemptState)` from
     /// `ServiceRegistry` and `SdMachine`.
     ///
-    /// If a different `(demand_period, sd_generation)` was previously bound for
+    /// If a different `(demand_period, subscription)` was previously bound for
     /// `group`, retires all stale active/pending/initial state for the old binding.
-    /// If only `attempt` advanced within the same `(demand_period, sd_generation)`,
-    /// immediately strips stale pending samples from the superseded attempt while
-    /// preserving any active lease or other covering eventgroups.
+    /// If only `attempt` advanced within the same subscription slot, immediately
+    /// strips stale pending samples from the superseded attempt while preserving
+    /// any active lease or other covering eventgroups.
     pub fn bind_dynamic_group(
         &mut self,
         group: u16,
         demand_period: EventgroupDemandPeriod,
-        sd_generation: SdSubscriptionGeneration,
+        subscription: SdAttemptId,
         attempt_state: Option<SdSubscriptionAttemptState>,
         actions: &mut Vec<ConsumerAction>,
     ) {
-        if let Some(prev) = self.group_bindings.get_mut(&group) {
-            if prev.demand_period == demand_period && prev.sd_generation == sd_generation {
-                match attempt_state {
-                    Some(st) => {
-                        let attempt_changed = prev.attempt != st.attempt;
-                        prev.attempt = st.attempt;
-                        prev.pre_ack_eligible = st.pre_ack_eligible;
-                        if attempt_changed {
-                            self.strip_stale_attempt_from_pending(
-                                group,
-                                sd_generation,
-                                st.attempt,
-                                actions,
-                            );
-                        }
-                    }
-                    None => {
-                        prev.pre_ack_eligible = false;
-                        self.strip_group_from_pending(group, actions);
-                    }
-                }
+        if let Some(prev) = self.group_bindings.get(&group).copied() {
+            if prev.demand_period == demand_period && prev.subscription == subscription {
+                self.apply_attempt_state(group, attempt_state, actions);
                 return;
             }
-            self.active.remove(&group);
-            self.field_subscribers.remove(&group);
-            self.initial_consumers.remove(&group);
-            self.failed_multicast.remove(&group);
-            self.retry_initial_at.remove(&group);
-            actions.push(ConsumerAction::DropMulticast { group });
-            self.strip_group_from_pending(group, actions);
+            self.retire_group_state(group, actions);
         }
         let st = attempt_state.unwrap_or(SdSubscriptionAttemptState {
-            attempt: SdSubscriptionAttempt(0),
+            attempt: SdAttemptId(0),
             pre_ack_eligible: false,
         });
         self.groups.insert(group);
@@ -291,7 +283,7 @@ impl ConsumerGroupLedger {
             group,
             GroupSubscriptionBinding {
                 demand_period,
-                sd_generation,
+                subscription,
                 attempt: st.attempt,
                 pre_ack_eligible: st.pre_ack_eligible,
             },
@@ -299,44 +291,30 @@ impl ConsumerGroupLedger {
     }
 
     /// Synchronize the authoritative `(attempt, pre_ack_eligible)` state for
-    /// `(group, sd_generation)` from `SdMachine::subscription_attempt_state`.
-    ///
-    /// When `attempt` advances (for example due to Offer replacement,
-    /// `request_initial_value`, NACK, InvalidAck, or TTL expiry) or the SD
-    /// subscription is no longer live/non-closing (`None`), strips `group` from
-    /// any pending samples admitted by the superseded attempt and emits
-    /// [`ConsumerAction::DropPendingSamples`] for samples that lose all valid
-    /// covering groups.
+    /// `(group, subscription)` from `SdMachine::subscription_attempt_state`.
     pub fn sync_group_attempt(
         &mut self,
         group: u16,
-        sd_generation: SdSubscriptionGeneration,
+        subscription: SdAttemptId,
         attempt_state: Option<SdSubscriptionAttemptState>,
         actions: &mut Vec<ConsumerAction>,
     ) {
-        let Some(binding) = self.group_bindings.get_mut(&group) else {
-            return;
-        };
-        if binding.sd_generation != sd_generation {
-            return;
+        if self
+            .group_bindings
+            .get(&group)
+            .is_some_and(|b| b.subscription == subscription)
+        {
+            self.apply_attempt_state(group, attempt_state, actions);
         }
-        match attempt_state {
-            Some(st) => {
-                let attempt_changed = binding.attempt != st.attempt;
-                binding.attempt = st.attempt;
-                binding.pre_ack_eligible = st.pre_ack_eligible;
-                if attempt_changed {
-                    self.strip_stale_attempt_from_pending(
-                        group,
-                        sd_generation,
-                        st.attempt,
-                        actions,
-                    );
-                }
-            }
-            None => {
-                binding.pre_ack_eligible = false;
-                self.strip_group_from_pending(group, actions);
+    }
+
+    pub(super) fn evict_unused_dynamic_cache(&mut self, actions: &mut Vec<ConsumerAction>) {
+        if !self.is_static && self.missing_initials.is_empty() && self.other_missing.is_empty() {
+            let evicted: Vec<u16> = self.cached_field_sizes.keys().copied().collect();
+            self.cached_field_sizes.clear();
+            self.uncached_fields.clear();
+            if !evicted.is_empty() {
+                actions.push(ConsumerAction::EvictCachedFields { event_ids: evicted });
             }
         }
     }
@@ -369,13 +347,7 @@ impl ConsumerGroupLedger {
         for g in removed {
             self.groups.remove(&g);
             self.group_bindings.remove(&g);
-            self.field_subscribers.remove(&g);
-            self.initial_consumers.remove(&g);
-            self.active.remove(&g);
-            self.failed_multicast.remove(&g);
-            self.retry_initial_at.remove(&g);
-            actions.push(ConsumerAction::DropMulticast { group: g });
-            self.strip_group_from_pending(g, actions);
+            self.retire_group_state(g, actions);
         }
         self.missing_initials
             .retain(|handle, _| live_consumers.contains(handle));

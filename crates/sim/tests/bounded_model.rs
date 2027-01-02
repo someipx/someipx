@@ -25,16 +25,15 @@ fn bounded_model_call_termination_exhaustive() {
     assert!(report.states_visited > 50);
     assert!(report.terminal_quiescent > 0);
     for branch in [
-        "reply_claimed",
-        "result_prepared",
+        "early_reply_ignored",
         "winner_reply_ok",
+        "winner_timeout_at_reply",
         "app_consumed_reply",
-        "winner_cancel_pre_claim",
-        "winner_cancel_post_claim",
-        "winner_disconnect_post_claim",
+        "winner_cancel",
+        "winner_disconnect",
         "winner_timeout",
         "cancel_after_terminal",
-        "old_gen_probed",
+        "late_reply_after_terminal",
     ] {
         assert!(
             report.branch_hits.get(branch).copied().unwrap_or(0) > 0,

@@ -1,17 +1,11 @@
-//! 1:1 direct connection grant installation, detach retry loop, and teardown/failure handling.
+//! 1:1 direct connection grant installation and teardown/failure handling.
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn install_grant_on_connection(
     conn: &Arc<DirectConnection>,
     app: &Arc<Inner>,
-    grant: DirectGrant,
-    role: DirectRole,
-    key: GrantKey,
-    generation: u64,
     service: ServiceId,
-    token_handle: u64,
     methods: &HashSet<u16>,
 ) -> Result<(), Error> {
     let mut submit = conn.submit.lock();
@@ -19,27 +13,23 @@ pub(super) fn install_grant_on_connection(
         return Err(DirectConnection::disconnected_err());
     }
     submit.client = Arc::downgrade(&app.client());
-    let ff_methods: std::collections::BTreeSet<u16> =
-        grant.fire_and_forget.iter().copied().collect();
-    submit.grant = Some(Arc::new(grant));
-
-    let installed = match role {
+    let key = conn.grant.key;
+    let proto_key = to_proto_grant_key(key);
+    let installed = match conn.grant.role {
         DirectRole::Provider => {
-            let ok = submit.core.install_grant(generation, None);
-            if ok {
-                conn.provider
-                    .lock()
-                    .install_slot(generation, key, service, methods);
+            let ok = submit.core.install_grant(proto_key, None);
+            if ok && let Some(provider) = &conn.provider {
+                provider.lock().install_slot(key, service, methods);
             }
             ok
         }
         DirectRole::Caller => submit.core.install_grant(
-            generation,
+            proto_key,
             Some(DirectCallerSlot {
-                key: to_proto_grant_key(key),
-                token_handle: HandleId(token_handle),
+                key: proto_key,
+                token_handle: HandleId(conn.grant.token_resource.handle),
                 methods: methods.iter().copied().collect(),
-                fire_and_forget: ff_methods,
+                fire_and_forget: conn.grant.fire_and_forget.iter().copied().collect(),
                 active: true,
             }),
         ),
@@ -48,71 +38,6 @@ pub(super) fn install_grant_on_connection(
         return Err(DirectConnection::disconnected_err());
     }
     Ok(())
-}
-
-pub(super) fn spawn_detach_retry_loop(
-    retries: Arc<Mutex<DetachRetryState>>,
-    notify: Arc<tokio::sync::Notify>,
-    io: &tokio::runtime::Handle,
-) {
-    io.spawn(async move {
-        let mut backoff = Duration::from_millis(5);
-        let mut skip_wait = false;
-        loop {
-            if !skip_wait {
-                let notified = notify.notified();
-                tokio::select! {
-                    biased;
-                    _ = notified => {}
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-            }
-            skip_wait = false;
-            let Some((batch_gen, batch)) = retries.lock().take_batch() else {
-                break;
-            };
-            let mut attempted_keys = Vec::with_capacity(batch.len());
-            let mut any_requeued = false;
-            let mut requeue = Vec::new();
-            for ((k, gen_id), (cli, err_reason)) in batch {
-                attempted_keys.push((k, gen_id));
-                let retry_cmd = Command::DirectDetach {
-                    key: k,
-                    generation: gen_id,
-                    reason: err_reason.to_ipc(),
-                };
-                match cli.submit(retry_cmd) {
-                    Ok(_) => {}
-                    Err(err) if err.code == ErrorCode::ResourceExhausted => {
-                        any_requeued = true;
-                        requeue.push(((k, gen_id), (cli, err_reason)));
-                    }
-                    Err(_) => {}
-                }
-            }
-            match retries
-                .lock()
-                .finish_batch(batch_gen, &attempted_keys, requeue)
-            {
-                DetachBatchFinish::Idle => break,
-                DetachBatchFinish::Continue {
-                    reset_backoff: true,
-                } => {
-                    backoff = Duration::from_millis(5);
-                    skip_wait = true;
-                }
-                DetachBatchFinish::Continue {
-                    reset_backoff: false,
-                } => {
-                    if any_requeued {
-                        backoff = (backoff * 2).min(Duration::from_millis(100));
-                    } else {
-                        backoff = Duration::from_millis(5);
-                    }
-                }
-            }
-        }
-    });
 }
 
 impl DirectConnection {
@@ -169,37 +94,20 @@ impl DirectConnection {
 
     /// Provider-side handling of normal caller token release (`StaleHandle` /
     /// `Disconnected`): if this 1:1 grant authorizes FF methods, close the RR
-    /// entrance and fail pending RR ACKs while leaving the socket open so the
-    /// reader drains already-buffered FF frames until FIFO EOF.
-    pub(super) fn begin_caller_detach_drain(
-        &self,
-        generation: u64,
-    ) -> Option<Vec<Arc<AckCompletion>>> {
-        let acks = {
-            let mut submit = self.submit.lock();
-            if submit.core.is_closed()
-                || self.closed.load(Ordering::Acquire)
-                || !submit
-                    .grant
-                    .as_ref()
-                    .is_some_and(|g| g.generation == generation && !g.fire_and_forget.is_empty())
-            {
-                return None;
-            }
-            let ack_ids = submit.core.drain_acks();
-            let mut acks = Vec::with_capacity(ack_ids.len());
-            for id in ack_ids {
-                if let Some(ack) = submit.pending_acks.remove(&id) {
-                    acks.push(ack);
-                }
-            }
-            acks
-        };
-        let mut provider = self.provider.lock();
-        if !provider.close_peer_detached(generation) {
-            return None;
+    /// entrance while leaving the socket open so the reader drains
+    /// already-buffered FF frames until FIFO EOF.
+    pub(super) fn begin_caller_detach_drain(&self) -> bool {
+        if self.closed.load(Ordering::Acquire)
+            || self.grant.role != DirectRole::Provider
+            || self.grant.fire_and_forget.is_empty()
+            || self.submit.lock().core.is_closed()
+        {
+            return false;
         }
-        Some(acks)
+        let Some(provider) = &self.provider else {
+            return false;
+        };
+        provider.lock().close_peer_detached()
     }
 
     pub(super) fn fail_all(self: &Arc<Self>, stage: &str, reason: Error) {
@@ -217,20 +125,20 @@ impl DirectConnection {
                 | "provider_error_reply"
         );
         if self.closed.swap(true, Ordering::AcqRel) {
-            if !peer_closed {
-                self.provider.lock().close_all_gates();
+            if !peer_closed && let Some(provider) = &self.provider {
+                provider.lock().close_all_gates();
             }
             return;
         }
-        // Drain pending calls/acks BEFORE shutting down the socket so any reader
-        // task waking on EOF and dropping `ClaimedWaiter` cannot race to deliver
-        // `Disconnected` ahead of this caller's explicit teardown `reason`.
         let DrainedDirectSubmit {
-            key: caller_key,
+            key: submit_key,
             calls,
-            acks,
         } = self.submit.lock().drain_all();
-        let (provider_key, retained_ff) = self.provider.lock().fail_all(peer_closed);
+        let provider_key = self
+            .provider
+            .as_deref()
+            .and_then(|p| p.lock().fail_all(peer_closed));
+        let grant_key = submit_key.or(provider_key);
         self.stop.send_replace(true);
         self.output.shutdown_both();
 
@@ -242,14 +150,13 @@ impl DirectConnection {
             app_log::debug(
                 "sdk.direct",
                 format_args!(
-                    "boot={} session={} app={} peer={} stage={stage} error={:?} caller_grant={} provider_grant={} pending_calls={}",
+                    "boot={} session={} app={} peer={} stage={stage} error={:?} has_grant={} pending_calls={}",
                     self.owner_boot,
                     self.owner_session,
                     self.owner_app,
-                    self.peer_app,
+                    self.grant.peer.application,
                     reason.code,
-                    usize::from(caller_key.is_some()),
-                    usize::from(provider_key.is_some()),
+                    usize::from(grant_key.is_some()),
                     calls.len()
                 ),
             );
@@ -260,15 +167,14 @@ impl DirectConnection {
                 app_log::warn(
                     "sdk.direct",
                     format_args!(
-                        "boot={} session={} app={} peer={} stage={stage} error={:?} detail={} caller_grant={} provider_grant={} pending_calls={}{}",
+                        "boot={} session={} app={} peer={} stage={stage} error={:?} detail={} has_grant={} pending_calls={}{}",
                         self.owner_boot,
                         self.owner_session,
                         self.owner_app,
-                        self.peer_app,
+                        self.grant.peer.application,
                         reason.code,
                         reason.message,
-                        usize::from(caller_key.is_some()),
-                        usize::from(provider_key.is_some()),
+                        usize::from(grant_key.is_some()),
                         calls.len(),
                         someipx_observability::Suppressed(suppressed)
                     ),
@@ -279,17 +185,12 @@ impl DirectConnection {
         if let Some(manager) = self.manager.upgrade() {
             manager.on_connection_failed(
                 self,
-                caller_key,
-                provider_key,
-                retained_ff,
+                grant_key,
                 (stage != "daemon_detach").then_some(reason.clone()),
             );
         }
         for (id, call) in calls {
             call.deliver.commit_error(id, reason.clone());
-        }
-        for ack in acks {
-            ack.finish(Err(reason.clone()));
         }
     }
 }

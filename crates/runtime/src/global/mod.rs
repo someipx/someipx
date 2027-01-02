@@ -9,7 +9,7 @@
 //! - Level 3: `SessionRecord.admission`, `SessionRecord.callback_probes`,
 //!   `SessionRecord.peer_identity`, `GlobalState.recent_failures`,
 //!   `GlobalState.failed_sessions`, `GlobalState.request_trace`,
-//!   `GlobalState.client_ids`, `GlobalState.metrics.other`
+//!   `GlobalState.client_ids`
 //! - Level 4: `RuntimeSender::try_send` (non-blocking channel/semaphore operations)
 
 mod quota;
@@ -19,6 +19,7 @@ pub(crate) use quota::{QUOTA_CHUNK_BYTES, QuotaLease, ShardedQuota};
 
 use crate::channel::*;
 use crate::client_id::{ClientIdLease, ClientIdPool};
+use crate::file_diagnostics::FailureRecord;
 use crate::limits::*;
 use crate::metrics::{FastMap, RuntimeMetrics};
 use crate::routing::OperationContext;
@@ -28,7 +29,9 @@ use crate::{
 };
 use parking_lot::{Mutex, RwLock};
 use someipx_ipc::*;
-use someipx_observability::resource::{RejectionTracker, ResourceKind, ResourceReason};
+use someipx_observability::resource::{
+    KindRejectionTracker, RESOURCE_TARGET, ResourceKind, ResourceReason,
+};
 use someipx_protocol::call::SessionCallAdmission;
 use someipx_protocol::time::MonoTime;
 use std::collections::{BTreeMap, VecDeque};
@@ -48,10 +51,11 @@ pub(crate) enum AppRole {
 pub(crate) type AdmissionState = SessionCallAdmission;
 
 /// Linear RAII permit for one local session's pending centralized call slot.
-/// Non-`Copy` and non-`Clone` so each admitted call releases its slot at most once.
+/// Holds the `Arc<SessionRecord>` directly so no separate per-session
+/// `Arc<AtomicUsize>` heap allocation is required.
 #[must_use]
 pub(crate) struct PendingCallPermit {
-    counter: Arc<AtomicUsize>,
+    session: Arc<SessionRecord>,
 }
 
 #[inline]
@@ -66,7 +70,9 @@ fn checked_release_pending_call_counter(counter: &AtomicUsize) -> Result<(), ()>
 
 impl Drop for PendingCallPermit {
     fn drop(&mut self) {
-        if checked_release_pending_call_counter(&self.counter).is_err() {
+        if checked_release_pending_call_counter(&self.session.session_quota.pending_calls_used)
+            .is_err()
+        {
             static UNDERFLOW_RATE: someipx_observability::RateLimiter =
                 someipx_observability::RateLimiter::protocol();
             if let Some(suppressed) = UNDERFLOW_RATE.check() {
@@ -91,7 +97,7 @@ impl Drop for PendingCallPermit {
 pub(crate) struct SessionQuota {
     memory: ByteBudget,
     pending_calls_limit: usize,
-    pending_calls_used: Arc<AtomicUsize>,
+    pending_calls_used: AtomicUsize,
 }
 
 impl SessionQuota {
@@ -99,7 +105,7 @@ impl SessionQuota {
         Self {
             memory,
             pending_calls_limit,
-            pending_calls_used: Arc::new(AtomicUsize::new(0)),
+            pending_calls_used: AtomicUsize::new(0),
         }
     }
 
@@ -111,19 +117,6 @@ impl SessionQuota {
     #[inline]
     pub(crate) fn pending_calls_used(&self) -> usize {
         self.pending_calls_used.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn try_acquire_pending_call(&self) -> Result<PendingCallPermit, (usize, usize)> {
-        self.pending_calls_used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < self.pending_calls_limit)
-                    .then(|| current.checked_add(1))
-                    .flatten()
-            })
-            .map(|_| PendingCallPermit {
-                counter: Arc::clone(&self.pending_calls_used),
-            })
-            .map_err(|actual| (actual, self.pending_calls_limit))
     }
 
     /// Checked atomic release used for fault/underflow verification without
@@ -149,7 +142,8 @@ pub(crate) struct SessionRecord {
     pub(crate) session: Session,
     pub(crate) local_client_id: u16,
     pub(crate) e2e_client_ids: RwLock<BTreeMap<String, ClientIdLease>>,
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
+    pub(crate) has_any_e2e: bool,
     pub(crate) tx: RwLock<Option<RuntimeSender>>,
     pub(crate) last_ipc_written_by_shard: [AtomicU64; MAX_REACTORS],
     pub(crate) require_service_tokens: AtomicBool,
@@ -158,7 +152,10 @@ pub(crate) struct SessionRecord {
     pub(crate) admission: Mutex<AdmissionState>,
     pub(crate) cancel_epoch: AtomicU64,
     pub(crate) config: Option<Arc<someipx_config::ConfigDocument>>,
-    pub(crate) rejections: RejectionTracker,
+    pub(crate) call_rejections: KindRejectionTracker,
+    pub(crate) field_rejections: KindRejectionTracker,
+    pub(crate) queue_rejections: KindRejectionTracker,
+    pub(crate) ipc_rejections: KindRejectionTracker,
     pub(crate) alive: AtomicBool,
     pub(crate) touched_shards: AtomicU16,
     pub(crate) marked_failed: AtomicBool,
@@ -168,15 +165,33 @@ pub(crate) struct SessionRecord {
 }
 
 impl SessionRecord {
+    pub(crate) fn try_acquire_pending_call(
+        self: &Arc<Self>,
+    ) -> Result<PendingCallPermit, (usize, usize)> {
+        self.session_quota
+            .pending_calls_used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.session_quota.pending_calls_limit)
+                    .then(|| current.checked_add(1))
+                    .flatten()
+            })
+            .map(|_| PendingCallPermit {
+                session: Arc::clone(self),
+            })
+            .map_err(|actual| (actual, self.session_quota.pending_calls_limit))
+    }
+
     pub(crate) fn record_memory_admission(&self) {
-        if self.rejections.has_active() {
-            self.rejections.record_recovered(
-                ResourceKind::DaemonCentralizedCalls,
+        if self.call_rejections.has_active() {
+            self.call_rejections.record_recovery(
                 ResourceReason::BytesExhausted,
+                RESOURCE_TARGET,
+                format_args!(""),
             );
-            self.rejections.record_recovered(
-                ResourceKind::DaemonCentralizedCalls,
+            self.call_rejections.record_recovery(
                 ResourceReason::SingleItemTooLarge,
+                RESOURCE_TARGET,
+                format_args!(""),
             );
         }
     }
@@ -199,10 +214,19 @@ impl SessionRecord {
     /// Dekker `SeqCst` handshake with `disconnect_with_reason`: publish `shard`
     /// into `touched_shards` before reading `alive`. Either `disconnect` sees
     /// bit `shard` and cleans `Shard[shard]`, or we observe `!alive` and abort.
+    ///
+    /// Steady-state fast path: all callers hold `Shard[shard]`'s mutex, so once
+    /// `bit` is already set and `alive` is still true (Acquire), no `SeqCst`
+    /// RMW is needed.
     #[inline]
     pub(crate) fn mark_shard_touched(&self, shard: usize) -> Result<(), Error> {
-        self.touched_shards
-            .fetch_or(1u16 << shard, Ordering::SeqCst);
+        let bit = 1u16 << shard;
+        if (self.touched_shards.load(Ordering::Relaxed) & bit) != 0
+            && self.alive.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.touched_shards.fetch_or(bit, Ordering::SeqCst);
         if !self.alive.load(Ordering::SeqCst) {
             return Err(Error::new(
                 ErrorCode::Disconnected,
@@ -301,7 +325,7 @@ pub(crate) struct SessionTable {
     pub(crate) network_sessions: usize,
     pub(crate) next_session_id: u64,
     pub(crate) next_local_client_id: u16,
-    pub(crate) rejections: RejectionTracker,
+    pub(crate) rejections: KindRejectionTracker,
 }
 
 impl Default for SessionTable {
@@ -311,32 +335,18 @@ impl Default for SessionTable {
             network_sessions: 0,
             next_session_id: 1,
             next_local_client_id: 1,
-            rejections: RejectionTracker::new(),
-        }
-    }
-}
-
-pub(crate) struct DiagnosticsState {
-    pub(crate) raw: serde_json::Value,
-    pub(crate) projected: Arc<serde_json::Value>,
-}
-
-impl Default for DiagnosticsState {
-    fn default() -> Self {
-        Self {
-            raw: serde_json::Value::Null,
-            projected: Arc::new(serde_json::Value::Null),
+            rejections: KindRejectionTracker::new(ResourceKind::DaemonSessions),
         }
     }
 }
 
 /// Construction parameters for [`crate::Runtime`]: domain shard count,
-/// session and hierarchical byte quotas, and optional monotonic clock source
-/// for deterministic virtual-time execution.
+/// session and hierarchical byte quotas, registration handle ceiling, and
+/// optional monotonic clock source for deterministic virtual-time execution.
 pub struct RuntimeConfig {
     pub worker_count: usize,
     pub max_sessions: usize,
-    pub registry_quota_bytes: usize,
+    pub max_registrations: usize,
     pub calls_quota_bytes: usize,
     pub max_session_memory_bytes: usize,
     pub max_session_pending_calls: usize,
@@ -349,7 +359,7 @@ impl Default for RuntimeConfig {
         Self {
             worker_count: 1,
             max_sessions: MAX_SESSIONS,
-            registry_quota_bytes: REGISTRY_MEMORY_BYTES,
+            max_registrations: MAX_REGISTRATIONS,
             calls_quota_bytes: CENTRALIZED_CALLS_MEMORY_BYTES,
             max_session_memory_bytes: someipx_config::DEFAULT_MAX_SESSION_MEMORY_BYTES,
             max_session_pending_calls: someipx_config::DEFAULT_MAX_SESSION_PENDING_CALLS,
@@ -359,9 +369,12 @@ impl Default for RuntimeConfig {
     }
 }
 
+pub(crate) type DiagnosticsProvider = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
 pub(crate) struct GlobalState {
     pub(crate) boot: u64,
     pub(crate) max_sessions: usize,
+    pub(crate) max_registrations: usize,
     pub(crate) max_session_memory_bytes: usize,
     pub(crate) max_session_pending_calls: usize,
     pub(crate) origin: Instant,
@@ -372,7 +385,8 @@ pub(crate) struct GlobalState {
     pub(crate) authorizer_gen: AtomicU64,
     pub(crate) authorizer: RwLock<Option<Arc<dyn Authorizer>>>,
     pub(crate) client_ids: Arc<ClientIdPool>,
-    pub(crate) registry_quota: ShardedQuota,
+    pub(crate) registration_count: AtomicUsize,
+    pub(crate) registry_rejections: KindRejectionTracker,
     pub(crate) calls_quota: ShardedQuota,
     pub(crate) discovered_count: AtomicUsize,
     pub(crate) publish_remaining_rate: someipx_observability::RateLimiter,
@@ -381,16 +395,14 @@ pub(crate) struct GlobalState {
     /// holds the paused `service_id` (`u32::from(u16)`).
     pub(crate) direct_trace_paused_service: AtomicU32,
     pub(crate) flight_recorder: Arc<flight_recorder::FlightRecorder>,
-    pub(crate) health: Mutex<health::CoreHealth>,
+    pub(crate) health: health::CoreHealth,
     pub(crate) connections: connections::Monitor,
-    pub(crate) diagnostics: Mutex<DiagnosticsState>,
+    pub(crate) diagnostics: Mutex<serde_json::Value>,
+    pub(crate) diagnostics_provider: RwLock<Option<DiagnosticsProvider>>,
     pub(crate) observer_snapshot_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) app_snapshot_permits: Arc<tokio::sync::Semaphore>,
-    pub(crate) recent_failures: Mutex<VecDeque<serde_json::Value>>,
+    pub(crate) recent_failures: Mutex<VecDeque<FailureRecord>>,
     pub(crate) metrics: RuntimeMetrics,
-    pub(crate) scheduler_samples: AtomicU64,
-    pub(crate) scheduler_max_us: AtomicU64,
-    pub(crate) scheduler_over_10ms: AtomicU64,
     pub(crate) has_failed_sessions: AtomicBool,
     pub(crate) failed_sessions: Mutex<Vec<SessionHandle>>,
 }
@@ -399,7 +411,7 @@ impl GlobalState {
     pub(crate) fn with_config(boot: u64, config: &RuntimeConfig) -> Self {
         assert!(
             config.max_sessions > 0
-                && config.registry_quota_bytes > 0
+                && config.max_registrations > 0
                 && config.calls_quota_bytes > 0
                 && config.max_session_memory_bytes > 0
                 && config.max_session_pending_calls > 0,
@@ -424,6 +436,7 @@ impl GlobalState {
         Self {
             boot,
             max_sessions: config.max_sessions,
+            max_registrations: config.max_registrations,
             max_session_memory_bytes: config.max_session_memory_bytes,
             max_session_pending_calls: config.max_session_pending_calls,
             origin,
@@ -434,11 +447,8 @@ impl GlobalState {
             authorizer_gen: AtomicU64::new(0),
             authorizer: RwLock::new(None),
             client_ids,
-            registry_quota: ShardedQuota::new(
-                ResourceKind::DaemonRegistry,
-                config.registry_quota_bytes,
-                config.quota_chunk_bytes,
-            ),
+            registration_count: AtomicUsize::new(0),
+            registry_rejections: KindRejectionTracker::new(ResourceKind::DaemonRegistry),
             calls_quota: ShardedQuota::new(
                 ResourceKind::DaemonCentralizedCalls,
                 config.calls_quota_bytes,
@@ -450,15 +460,13 @@ impl GlobalState {
             direct_trace_paused_service: AtomicU32::new(u32::MAX),
             connections: connections::Monitor::with_flight_recorder(Arc::clone(&flight_recorder)),
             flight_recorder,
-            health: Mutex::new(health::CoreHealth::default()),
-            diagnostics: Mutex::new(DiagnosticsState::default()),
+            health: health::CoreHealth::default(),
+            diagnostics: Mutex::new(serde_json::Value::Null),
+            diagnostics_provider: RwLock::new(None),
             observer_snapshot_permits: Arc::new(tokio::sync::Semaphore::new(OBSERVER_SLOTS)),
             app_snapshot_permits: Arc::new(tokio::sync::Semaphore::new(APP_SNAPSHOT_SLOTS)),
             recent_failures: Mutex::new(VecDeque::new()),
             metrics: RuntimeMetrics::default(),
-            scheduler_samples: AtomicU64::new(0),
-            scheduler_max_us: AtomicU64::new(0),
-            scheduler_over_10ms: AtomicU64::new(0),
             has_failed_sessions: AtomicBool::new(false),
             failed_sessions: Mutex::new(Vec::new()),
         }
@@ -510,6 +518,74 @@ impl GlobalState {
             ResourceReason::AllocFailed => ResourceCause::AllocFailed,
         };
         Error::resource_exhausted(cause, msg)
+    }
+
+    pub(crate) fn try_reserve_registration(&self, owner: &SessionRecord) -> Result<(), Error> {
+        let mut current = self.registration_count.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max_registrations {
+                self.registry_rejections.record_rejection(
+                    ResourceReason::ItemsExhausted,
+                    RESOURCE_TARGET,
+                    format_args!(
+                        "boot={} session={} app={} stage=registry_alloc used={current} limit={} requested=1",
+                        self.boot,
+                        owner.id(),
+                        owner.name,
+                        self.max_registrations
+                    ),
+                );
+                return Err(Self::err_resource(
+                    ResourceReason::ItemsExhausted,
+                    "registration handle limit",
+                ));
+            }
+            match self.registration_count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if self.registry_rejections.has_active() {
+                        self.registry_rejections.record_recovery(
+                            ResourceReason::ItemsExhausted,
+                            RESOURCE_TARGET,
+                            format_args!(""),
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(crate) fn release_registrations(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let res =
+            self.registration_count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    current.checked_sub(count)
+                });
+        debug_assert!(
+            res.is_ok(),
+            "registration_count underflow on release({count})"
+        );
+        if res.is_ok() && self.registry_rejections.has_active() {
+            self.registry_rejections.record_recovery(
+                ResourceReason::ItemsExhausted,
+                RESOURCE_TARGET,
+                format_args!(""),
+            );
+        }
+    }
+
+    #[inline]
+    pub(crate) fn registrations_used(&self) -> usize {
+        self.registration_count.load(Ordering::Acquire)
     }
 
     pub(crate) fn try_reserve_discovered(&self) -> bool {

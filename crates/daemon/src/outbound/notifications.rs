@@ -53,7 +53,7 @@ impl Notifications {
         } else {
             None
         };
-        let network_generation = ctx.host().generation(domain).ok_or_else(|| {
+        let network_handle = ctx.host().handle(domain).ok_or_else(|| {
             failure(
                 io::ErrorKind::NotConnected,
                 "notification network is offline",
@@ -69,8 +69,7 @@ impl Notifications {
             tcp_keepalive: domain.tcp_keepalive,
             multicast_ttl: domain.multicast_ttl,
             network_interface: domain.interface.clone(),
-            network_generation,
-            network_address: domain.address,
+            network_handle,
             client_id_prefix: domain.client_id_prefix,
             interface: route.interface.clone(),
             target: someipx_platform::scope_socket_addr(
@@ -103,7 +102,7 @@ impl Notifications {
         }
         let key = (service.service_id, service.major);
         let token = Rc::new(());
-        let (sender, messages) = mpsc::channel(2);
+        let (sender, messages) = mpsc::channel(32);
         if association.shared.notifications.borrow().contains_key(&key) {
             return Err(failure(
                 io::ErrorKind::AlreadyExists,

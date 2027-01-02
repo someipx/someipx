@@ -1,11 +1,67 @@
 use crate::id::{
     DomainServiceKey, EventgroupDemandPeriod, HandleId, LocalOfferPeriod, ProvidePeriod,
-    PublicationOrigin, RemoteInterestPeriod, ServiceIncarnation, SessionId,
+    PublicationOrigin, RemoteInterestPeriod, ServiceIncarnation, ServiceKey, SessionId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum number of distinct events permitted in a single subscription request.
 pub const MAX_EVENTS_PER_SUBSCRIPTION: usize = 1024;
+
+/// Borrowed reference to a domain-scoped SOME/IP service instance.
+///
+/// Allows zero-allocation lookups against [`super::ServiceRegistry`] without
+/// cloning domain `String`s on hot paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServiceRef<'a> {
+    pub domain: &'a str,
+    pub service: ServiceKey,
+}
+
+impl<'a> ServiceRef<'a> {
+    #[inline]
+    pub const fn new(domain: &'a str, service: ServiceKey) -> Self {
+        Self { domain, service }
+    }
+
+    #[inline]
+    pub fn to_owned(self) -> DomainServiceKey {
+        DomainServiceKey {
+            domain: self.domain.to_owned(),
+            service: self.service,
+        }
+    }
+}
+
+impl<'a> From<&'a DomainServiceKey> for ServiceRef<'a> {
+    #[inline]
+    fn from(key: &'a DomainServiceKey) -> Self {
+        Self {
+            domain: &key.domain,
+            service: key.service,
+        }
+    }
+}
+
+impl<'a> From<(&'a str, ServiceKey)> for ServiceRef<'a> {
+    #[inline]
+    fn from((domain, service): (&'a str, ServiceKey)) -> Self {
+        Self { domain, service }
+    }
+}
+
+impl PartialEq<DomainServiceKey> for ServiceRef<'_> {
+    #[inline]
+    fn eq(&self, other: &DomainServiceKey) -> bool {
+        self.service == other.service && self.domain == other.domain
+    }
+}
+
+impl PartialEq<ServiceRef<'_>> for DomainServiceKey {
+    #[inline]
+    fn eq(&self, other: &ServiceRef<'_>) -> bool {
+        self.service == other.service && self.domain == other.domain
+    }
+}
 
 /// Role of a connected application or internal proxy session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +119,11 @@ pub struct DiscoveryQuery {
 impl DiscoveryQuery {
     #[inline]
     pub fn matches(&self, service: &DomainServiceKey, minor: u32) -> bool {
+        self.matches_ref(ServiceRef::from(service), minor)
+    }
+
+    #[inline]
+    pub fn matches_ref(&self, service: ServiceRef<'_>, minor: u32) -> bool {
         self.domain == service.domain
             && self.service_id == service.service.service
             && self
@@ -191,11 +252,13 @@ impl RegistrationKind {
     }
 }
 
-/// One registered resource record owned by a session.
+/// One registered resource record owned by a session, carrying optional opaque
+/// execution-layer metadata `H` inline to eliminate shadow handle maps.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Registration {
+pub struct Registration<H = ()> {
     pub owner: SessionId,
     pub kind: RegistrationKind,
+    pub meta: H,
 }
 
 /// Deterministic observable actions emitted by [`super::ServiceRegistry`] transitions.
@@ -314,7 +377,7 @@ pub struct ReleaseOutcome {
 /// Outcome of disconnecting a session on this registry shard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisconnectOutcome {
-    pub removed_handles: Vec<(HandleId, RegistrationKind)>,
+    pub removed_handles: Vec<(HandleId, SessionId, RegistrationKind)>,
     pub affected_services: BTreeSet<DomainServiceKey>,
 }
 
@@ -388,25 +451,32 @@ impl GroupDemandEntry {
     }
 }
 
-/// Planned Eventgroup expansion for one live local `Subscribe` handle when the
-/// shard's authoritative effective eventgroup configuration changes.
-///
-/// Shrinking/removing groups is always applied immediately during
-/// [`super::ServiceRegistry::set_effective_event_groups`]; expansions are returned in
-/// canonical ascending [`HandleId`] order so the execution layer can check and
-/// reserve memory budget before calling
-/// [`super::ServiceRegistry::apply_subscription_group_additions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubscriptionGroupUpdate {
-    pub handle: HandleId,
-    pub service: DomainServiceKey,
-    pub added_groups: BTreeSet<u16>,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct SessionEntry {
     pub(super) alive: bool,
     pub(super) role: SessionRole,
-    pub(super) provided_contracts: BTreeMap<DomainServiceKey, DeclaredServiceContract>,
-    pub(super) event_groups: BTreeMap<DomainServiceKey, BTreeMap<u16, BTreeSet<u16>>>,
+    pub(super) provided_contracts: BTreeMap<String, BTreeMap<ServiceKey, DeclaredServiceContract>>,
+    pub(super) event_groups: BTreeMap<String, BTreeMap<ServiceKey, BTreeMap<u16, BTreeSet<u16>>>>,
+}
+
+impl SessionEntry {
+    #[inline]
+    pub(super) fn provided_contract(
+        &self,
+        svc: ServiceRef<'_>,
+    ) -> Option<&DeclaredServiceContract> {
+        self.provided_contracts
+            .get(svc.domain)
+            .and_then(|by_svc| by_svc.get(&svc.service))
+    }
+
+    #[inline]
+    pub(super) fn event_groups_for(
+        &self,
+        svc: ServiceRef<'_>,
+    ) -> Option<&BTreeMap<u16, BTreeSet<u16>>> {
+        self.event_groups
+            .get(svc.domain)
+            .and_then(|by_svc| by_svc.get(&svc.service))
+    }
 }

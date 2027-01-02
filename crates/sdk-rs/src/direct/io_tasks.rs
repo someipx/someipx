@@ -15,8 +15,25 @@ impl DirectConnection {
         queue: tokio::sync::mpsc::Receiver<DirectQueued>,
         io: &tokio::runtime::Handle,
     ) -> Result<(), Error> {
-        self.spawn_writer_task(queue, io);
-        self.spawn_reader_task(app, io);
+        if self.grant.subscription.is_some() {
+            // Unidirectional Event 1:1 socketpair:
+            // - Caller only receives notifications (no writer task).
+            // - Provider only sends notifications + watches peer EOF without
+            //   allocating a buffered frame reader or ReceiveBuffers.
+            match self.grant.role {
+                DirectRole::Caller => {
+                    drop(queue);
+                    self.spawn_reader_task(app, io);
+                }
+                DirectRole::Provider => {
+                    self.spawn_writer_task(queue, io);
+                    self.spawn_eof_watcher(io);
+                }
+            }
+        } else {
+            self.spawn_writer_task(queue, io);
+            self.spawn_reader_task(app, io);
+        }
         Ok(())
     }
 
@@ -44,15 +61,7 @@ impl DirectConnection {
                 let write_res = tokio::select! {
                     biased;
                     _ = stop.changed() => break,
-                    res = async {
-                        if frame.one_way() && !queue.is_empty() {
-                            drain_backlog(&conn, &writer_output, frame, &mut queue).await
-                        } else {
-                            drain_direct_frame(&conn, &writer_output, frame).await?;
-                            conn.finish_queued_write();
-                            Ok(())
-                        }
-                    } => res,
+                    res = drain_direct_frame(&conn, &writer_output, frame) => res,
                 };
                 if let Err(e) = write_res {
                     conn.fail_all(
@@ -61,35 +70,59 @@ impl DirectConnection {
                     );
                     break;
                 }
+                conn.finish_queued_write();
                 conn.outstanding.fetch_sub(1, Ordering::AcqRel);
             }
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn spawn_eof_watcher(self: &Arc<Self>, io: &tokio::runtime::Handle) {
+        let weak_conn = Arc::downgrade(self);
+        let mut stop = self.stop.subscribe();
+        let output = self.output.clone();
+        io.spawn(async move {
+            #[cfg(test)]
+            if let Some(conn) = weak_conn.upgrade() {
+                let _ = conn.io_thread.set(std::thread::current().id());
+            }
+            if *stop.borrow() {
+                return;
+            }
+            let eof_res = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                res = output.wait_eof() => res,
+            };
+            let Some(conn) = weak_conn.upgrade() else {
+                return;
+            };
+            let reason = match eof_res {
+                Ok(()) => Self::disconnected_err(),
+                Err(e) => Error::new(ErrorCode::Transport, e.to_string()),
+            };
+            conn.fail_all("read_error", reason);
+        });
+    }
+
     fn resolve_incoming_request(
         self: &Arc<Self>,
         app: &Arc<Inner>,
-        generation: u64,
         method: u16,
         wire_prefix: Option<[u8; 8]>,
         payload: &Payload,
         rejection: Option<ByteBudgetRejection>,
     ) -> RequestResolution {
-        let Some(grant) = self.submit.lock().grant.clone() else {
-            return RequestResolution::Break;
-        };
-        if grant.generation != generation || !grant.methods.contains(&method) {
+        if !self.grant.methods.contains(&method) {
             self.fail_all(
                 "invalid_member",
                 err(ErrorCode::NotOwner, "member outside grant"),
             );
             return RequestResolution::Break;
         }
-        if let Some(handle) = grant.subscription {
+        if let Some(handle) = self.grant.subscription {
             let client = app.client();
-            if self.role != DirectRole::Caller
-                || client.inner.session != grant.token_resource.session
+            if self.grant.role != DirectRole::Caller
+                || client.inner.session != self.grant.token_resource.session
                 || self.closed.load(Ordering::Acquire)
             {
                 self.fail_all("event_session", Self::disconnected_err());
@@ -112,7 +145,7 @@ impl DirectConnection {
                 app.dispatch(
                     &client.inner,
                     someipx_ipc::Event::Notification {
-                        service: grant.service.clone(),
+                        service: self.grant.service.clone(),
                         event: method,
                         payload: payload.clone(),
                         subscription: Some(handle),
@@ -122,12 +155,12 @@ impl DirectConnection {
             }
             return RequestResolution::Continue;
         }
-        if self.role != DirectRole::Provider {
+        if self.grant.role != DirectRole::Provider {
             self.fail_all("request_direction", Self::disconnected_err());
             return RequestResolution::Break;
         }
         RequestResolution::Dispatch {
-            ff: grant.fire_and_forget.contains(&method),
+            ff: self.grant.fire_and_forget.contains(&method),
         }
     }
 
@@ -147,9 +180,6 @@ impl DirectConnection {
                 if *stop.borrow() {
                     break;
                 }
-                let Some(hook_conn) = weak_conn.upgrade() else {
-                    break;
-                };
                 let received = tokio::select! {
                     biased;
                     _ = stop.changed() => break,
@@ -157,10 +187,8 @@ impl DirectConnection {
                         &mut reader,
                         &buffers,
                         IPC_QUEUE_BYTES,
-                        |generation, op_id| hook_conn.claim_reply_waiter(generation, op_id),
                     )) => result,
                 };
-                drop(hook_conn);
                 let Some(conn) = weak_conn.upgrade() else {
                     break;
                 };
@@ -178,36 +206,26 @@ impl DirectConnection {
                 };
                 match frame.message {
                     DirectMessage::Reply {
-                        generation,
                         operation_id,
                         message_type,
                         return_code,
-                        flags,
+                        flags: _,
                         failure_cause,
                         wire_prefix,
                         payload,
                     } => {
                         conn.handle_reply(
-                            generation,
                             operation_id,
                             message_type,
                             return_code,
-                            flags,
                             failure_cause,
                             wire_prefix,
                             payload,
                             frame.rejection,
                             frame.payload_len,
-                            frame.reply_mark.unwrap_or(ClaimedReply::Missing),
                         );
                     }
-                    DirectMessage::ReplyAck {
-                        generation,
-                        operation_id,
-                        status,
-                    } => conn.handle_reply_ack(generation, operation_id, status),
                     DirectMessage::Request {
-                        generation,
                         operation_id,
                         method,
                         flags: _,
@@ -220,7 +238,6 @@ impl DirectConnection {
                         };
                         let ff = match conn.resolve_incoming_request(
                             &app,
-                            generation,
                             method,
                             wire_prefix,
                             &payload,
@@ -233,7 +250,6 @@ impl DirectConnection {
                         conn.handle_request(
                             ff,
                             &app,
-                            generation,
                             operation_id,
                             method,
                             deadline,
@@ -243,11 +259,7 @@ impl DirectConnection {
                             frame.payload_len,
                         );
                     }
-                    DirectMessage::Cancel {
-                        generation,
-                        operation_id,
-                        ..
-                    } => conn.handle_cancel(generation, operation_id),
+                    DirectMessage::Cancel { operation_id, .. } => conn.handle_cancel(operation_id),
                 }
             }
         });
@@ -269,118 +281,6 @@ fn check_one_way_send_eligible(submit: &DirectSubmit, job: &DirectQueued) -> Res
     Ok(())
 }
 
-// Never wait to fill a batch. Stop at the first RR/control frame so its
-// cancellation and sent transition still run under the submit lock.
-async fn drain_backlog(
-    conn: &Arc<DirectConnection>,
-    output: &local_transport::Output,
-    first: DirectQueued,
-    queue: &mut tokio::sync::mpsc::Receiver<DirectQueued>,
-) -> io::Result<()> {
-    let mut jobs = Vec::with_capacity(8);
-    jobs.push(first);
-    while jobs.len() < 8 && jobs.last().is_some_and(DirectQueued::one_way) {
-        let Ok(next) = queue.try_recv() else { break };
-        jobs.push(next);
-    }
-    let extra = jobs.len() - 1;
-    let one_way_prefix = jobs.iter().take_while(|j| j.one_way()).count();
-
-    enum BatchEntry {
-        Skipped { job: DirectQueued, error: Error },
-        Eligible(DirectQueued),
-        Trailing(DirectQueued),
-    }
-
-    let mut entries = Vec::with_capacity(jobs.len());
-    let mut written = 0usize;
-    let mut write_err: Option<io::Error> = None;
-    {
-        // Hold `conn.submit` across the per-job final eligibility check and
-        // the single non-blocking `try_write_vectored`, matching
-        // `drain_direct_frame`. Never hold the lock across `.await`,
-        // `writable()`, or callback delivery.
-        let submit = conn.submit.lock();
-        let mut parts = Vec::with_capacity(one_way_prefix * 2);
-        for (idx, job) in jobs.into_iter().enumerate() {
-            if idx >= one_way_prefix {
-                entries.push(BatchEntry::Trailing(job));
-                continue;
-            }
-            if job.written == 0
-                && let Err(reject_err) = check_one_way_send_eligible(&submit, &job)
-            {
-                entries.push(BatchEntry::Skipped {
-                    job,
-                    error: reject_err,
-                });
-                continue;
-            }
-            entries.push(BatchEntry::Eligible(job));
-        }
-        for entry in &entries {
-            if let BatchEntry::Eligible(job) = entry {
-                let head = job.head.as_slice();
-                if job.written < head.len() {
-                    parts.push(io::IoSlice::new(&head[job.written..]));
-                }
-                let body = &job.payload.as_slice()[job.written.saturating_sub(head.len())..];
-                if !body.is_empty() {
-                    parts.push(io::IoSlice::new(body));
-                }
-            }
-        }
-        if !parts.is_empty() {
-            match output.try_write_vectored(&parts) {
-                Ok(0) => write_err = Some(io::ErrorKind::WriteZero.into()),
-                Ok(n) => written = n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => write_err = Some(e),
-            }
-        }
-    }
-    if let Some(err) = write_err {
-        return Err(err);
-    }
-
-    for entry in entries {
-        match entry {
-            BatchEntry::Skipped { mut job, error } => {
-                if let QueuedOp::OneWay(committer) = &mut job.op {
-                    committer.commit_error(error);
-                }
-                drop(job);
-                conn.finish_queued_write();
-            }
-            BatchEntry::Eligible(mut job) => {
-                let n = written.min(job.total_len() - job.written);
-                written -= n;
-                job.written += n;
-                if job.written < job.total_len() {
-                    drain_direct_frame(conn, output, job).await?;
-                } else {
-                    if let QueuedOp::OneWay(committer) = &mut job.op {
-                        committer.commit_sent();
-                    }
-                    drop(job);
-                }
-                conn.finish_queued_write();
-            }
-            BatchEntry::Trailing(job) => {
-                drain_direct_frame(conn, output, job).await?;
-                conn.finish_queued_write();
-            }
-        }
-    }
-    debug_assert_eq!(written, 0);
-    conn.outstanding.fetch_sub(extra, Ordering::Release);
-    Ok(())
-}
-
 enum PreWriteAction {
     Proceed,
     DropSilent,
@@ -398,14 +298,12 @@ fn check_zero_byte_before_write(submit: &mut DirectSubmit, job: &DirectQueued) -
             let op_id = *op_id;
             let now = submit.mono_now();
             let local_expired = job.deadline.is_some_and(|d| d.is_expired() != Some(false));
-            match submit.core.check_queued_request_before_write(
-                op_id,
-                job.generation,
-                now,
-                local_expired,
-            ) {
+            match submit
+                .core
+                .check_queued_request_before_write(op_id, now, local_expired)
+            {
                 DirectQueuedWriteCheck::DropNotPending => PreWriteAction::DropSilent,
-                DirectQueuedWriteCheck::ExpireBeforeWrite { e2e_effect, .. } => {
+                DirectQueuedWriteCheck::ExpireBeforeWrite { e2e_effect } => {
                     if let Some(call) = submit.pending_deliveries.remove(&op_id) {
                         if let Some(client) = submit.client.upgrade() {
                             client.remove_direct_deadline(call.deadline, op_id);
@@ -426,13 +324,6 @@ fn check_zero_byte_before_write(submit: &mut DirectSubmit, job: &DirectQueued) -
             Ok(()) => PreWriteAction::Proceed,
             Err(err) => PreWriteAction::FailOneWay(err),
         },
-        QueuedOp::ReplyAck(op_id) => {
-            if submit.core.is_ack_pending(*op_id, job.generation) {
-                PreWriteAction::Proceed
-            } else {
-                PreWriteAction::DropSilent
-            }
-        }
         QueuedOp::None => {
             if job.one_way() && check_one_way_send_eligible(submit, job).is_err() {
                 PreWriteAction::DropSilent
@@ -509,14 +400,8 @@ pub(super) async fn drain_direct_frame(
                 Ok(n) => {
                     written += n;
                     if written >= total {
-                        match &job.op {
-                            QueuedOp::Request(op_id) => {
-                                submit.core.mark_call_sent(*op_id, job.generation);
-                            }
-                            QueuedOp::ReplyAck(op_id) => {
-                                submit.core.mark_ack_sent(*op_id, job.generation);
-                            }
-                            QueuedOp::OneWay(_) | QueuedOp::None => {}
+                        if let QueuedOp::Request(op_id) = &job.op {
+                            submit.core.mark_call_sent(*op_id);
                         }
                         Attempt::Done
                     } else {

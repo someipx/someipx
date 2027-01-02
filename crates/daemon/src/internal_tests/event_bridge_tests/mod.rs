@@ -30,4 +30,3 @@ mod mixed_transport_loss;
 mod mixed_transport_pending_writes;
 mod mixed_transport_takeover;
 mod resubscribe_isolation;
-mod takeover_rotation;

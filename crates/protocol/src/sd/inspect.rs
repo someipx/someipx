@@ -1,12 +1,11 @@
 use super::SdMachine;
 use super::options::client_delivery;
 use super::types::{
-    DATAGRAM_REPLY_BYTES, DATAGRAM_REPLY_ENTRIES, ProviderRegistrationInfo,
-    ProviderSubscriptionDeps, REPLY_BYTES_CAPACITY, REPLY_ENTRIES_CAPACITY, RemoteService,
-    ReplyUsage, SdEvent, SdInspection, SdStatus, SdSubscriptionAttemptState,
-    StaticSubscriberBinding, SubscriptionState,
+    DATAGRAM_REPLY_BYTES, DATAGRAM_REPLY_ENTRIES, ProviderRegistrationInfo, REPLY_BYTES_CAPACITY,
+    REPLY_ENTRIES_CAPACITY, RemoteService, ReplyUsage, SdEvent, SdInspection, SdStatus,
+    SdSubscriptionAttemptState, StaticSubscriberBinding, SubscriptionState,
 };
-use crate::id::{ProviderRegistration, SdSubscriptionGeneration, ServiceKey};
+use crate::id::{ProviderRegistration, SdAttemptId, ServiceKey};
 use crate::time::{MonoDuration, MonoTime};
 use someipx_wire::protocol::ip_protocol;
 use someipx_wire::sd::OptionValue;
@@ -180,29 +179,6 @@ impl SdMachine {
             })
     }
 
-    /// Return the pure transport-readiness dependencies recorded when
-    /// `registration` was admitted, if it is still valid at `now`.
-    pub fn provider_subscription_deps(
-        &self,
-        now: MonoTime,
-        registration: ProviderRegistration,
-    ) -> Option<ProviderSubscriptionDeps> {
-        self.provided
-            .get(&registration.identity())
-            .filter(|subscription| {
-                subscription.registration == registration
-                    && subscription.valid_at(
-                        now,
-                        &self.service_udp_ready,
-                        &self.active_associations,
-                    )
-            })
-            .map(|subscription| ProviderSubscriptionDeps {
-                requires_udp_ready: subscription.requires_udp_ready,
-                required_associations: subscription.required_associations.clone(),
-            })
-    }
-
     /// Report failed Field initial delivery for exactly this still-live
     /// registration. Late failures cannot schedule work for its replacement.
     pub fn retry_initial_value(&mut self, now: MonoTime, registration: ProviderRegistration) {
@@ -232,22 +208,9 @@ impl SdMachine {
         self.events.pop_front()
     }
 
+    #[inline]
     pub fn reply_usage(&self) -> ReplyUsage {
-        let mut usage = ReplyUsage::default();
-        for pending in self.outbound.iter().filter(|packet| packet.reply) {
-            usage.packets += 1;
-            usage.entries += pending.packet.entries.len();
-            usage.bytes += someipx_wire::protocol::HEADER_BYTES
-                + 12
-                + pending.packet.entries.len() * someipx_wire::sd::ENTRY_BYTES
-                + pending
-                    .packet
-                    .options
-                    .iter()
-                    .map(|option| 3 + option.data.len())
-                    .sum::<usize>();
-        }
-        usage
+        self.reply_usage
     }
 
     pub fn status(&self) -> SdStatus {
@@ -301,10 +264,10 @@ impl SdMachine {
             .values()
             .filter(|s| !s.valid_at(now, &self.service_udp_ready, &self.active_associations))
             .count();
-        let in_flight_transmits = self
-            .outbound
-            .iter()
-            .filter(|p| p.in_flight.is_some())
+        let scheduled_finds = self
+            .finds
+            .values()
+            .filter(|state| state.schedule.is_some())
             .count();
         SdInspection {
             now,
@@ -323,11 +286,10 @@ impl SdMachine {
             provided_subscriptions,
             expired_provided_subscriptions,
             delayed_actions: self.delayed.len(),
-            scheduled_finds: self.find_schedule.len(),
+            scheduled_finds,
             queued_events: self.events.len() + self.deferred_events(),
             outbound_packets: self.outbound.len(),
-            in_flight_transmits,
-            reply_usage: self.reply_usage(),
+            reply_usage: self.reply_usage,
         }
     }
 
@@ -346,24 +308,24 @@ impl SdMachine {
     }
 
     /// Return the current protocol attempt and pre-ACK sample admission
-    /// eligibility for `(key, group, generation)`, or `None` if no live
-    /// non-closing subscription matches `generation`.
+    /// eligibility for `(key, group, subscription)`, or `None` if no live
+    /// non-closing subscription matches `subscription`.
     ///
-    /// `pre_ack_eligible` is `true` only after the current `(generation,
-    /// attempt)` has completed wire transmission and while it is actively
-    /// awaiting its ACK. It is `false` before send completion, after NACK /
-    /// InvalidAck / TTL expiry / remote loss / closing, and after confirmation.
+    /// `pre_ack_eligible` is `true` only after the current attempt has
+    /// completed wire transmission and while it is actively awaiting its ACK.
+    /// It is `false` before send completion, after NACK / InvalidAck / TTL
+    /// expiry / remote loss / closing, and after confirmation.
     pub fn subscription_attempt_state(
         &self,
         key: ServiceKey,
         group: u16,
-        generation: SdSubscriptionGeneration,
+        subscription: SdAttemptId,
     ) -> Option<SdSubscriptionAttemptState> {
-        self.wanted.get(&(key, group)).and_then(|subscription| {
-            (subscription.closing.is_none() && subscription.generation == generation).then_some(
+        self.wanted.get(&(key, group)).and_then(|wanted| {
+            (wanted.closing.is_none() && wanted.base_attempt == subscription).then_some(
                 SdSubscriptionAttemptState {
-                    attempt: subscription.attempt,
-                    pre_ack_eligible: subscription.awaiting_ack && subscription.pre_ack_eligible,
+                    attempt: wanted.attempt,
+                    pre_ack_eligible: wanted.awaiting_ack && wanted.pre_ack_eligible,
                 },
             )
         })

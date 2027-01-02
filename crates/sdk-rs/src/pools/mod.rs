@@ -239,7 +239,6 @@ pub(super) struct SdkPools {
     pub business: Arc<Callbacks>,
     pub discovery: Arc<Callbacks>,
     pub results: Arc<Callbacks>,
-    pub diagnostics: Arc<Callbacks>,
     pub subscriptions: Arc<Callbacks>,
 }
 
@@ -285,7 +284,6 @@ impl SdkPools {
             business: Callbacks::new(business_threads.clone()),
             discovery: Callbacks::new(control_threads.clone()),
             results: Callbacks::new(control_threads.clone()),
-            diagnostics: Callbacks::new(control_threads.clone()),
             subscriptions: Callbacks::new(subscription_threads.clone()),
             business_threads,
             control_threads,
@@ -323,9 +321,11 @@ impl SdkPools {
 }
 
 pub(super) type ResultHandler = Arc<dyn Fn(MethodResult) + Send + Sync>;
+pub(super) type OneShotResultHandler = Box<dyn FnOnce(MethodResult) + Send>;
 
 pub(super) enum MethodCompletion {
     Callback(ResultHandler),
+    OneShot(OneShotResultHandler),
     Awaited(tokio::sync::oneshot::Sender<AwaitedMethodResult>),
 }
 
@@ -334,16 +334,21 @@ pub(super) enum MethodCompletion {
 pub(super) struct AwaitedMethodResult {
     pub(super) result: MethodResult,
     pub(super) _reservation: CallbackReservation,
-    pub(super) _response_bytes: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) _response_bytes: Option<BudgetPermit>,
 }
 
 impl MethodCompletion {
+    #[inline]
+    pub(super) fn needs_callback_guard(&self) -> bool {
+        !matches!(self, Self::Awaited(_))
+    }
+
     pub(super) fn deliver(
         self,
         result: MethodResult,
         pool: &Callbacks,
         reservation: CallbackReservation,
-        response_bytes: Option<tokio::sync::OwnedSemaphorePermit>,
+        response_bytes: Option<BudgetPermit>,
         accepted_work: CallbackGuard,
     ) {
         match self {
@@ -357,6 +362,15 @@ impl MethodCompletion {
                         handler(result);
                     },
                 );
+            }
+            Self::OneShot(handler) => {
+                let serial =
+                    &*handler as *const (dyn FnOnce(MethodResult) + Send) as *const () as usize;
+                pool.enqueue(serial, reservation, move || {
+                    let _accepted_work = accepted_work;
+                    let _response_bytes = response_bytes;
+                    handler(result);
+                });
             }
             Self::Awaited(tx) => {
                 // No user callback to drain. Do not tie token retirement to
@@ -380,13 +394,20 @@ pub(super) struct CallbackTracker {
     changed: Condvar,
 }
 
-pub(super) struct CallbackGuard(Arc<CallbackTracker>);
+pub(super) struct CallbackGuard(Option<Arc<CallbackTracker>>);
+
+impl CallbackGuard {
+    #[inline]
+    pub(super) fn noop() -> Self {
+        Self(None)
+    }
+}
 
 impl CallbackTracker {
     #[inline]
     pub(super) fn acquire(self: &Arc<Self>) -> CallbackGuard {
         self.count.fetch_add(1, Ordering::Relaxed);
-        CallbackGuard(self.clone())
+        CallbackGuard(Some(self.clone()))
     }
 
     pub(super) fn wait(&self, end: Instant) -> Result<(), Error> {
@@ -419,11 +440,14 @@ impl CallbackTracker {
 impl Drop for CallbackGuard {
     #[inline]
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let Some(tracker) = &self.0 else {
+            return;
+        };
+        if tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
             std::sync::atomic::fence(Ordering::SeqCst);
-            if self.0.waiters.load(Ordering::Relaxed) != 0 {
-                let _guard = self.0.wait_lock.lock();
-                self.0.changed.notify_all();
+            if tracker.waiters.load(Ordering::Relaxed) != 0 {
+                let _guard = tracker.wait_lock.lock();
+                tracker.changed.notify_all();
             }
         }
     }

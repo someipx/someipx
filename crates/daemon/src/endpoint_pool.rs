@@ -1,11 +1,11 @@
 //! Retained socket preparation: failed configuration leaves the old pool intact.
-use crate::host::{HostMonitor, NetworkSnapshot};
+use crate::host::{HostMonitor, NetworkGeneration, NetworkSnapshot};
 use parking_lot::Mutex;
 use someipx_config::{
     EffectiveConfig, SocketBufferSizes, SocketBuffers, SocketQos, SocketTuning, Transport,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::{SocketAddr, TcpListener, UdpSocket},
     sync::{
@@ -58,15 +58,27 @@ impl Endpoint {
             .zip(someipx_platform::interface_index(interface).ok())
             .is_some_and(|(bound, expected)| bound == expected)
     }
-    fn duplicate(&self) -> io::Result<Self> {
-        match self {
-            Self::Udp(s) => Ok(Self::Udp(s.try_clone()?)),
-            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
-            Self::Discovery(socket) => socket
-                .try_clone()
-                .map(Self::Discovery)
-                .map_err(transport_error),
-        }
+}
+
+/// Lock-free validity token for one prepared local endpoint epoch.
+/// Flipped atomically when the owning `EndpointPool` retires/replaces the
+/// endpoint or when its underlying network observation changes.
+#[derive(Clone, Debug)]
+pub struct EndpointHandle {
+    epoch: u64,
+    live: Arc<AtomicBool>,
+    network: NetworkGeneration,
+}
+
+impl EndpointHandle {
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.live.load(Ordering::Acquire) && self.network.is_live()
     }
 }
 
@@ -75,28 +87,34 @@ struct Prepared {
     tuning: SocketTuning,
     interface: String,
     address: std::net::IpAddr,
-    network_generation: u64,
+    network: NetworkGeneration,
     epoch: u64,
+    live: Arc<AtomicBool>,
 }
-impl Prepared {
-    fn duplicate(&self) -> io::Result<Self> {
-        Ok(Self {
-            endpoint: self.endpoint.duplicate()?,
-            tuning: self.tuning,
-            interface: self.interface.clone(),
-            address: self.address,
-            network_generation: self.network_generation,
-            epoch: self.epoch,
-        })
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
     }
-    fn current(&self, host: &HostMonitor) -> bool {
-        host.network_generation(&self.interface, self.address) == Some(self.network_generation)
+}
+
+impl Prepared {
+    #[inline]
+    fn current(&self) -> bool {
+        self.live.load(Ordering::Acquire) && self.network.is_live()
+    }
+    fn handle(&self) -> EndpointHandle {
+        EndpointHandle {
+            epoch: self.epoch,
+            live: Arc::clone(&self.live),
+            network: self.network.clone(),
+        }
     }
     fn matches_network(&self, snapshot: &NetworkSnapshot, domain: &someipx_config::Domain) -> bool {
         self.interface == domain.interface
             && self.address == domain.address
             && snapshot.generation(&domain.interface, domain.address)
-                == Some(self.network_generation)
+                == Some(self.network.generation())
     }
     #[cfg(target_os = "macos")]
     fn matches_interface(&self, address: SocketAddr, interface: &str) -> bool {
@@ -165,6 +183,16 @@ impl EndpointPool {
     }
 
     pub fn generation(&self, addr: SocketAddr, udp: bool, secure: bool) -> Option<u64> {
+        self.endpoint_handle(addr, udp, secure)
+            .map(|handle| handle.epoch)
+    }
+
+    pub fn endpoint_handle(
+        &self,
+        addr: SocketAddr,
+        udp: bool,
+        secure: bool,
+    ) -> Option<EndpointHandle> {
         let kind = match (udp, secure) {
             (true, false) => Kind::Udp,
             (true, true) => Kind::Dtls,
@@ -174,12 +202,16 @@ impl EndpointPool {
         self.sockets
             .lock()
             .get(&(addr, kind))
-            .filter(|entry| entry.current(&self.host))
-            .map(|entry| entry.epoch)
+            .filter(|entry| entry.current())
+            .map(Prepared::handle)
     }
 
     pub(crate) fn binding_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    pub(crate) fn binding_revision(&self) -> u64 {
+        *self.changes.borrow()
     }
 
     pub(crate) fn notify_binding_change(&self) {
@@ -396,7 +428,7 @@ impl EndpointPool {
                     .map_err(|e| profile_err(name, "tls_client_context", e))?;
             let tls_server = identity
                 .as_ref()
-                .map(|id| someipx_platform::security::tls_acceptor(id, client_auth))
+                .map(|id| someipx_platform::security_material::tls_acceptor(id, client_auth))
                 .transpose()
                 .map_err(|e| profile_err(name, "tls_server_context", e))?;
             #[cfg(unix)]
@@ -555,7 +587,6 @@ impl EndpointPool {
                 }),
             );
         }
-        let mut next = Pool::new();
         let mut desired = BTreeMap::new();
         let mut discovery_groups = BTreeMap::new();
         let mut identities = BTreeMap::new();
@@ -676,37 +707,10 @@ impl EndpointPool {
                 );
             }
         }
-        // Network changes are not configuration transactions. Withdraw known
-        // offline endpoints even if another domain cannot be rebound yet.
-        if refreshing {
-            self.sockets.lock().retain(|key, endpoint| {
-                if !desired.contains_key(key) || !online[domains[key]] {
-                    return false;
-                }
-                if !endpoint.matches_network(snapshot, &config.domains[domains[key]]) {
-                    return false;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    endpoint.matches_interface(key.0, &config.domains[domains[key]].interface)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = endpoint;
-                    true
-                }
-            });
-        }
-        let current: Pool = self
-            .sockets
-            .lock()
-            .iter()
-            .map(|(k, v)| Ok((*k, v.duplicate()?)))
-            .collect::<io::Result<_>>()?;
+        // Pure in-memory validation before touching or binding any descriptors:
+        // a transport cannot silently alias plaintext, secure, or discovery sockets.
         let mut endpoint_kinds = BTreeMap::new();
-        let mut failures = Vec::new();
-        for ((addr, kind), multicast) in desired {
-            // A transport cannot silently alias plaintext, secure, or discovery sockets.
+        for &(addr, kind) in desired.keys() {
             let datagram = matches!(
                 kind,
                 Kind::Udp | Kind::Dtls | Kind::Discovery | Kind::StaticReceiver
@@ -714,37 +718,88 @@ impl EndpointPool {
             if endpoint_kinds.insert((addr, datagram), kind).is_some() {
                 return Err(invalid("incompatible endpoint kinds share address"));
             }
-            if !online[domains[&(addr, kind)]] {
-                continue;
-            }
-            let domain = &config.domains[domains[&(addr, kind)]];
-            let interface = &domain.interface;
-            let buffers = kind.buffers(domain.socket_buffers);
-            let qos = if kind == Kind::Discovery {
-                domain.qos.discovery()
-            } else {
-                qos_map.get(&(addr, kind)).copied().unwrap_or_default()
-            };
-            let tuning = SocketTuning::new(buffers, qos)
-                .with_tcp_keepalive(if matches!(kind, Kind::Tcp | Kind::Tls) {
-                    domain.tcp_keepalive
+        }
+        // Network changes are not configuration transactions. Withdraw known
+        // offline endpoints even if another domain cannot be rebound yet.
+        let mut removed_during_refresh = false;
+        if refreshing {
+            let mut sockets = self.sockets.lock();
+            sockets.retain(|key, endpoint| {
+                let keep = desired.contains_key(key)
+                    && online[domains[key]]
+                    && endpoint.matches_network(snapshot, &config.domains[domains[key]])
+                    && {
+                        #[cfg(target_os = "macos")]
+                        {
+                            endpoint
+                                .matches_interface(key.0, &config.domains[domains[key]].interface)
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            true
+                        }
+                    };
+                if !keep {
+                    endpoint.live.store(false, Ordering::Release);
+                    removed_during_refresh = true;
+                }
+                keep
+            });
+        }
+
+        // Inspect existing sockets in place (zero `dup()` syscalls for unchanged
+        // endpoints) and collect only new or group-changed entries to bind.
+        enum BindAction<'a> {
+            Fresh {
+                addr: SocketAddr,
+                kind: Kind,
+                multicast: bool,
+                domain: &'a someipx_config::Domain,
+                tuning: SocketTuning,
+            },
+            DiscoveryGroup {
+                addr: SocketAddr,
+                domain: &'a someipx_config::Domain,
+                tuning: SocketTuning,
+                source: someipx_transport::datagram::DatagramSocket,
+                group: Option<std::net::IpAddr>,
+            },
+        }
+        let mut keep_keys: BTreeSet<(SocketAddr, Kind)> = BTreeSet::new();
+        let mut to_bind: Vec<BindAction<'_>> = Vec::new();
+        {
+            let sockets = self.sockets.lock();
+            for ((addr, kind), multicast) in desired {
+                if !online[domains[&(addr, kind)]] {
+                    continue;
+                }
+                let domain = &config.domains[domains[&(addr, kind)]];
+                let buffers = kind.buffers(domain.socket_buffers);
+                let qos = if kind == Kind::Discovery {
+                    domain.qos.discovery()
                 } else {
-                    Default::default()
-                })
-                .with_multicast_ttl(
-                    if matches!(kind, Kind::Udp | Kind::Dtls | Kind::Discovery) {
-                        domain.multicast_ttl
+                    qos_map.get(&(addr, kind)).copied().unwrap_or_default()
+                };
+                let tuning = SocketTuning::new(buffers, qos)
+                    .with_tcp_keepalive(if matches!(kind, Kind::Tcp | Kind::Tls) {
+                        domain.tcp_keepalive
                     } else {
-                        None
-                    },
-                );
-            let existing = current
-                .get(&(addr, kind))
-                .filter(|entry| entry.matches_network(snapshot, domain));
-            #[cfg(target_os = "macos")]
-            let existing = existing.filter(|endpoint| endpoint.matches_interface(addr, interface));
-            let bind = || -> io::Result<Endpoint> {
-                let endpoint = if let Some(existing) = existing {
+                        Default::default()
+                    })
+                    .with_multicast_ttl(
+                        if matches!(kind, Kind::Udp | Kind::Dtls | Kind::Discovery) {
+                            domain.multicast_ttl
+                        } else {
+                            None
+                        },
+                    );
+                let existing = sockets
+                    .get(&(addr, kind))
+                    .filter(|entry| entry.matches_network(snapshot, domain));
+                #[cfg(target_os = "macos")]
+                let existing =
+                    existing.filter(|endpoint| endpoint.matches_interface(addr, &domain.interface));
+                if let Some(existing) = existing {
                     // Cloned descriptors share kernel options. Never modify a
                     // published socket while validating a new configuration.
                     if existing.tuning != tuning {
@@ -755,42 +810,65 @@ impl EndpointPool {
                     if let Endpoint::Discovery(socket) = &existing.endpoint
                         && socket.group() != discovery_groups.get(&addr).copied()
                     {
-                        Endpoint::Discovery(
-                            socket
-                                .with_group(discovery_groups.get(&addr).copied(), tuning.qos)
-                                .map_err(transport_error)?,
-                        )
+                        to_bind.push(BindAction::DiscoveryGroup {
+                            addr,
+                            domain,
+                            tuning,
+                            source: socket.try_clone().map_err(transport_error)?,
+                            group: discovery_groups.get(&addr).copied(),
+                        });
                     } else {
-                        existing.endpoint.duplicate()?
+                        keep_keys.insert((addr, kind));
                     }
                 } else {
-                    match kind {
-                        Kind::Tcp | Kind::Tls => Endpoint::Tcp(someipx_platform::bind_domain_tcp(
-                            addr, interface, tuning,
-                        )?),
-                        Kind::Udp => Endpoint::Udp(someipx_platform::bind_domain_udp(
-                            addr, interface, tuning,
-                        )?),
-                        Kind::StaticReceiver if multicast => {
+                    to_bind.push(BindAction::Fresh {
+                        addr,
+                        kind,
+                        multicast,
+                        domain,
+                        tuning,
+                    });
+                }
+            }
+        }
+
+        // Bind only new or changed sockets outside the pool lock. If any bind
+        // fails, dropping `newly_bound` rolls back automatically.
+        let mut newly_bound = Pool::new();
+        let mut failures = Vec::new();
+        for action in to_bind {
+            let (addr, kind, domain, tuning, bind_res) = match action {
+                BindAction::DiscoveryGroup {
+                    addr,
+                    domain,
+                    tuning,
+                    source,
+                    group,
+                } => {
+                    let res = source
+                        .with_group(group, tuning.qos)
+                        .map(Endpoint::Discovery)
+                        .map_err(transport_error);
+                    (addr, Kind::Discovery, domain, tuning, res)
+                }
+                BindAction::Fresh {
+                    addr,
+                    kind,
+                    multicast,
+                    domain,
+                    tuning,
+                } => {
+                    let interface = &domain.interface;
+                    let res = match kind {
+                        Kind::Tcp | Kind::Tls => {
+                            someipx_platform::bind_domain_tcp(addr, interface, tuning)
+                                .map(Endpoint::Tcp)
+                        }
+                        Kind::Udp => someipx_platform::bind_domain_udp(addr, interface, tuning)
+                            .map(Endpoint::Udp),
+                        Kind::StaticReceiver if multicast => (|| -> io::Result<Endpoint> {
                             let socket =
                                 someipx_platform::bind_multicast_udp(addr, interface, tuning)?;
-                            let domain = config
-                                .remote_services
-                                .values()
-                                .find(|r| {
-                                    r.static_subscription.as_ref().is_some_and(|s| {
-                                        config.domains.get(&r.domain).is_some_and(|d| {
-                                            someipx_platform::scope_socket_addr(
-                                                s.local_endpoint,
-                                                &d.interface,
-                                            )
-                                            .ok()
-                                                == Some(addr)
-                                        })
-                                    })
-                                })
-                                .and_then(|r| config.domains.get(&r.domain))
-                                .ok_or_else(|| invalid("static multicast domain missing"))?;
                             someipx_platform::join_multicast_group(
                                 &socket,
                                 addr.ip(),
@@ -799,41 +877,43 @@ impl EndpointPool {
                                     &domain.interface,
                                 )?,
                             )?;
-                            Endpoint::Udp(socket)
+                            Ok(Endpoint::Udp(socket))
+                        })(),
+                        Kind::Discovery => (|| -> io::Result<Endpoint> {
+                            Ok(Endpoint::Discovery(
+                                someipx_transport::datagram::DatagramSocket::prepare(
+                                    addr,
+                                    discovery_groups.get(&addr).copied(),
+                                    someipx_platform::interface_index(interface)?,
+                                    tuning.qos,
+                                    tuning.multicast_ttl,
+                                )
+                                .map_err(transport_error)?,
+                            ))
+                        })(),
+                        Kind::StaticReceiver => {
+                            someipx_platform::bind_reusable_udp(addr, interface, tuning)
+                                .map(Endpoint::Udp)
                         }
-                        Kind::Discovery => Endpoint::Discovery(
-                            someipx_transport::datagram::DatagramSocket::prepare(
-                                addr,
-                                discovery_groups.get(&addr).copied(),
-                                someipx_platform::interface_index(interface)?,
-                                tuning.qos,
-                                tuning.multicast_ttl,
-                            )
-                            .map_err(transport_error)?,
-                        ),
-                        Kind::StaticReceiver => Endpoint::Udp(someipx_platform::bind_reusable_udp(
-                            addr, interface, tuning,
-                        )?),
                         Kind::Dtls => {
                             #[cfg(unix)]
                             {
-                                Endpoint::Udp(someipx_platform::bind_reusable_udp(
-                                    addr, interface, tuning,
-                                )?)
+                                someipx_platform::bind_reusable_udp(addr, interface, tuning)
+                                    .map(Endpoint::Udp)
                             }
                             #[cfg(not(unix))]
                             {
-                                return Err(io::Error::new(
+                                Err(io::Error::new(
                                     io::ErrorKind::Unsupported,
                                     "DTLS listener unavailable on this platform",
-                                ));
+                                ))
                             }
                         }
-                    }
-                };
-                Ok(endpoint)
+                    };
+                    (addr, kind, domain, tuning, res)
+                }
             };
-            let endpoint = match bind() {
+            let endpoint = match bind_res {
                 Ok(endpoint) => endpoint,
                 Err(error)
                     if error.kind() == io::ErrorKind::AddrNotAvailable
@@ -859,22 +939,16 @@ impl EndpointPool {
                     ));
                 }
             };
-            let existing = existing.filter(|entry| match &entry.endpoint {
-                Endpoint::Discovery(socket) => {
-                    socket.group() == discovery_groups.get(&addr).copied()
-                }
-                _ => true,
-            });
-            let epoch = match existing {
-                Some(entry) => entry.epoch,
-                None => self
-                    .next_epoch
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                        next.checked_add(1)
-                    })
-                    .map_err(|_| io::Error::other("endpoint generation exhausted"))?,
-            };
-            next.insert(
+            let epoch = self
+                .next_epoch
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                    next.checked_add(1)
+                })
+                .map_err(|_| io::Error::other("endpoint generation exhausted"))?;
+            let network = snapshot
+                .handle(&domain.interface, domain.address)
+                .ok_or_else(|| invalid("endpoint network is offline"))?;
+            newly_bound.insert(
                 (addr, kind),
                 Prepared {
                     endpoint,
@@ -882,18 +956,23 @@ impl EndpointPool {
                     epoch,
                     interface: domain.interface.clone(),
                     address: domain.address,
-                    network_generation: snapshot
-                        .generation(&domain.interface, domain.address)
-                        .ok_or_else(|| invalid("endpoint network is offline"))?,
+                    network,
+                    live: Arc::new(AtomicBool::new(true)),
                 },
             );
         }
+
         let mut sockets = self.sockets.lock();
-        let endpoints_changed = sockets.len() != next.len()
-            || sockets
-                .iter()
-                .any(|(key, old)| next.get(key).is_none_or(|new| new.epoch != old.epoch));
-        *sockets = next;
+        let mut endpoints_changed = removed_during_refresh || !newly_bound.is_empty();
+        sockets.retain(|key, old| {
+            let keep = keep_keys.contains(key);
+            if !keep {
+                old.live.store(false, Ordering::Release);
+                endpoints_changed = true;
+            }
+            keep
+        });
+        sockets.extend(newly_bound);
         drop(sockets);
         let profiles_changed = self.replace_profiles(profiles);
         if endpoints_changed || profiles_changed {
@@ -919,7 +998,7 @@ impl EndpointPool {
         let sockets = self.sockets.lock();
         match sockets
             .get(&(addr, Kind::Discovery))
-            .filter(|entry| entry.current(&self.host))
+            .filter(|entry| entry.current())
             .map(|entry| &entry.endpoint)
         {
             Some(Endpoint::Discovery(socket)) => socket.try_clone().map_err(transport_error),
@@ -935,7 +1014,7 @@ impl EndpointPool {
             .sockets
             .lock()
             .get(&(addr, kind))
-            .filter(|entry| entry.current(&self.host))
+            .filter(|entry| entry.current())
             .map(|entry| &entry.endpoint)
         {
             Some(Endpoint::Udp(s)) => s.try_clone(),
@@ -951,7 +1030,7 @@ impl EndpointPool {
             .sockets
             .lock()
             .get(&(addr, if secure { Kind::Tls } else { Kind::Tcp }))
-            .filter(|entry| entry.current(&self.host))
+            .filter(|entry| entry.current())
             .map(|entry| &entry.endpoint)
         {
             Some(Endpoint::Tcp(s)) => s.try_clone(),

@@ -10,7 +10,6 @@ fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_bo
     let s = svc("ecu", 0x4000, 1);
     let make_input = |m_id: u16, ff: bool| DirectProposalInput {
         issuer_boot: 1,
-        auth_gen: 1,
         platform_supports_direct: true,
         stopping: false,
         domain_offline: false,
@@ -33,94 +32,41 @@ fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_bo
             policy_allowed: true,
         }],
     };
-    let ok_recheck = DirectRecheckFacts {
-        stopping: false,
-        current_auth_gen: 1,
-        method_paused: false,
-        domain_offline: false,
-        caller_alive: true,
-        provider_alive: true,
-        local_available: true,
-        sole_provider_valid: true,
-        token_valid: true,
-        scope_valid: true,
-    };
     let t0 = MonoTime::from_micros(1_000);
     let hold = MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS);
 
-    // 1. Propose then revoke while Planned -> zero NotifyDetach emitted!
-    let p_rev = coord.propose_for_token(make_input(1, false)).plans;
-    assert_eq!(p_rev.len(), 1);
-    let (cnt, acts) = coord.revoke_scope(
-        DirectRevokeScope::Grant {
-            key: p_rev[0].key,
-            generation: p_rev[0].generation,
-        },
-        DirectDetachCode::Cancelled,
-    );
-    assert_eq!(cnt, 1);
-    assert!(
-        !acts
-            .iter()
-            .any(|a| matches!(a, DirectCoordAction::NotifyDetach { .. }))
-    );
+    // 1. Socketpair creation failure -> on_attach_delivery_failed(key, None) rolls back
+    //    without emitting NotifyDetach.
+    let fail_issued = coord
+        .propose_for_token(make_input(1, false), t0, hold)
+        .issued;
+    assert_eq!(fail_issued.len(), 1);
+    let fail_acts = coord.on_attach_delivery_failed(fail_issued[0].key, None);
     assert_eq!(
-        coord.finish_attachment(
-            p_rev[0].key,
-            p_rev[0].generation,
-            1,
-            ok_recheck,
-            DirectPairOutcome::Created,
-            t0,
-            hold,
-        ),
-        DirectFinishDecision::Aborted
-    );
-
-    // 2. Socketpair creation failure -> Aborted without NotifyDetach.
-    let p_fail = coord.propose_for_token(make_input(1, false)).plans;
-    assert_eq!(
-        coord.finish_attachment(
-            p_fail[0].key,
-            p_fail[0].generation,
-            1,
-            ok_recheck,
-            DirectPairOutcome::Failed,
-            t0,
-            hold,
-        ),
-        DirectFinishDecision::Aborted
+        fail_acts,
+        vec![DirectCoordAction::DropEndpoints {
+            key: fail_issued[0].key
+        }]
     );
     assert_eq!(coord.grant_count(), 0);
+    assert_eq!(coord.unacked_fd_count(), 0);
 
-    // 3. Active grant + duplicate/wrong-direction ACK + 5s FD hold expiry keeps grant active!
-    let p_ok = coord.propose_for_token(make_input(1, false)).plans;
-    let dec = coord.finish_attachment(
-        p_ok[0].key,
-        p_ok[0].generation,
-        1,
-        ok_recheck,
-        DirectPairOutcome::Created,
-        t0,
-        hold,
-    );
-    assert!(matches!(
-        dec,
-        DirectFinishDecision::Deliver {
-            first_role: DirectPeerRole::Provider,
-            second_role: DirectPeerRole::Caller,
-            ..
-        }
-    ));
+    // 2. Active grant + duplicate/wrong-direction ACK + 5s FD hold expiry keeps grant active!
+    let ok_issued = coord
+        .propose_for_token(make_input(1, false), t0, hold)
+        .issued;
+    assert_eq!(ok_issued.len(), 1);
+    assert_eq!(ok_issued[0].first_role, DirectPeerRole::Provider);
+    assert_eq!(ok_issued[0].second_role, DirectPeerRole::Caller);
     assert_eq!(
-        coord.handle_attach_ack(SessionId(99), p_ok[0].key, p_ok[0].generation),
+        coord.handle_attach_ack(SessionId(99), ok_issued[0].key),
         DirectAckRelease {
             release_provider_fd: false,
             release_caller_fd: false,
         }
     );
     assert_eq!(
-        coord.handle_attach_ack(SessionId(1), p_ok[0].key, p_ok[0].generation),
+        coord.handle_attach_ack(SessionId(1), ok_issued[0].key),
         DirectAckRelease {
             release_provider_fd: true,
             release_caller_fd: false,
@@ -128,7 +74,7 @@ fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_bo
     );
     // Duplicate provider ACK is a no-op; caller FD still held until 5s expiry!
     assert_eq!(
-        coord.handle_attach_ack(SessionId(1), p_ok[0].key, p_ok[0].generation),
+        coord.handle_attach_ack(SessionId(1), ok_issued[0].key),
         DirectAckRelease {
             release_provider_fd: false,
             release_caller_fd: false,
@@ -147,8 +93,7 @@ fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_bo
     assert_eq!(
         dropped,
         vec![DirectExpiredFd {
-            key: p_ok[0].key,
-            generation: p_ok[0].generation,
+            key: ok_issued[0].key,
             provider_unacked: false,
             caller_unacked: true,
         }]
@@ -160,8 +105,8 @@ fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_bo
         "FD hold expiry must NOT revoke active grant"
     );
 
-    // 4. Trace revocation (`ServiceMethodsOnly`) directly revokes Active -> removed,
-    //    emitting DropEndpoints + NotifyDetach to both peers with no Draining phase!
+    // 3. Trace revocation (`ServiceMethodsOnly`) directly revokes Active -> removed,
+    //    emitting DropEndpoints + NotifyDetach to both peers!
     let (revoked_cnt, revoke_acts) = coord.revoke_scope(
         DirectRevokeScope::ServiceMethodsOnly { service_id: 0x4000 },
         DirectDetachCode::Cancelled,
@@ -182,16 +127,20 @@ fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_bo
     );
     coord.check_invariants().unwrap();
 
-    // Part B: DirectSubmitCore exact budget (-1 / == / +1), 1:1 close vs new calls,
-    //         claimed-call termination authority (timeout, close, EOF-after-deadline),
-    //         premature ReplyAck, and DirectProviderCore hard revoke overriding peer detach!
-    let mut sub = DirectSubmitCore::new(200, 100, 50);
+    // Part B: DirectSubmitCore exact budget (-1 / == / +1), early reply before send (`PR-029`),
+    //         single-lock reply resolution (`PR-030` deadline, body rejection, invalid header),
+    //         and DirectProviderCore hard revoke overriding peer detach!
+    let mut sub = DirectSubmitCore::new(200, 100);
     let gkey = DirectGrantKey {
         issuer_boot: 1,
         grant_id: 1,
     };
+    let wrong_key = DirectGrantKey {
+        issuer_boot: 1,
+        grant_id: 999,
+    };
     assert!(sub.install_grant(
-        1,
+        gkey,
         Some(DirectCallerSlot {
             key: gkey,
             token_handle: HandleId(10),
@@ -202,180 +151,133 @@ fn direct_coordinator_lifecycle_budget_boundaries_revocation_and_field_setter_bo
     ));
     // Exact budget contrast: 100 (<=200 OK), 200 (==200 OK), 300 (>200 Err)!
     assert!(
-        sub.admit_call(1, gkey, 1, MonoTime::from_micros(5_000), false)
+        sub.admit_call(1, gkey, MonoTime::from_micros(5_000), false)
             .is_ok()
     );
     assert!(
-        sub.admit_call(2, gkey, 1, MonoTime::from_micros(5_000), false)
+        sub.admit_call(2, gkey, MonoTime::from_micros(5_000), false)
             .is_ok()
     );
     assert_eq!(sub.pending_bytes(), 200);
     assert!(
-        sub.admit_call(3, gkey, 1, MonoTime::from_micros(5_000), false)
+        sub.admit_call(3, gkey, MonoTime::from_micros(5_000), false)
             .is_err()
     );
-    assert!(sub.mark_call_sent(1, 1));
-    assert!(sub.mark_call_sent(2, 1));
 
-    // Wrong generation rejects after E2E prepare, falls back before E2E prepare.
+    // Early reply before mark_call_sent leaves waiter intact (`PR-029`).
     assert_eq!(
-        sub.check_caller_route(999, gkey, 1, false),
+        sub.resolve_reply(
+            1,
+            message_type::RESPONSE,
+            return_code::OK,
+            false,
+            MonoTime::from_micros(1_000),
+        ),
+        DirectReplyDecision::Early
+    );
+    assert_eq!(sub.pending_bytes(), 200);
+
+    assert!(sub.mark_call_sent(1));
+    assert!(sub.mark_call_sent(2));
+
+    // Wrong grant key rejects after E2E prepare, falls back before E2E prepare.
+    assert_eq!(
+        sub.check_caller_route(wrong_key, 1, false),
         DirectRouteDecision::FallbackCentralized
     );
     assert_eq!(
-        sub.check_caller_route(999, gkey, 1, true),
+        sub.check_caller_route(wrong_key, 1, true),
         DirectRouteDecision::RejectClosedAfterE2e
     );
 
     assert_eq!(
-        sub.claim_reply_waiter(1, 1),
-        DirectClaimDecision::Claimed { key: gkey }
-    );
-    assert_eq!(
-        sub.complete_claimed_reply(
-            1,
+        sub.resolve_reply(
             1,
             message_type::RESPONSE,
             return_code::OK,
             true,
             MonoTime::from_micros(1_000),
         ),
-        DirectClaimedReplyDecision::BodyRejected {
-            ack: DirectAckStatus::ResourceExhausted,
-        }
+        DirectReplyDecision::BodyRejected
     );
     assert_eq!(
-        sub.abort_claimed_reply(1, 1, MonoTime::from_micros(1_000)),
-        None
-    );
-
-    assert_eq!(
-        sub.claim_reply_waiter(1, 2),
-        DirectClaimDecision::Claimed { key: gkey }
-    );
-    assert_eq!(
-        sub.complete_claimed_reply(
-            1,
+        sub.resolve_reply(
             2,
             message_type::ERROR,
             return_code::OK,
             false,
             MonoTime::from_micros(1_000),
         ),
-        DirectClaimedReplyDecision::InvalidHeader {
-            ack: DirectAckStatus::Rejected,
-        }
-    );
-    assert_eq!(
-        sub.abort_claimed_reply(1, 2, MonoTime::from_micros(1_000)),
-        None
+        DirectReplyDecision::InvalidHeader
     );
     assert_eq!(sub.pending_bytes(), 0);
 
-    // Claimed-call termination authority:
-    // (a) Timeout while claimed terminates immediately and subsequent body gets AlreadyTerminated.
+    // Deadline expiry (`now >= deadline`) wins over late reply and steps E2E once.
     assert!(
-        sub.admit_call(10, gkey, 1, MonoTime::from_micros(5_000), true)
+        sub.admit_call(10, gkey, MonoTime::from_micros(5_000), true)
             .is_ok()
     );
-    assert!(sub.mark_call_sent(10, 1));
+    assert!(sub.mark_call_sent(10));
     assert_eq!(
-        sub.claim_reply_waiter(1, 10),
-        DirectClaimDecision::Claimed { key: gkey }
+        sub.resolve_reply(
+            10,
+            message_type::RESPONSE,
+            return_code::OK,
+            false,
+            MonoTime::from_micros(5_000),
+        ),
+        DirectReplyDecision::Expired {
+            e2e_effect: E2eTimeoutEffect::StepNoNewDataOnce,
+        }
     );
     assert_eq!(
-        sub.expire_call(10, MonoTime::from_micros(5_000)),
-        Some((1, E2eTimeoutEffect::StepNoNewDataOnce))
-    );
-    assert_eq!(
-        sub.complete_claimed_reply(
-            1,
+        sub.resolve_reply(
             10,
             message_type::RESPONSE,
             return_code::OK,
             false,
             MonoTime::from_micros(5_500),
         ),
-        DirectClaimedReplyDecision::AlreadyTerminated {
-            ack: DirectAckStatus::StaleHandle,
-        }
-    );
-    assert_eq!(
-        sub.abort_claimed_reply(1, 10, MonoTime::from_micros(5_500)),
-        None
+        DirectReplyDecision::Missing
     );
 
-    // (b) Mid-body EOF after deadline normalizes to Timeout (stepping E2E once).
+    // Hard revocation (`fail_all`) terminates pending calls and subsequent reply gets Missing.
     assert!(
-        sub.admit_call(11, gkey, 1, MonoTime::from_micros(6_000), true)
+        sub.admit_call(12, gkey, MonoTime::from_micros(9_000), false)
             .is_ok()
     );
-    assert!(sub.mark_call_sent(11, 1));
-    assert_eq!(
-        sub.claim_reply_waiter(1, 11),
-        DirectClaimDecision::Claimed { key: gkey }
-    );
-    assert_eq!(
-        sub.abort_claimed_reply(1, 11, MonoTime::from_micros(6_100)),
-        Some((TerminalKind::Timeout, E2eTimeoutEffect::StepNoNewDataOnce))
-    );
-
-    // (c) Premature ReplyAck before mark_ack_sent -> PrematureAck, bytes released to 0.
-    assert!(sub.admit_ack(50, 1).is_ok());
-    assert_eq!(
-        sub.on_reply_ack(1, 50, DirectAckStatus::Accepted),
-        DirectReplyAckDecision::PrematureAck
-    );
-    assert_eq!(sub.pending_bytes(), 0);
-
-    // (d) Hard revocation (`fail_all`) while claimed terminates immediately and subsequent body gets StaleHandle.
-    assert!(
-        sub.admit_call(12, gkey, 1, MonoTime::from_micros(9_000), false)
-            .is_ok()
-    );
-    assert!(sub.mark_call_sent(12, 1));
-    assert_eq!(
-        sub.claim_reply_waiter(1, 12),
-        DirectClaimDecision::Claimed { key: gkey }
-    );
-    let (drained_key, detached_calls, _) = sub.fail_all();
-    assert_eq!(drained_key, Some((1, gkey)));
+    assert!(sub.mark_call_sent(12));
+    let (drained_key, detached_calls) = sub.fail_all();
+    assert_eq!(drained_key, Some(gkey));
     assert_eq!(detached_calls, vec![12]);
     assert_eq!(
-        sub.complete_claimed_reply(
-            1,
+        sub.resolve_reply(
             12,
             message_type::RESPONSE,
             return_code::OK,
             false,
             MonoTime::from_micros(6_200),
         ),
-        DirectClaimedReplyDecision::AlreadyTerminated {
-            ack: DirectAckStatus::StaleHandle,
-        }
-    );
-    assert_eq!(
-        sub.abort_claimed_reply(1, 12, MonoTime::from_micros(6_200)),
-        None
+        DirectReplyDecision::Missing
     );
     assert_eq!(sub.pending_bytes(), 0);
 
     // Provider peer-detach vs hard authority revoke overriding FF drain.
     let mut prov = DirectProviderCore::new();
-    prov.install_slot(1, gkey, BTreeSet::from([1, 2]));
-    assert!(prov.close_peer_detached(1));
+    prov.install_slot(gkey, BTreeSet::from([1, 2]));
+    assert!(prov.close_peer_detached());
     assert_eq!(
-        prov.admit_request(1, 10, 2, true, Some(false), false, true),
+        prov.admit_request(10, 2, true, Some(false), false, true),
         DirectProviderAdmit::Admit { key: gkey }
     );
     assert_eq!(
-        prov.final_admit(1, gkey, 10, 2, true, false, true, true),
+        prov.final_admit(gkey, 10, 2, true, false, true, true),
         DirectProviderFinalAdmit::Execute
     );
     // Hard authority revoke immediately blocks even queued FF execution!
     let _ = prov.fail_all(false);
     assert_eq!(
-        prov.final_admit(1, gkey, 10, 2, true, false, false, true),
+        prov.final_admit(gkey, 10, 2, true, false, false, true),
         DirectProviderFinalAdmit::DropSilent
     );
 

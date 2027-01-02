@@ -4,7 +4,7 @@ impl SimWorld {
     pub(super) fn new(
         boot: u64,
         contracts: SimContracts,
-        registry_quota_bytes: usize,
+        max_registrations: usize,
         calls_quota_bytes: usize,
         quota_chunk_bytes: usize,
     ) -> Self {
@@ -15,7 +15,7 @@ impl SimWorld {
             boot,
             RuntimeConfig {
                 worker_count: 4,
-                registry_quota_bytes,
+                max_registrations,
                 calls_quota_bytes,
                 quota_chunk_bytes,
                 clock: Some(clock.instant_adapter(base)),
@@ -60,10 +60,7 @@ impl SimWorld {
             ),
             resources: BTreeMap::from([
                 ("active_sessions".into(), snap.active_sessions as u64),
-                (
-                    "registry_used".into(),
-                    snap.registry_quota.total_shard_used_bytes as u64,
-                ),
+                ("registrations_used".into(), snap.registrations_used as u64),
                 (
                     "calls_used".into(),
                     snap.calls_quota.total_shard_used_bytes as u64,
@@ -93,7 +90,7 @@ impl SimWorld {
         id: u64,
         command: Command,
     ) {
-        let attachments = runtime.handle(
+        runtime.handle(
             session,
             Request {
                 id,
@@ -101,10 +98,6 @@ impl SimWorld {
                 command,
             },
         );
-        for plan in attachments {
-            let pair = plan.socket_pair();
-            runtime.finish_direct_attachment(plan, pair);
-        }
     }
 
     pub(super) fn drain_all_receivers(&mut self) {
@@ -262,18 +255,14 @@ impl SimWorld {
             snap.orphan_in_flight_ops, 0,
             "[{context}] mismatch between SessionRecord.admission.in_flight_ops and DomainShard.calls: {snap:?}"
         );
+        let total_resources: usize = snap.shards.iter().map(|s| s.resource_count).sum();
         assert_eq!(
-            snap.registry_quota.total_shard_used_bytes,
-            snap.registry_quota.exact_live_charged_bytes,
-            "[{context}] registry quota used bytes diverged from live resource reservations: {snap:?}"
-        );
-        assert_eq!(
-            snap.registry_quota.global_leased_bytes, snap.registry_quota.total_shard_reserved_bytes,
-            "[{context}] global registry ShardedQuota leased diverged from shard reservations: {snap:?}"
+            snap.registrations_used, total_resources,
+            "[{context}] global registrations_used diverged from shard resource counts: {snap:?}"
         );
         assert!(
-            snap.registry_quota.global_leased_bytes <= snap.registry_quota.limit_bytes,
-            "[{context}] registry ShardedQuota exceeded ceiling: {snap:?}"
+            snap.registrations_used <= snap.registrations_limit,
+            "[{context}] registrations_used exceeded ceiling: {snap:?}"
         );
 
         assert_eq!(
@@ -290,19 +279,6 @@ impl SimWorld {
         );
 
         for shard in &snap.shards {
-            assert_eq!(
-                shard.registry_used_bytes, shard.exact_resource_charged_bytes,
-                "[{context}] shard {} registry_lease.used mismatch",
-                shard.shard_id
-            );
-            assert!(shard.registry_used_bytes <= shard.registry_reserved_bytes);
-            if shard.registry_used_bytes == 0 {
-                assert_eq!(
-                    shard.registry_reserved_bytes, 0,
-                    "[{context}] shard {} retained reserved registry chunk with 0 used bytes",
-                    shard.shard_id
-                );
-            }
             assert_eq!(
                 shard.calls_used_bytes, shard.exact_call_charged_bytes,
                 "[{context}] shard {} calls_lease.used mismatch",

@@ -1,25 +1,57 @@
-//! Direct-IPC proposal evaluation and two-phase socketpair attachment completion.
+//! Direct-IPC proposal evaluation and inline 1-step socketpair attachment.
 
 use super::{
-    DirectAttachment, DirectGrantEndpoints, DirectPair, from_proto_grant_key,
-    peer_ref_and_identity, to_proto_grant_key, to_proto_resource_ref,
+    DirectGrantEndpoints, from_proto_grant_key, peer_ref_and_identity, to_proto_resource_ref,
 };
 use crate::global::{AppRole, GlobalState, SessionRecord};
-use crate::registry::to_proto_service;
+use crate::registry::{as_service_ref, to_proto_service};
 use crate::shard::DomainShard;
 use crate::{DirectGrantContext, DirectMember};
 use someipx_config::valid_method_id;
 use someipx_ipc::{
-    ControlResourceRef, DirectGrant, DirectPeerRef, DirectRole, Event, ServerMessage, ServiceKey,
+    ControlResourceRef, DirectGrant, DirectPeerRef, DirectRole, Event, GrantKey, ServerMessage,
+    ServiceKey,
 };
 use someipx_protocol::direct::{
-    DIRECT_ATTACH_FD_HOLD_MICROS, DirectCandidate, DirectFinishDecision, DirectGrantMember,
-    DirectPairOutcome, DirectPeerRole, DirectProposalInput, DirectRecheckFacts, DirectResourceRef,
+    DIRECT_ATTACH_FD_HOLD_MICROS, DirectCandidate, DirectGrantMember, DirectIssuedGrant,
+    DirectPeerRole, DirectProposalInput, DirectResourceRef,
 };
 use someipx_protocol::id::{DomainServiceKey, HandleId, ServiceIncarnation, SessionId};
-use someipx_protocol::service::RegistrationKind;
 use someipx_protocol::time::MonoDuration;
-use std::{collections::HashSet, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    io,
+    sync::{Arc, atomic::Ordering},
+};
+
+#[cfg(unix)]
+fn create_direct_socket_pair(
+    key: GrantKey,
+    service: &ServiceKey,
+) -> io::Result<(
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+)> {
+    let pair = std::os::unix::net::UnixStream::pair()?;
+    for fd in [&pair.0, &pair.1] {
+        fd.set_nonblocking(true)?;
+        if let Err(e) = someipx_ipc::tune_data_socket(fd) {
+            static TUNE_RATE: someipx_observability::RateLimiter =
+                someipx_observability::RateLimiter::protocol();
+            if let Some(suppressed) = TUNE_RATE.check() {
+                log::warn!(
+                    target: "runtime.direct",
+                    "boot={} event=socket_buffer_tune_failed grant={} {} error={e}{}",
+                    key.issuer_boot,
+                    key.grant_id,
+                    crate::file_diagnostics::FmtService(service),
+                    someipx_observability::Suppressed(suppressed)
+                );
+            }
+        }
+    }
+    Ok(pair)
+}
 
 impl DomainShard {
     pub(crate) fn has_other_local_service_owner(
@@ -28,7 +60,7 @@ impl DomainShard {
         service: &ServiceKey,
     ) -> bool {
         self.registry
-            .has_other_local_service_owner(SessionId(provider_id), &to_proto_service(service))
+            .has_other_local_service_owner(SessionId(provider_id), as_service_ref(service))
     }
 
     pub(super) fn is_sole_local_provider(
@@ -61,7 +93,6 @@ impl DomainShard {
         &mut self,
         global: &GlobalState,
         service: &ServiceKey,
-        out: &mut Vec<DirectAttachment>,
     ) {
         if !cfg!(unix) || global.is_stopping() {
             return;
@@ -85,7 +116,7 @@ impl DomainShard {
                 {
                     return None;
                 }
-                let meta = self.handle_meta.get(&token_handle.raw())?;
+                let meta = self.registry.meta(token_handle)?;
                 if !meta.owner.is_alive_relaxed() {
                     return None;
                 }
@@ -93,7 +124,7 @@ impl DomainShard {
             })
             .collect();
         for (caller, token_handle) in tokens {
-            self.maybe_propose_direct_for_token(global, &caller, token_handle, service, minor, out);
+            self.maybe_propose_direct_for_token(global, &caller, token_handle, service, minor);
         }
     }
 
@@ -109,7 +140,7 @@ impl DomainShard {
             .local_provide_handles(proto_svc)
             .into_iter()
             .filter_map(|(_, h)| {
-                let meta = self.handle_meta.get(&h.raw())?;
+                let meta = self.registry.meta(h)?;
                 Some((Arc::clone(&meta.owner), h.raw()))
             })
             .collect();
@@ -140,47 +171,36 @@ impl DomainShard {
         token_handle: u64,
         method_paused: bool,
     ) -> Vec<DirectGrantMember> {
-        let provider_id = provider.id();
+        let provider_sid = SessionId(provider.id());
         let mut raw_members: Vec<DirectGrantMember> = Vec::new();
         if !method_paused {
-            for r in self.registry.registrations().values() {
-                if let RegistrationKind::Method { service: s, method } = &r.kind
-                    && r.owner == SessionId(provider_id)
-                    && s == proto_svc
-                    && self.is_ordinary_method(caller, provider, service, *method)
-                {
-                    let ff = matches!(self.method_mode(provider, service, *method), Ok(true));
+            for method in self
+                .registry
+                .provider_methods_for_service(provider_sid, proto_svc)
+            {
+                if self.is_ordinary_method(caller, provider, service, method) {
+                    let ff = matches!(self.method_mode(provider, service, method), Ok(true));
                     raw_members.push(DirectGrantMember::Method {
-                        id: *method,
+                        id: method,
                         fire_and_forget: ff,
                     });
                 }
             }
         }
-        for (&handle, &parent) in self.registry.access_children() {
-            if parent != HandleId(token_handle) || !self.scoped_subscription_available(handle.raw())
-            {
+        for (handle, events) in self.registry.token_subscriptions(
+            SessionId(caller.id()),
+            HandleId(token_handle),
+            proto_svc,
+        ) {
+            if !self.scoped_subscription_available(handle.raw()) {
                 continue;
             }
-            let Some(RegistrationKind::Subscribe {
-                service: s, events, ..
-            }) = self.registry.registration(handle).map(|r| &r.kind)
-            else {
-                continue;
-            };
-            if s != proto_svc {
-                continue;
-            }
-            for &id in events {
-                let provider_owns_event = self.registry.registrations().values().any(|r| {
-                    r.owner == SessionId(provider_id)
-                        && matches!(
-                            &r.kind,
-                            RegistrationKind::Event { service: k, event }
-                            if k == proto_svc && *event == id
-                        )
-                });
-                if provider_owns_event {
+            for id in events {
+                if self
+                    .registry
+                    .registered_event_owner(proto_svc, id)
+                    .is_some_and(|(_, owner)| owner == provider_sid)
+                {
                     raw_members.push(DirectGrantMember::Event {
                         id,
                         subscription: handle,
@@ -205,13 +225,12 @@ impl DomainShard {
         minor: u32,
         proto_token_ref: DirectResourceRef,
         raw_members: Vec<DirectGrantMember>,
-    ) -> (u64, Vec<DirectCandidate>) {
+    ) -> Vec<DirectCandidate> {
+        let auth_changed = self.cached_auth_gen() != global.authorizer_gen.load(Ordering::Acquire);
         let policy = self.current_authorizer(global);
-        let auth_gen = self.cached_auth_gen();
         // Group raw members by subscription (`None` = token methods, `Some(sub)` = subscription events)
-        // so unchanged scopes already covered under the current `auth_gen` skip re-invoking the authorizer.
-        let mut grouped: std::collections::BTreeMap<Option<HandleId>, Vec<DirectGrantMember>> =
-            std::collections::BTreeMap::new();
+        // so unchanged scopes already covered under the current authorizer skip re-invoking the authorizer.
+        let mut grouped: BTreeMap<Option<HandleId>, Vec<DirectGrantMember>> = BTreeMap::new();
         for member in raw_members {
             grouped
                 .entry(member.subscription())
@@ -220,14 +239,13 @@ impl DomainShard {
         }
         let mut candidates = Vec::new();
         for (sub, group_members) in grouped {
-            let expected_ids: std::collections::BTreeSet<u16> =
-                group_members.iter().map(|m| m.member_id()).collect();
-            let already_covered = self.direct.iter().any(|(_, g)| {
-                g.token_resource == proto_token_ref
-                    && g.auth_gen == auth_gen
-                    && g.scope.subscription() == sub
-                    && g.scope.members() == &expected_ids
-            });
+            let expected_ids: BTreeSet<u16> = group_members.iter().map(|m| m.member_id()).collect();
+            let already_covered = !auth_changed
+                && self.direct.iter().any(|(_, g)| {
+                    g.token_resource == proto_token_ref
+                        && g.scope.subscription() == sub
+                        && g.scope.members() == &expected_ids
+                });
             if already_covered {
                 for member in group_members {
                     candidates.push(DirectCandidate {
@@ -293,13 +311,14 @@ impl DomainShard {
                 });
             }
         }
-        (auth_gen, candidates)
+        candidates
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_planned_direct_attachments(
+    fn attach_issued_direct_grants(
         &mut self,
-        plans: Vec<someipx_protocol::direct::DirectGrantPlan>,
+        global: &GlobalState,
+        issued: Vec<DirectIssuedGrant>,
         shard_idx: usize,
         caller: &Arc<SessionRecord>,
         provider: &Arc<SessionRecord>,
@@ -309,36 +328,71 @@ impl DomainShard {
         minor: u32,
         provider_resource: ControlResourceRef,
         token_resource: ControlResourceRef,
-        out: &mut Vec<DirectAttachment>,
     ) {
-        for plan in plans {
-            let ipc_key = from_proto_grant_key(plan.key);
+        for grant_item in issued {
+            let proto_key = grant_item.key;
+            let ipc_key = from_proto_grant_key(proto_key);
+
+            #[cfg(unix)]
+            let (provider_fd, caller_fd) = match create_direct_socket_pair(ipc_key, service) {
+                Ok((left, right)) => (Some(Arc::new(left.into())), Some(Arc::new(right.into()))),
+                Err(error) => {
+                    static PAIR_ERR_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = PAIR_ERR_RATE.check() {
+                        log::warn!(
+                            target: "runtime.direct",
+                            "boot={} event=socketpair_failed grant={} {} caller={} provider={} kind={:?} error={error}{}",
+                            global.boot,
+                            ipc_key.grant_id,
+                            crate::file_diagnostics::FmtService(service),
+                            caller.id(),
+                            provider.id(),
+                            error.kind(),
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
+                    let actions = self.direct.on_attach_delivery_failed(proto_key, None);
+                    self.execute_direct_actions(global, actions, "socketpair creation failed");
+                    continue;
+                }
+            };
+            #[cfg(not(unix))]
+            let (provider_fd, caller_fd): (
+                Option<someipx_ipc::DirectEndpoint>,
+                Option<someipx_ipc::DirectEndpoint>,
+            ) = {
+                let actions = self.direct.on_attach_delivery_failed(proto_key, None);
+                self.execute_direct_actions(global, actions, "direct local sockets require Unix");
+                continue;
+            };
+
             self.direct_endpoints.insert(
-                plan.key,
+                proto_key,
                 DirectGrantEndpoints {
                     caller: Arc::clone(caller),
                     provider: Arc::clone(provider),
                     service: service.clone(),
                     #[cfg(unix)]
-                    provider_fd: None,
+                    provider_fd: provider_fd.clone(),
                     #[cfg(unix)]
-                    caller_fd: None,
+                    caller_fd: caller_fd.clone(),
                 },
             );
-            let methods: Vec<u16> = plan.scope.members().iter().copied().collect();
-            let fire_and_forget: Vec<u16> = plan
+
+            let methods: Vec<u16> = grant_item.scope.members().iter().copied().collect();
+            let fire_and_forget: Vec<u16> = grant_item
                 .scope
                 .fire_and_forget()
                 .map(|s| s.iter().copied().collect())
                 .unwrap_or_default();
-            let grant = Box::new(DirectGrant {
+            let provider_grant = Box::new(DirectGrant {
                 key: ipc_key,
-                generation: plan.generation,
                 role: DirectRole::Provider,
                 service: service.clone(),
                 minor,
                 methods,
-                subscription: plan.scope.subscription().map(HandleId::raw),
+                subscription: grant_item.scope.subscription().map(HandleId::raw),
                 fire_and_forget,
                 provider_resource,
                 token_resource,
@@ -347,16 +401,70 @@ impl DomainShard {
             let caller_grant = Box::new(DirectGrant {
                 role: DirectRole::Caller,
                 peer: provider_peer.clone(),
-                ..(*grant).clone()
+                ..(*provider_grant).clone()
             });
-            out.push(DirectAttachment {
-                shard_id: shard_idx,
-                auth_gen: plan.auth_gen,
-                provider: Arc::clone(provider),
-                caller: Arc::clone(caller),
-                grant,
-                caller_grant,
-            });
+
+            global.flight_recorder.record(
+                "direct",
+                "grant_issued",
+                Some(&service.domain),
+                Some(service.service_id),
+                Some(service.instance_id),
+                format!(
+                    "grant={} caller={} provider={}",
+                    ipc_key.grant_id,
+                    caller.id(),
+                    provider.id()
+                ),
+            );
+            log::debug!(
+                target: "runtime.direct",
+                "boot={} event=grant_issued grant={} {} caller={} provider={}",
+                global.boot,
+                ipc_key.grant_id,
+                crate::file_diagnostics::FmtService(service),
+                caller.id(),
+                provider.id()
+            );
+
+            let mut provider_pkg = Some((Arc::clone(provider), provider_grant, provider_fd));
+            let mut caller_pkg = Some((Arc::clone(caller), caller_grant, caller_fd));
+            let mut delivered_first: Option<SessionId> = None;
+            for (idx, role) in [grant_item.first_role, grant_item.second_role]
+                .into_iter()
+                .enumerate()
+            {
+                let (app, g, endpoint) = match role {
+                    DirectPeerRole::Provider => provider_pkg.take().unwrap(),
+                    DirectPeerRole::Caller => caller_pkg.take().unwrap(),
+                };
+                let service_desc = g.service.clone();
+                let event = Event::DirectAttach { grant: g, endpoint };
+                if let Err(e) = global.try_send_to(shard_idx, &app, ServerMessage::Event(event)) {
+                    static ATTACH_SEND_RATE: someipx_observability::RateLimiter =
+                        someipx_observability::RateLimiter::protocol();
+                    if let Some(suppressed) = ATTACH_SEND_RATE.check() {
+                        log::warn!(
+                            target: "runtime.direct",
+                            "boot={} event=attach_delivery_failed grant={} {} app={} error={:?}{}",
+                            global.boot,
+                            ipc_key.grant_id,
+                            crate::file_diagnostics::FmtService(&service_desc),
+                            app.id(),
+                            e.code,
+                            someipx_observability::Suppressed(suppressed)
+                        );
+                    }
+                    let actions = self
+                        .direct
+                        .on_attach_delivery_failed(proto_key, delivered_first);
+                    self.execute_direct_actions(global, actions, &e.message);
+                    break;
+                }
+                if idx == 0 {
+                    delivered_first = Some(SessionId(app.id()));
+                }
+            }
         }
     }
 
@@ -367,7 +475,6 @@ impl DomainShard {
         token_handle: u64,
         service: &ServiceKey,
         minor: u32,
-        out: &mut Vec<DirectAttachment>,
     ) {
         if !cfg!(unix) || global.is_stopping() || self.domain_effectively_offline(&service.domain) {
             return;
@@ -409,7 +516,7 @@ impl DomainShard {
             method_paused,
         );
         let proto_token_ref = to_proto_resource_ref(token_resource);
-        let (auth_gen, candidates) = self.authorize_direct_candidates(
+        let candidates = self.authorize_direct_candidates(
             global,
             caller,
             &caller_identity,
@@ -420,30 +527,36 @@ impl DomainShard {
             proto_token_ref,
             raw_members,
         );
-        let outcome = self.direct.propose_for_token(DirectProposalInput {
-            issuer_boot: global.boot,
-            auth_gen,
-            platform_supports_direct: cfg!(unix),
-            stopping: global.is_stopping(),
-            domain_offline: self.domain_effectively_offline(&service.domain),
-            local_available: self.registry.local_available(&proto_svc),
-            method_paused,
-            caller: SessionId(caller.id()),
-            provider: SessionId(provider.id()),
-            caller_is_local_alive: caller.role == AppRole::Local && caller.is_alive_relaxed(),
-            provider_is_sole_local_alive: self.is_sole_local_provider(&provider, service),
-            both_have_peer_identity: true,
-            service: proto_svc,
-            minor,
-            token_resource: proto_token_ref,
-            provider_resource: to_proto_resource_ref(provider_resource),
-            candidates,
-        });
+        let now = global.mono_now();
+        let fd_hold = MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS);
+        let outcome = self.direct.propose_for_token(
+            DirectProposalInput {
+                issuer_boot: global.boot,
+                platform_supports_direct: cfg!(unix),
+                stopping: global.is_stopping(),
+                domain_offline: self.domain_effectively_offline(&service.domain),
+                local_available: self.registry.local_available(&proto_svc),
+                method_paused,
+                caller: SessionId(caller.id()),
+                provider: SessionId(provider.id()),
+                caller_is_local_alive: caller.role == AppRole::Local && caller.is_alive_relaxed(),
+                provider_is_sole_local_alive: self.is_sole_local_provider(&provider, service),
+                both_have_peer_identity: true,
+                service: proto_svc.clone(),
+                minor,
+                token_resource: proto_token_ref,
+                provider_resource: to_proto_resource_ref(provider_resource),
+                candidates,
+            },
+            now,
+            fd_hold,
+        );
         if !outcome.revocations.is_empty() {
             self.execute_direct_actions(global, outcome.revocations, "direct grant scope updated");
         }
-        self.push_planned_direct_attachments(
-            outcome.plans,
+        self.attach_issued_direct_grants(
+            global,
+            outcome.issued,
             shard_idx,
             caller,
             &provider,
@@ -453,225 +566,7 @@ impl DomainShard {
             minor,
             provider_resource,
             token_resource,
-            out,
         );
-    }
-
-    fn build_direct_recheck_facts(
-        &self,
-        global: &GlobalState,
-        grant: &DirectGrant,
-        caller: &SessionRecord,
-        provider: &SessionRecord,
-        proto_svc: &DomainServiceKey,
-    ) -> DirectRecheckFacts {
-        let token_valid = self
-            .registry
-            .access_token(HandleId(grant.token_resource.handle))
-            .is_some_and(|t| {
-                !t.invalidated && t.owner == SessionId(caller.id()) && t.service == *proto_svc
-            });
-        let scope_valid = !grant.methods.is_empty()
-            && match grant.subscription {
-                Some(sub) => {
-                    self.scoped_subscription_available(sub)
-                        && grant.methods.iter().all(|event_id| {
-                            self.registry.registrations().values().any(|r| {
-                                r.owner == SessionId(provider.id())
-                                    && matches!(
-                                        &r.kind,
-                                        RegistrationKind::Event { service: k, event }
-                                        if k == proto_svc && event == event_id
-                                    )
-                            })
-                        })
-                }
-                None => grant.methods.iter().all(|method_id| {
-                    self.registry.registrations().values().any(|r| {
-                        r.owner == SessionId(provider.id())
-                            && matches!(
-                                &r.kind,
-                                RegistrationKind::Method { service: k, method }
-                                if k == proto_svc && method == method_id
-                            )
-                    })
-                }),
-            };
-        DirectRecheckFacts {
-            stopping: global.is_stopping(),
-            current_auth_gen: global
-                .authorizer_gen
-                .load(std::sync::atomic::Ordering::Acquire),
-            method_paused: global.is_direct_method_paused(grant.service.service_id),
-            domain_offline: self.domain_effectively_offline(&grant.service.domain),
-            caller_alive: caller.is_alive(),
-            provider_alive: provider.is_alive(),
-            local_available: self.registry.local_available(proto_svc),
-            sole_provider_valid: self.is_sole_local_provider(provider, &grant.service),
-            token_valid,
-            scope_valid,
-        }
-    }
-
-    fn log_aborted_direct_attachment(
-        global: &GlobalState,
-        grant: &DirectGrant,
-        caller: &SessionRecord,
-        provider: &SessionRecord,
-        pair: io::Result<DirectPair>,
-    ) {
-        if let Err(error) = pair {
-            static PAIR_ERR_RATE: someipx_observability::RateLimiter =
-                someipx_observability::RateLimiter::protocol();
-            if let Some(suppressed) = PAIR_ERR_RATE.check() {
-                log::warn!(
-                    target: "runtime.direct",
-                    "boot={} event=socketpair_failed grant={} gen={} {} caller={} provider={} kind={:?} error={error}{}",
-                    global.boot,
-                    grant.key.grant_id,
-                    grant.generation,
-                    crate::file_diagnostics::FmtService(&grant.service),
-                    caller.id(),
-                    provider.id(),
-                    error.kind(),
-                    someipx_observability::Suppressed(suppressed)
-                );
-            }
-        }
-    }
-
-    pub(crate) fn finish_direct_attachment(
-        &mut self,
-        global: &GlobalState,
-        plan: DirectAttachment,
-        pair: io::Result<DirectPair>,
-    ) {
-        let DirectAttachment {
-            shard_id,
-            auth_gen,
-            provider,
-            caller,
-            grant,
-            caller_grant,
-        } = plan;
-        let ipc_key = grant.key;
-        let proto_key = to_proto_grant_key(ipc_key);
-        let generation = grant.generation;
-        let proto_svc = to_proto_service(&grant.service);
-        let recheck =
-            self.build_direct_recheck_facts(global, &grant, &caller, &provider, &proto_svc);
-        let pair_outcome = match &pair {
-            Ok(_) => DirectPairOutcome::Created,
-            Err(_) => DirectPairOutcome::Failed,
-        };
-
-        let now = global.mono_now();
-        let fd_hold = MonoDuration::from_micros(DIRECT_ATTACH_FD_HOLD_MICROS);
-        let decision = self.direct.finish_attachment(
-            proto_key,
-            generation,
-            auth_gen,
-            recheck,
-            pair_outcome,
-            now,
-            fd_hold,
-        );
-
-        let (first_role, second_role) = match decision {
-            DirectFinishDecision::Aborted => {
-                self.direct_endpoints.remove(&proto_key);
-                Self::log_aborted_direct_attachment(global, &grant, &caller, &provider, pair);
-                return;
-            }
-            DirectFinishDecision::Deliver {
-                first_role,
-                second_role,
-                ..
-            } => (first_role, second_role),
-        };
-
-        #[cfg(unix)]
-        let (provider_fd, caller_fd) = {
-            let Ok((left, right)) = pair else {
-                unreachable!("protocol coordinator requires Created pair before delivery");
-            };
-            (Some(Arc::new(left.into())), Some(Arc::new(right.into())))
-        };
-        #[cfg(not(unix))]
-        let (provider_fd, caller_fd): (
-            Option<someipx_ipc::DirectEndpoint>,
-            Option<someipx_ipc::DirectEndpoint>,
-        ) = {
-            let _ = pair;
-            (None, None)
-        };
-
-        #[cfg(unix)]
-        if let Some(ep) = self.direct_endpoints.get_mut(&proto_key) {
-            ep.provider_fd = provider_fd.clone();
-            ep.caller_fd = caller_fd.clone();
-        }
-
-        global.flight_recorder.record(
-            "direct",
-            "grant_issued",
-            Some(&grant.service.domain),
-            Some(grant.service.service_id),
-            Some(grant.service.instance_id),
-            format!(
-                "grant={} gen={} caller={} provider={}",
-                ipc_key.grant_id,
-                generation,
-                caller.id(),
-                provider.id()
-            ),
-        );
-        log::debug!(
-            target: "runtime.direct",
-            "boot={} event=grant_issued grant={} gen={} {} caller={} provider={}",
-            global.boot,
-            ipc_key.grant_id,
-            generation,
-            crate::file_diagnostics::FmtService(&grant.service),
-            caller.id(),
-            provider.id()
-        );
-
-        let mut provider_pkg = Some((provider, grant, provider_fd));
-        let mut caller_pkg = Some((caller, caller_grant, caller_fd));
-        let mut delivered_first: Option<SessionId> = None;
-        for (idx, role) in [first_role, second_role].into_iter().enumerate() {
-            let (app, g, endpoint) = match role {
-                DirectPeerRole::Provider => provider_pkg.take().unwrap(),
-                DirectPeerRole::Caller => caller_pkg.take().unwrap(),
-            };
-            let service_desc = g.service.clone();
-            let event = Event::DirectAttach { grant: g, endpoint };
-            if let Err(e) = global.try_send_to(shard_id, &app, ServerMessage::Event(event)) {
-                static ATTACH_SEND_RATE: someipx_observability::RateLimiter =
-                    someipx_observability::RateLimiter::protocol();
-                if let Some(suppressed) = ATTACH_SEND_RATE.check() {
-                    log::warn!(
-                        target: "runtime.direct",
-                        "boot={} event=attach_delivery_failed grant={} gen={} {} app={} error={:?}{}",
-                        global.boot,
-                        ipc_key.grant_id,
-                        generation,
-                        crate::file_diagnostics::FmtService(&service_desc),
-                        app.id(),
-                        e.code,
-                        someipx_observability::Suppressed(suppressed)
-                    );
-                }
-                let actions =
-                    self.direct
-                        .on_attach_delivery_failed(proto_key, generation, delivered_first);
-                self.execute_direct_actions(global, actions, &e.message);
-                break;
-            }
-            if idx == 0 {
-                delivered_first = Some(SessionId(app.id()));
-            }
-        }
+        self.sync_direct_event_fanout_for_service(global, &proto_svc);
     }
 }

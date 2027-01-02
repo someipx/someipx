@@ -1,6 +1,6 @@
 //! Receive storage belongs to one physical connection. A payload can outlive
 //! that connection or leave the reader thread, so recycle only on last drop.
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use someipx_wire::{ByteBudget, ByteBudgetRejection, Reservation};
 use std::{
     io,
@@ -83,16 +83,28 @@ impl ReceiveBuffers {
             if let Some(index) = pool.buffers.iter().position(|buf| buf.len() == size) {
                 data = pool.buffers.swap_remove(index);
                 pool.bytes = pool.bytes.saturating_sub(data.capacity());
+                data.clear();
             }
         }
-        if data.is_empty() {
+        if data.capacity() < size {
             data.try_reserve_exact(size).map_err(|_| {
                 io::Error::new(io::ErrorKind::OutOfMemory, "IPC receive allocation")
             })?;
-            data.resize(size, 0);
         }
-        // A cancelled or truncated read never publishes a partially overwritten frame.
-        reader.read_exact(&mut data).await?;
+        // Read directly into uninitialized spare capacity without zero-filling;
+        // limit each call to the exact remaining frame length so excess Vec
+        // capacity never consumes bytes from a following frame. A cancelled or
+        // truncated read drops `data` without publishing or recycling it.
+        while data.len() < size {
+            let remaining = size - data.len();
+            let mut limited = (&mut data).limit(remaining);
+            if reader.read_buf(&mut limited).await? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "IPC receive EOF",
+                ));
+            }
+        }
         Ok(Ok(Bytes::from_owner(Body {
             data,
             _reservation: reservation,
@@ -298,5 +310,52 @@ mod tests {
         assert_eq!(slice.as_ref(), &[7u8; 10]);
         drop(slice);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_buf_handles_zero_chunked_and_back_to_back_without_overread() {
+        use tokio::io::AsyncWriteExt;
+
+        let pool = ReceiveBuffers::new(32 * 1024);
+
+        // Zero-length frame allocates nothing and leaves the stream untouched.
+        let mut stream = &b"next"[..];
+        let empty = pool.read(&mut stream, 0).await.unwrap().unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(stream, b"next");
+        drop(empty);
+
+        // Back-to-back reads with non-power-of-two size and reused spare buffer
+        // must never consume bytes belonging to the following frame.
+        let size = 1500;
+        let mut wire = Vec::with_capacity(size * 2);
+        wire.extend(std::iter::repeat_n(0xAAu8, size));
+        wire.extend(std::iter::repeat_n(0xBBu8, size));
+        let mut cursor = wire.as_slice();
+
+        let first = pool.read(&mut cursor, size).await.unwrap().unwrap();
+        let first_ptr = first.as_ptr();
+        assert_eq!(first.as_ref(), &vec![0xAAu8; size][..]);
+        assert_eq!(cursor.len(), size);
+        drop(first);
+
+        let second = pool.read(&mut cursor, size).await.unwrap().unwrap();
+        assert_eq!(second.as_ptr(), first_ptr);
+        assert_eq!(second.as_ref(), &vec![0xBBu8; size][..]);
+        assert!(cursor.is_empty());
+        drop(second);
+
+        // Chunked multi-poll read across a tiny duplex pipe fills exact length.
+        let (mut tx, mut rx) = tokio::io::duplex(37);
+        let expected: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+        let send_buf = expected.clone();
+        let writer = tokio::spawn(async move {
+            tx.write_all(&send_buf).await.unwrap();
+        });
+        let got = pool.read(&mut rx, expected.len()).await.unwrap().unwrap();
+        writer.await.unwrap();
+        assert_eq!(got.as_ref(), expected.as_slice());
+        drop(got);
+        assert_eq!(pool.used(), 0);
     }
 }

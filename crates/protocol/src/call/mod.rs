@@ -12,7 +12,7 @@ mod slot;
 pub use admission::{AdmitOpDecision, CancelRecordDecision, InFlightCallOp, SessionCallAdmission};
 pub use centralized::{
     CentralizedCallRecord, CentralizedCallTable, CentralizedCleanupScope, CentralizedReplyCheck,
-    CentralizedTermination,
+    CentralizedTermination, CompleteReplyOutcome,
 };
 pub use sdk_wait::{
     SdkCompletionDecision, SdkDeadlinePoll, SdkReplyInput, SdkWaitKind, SdkWaitTable,

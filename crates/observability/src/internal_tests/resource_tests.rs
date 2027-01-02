@@ -44,9 +44,9 @@ fn emit_rejection_to(
     logger: &Logger,
     kind: ResourceKind,
     reason: ResourceReason,
-    now: Instant,
+    now_ms: u64,
 ) -> bool {
-    let Some(suppressed) = tracker.gate_rejection(kind, reason, now) else {
+    let Some(suppressed) = tracker.gate_rejection(kind, reason, now_ms) else {
         return false;
     };
     logger.emit_priority(
@@ -87,7 +87,7 @@ fn first_rejection_rate_limit_and_recovery_emit_on_priority_channel() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let logger = Logger::new(Config::default(), Box::new(Capture(lines.clone()))).unwrap();
     let tracker = RejectionTracker::new();
-    let t0 = Instant::now();
+    let t0 = 1_000u64;
 
     assert!(!tracker.has_active());
     assert!(emit_rejection_to(
@@ -104,7 +104,7 @@ fn first_rejection_rate_limit_and_recovery_emit_on_priority_channel() {
             &logger,
             ResourceKind::DirectLaneBytes,
             ResourceReason::BytesExhausted,
-            t0 + Duration::from_millis(i * 5),
+            t0 + i * 5,
         ));
     }
     assert!(emit_rejection_to(
@@ -112,14 +112,14 @@ fn first_rejection_rate_limit_and_recovery_emit_on_priority_channel() {
         &logger,
         ResourceKind::DirectLaneBytes,
         ResourceReason::BytesExhausted,
-        t0 + Duration::from_secs(1),
+        t0 + 1_000,
     ));
     assert!(!emit_rejection_to(
         &tracker,
         &logger,
         ResourceKind::DirectLaneBytes,
         ResourceReason::BytesExhausted,
-        t0 + Duration::from_millis(1200),
+        t0 + 1_200,
     ));
     assert!(emit_recovery_to(
         &tracker,
@@ -152,7 +152,7 @@ fn first_rejection_rate_limit_and_recovery_emit_on_priority_channel() {
 #[test]
 fn independent_reasons_on_same_resource_do_not_mask_each_other() {
     let tracker = RejectionTracker::new();
-    let t0 = Instant::now();
+    let t0 = 1_000u64;
     assert!(
         tracker
             .gate_rejection(
@@ -221,7 +221,7 @@ fn priority_channel_survives_normal_log_flood() {
         &logger,
         ResourceKind::CallbackIncomingSlots,
         ResourceReason::ItemsExhausted,
-        Instant::now(),
+        crate::record::monotonic_ms(),
     ));
     release_tx.send(()).unwrap();
     logger.flush(Duration::from_secs(2));
@@ -232,4 +232,44 @@ fn priority_channel_survives_normal_log_flood() {
             .any(|l| l.contains("resource_rejected resource=callback_incoming_slots")),
         "{captured:?}"
     );
+}
+
+#[test]
+fn kind_rejection_tracker_is_compact_and_tracks_independent_reasons() {
+    assert_eq!(std::mem::size_of::<KindRejectionTracker>(), 88);
+    let tracker = KindRejectionTracker::new(ResourceKind::DaemonSessionQueue);
+    assert!(!tracker.has_active());
+
+    let t0 = 5_000u64;
+    assert_eq!(
+        tracker.gate_rejection(ResourceReason::ItemsExhausted, t0),
+        Some(0)
+    );
+    assert!(tracker.has_active());
+    for i in 1..=10 {
+        assert_eq!(
+            tracker.gate_rejection(ResourceReason::ItemsExhausted, t0 + i * 50),
+            None
+        );
+    }
+    assert_eq!(
+        tracker.gate_rejection(ResourceReason::BytesExhausted, t0 + 100),
+        Some(0)
+    );
+    assert_eq!(
+        tracker.gate_rejection(ResourceReason::ItemsExhausted, t0 + 1_000),
+        Some(10)
+    );
+    assert_eq!(
+        tracker.gate_recovery(ResourceReason::ItemsExhausted),
+        Some(0)
+    );
+    // BytesExhausted is still active.
+    assert!(tracker.has_active());
+    assert_eq!(tracker.gate_recovery(ResourceReason::ItemsExhausted), None);
+    assert_eq!(
+        tracker.gate_recovery(ResourceReason::BytesExhausted),
+        Some(0)
+    );
+    assert!(!tracker.has_active());
 }

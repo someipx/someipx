@@ -1,6 +1,8 @@
 //! Hierarchical sharded byte quota (`ShardedQuota`) and per-shard lease (`QuotaLease`).
 
-use someipx_observability::resource::{RejectionTracker, ResourceKind, ResourceReason};
+use someipx_observability::resource::{
+    KindRejectionTracker, RESOURCE_TARGET, ResourceKind, ResourceReason,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const QUOTA_CHUNK_BYTES: usize = 64 * 1024;
@@ -10,8 +12,7 @@ pub(crate) const QUOTA_CHUNK_BYTES: usize = 64 * 1024;
 /// drops below `chunk`, guaranteeing exact single-shard boundaries and zero
 /// false OOM near capacity under multi-core load.
 pub(crate) struct ShardedQuota {
-    kind: ResourceKind,
-    pub(crate) rejections: RejectionTracker,
+    pub(crate) rejections: KindRejectionTracker,
     limit: usize,
     chunk: usize,
     leased: AtomicUsize,
@@ -20,8 +21,7 @@ pub(crate) struct ShardedQuota {
 impl ShardedQuota {
     pub(crate) const fn new(kind: ResourceKind, limit: usize, chunk: usize) -> Self {
         Self {
-            kind,
-            rejections: RejectionTracker::new(),
+            rejections: KindRejectionTracker::new(kind),
             limit,
             chunk,
             leased: AtomicUsize::new(0),
@@ -31,10 +31,16 @@ impl ShardedQuota {
     #[inline]
     fn admitted(&self) {
         if self.rejections.has_active() {
-            self.rejections
-                .record_recovered(self.kind, ResourceReason::SingleItemTooLarge);
-            self.rejections
-                .record_recovered(self.kind, ResourceReason::BytesExhausted);
+            self.rejections.record_recovery(
+                ResourceReason::SingleItemTooLarge,
+                RESOURCE_TARGET,
+                format_args!(""),
+            );
+            self.rejections.record_recovery(
+                ResourceReason::BytesExhausted,
+                RESOURCE_TARGET,
+                format_args!(""),
+            );
         }
     }
 
@@ -92,8 +98,8 @@ impl QuotaLease {
         };
         let slack = self.reserved - self.used;
         global.rejections.record_rejection(
-            global.kind,
             reason,
+            RESOURCE_TARGET,
             format_args!(
                 "{detail} leased={leased} limit={} shard_used={} shard_reserved={} reusable={slack} requested={bytes} needed={}",
                 global.limit,
@@ -182,9 +188,11 @@ impl QuotaLease {
                         current.checked_sub(give_back)
                     });
             if decremented.is_ok() && global.rejections.has_active() {
-                global
-                    .rejections
-                    .record_recovered(global.kind, ResourceReason::BytesExhausted);
+                global.rejections.record_recovery(
+                    ResourceReason::BytesExhausted,
+                    RESOURCE_TARGET,
+                    format_args!(""),
+                );
             }
             debug_assert!(
                 decremented.is_ok(),

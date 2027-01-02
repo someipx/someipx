@@ -1,6 +1,6 @@
 use super::super::*;
 use super::*;
-use crate::id::{SdSubscriptionAttempt, ServiceKey};
+use crate::id::{SdAttemptId, ServiceKey};
 use someipx_wire::sd::{Entry, MAX_PAYLOAD_BYTES, OptionValue, Packet, entry_type};
 
 #[test]
@@ -242,13 +242,14 @@ fn subscription_pre_ack_eligibility_clears_on_nack_invalid_ack_and_expiry_and_is
         .unwrap();
     // Before Subscribe completes wire transmission -> NOT eligible (attempt 1).
     let st0 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
-    assert_eq!(st0.attempt, SdSubscriptionAttempt(1));
+    assert_eq!(st0.attempt, SdAttemptId(1));
     assert!(!st0.pre_ack_eligible);
-    let attempt1 = h.m.prepare_transmit(h.now).unwrap().unwrap();
-    h.m.complete_transmit(attempt1.id, TransmitOutcome::Sent, h.now)
-        .unwrap();
+    assert_eq!(
+        h.m.flush_next(h.now, |_, _| TransmitOutcome::Sent).unwrap(),
+        Some(TransmitCommit::Sent)
+    );
     let st1 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
-    assert_eq!(st1.attempt, SdSubscriptionAttempt(1));
+    assert_eq!(st1.attempt, SdAttemptId(1));
     assert!(st1.pre_ack_eligible);
 
     // 1. Peer NACK clears eligibility immediately and advances attempt.
@@ -285,25 +286,25 @@ fn subscription_pre_ack_eligibility_clears_on_nack_invalid_ack_and_expiry_and_is
     let st_o1 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
     assert!(!st_o1.pre_ack_eligible);
     assert!(st_o1.attempt > st_nack.attempt);
-    let attempt2 = h.m.prepare_transmit(h.now).unwrap().unwrap();
-    // A second Offer supersedes that attempt while it is in flight -> attempt advances again.
+    // WouldBlock keeps attempt pending and NOT pre-ACK eligible.
+    assert_eq!(
+        h.m.flush_next(h.now, |_, _| TransmitOutcome::WouldBlock)
+            .unwrap(),
+        Some(TransmitCommit::Deferred)
+    );
+    let st_wb = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
+    assert!(!st_wb.pre_ack_eligible);
+    assert_eq!(st_wb.attempt, st_o1.attempt);
+    // A second Offer supersedes that queued attempt -> attempt advances again and stays ineligible until sent.
     h.receive(offer_pkt(), p, 4, false).unwrap();
     let st_o2 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
     assert!(!st_o2.pre_ack_eligible);
     assert!(st_o2.attempt > st_o1.attempt);
-    // Late Sent completion of superseded attempt MUST NOT flip eligibility on the newer attempt!
-    h.m.complete_transmit(attempt2.id, TransmitOutcome::Sent, h.now)
-        .unwrap();
-    let st_late = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
-    assert!(
-        !st_late.pre_ack_eligible,
-        "stale send completion from superseded attempt must not open pre-ACK eligibility"
-    );
-    assert_eq!(st_late.attempt, st_o2.attempt);
     // Actual Sent completion of the newer attempt DOES open pre-ACK eligibility.
-    let attempt3 = h.m.prepare_transmit(h.now).unwrap().unwrap();
-    h.m.complete_transmit(attempt3.id, TransmitOutcome::Sent, h.now)
-        .unwrap();
+    assert_eq!(
+        h.m.flush_next(h.now, |_, _| TransmitOutcome::Sent).unwrap(),
+        Some(TransmitCommit::Sent)
+    );
     let st_sent3 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
     assert!(st_sent3.pre_ack_eligible);
     assert_eq!(st_sent3.attempt, st_o2.attempt);
@@ -340,9 +341,10 @@ fn subscription_pre_ack_eligibility_clears_on_nack_invalid_ack_and_expiry_and_is
 
     // 3. New Offer -> Subscribe sent -> short TTL=1 ACK -> Active (same attempt, eligible=false) -> TTL expire (attempt advances, eligible=false).
     h.receive(offer_pkt(), p, 6, false).unwrap();
-    let attempt4 = h.m.prepare_transmit(h.now).unwrap().unwrap();
-    h.m.complete_transmit(attempt4.id, TransmitOutcome::Sent, h.now)
-        .unwrap();
+    assert_eq!(
+        h.m.flush_next(h.now, |_, _| TransmitOutcome::Sent).unwrap(),
+        Some(TransmitCommit::Sent)
+    );
     let st_sent4 = h.m.subscription_attempt_state(k, 1, sd_gen).unwrap();
     assert!(st_sent4.pre_ack_eligible);
     h.receive(

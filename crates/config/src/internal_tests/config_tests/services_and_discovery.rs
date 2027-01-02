@@ -503,21 +503,21 @@ fn execution_partitions_keep_each_domain_and_service_on_one_worker() {
         assert!(partition.owners.is_empty());
         assert_eq!(partition.effective.revision, store.effective.revision);
         assert!(!partition.effective.domains.is_empty());
-        for (name, _) in partition.effective.domains {
+        for name in partition.effective.domains.keys() {
             assert!(found.insert(name.clone()));
             assert!(
                 partition
                     .effective
                     .services
                     .keys()
-                    .any(|key| key.domain == name)
+                    .any(|key| &key.domain == name)
             );
             assert!(
                 store
                     .partition(worker, 4)
                     .effective
                     .domains
-                    .contains_key(&name)
+                    .contains_key(name)
             );
         }
     }

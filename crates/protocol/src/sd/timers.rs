@@ -31,8 +31,7 @@ impl SdMachine {
         // Its overdue scheduling work is retained, but must not turn a blocked
         // socket into a zero-delay timer loop. Writable/readable readiness can
         // still wake the reactor; scheduling resumes as soon as space returns.
-        let send_capacity =
-            self.outbound.iter().filter(|packet| !packet.reply).count() < self.max_objects;
+        let send_capacity = self.outbound.len() - self.reply_usage.packets < self.max_objects;
         for (&key, offered) in &self.offered {
             if offered.withdrawing && !self.has_queued_stop_offer(key) {
                 return Some(now);
@@ -45,8 +44,10 @@ impl SdMachine {
             for (at, _) in &self.delayed {
                 consider(*at);
             }
-            for (at, _, _, _) in self.find_schedule.values() {
-                consider(*at);
+            for state in self.finds.values() {
+                if let Some(schedule) = state.schedule {
+                    consider(schedule.deadline);
+                }
             }
         }
         for remote in self.remote.values() {
@@ -155,19 +156,20 @@ impl SdMachine {
             let previous = &self.wanted[&(key, *group)];
             let (counter, peer) = (previous.counter, previous.peer);
             self.cancel_queued_subscription(key, *group, counter, peer);
+            let next_attempt = self.alloc_attempt_id();
             if let Some(s) = self.wanted.get_mut(&(key, *group)) {
                 s.lease = Lease::Expired;
                 s.multicast_endpoint = None;
                 s.awaiting_ack = false;
                 s.sent_once = false;
                 s.pre_ack_eligible = false;
-                s.attempt = s.attempt.next();
+                s.attempt = next_attempt;
             }
         }
         for group in groups {
-            let (state_now, generation, attempt) = {
+            let (state_now, attempt) = {
                 let wanted = &self.wanted[&(key, group)];
-                (wanted.state.clone(), wanted.generation, wanted.attempt)
+                (wanted.state.clone(), wanted.attempt)
             };
             if state_now == SubscriptionState::Recovering {
                 continue;
@@ -175,7 +177,6 @@ impl SdMachine {
             self.emit(SdEvent::Subscription {
                 key,
                 group,
-                generation,
                 attempt,
                 state: SubscriptionState::Recovering,
             })?;
@@ -202,9 +203,9 @@ impl SdMachine {
     ) -> Result<(), SdError> {
         let queries: Vec<_> = self
             .finds
-            .iter()
+            .keys()
             .copied()
-            .filter(|query| Self::offer_identity_matches(*query, key))
+            .filter(|query| Self::offer_identity_matches(query.as_tuple(), key))
             .collect();
         for query in queries {
             self.start_find(now, query, sampler)?;
@@ -279,9 +280,9 @@ impl SdMachine {
                         return Err(error);
                     }
                 }
-                Delayed::Subscribe(key, group, counter, generation, initial) => {
+                Delayed::Subscribe(key, group, counter, base_attempt, initial) => {
                     if self.wanted.get(&(key, group)).is_some_and(|s| {
-                        s.generation == generation
+                        s.base_attempt == base_attempt
                             && s.counter == counter
                             && s.awaiting_ack
                             && s.closing.is_none()
@@ -290,7 +291,7 @@ impl SdMachine {
                     {
                         self.delayed.push_back((
                             at,
-                            Delayed::Subscribe(key, group, counter, generation, initial),
+                            Delayed::Subscribe(key, group, counter, base_attempt, initial),
                         ));
                         return Err(error);
                     }
@@ -302,41 +303,50 @@ impl SdMachine {
 
     fn tick_due_finds(&mut self, now: MonoTime) -> Result<(), SdError> {
         let due: Vec<_> = self
-            .find_schedule
+            .finds
             .iter()
-            .filter(|(_, (deadline, _, _, _))| *deadline <= now)
+            .filter(|(_, state)| state.schedule.is_some_and(|s| s.deadline <= now))
             .map(|(q, _)| *q)
             .collect();
         for q in due {
             if self.find_timing.is_none()
-                || self
-                    .remote
-                    .iter()
-                    .any(|(k, r)| r.lease.valid(now) && Self::offer_identity_matches(q, *k))
+                || self.remote.iter().any(|(k, r)| {
+                    r.lease.valid(now) && Self::offer_identity_matches(q.as_tuple(), *k)
+                })
             {
-                self.find_schedule.remove(&q);
-                self.active_find_generation.remove(&q);
+                if let Some(state) = self.finds.get_mut(&q) {
+                    state.active = false;
+                    state.schedule = None;
+                }
                 continue;
             }
-            let Some(&find_gen) = self.active_find_generation.get(&q) else {
-                self.find_schedule.remove(&q);
+            let Some(schedule) = self
+                .finds
+                .get(&q)
+                .and_then(|s| s.active.then_some(s.schedule))
+                .flatten()
+            else {
+                if let Some(state) = self.finds.get_mut(&q) {
+                    state.schedule = None;
+                }
                 continue;
             };
-            let schedule = self.find_schedule[&q];
             self.queue_normal(
                 vec![Entry::service(
                     entry_type::FIND_SERVICE,
-                    q.0,
-                    q.1,
-                    q.2,
-                    q.3,
+                    q.service,
+                    q.instance,
+                    q.major,
+                    q.minor,
                     someipx_wire::sd::FIND_TTL_PLACEHOLDER,
                 )],
                 Vec::new(),
                 self.target,
             )?;
-            self.track_send(self.target, SentTimer::Find(q, find_gen, schedule));
-            self.find_schedule.remove(&q);
+            self.track_send(self.target, SentTimer::Find(q, schedule));
+            if let Some(state) = self.finds.get_mut(&q) {
+                state.schedule = None;
+            }
         }
         Ok(())
     }
@@ -397,25 +407,23 @@ impl SdMachine {
             self.record_diagnostic(diag);
         }
         for (key, group) in expired_client {
-            let (generation, attempt) = {
-                let s = &self.wanted[&(key, group)];
-                (s.generation, s.attempt)
-            };
+            let attempt = self.wanted[&(key, group)].attempt;
             self.emit(SdEvent::Subscription {
                 key,
                 group,
-                generation,
                 attempt,
                 state: SubscriptionState::Expired,
             })?;
             // The lease is already unusable. Record the reported state only
             // after queue admission, so resource pressure cannot lose expiry.
+            let next_attempt =
+                (!self.wanted[&(key, group)].awaiting_ack).then(|| self.alloc_attempt_id());
             let s = self.wanted.get_mut(&(key, group)).unwrap();
             s.state = SubscriptionState::Expired;
             s.pre_ack_eligible = false;
-            if !s.awaiting_ack {
+            if let Some(next_attempt) = next_attempt {
                 s.sent_once = false;
-                s.attempt = s.attempt.next();
+                s.attempt = next_attempt;
             }
         }
         for (key, group, initial, repeated) in retry {

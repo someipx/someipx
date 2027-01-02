@@ -1,33 +1,100 @@
 //! Provider-side event publication draining, target resolution, and field initial-value delivery.
 
-use super::transport_bridge::TransportBridge;
 use super::{api, key, notification_failure, static_subscriber_active, wire};
-use crate::async_gateway::{NotificationFailure, NotificationTarget};
+use crate::async_gateway::{NotificationParticipant, NotificationTarget};
+use crate::context::WorkerContext;
 use someipx_config::{Domain, EffectiveConfig, EffectiveProvidedService, ServiceKey, Transport};
 use someipx_ipc::ServiceKey as ApiService;
 use someipx_protocol::id::{ProviderRegistration, ServiceKey as WireService};
+use someipx_protocol::subscription::ProviderInitialTracker;
 use someipx_runtime::limits::*;
 use someipx_transport::discovery::DiscoveryDriver;
 use someipx_wire::Message;
 use someipx_wire::protocol::{message_type, return_code};
 use someipx_wire::sd::{OptionValue, option_type};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     net::SocketAddr,
     rc::Rc,
     sync::Arc,
 };
 
-pub(super) struct CachedEventTargets {
-    pub(super) config_revision: u64,
-    pub(super) subscription_revision: u64,
-    pub(super) transport: Transport,
-    pub(super) targets: Rc<[NotificationTarget]>,
+struct CachedEventTargets {
+    config_revision: u64,
+    subscription_revision: u64,
+    gateway_revision: u64,
+    policy_revision: u64,
+    transport: Transport,
+    targets: Rc<[NotificationTarget]>,
 }
 
-impl TransportBridge {
-    pub(super) fn message(
+/// Single provider-side publication owner hoisted onto [`super::Bridge`] so
+/// per-transport consumer lanes carry zero provider state.
+pub(super) struct Publisher {
+    ctx: Rc<WorkerContext>,
+    initial_tracker: ProviderInitialTracker,
+    static_subscriber_ids: BTreeMap<(ServiceKey, someipx_config::StaticSubscriber), u64>,
+    next_static_subscriber_id: u64,
+    static_validities: BTreeMap<(ServiceKey, u16, u64, u64), someipx_runtime::PublicationValidity>,
+    target_cache: HashMap<(u16, u16, u8, u16), CachedEventTargets>,
+    policy_revision: u64,
+    pending_publications: VecDeque<someipx_runtime::NetworkPublication>,
+    runtime_publications_more: bool,
+    publication_wakeup: Option<(String, Arc<tokio::sync::Notify>)>,
+}
+
+impl Publisher {
+    pub(super) fn new(ctx: Rc<WorkerContext>) -> Self {
+        Self {
+            ctx,
+            initial_tracker: ProviderInitialTracker::new(),
+            static_subscriber_ids: BTreeMap::new(),
+            next_static_subscriber_id: 1,
+            static_validities: BTreeMap::new(),
+            target_cache: HashMap::new(),
+            policy_revision: 0,
+            pending_publications: VecDeque::new(),
+            runtime_publications_more: false,
+            publication_wakeup: None,
+        }
+    }
+
+    pub(super) fn invalidate_policy(&mut self) {
+        self.policy_revision = self.policy_revision.wrapping_add(1);
+    }
+
+    pub(super) fn cancel_peer_group(&mut self, remote: WireService, group: u16, peer: SocketAddr) {
+        self.initial_tracker.cancel_peer_group(remote, group, peer);
+    }
+
+    pub(super) fn prune_dynamic_initial_retries(
+        &mut self,
+        domain: &Domain,
+        effective: &EffectiveConfig,
+        driver: Option<&DiscoveryDriver>,
+    ) {
+        let active_services: BTreeSet<WireService> = effective
+            .services
+            .keys()
+            .filter(|s| s.domain == domain.name)
+            .map(wire)
+            .collect();
+        let active_regs: BTreeSet<ProviderRegistration> = self
+            .initial_tracker
+            .pending_dynamic_keys()
+            .into_iter()
+            .filter_map(|(_, reg)| {
+                driver
+                    .is_some_and(|d| d.provider_subscription_active(reg))
+                    .then_some(reg)
+            })
+            .collect();
+        self.initial_tracker
+            .retain_dynamic(&active_services, &active_regs);
+    }
+
+    fn message(
         service: &ApiService,
         event: u16,
         wire_prefix: Option<[u8; 8]>,
@@ -53,7 +120,7 @@ impl TransportBridge {
         }
     }
 
-    pub(super) fn send_for_transport(
+    fn send_for_transport(
         &self,
         transport: &Transport,
         service: &ApiService,
@@ -62,31 +129,14 @@ impl TransportBridge {
         targets: &[NotificationTarget],
         validity: &someipx_runtime::PublicationValidity,
     ) -> io::Result<()> {
-        if matches!(transport, Transport::Tls | Transport::Dtls) {
-            self.ctx.gateway().send_secure_notification(
-                service,
-                message,
-                fixed_session,
-                targets,
-                validity,
-            )
-        } else if *transport == Transport::Tcp {
-            self.ctx.gateway().send_tcp_notification(
-                service,
-                message,
-                fixed_session,
-                targets,
-                validity,
-            )
-        } else {
-            self.ctx.gateway().send_udp_notification(
-                service,
-                message,
-                fixed_session,
-                targets,
-                validity,
-            )
-        }
+        self.ctx.gateway().notify(
+            fixed_session,
+            service,
+            message,
+            targets,
+            Some(transport.clone()),
+            validity,
+        )
     }
 
     fn static_subscriber_id(
@@ -250,11 +300,7 @@ impl TransportBridge {
             fixed_session,
             &[NotificationTarget {
                 address: endpoint,
-                failures: vec![NotificationFailure {
-                    valid: Rc::new(|| true),
-                    fail: Rc::new(|| {}),
-                    signals: Vec::new(),
-                }],
+                participants: vec![NotificationParticipant::Static],
             }],
             &validity,
         ) {
@@ -405,7 +451,7 @@ impl TransportBridge {
         let resolved: Vec<_> = target_list
             .into_iter()
             .filter_map(|(address, implicit, registrations)| {
-                let mut failures: Vec<_> = registrations
+                let mut participants: Vec<_> = registrations
                     .into_iter()
                     .filter_map(|registration| {
                         driver.and_then(|d| {
@@ -420,13 +466,12 @@ impl TransportBridge {
                     })
                     .collect();
                 if implicit {
-                    failures.push(NotificationFailure {
-                        valid: Rc::new(|| true),
-                        fail: Rc::new(|| {}),
-                        signals: Vec::new(),
-                    });
+                    participants.push(NotificationParticipant::Static);
                 }
-                (!failures.is_empty()).then_some(NotificationTarget { address, failures })
+                (!participants.is_empty()).then_some(NotificationTarget {
+                    address,
+                    participants,
+                })
             })
             .collect();
         resolved.into()
@@ -454,10 +499,18 @@ impl TransportBridge {
             event,
         );
         let sub_rev = driver.map_or(0, |d| d.machine().provider_subscription_revision());
+        let gw_rev = self.ctx.gateway().readiness_revision();
         let (transport, targets) = if let Some(cached) = self.target_cache.get(&cache_key)
             && cached.config_revision == effective.revision
             && cached.subscription_revision == sub_rev
-        {
+            && cached.gateway_revision == gw_rev
+            && cached.policy_revision == self.policy_revision
+            && cached.targets.iter().all(|target| {
+                target
+                    .participants
+                    .iter()
+                    .all(NotificationParticipant::is_valid)
+            }) {
             (cached.transport.clone(), Rc::clone(&cached.targets))
         } else {
             let k = ServiceKey {
@@ -474,27 +527,25 @@ impl TransportBridge {
             };
             let targets =
                 self.resolve_publication_targets(domain, &service, &k, config, member, driver);
-            let cacheable = config.static_subscribers.is_empty()
-                && driver.is_none_or(|d| !d.has_multicast_group(wire(&k)));
-            if cacheable {
-                if self
-                    .target_cache
-                    .values()
-                    .next()
-                    .is_some_and(|entry| entry.config_revision != effective.revision)
-                {
-                    self.target_cache.clear();
-                }
-                self.target_cache.insert(
-                    cache_key,
-                    CachedEventTargets {
-                        config_revision: effective.revision,
-                        subscription_revision: sub_rev,
-                        transport: member.transport.clone(),
-                        targets: Rc::clone(&targets),
-                    },
-                );
+            if self
+                .target_cache
+                .values()
+                .next()
+                .is_some_and(|entry| entry.config_revision != effective.revision)
+            {
+                self.target_cache.clear();
             }
+            self.target_cache.insert(
+                cache_key,
+                CachedEventTargets {
+                    config_revision: effective.revision,
+                    subscription_revision: sub_rev,
+                    gateway_revision: gw_rev,
+                    policy_revision: self.policy_revision,
+                    transport: member.transport.clone(),
+                    targets: Rc::clone(&targets),
+                },
+            );
             (member.transport.clone(), targets)
         };
         if targets.is_empty() {
@@ -534,9 +585,6 @@ impl TransportBridge {
         endpoints: &[OptionValue],
         retry: bool,
     ) {
-        if !self.publications {
-            return;
-        }
         let (remote, group) = (registration.key, registration.group);
         let k = key(&domain.name, remote);
         let Some(config) = effective.services.get(&k) else {
@@ -580,7 +628,7 @@ impl TransportBridge {
                 17
             };
             let service = api(&k);
-            let Some(participant_failure) = notification_failure(
+            let Some(participant) = notification_failure(
                 self.ctx.gateway(),
                 &domain.name,
                 &service,
@@ -605,7 +653,7 @@ impl TransportBridge {
                 })
                 .map(|address| NotificationTarget {
                     address,
-                    failures: vec![participant_failure.clone()],
+                    participants: vec![participant.clone()],
                 })
                 .collect();
             let fixed_session = wire_prefix.is_some();

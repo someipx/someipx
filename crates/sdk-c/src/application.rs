@@ -31,7 +31,6 @@ pub struct SxServiceToken {
     pub(crate) release_grant: bool,
     pub(crate) borrowed: bool,
     pub(crate) subscriptions: Arc<Mutex<HashMap<u16, Arc<Subscription>>>>,
-    pub(crate) streaming_pending: StreamingPendingMap,
 }
 
 pub struct SxResponse {
@@ -265,12 +264,19 @@ pub unsafe extern "C" fn sx_app_publish_event(
         let a = unsafe { app(p) }?;
         let service = s.into();
         let payload = unsafe { a.staging.payload(data, len) }?;
-        let pending = a.gate.pending();
-        let publication = a
-            .app
-            .publish_event(service, event, payload)
-            .map_err(status)?;
-        attach_publish_completion(publication, pending, completion, user as usize);
+        if let Some(completion) = completion {
+            let pending = a.gate.pending();
+            let publication = a
+                .app
+                .publish_event(service, event, payload)
+                .map_err(status)?;
+            attach_publish_completion(publication, pending, completion, user as usize);
+        } else {
+            let _publication = a
+                .app
+                .publish_event(service, event, payload)
+                .map_err(status)?;
+        }
         Ok(())
     })
 }
@@ -292,12 +298,19 @@ pub unsafe extern "C" fn sx_app_publish_field(
         let service = s.into();
         let accessors = accessors.get()?;
         let payload = unsafe { a.staging.payload(data, len) }?;
-        let pending = a.gate.pending();
-        let publication = a
-            .app
-            .publish_field(service, accessors, payload)
-            .map_err(status)?;
-        attach_publish_completion(publication, pending, completion, user as usize);
+        if let Some(completion) = completion {
+            let pending = a.gate.pending();
+            let publication = a
+                .app
+                .publish_field(service, accessors, payload)
+                .map_err(status)?;
+            attach_publish_completion(publication, pending, completion, user as usize);
+        } else {
+            let _publication = a
+                .app
+                .publish_field(service, accessors, payload)
+                .map_err(status)?;
+        }
         Ok(())
     })
 }
@@ -352,7 +365,6 @@ pub unsafe extern "C" fn sx_app_resolve_service(
                 release_grant: true,
                 borrowed: false,
                 subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                streaming_pending: Arc::new(Mutex::new(HashMap::new())),
             },
         ) {
             Ok(raw) => raw,
@@ -699,7 +711,6 @@ pub unsafe extern "C" fn sx_app_retain_service_token(
                     release_grant: false,
                     borrowed: false,
                     subscriptions: source.subscriptions.clone(),
-                    streaming_pending: source.streaming_pending.clone(),
                 },
             )
             .map_err(|_| SX_RESOURCE_EXHAUSTED)?;
@@ -847,19 +858,16 @@ pub unsafe extern "C" fn sx_app_register_method_result_handler(
         let a = unsafe { app(p) }?;
         let entry = token(a, t)?;
         let handler = handler.ok_or(SX_INVALID_ARGUMENT)?;
-        let gate = a.gate.clone();
         let user = user as usize;
-        let inflight = Arc::new(Mutex::new(Vec::<Pending>::new()));
-        let callback_inflight = inflight.clone();
-        let mut streaming = entry.streaming_pending.lock();
+        // One `Pending` guard owned by the shared handler `Arc` keeps `Gate::close`
+        // waiting until both the registration and every in-flight streaming call
+        // referencing it have completed or dropped during shutdown.
+        let active_registration = a.gate.pending();
         a.app
             .register_method_result_handler(&entry.token, method, move |result| {
-                let _pending = callback_inflight.lock().pop();
-                deliver_result(&gate, handler, user, result);
+                deliver_result(active_registration.gate(), handler, user, result);
             })
-            .map_err(status)?;
-        streaming.insert(method, Arc::downgrade(&inflight));
-        Ok(())
+            .map_err(status)
     })
 }
 
@@ -875,12 +883,9 @@ pub unsafe extern "C" fn sx_app_unregister_method_result_handler(
         blocking()?;
         let a = unsafe { app(p) }?;
         let entry = token(a, t)?;
-        let mut streaming = entry.streaming_pending.lock();
         a.app
             .unregister_method_result_handler(&entry.token, method)
-            .map_err(status)?;
-        streaming.remove(&method);
-        Ok(())
+            .map_err(status)
     })
 }
 

@@ -4,7 +4,7 @@ use super::super::*;
 use super::*;
 
 #[test]
-fn claimed_e2e_reply_retains_termination_authority_until_commit() {
+fn direct_e2e_reply_verifies_payload_and_respects_hard_revoke_and_timeout() {
     use super::super::super::e2e::{E2eState, OriginKey, ServerRxOutcome, verify_request};
     use crate::engine::test_support::Peer;
     use crate::engine::{Reply, ServerMessage};
@@ -37,7 +37,7 @@ transport = 'tcp'
 
     for mode in ["baseline", "hard", "timeout"] {
         let listener_path = std::env::temp_dir().join(format!(
-            "sx-e2e-gap-{mode}-{}-{}.sock",
+            "sx-e2e-direct-{mode}-{}-{}.sock",
             std::process::id(),
             NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -73,7 +73,7 @@ transport = 'tcp'
             .unwrap()
             .with_control_timeout(Duration::from_millis(500))
             .unwrap();
-        let app = Application::connect_blocking(&listener_path, "e2e-gap-test", cfg).unwrap();
+        let app = Application::connect_blocking(&listener_path, "e2e-direct-test", cfg).unwrap();
         let _ = std::fs::remove_file(&listener_path);
         let current = app.inner.client();
         let session = current.session();
@@ -81,9 +81,8 @@ transport = 'tcp'
         let (local, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let make_grant = |generation: u64, method: u16| DirectGrant {
-            key: test_grant_key(generation),
-            generation,
+        let grant = DirectGrant {
+            key: test_grant_key(1),
             role: DirectRole::Caller,
             service: ServiceKey {
                 domain: "local".into(),
@@ -92,7 +91,7 @@ transport = 'tcp'
                 major: 1,
             },
             minor: 0,
-            methods: vec![method],
+            methods: vec![1],
             fire_and_forget: vec![],
             subscription: None,
             provider_resource: ControlResourceRef {
@@ -118,14 +117,14 @@ transport = 'tcp'
         };
         app.inner
             .direct
-            .attach(&app.inner, make_grant(1, 1), Some(Arc::new(local.into())));
+            .attach(&app.inner, grant, Some(Arc::new(local.into())));
         let conn = app
             .inner
             .direct
             .state
             .lock()
             .grants
-            .get(&(test_grant_key(1), 1))
+            .get(&test_grant_key(1))
             .unwrap()
             .conn
             .clone();
@@ -153,8 +152,8 @@ transport = 'tcp'
                 0,
                 MethodCompletion::Callback(Arc::new(move |r| {
                     let res = match r.outcome {
-                        RequestOutcome::Response(m) => Ok(m.payload.as_slice().to_vec()),
-                        RequestOutcome::Failed(e) => Err(e.code),
+                        RequestOutcome::Response(m) => Ok((m.payload.as_slice().to_vec(), r.e2e)),
+                        RequestOutcome::Failed(e) => Err((e.code, r.e2e)),
                         RequestOutcome::Sent => panic!("unexpected FF"),
                     };
                     tx.send((r.request_id, res)).unwrap();
@@ -200,11 +199,10 @@ transport = 'tcp'
         let sealed = ctx.protect(MethodResponse::response(ReturnCode::Ok, payload));
         let (head, body) = encode_direct_frame(
             &DirectMessage::Reply {
-                generation: 1,
                 operation_id: op,
                 message_type: sealed.message_type,
                 return_code: sealed.return_code,
-                flags: FLAG_CONFIRM,
+                flags: 0,
                 failure_cause: None,
                 wire_prefix: sealed.wire_prefix,
                 payload: sealed.payload,
@@ -213,71 +211,50 @@ transport = 'tcp'
         )
         .unwrap();
 
-        let hold = app.inner.e2e.lock();
-        peer.write_all(head.as_slice()).unwrap();
-        peer.write_all(&body).unwrap();
-        std::thread::sleep(Duration::from_millis(45));
-        assert!(
-            conn.submit.lock().pending_deliveries.contains_key(&op),
-            "mode={mode}: call must remain pending while E2E verification has not committed"
-        );
-        assert!(rx.try_recv().is_err());
-
-        if mode == "timeout" {
-            std::thread::sleep(Duration::from_millis(160));
-        } else if mode == "hard" {
-            app.inner.dispatch(
-                &current.inner,
-                Event::DirectDetach {
-                    key: test_grant_key(1),
-                    generation: 1,
-                    reason: err(ErrorCode::Cancelled, "withdrawn").to_ipc(),
-                },
-            );
-        }
-        drop(hold);
-
-        let (id, result) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(id, op);
         match mode {
             "baseline" => {
-                assert_eq!(result, Ok(b"ping".to_vec()));
-                peer.read_exact(&mut h).unwrap();
-                let hdr = decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
-                let mut m = vec![0u8; hdr.body_len];
-                peer.read_exact(&mut m).unwrap();
-                let ack = decode_direct_frame(hdr, &m, Default::default()).unwrap();
-                assert!(matches!(
-                    ack,
-                    DirectMessage::ReplyAck {
-                        generation: 1,
-                        operation_id,
-                        status: ReplyAckStatus::Accepted,
-                    } if operation_id == op
-                ));
+                peer.write_all(head.as_slice()).unwrap();
+                peer.write_all(&body).unwrap();
+                let (id, result) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(id, op);
+                let (bytes, e2e) = result.unwrap();
+                assert_eq!(bytes, b"ping");
+                assert_eq!(
+                    e2e.unwrap().profile,
+                    someipx_wire::e2e::ProfileCheckStatus::Ok
+                );
             }
             "hard" => {
-                assert_eq!(result, Err(ErrorCode::Cancelled));
+                app.inner.dispatch(
+                    &current.inner,
+                    Event::DirectDetach {
+                        key: test_grant_key(1),
+                        reason: err(ErrorCode::Cancelled, "withdrawn").to_ipc(),
+                    },
+                );
+                let _ = peer.write_all(head.as_slice());
+                let _ = peer.write_all(&body);
+                let (id, result) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(id, op);
+                assert_eq!(result.unwrap_err().0, ErrorCode::Cancelled);
                 assert!(conn.is_closed_for_test());
             }
             "timeout" => {
-                assert_eq!(result, Err(ErrorCode::Timeout));
-                peer.read_exact(&mut h).unwrap();
-                let hdr = decode_direct_header(&h, IPC_QUEUE_BYTES).unwrap();
-                let mut m = vec![0u8; hdr.body_len];
-                peer.read_exact(&mut m).unwrap();
-                let ack = decode_direct_frame(hdr, &m, Default::default()).unwrap();
-                assert!(matches!(
-                    ack,
-                    DirectMessage::ReplyAck {
-                        generation: 1,
-                        operation_id,
-                        status: ReplyAckStatus::StaleHandle,
-                    } if operation_id == op
-                ));
+                std::thread::sleep(Duration::from_millis(160));
+                let _ = peer.write_all(head.as_slice());
+                let _ = peer.write_all(&body);
+                let (id, result) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(id, op);
+                let (code, e2e) = result.unwrap_err();
+                assert_eq!(code, ErrorCode::Timeout);
+                assert_eq!(
+                    e2e.unwrap().profile,
+                    someipx_wire::e2e::ProfileCheckStatus::NoNewData
+                );
             }
             _ => unreachable!(),
         }
+
         std::thread::sleep(Duration::from_millis(20));
         assert!(rx.try_recv().is_err());
         assert_eq!(conn.submit.lock().pending_deliveries.len(), 0);
@@ -289,13 +266,13 @@ transport = 'tcp'
 }
 
 #[test]
-fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdraw() {
+fn closed_connection_queued_ff_respects_post_eof_withdraw_and_control_disconnect() {
     use crate::engine::test_support::Peer;
     use crate::engine::{Reply, ServerMessage};
     use crate::{Application, Config};
     use someipx_ipc::{ControlResourceRef, DirectPeerRef, Event, ServiceKey};
 
-    for mode in ["eof_only", "hard_detach", "provider_withdraw"] {
+    for mode in ["eof_only", "provider_withdraw", "control_disconnect"] {
         let spawn_app = |tag: &str, sess_id: u64| {
             let listener_path = std::env::temp_dir().join(format!(
                 "sx-post-eof-{mode}-{tag}-{}-{}.sock",
@@ -379,7 +356,6 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
         let (caller_fd, prov_fd) = std::os::unix::net::UnixStream::pair().unwrap();
         let make_grant = |role: DirectRole| DirectGrant {
             key: test_grant_key(99),
-            generation: 99,
             role,
             service: svc_key.clone(),
             minor: 0,
@@ -408,7 +384,6 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
             },
         };
 
-        // Sole grant on the connection (NO sibling Event grant!).
         prov_app.inner.direct.attach(
             &prov_app.inner,
             make_grant(DirectRole::Provider),
@@ -425,7 +400,7 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
             .state
             .lock()
             .grants
-            .get(&(test_grant_key(99), 99))
+            .get(&test_grant_key(99))
             .unwrap()
             .conn
             .clone();
@@ -456,26 +431,15 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
                 ff_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             }
         }
-        let wait_two = Instant::now() + Duration::from_secs(2);
-        while prov_conn
-            .provider
-            .lock()
-            .slot_resources
-            .as_ref()
-            .filter(|(g, _)| *g == 99)
-            .is_some_and(|(_, s)| s.active_ff.load(Ordering::Acquire) < 2)
-        {
-            assert!(Instant::now() < wait_two);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Let the second FF frame arrive on the provider reader and queue on the serial business lane.
+        std::thread::sleep(Duration::from_millis(30));
 
         // Normal caller release closes the 1:1 socketpair after flushing -> provider
-        // receives EOF, closes connection, and moves retained FF authority into `ff_draining_conns`.
+        // receives EOF and closes the connection while keeping authority_gate open for FF.
         prov_app.inner.dispatch(
             &prov_app.inner.client().inner,
             Event::DirectDetach {
                 key: test_grant_key(99),
-                generation: 99,
                 reason: err(ErrorCode::StaleHandle, "released").to_ipc(),
             },
         );
@@ -483,11 +447,8 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
 
         let wait_closed = Instant::now() + Duration::from_secs(2);
         loop {
-            let st = prov_app.inner.direct.state.lock();
-            let gone = st.grants.is_empty();
-            let tracked = st.ff_draining_conns.contains_key(&(test_grant_key(99), 99));
-            drop(st);
-            if gone && tracked && prov_conn.closed.load(Ordering::Acquire) {
+            let gone = prov_app.inner.direct.state.lock().grants.is_empty();
+            if gone && prov_conn.closed.load(Ordering::Acquire) {
                 break;
             }
             assert!(Instant::now() < wait_closed);
@@ -495,18 +456,15 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
         }
 
         match mode {
-            "hard_detach" => {
-                prov_app.inner.dispatch(
-                    &prov_app.inner.client().inner,
-                    Event::DirectDetach {
-                        key: test_grant_key(99),
-                        generation: 99,
-                        reason: err(ErrorCode::Cancelled, "policy tightened").to_ipc(),
-                    },
-                );
-            }
             "provider_withdraw" => {
+                prov_app.inner.book.lock().requests.remove(&(svc, 2));
                 prov_app.inner.direct.revoke_provider_methods(svc, &[2]);
+            }
+            "control_disconnect" => {
+                prov_app
+                    .inner
+                    .direct
+                    .on_control_disconnect(&DirectConnection::disconnected_err());
             }
             "eof_only" => {}
             _ => unreachable!(),
@@ -516,15 +474,10 @@ fn closed_connection_queued_ff_respects_post_eof_hard_revoke_and_provider_withdr
         let _ = ff_release_tx.send(());
         let expected_hits = if mode == "eof_only" { 2 } else { 1 };
         let wait_done = Instant::now() + Duration::from_secs(2);
-        loop {
-            let gates = usize::from(prov_conn.provider.lock().retained_authority_gate.is_some());
-            let ff_map = prov_app.inner.direct.state.lock().ff_draining_conns.len();
-            if gates == 0 && ff_map == 0 && ff_hits.load(Ordering::Acquire) == expected_hits {
-                break;
-            }
+        while ff_hits.load(Ordering::Acquire) < expected_hits {
             assert!(
                 Instant::now() < wait_done,
-                "mode={mode}: gates={gates} ff_map={ff_map} hits={}",
+                "mode={mode}: hits={}",
                 ff_hits.load(Ordering::Acquire)
             );
             std::thread::sleep(Duration::from_millis(1));

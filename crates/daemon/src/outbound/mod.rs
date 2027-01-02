@@ -136,7 +136,7 @@ struct Inner {
     route: crate::remote::Route,
     service: Arc<ServiceContract>,
     network_interface: String,
-    network_generation: Option<u64>,
+    network_handle: Option<crate::host::NetworkGeneration>,
     client_id_prefix: ClientIdPrefix,
     local: SocketAddr,
     socket_buffers: someipx_config::SocketBuffers,
@@ -200,7 +200,7 @@ impl Outbound {
         domain: &someipx_config::Domain,
         security: Option<crate::endpoint_pool::SecurityContexts>,
     ) -> Self {
-        let network_generation = ctx.host().generation(domain);
+        let network_handle = ctx.host().handle(domain);
         Self {
             inner: Rc::new(Inner {
                 ctx,
@@ -208,7 +208,7 @@ impl Outbound {
                 local: SocketAddr::new(domain.address, 0),
                 route,
                 network_interface: domain.interface.clone(),
-                network_generation,
+                network_handle,
                 client_id_prefix: domain.client_id_prefix,
                 socket_buffers: domain.socket_buffers,
                 domain_qos: domain.qos,
@@ -228,7 +228,7 @@ impl Outbound {
     fn resolve_or_acquire_association(
         &self,
         transport: Transport,
-        network_generation: u64,
+        network_handle: crate::host::NetworkGeneration,
     ) -> io::Result<Rc<Association>> {
         let id = transport.clone();
         if let Some(existing) = self.inner.actors.borrow().get(&id).cloned() {
@@ -245,8 +245,7 @@ impl Outbound {
             tcp_keepalive: self.inner.tcp_keepalive,
             multicast_ttl: self.inner.multicast_ttl,
             network_interface: self.inner.network_interface.clone(),
-            network_generation,
-            network_address: self.inner.local.ip(),
+            network_handle,
             client_id_prefix: self.inner.client_id_prefix,
             interface: self.inner.route.interface.clone(),
             target: someipx_platform::scope_socket_addr(
@@ -332,16 +331,12 @@ impl Outbound {
                 "client security context is no longer current",
             ));
         }
-        let network_generation = self
+        let network_handle = self
             .inner
-            .network_generation
-            .filter(|generation| {
-                self.inner
-                    .ctx
-                    .host()
-                    .network_generation(&self.inner.network_interface, self.inner.local.ip())
-                    == Some(*generation)
-            })
+            .network_handle
+            .as_ref()
+            .filter(|handle| handle.is_live())
+            .cloned()
             .ok_or_else(|| {
                 failure(
                     io::ErrorKind::NotConnected,
@@ -361,7 +356,7 @@ impl Outbound {
             bytes: payload.len(),
         });
         let association =
-            self.resolve_or_acquire_association(member.transport.clone(), network_generation)?;
+            self.resolve_or_acquire_association(member.transport.clone(), network_handle)?;
         let ordinary_e2e = self
             .inner
             .service
@@ -542,7 +537,7 @@ pub(crate) struct OutboundRegistry {
 fn same_physical(a: &Definition, b: &Definition) -> bool {
     a.interface.domain == b.interface.domain
         && a.network_interface == b.network_interface
-        && a.network_generation == b.network_generation
+        && a.network_handle.generation() == b.network_handle.generation()
         && a.client_id_prefix == b.client_id_prefix
         && a.local == b.local
         && a.target == b.target
@@ -689,8 +684,7 @@ pub(super) struct Definition {
     pub(super) tcp_keepalive: someipx_config::TcpKeepalive,
     pub(super) multicast_ttl: Option<u8>,
     pub(super) network_interface: String,
-    pub(super) network_generation: u64,
-    pub(super) network_address: std::net::IpAddr,
+    pub(super) network_handle: crate::host::NetworkGeneration,
     pub(super) client_id_prefix: ClientIdPrefix,
     pub(super) interface: ServiceContract,
     pub(super) target: SocketAddr,
@@ -703,11 +697,9 @@ pub(super) struct Definition {
 }
 
 impl Definition {
+    #[inline]
     pub(super) fn binding_current(&self) -> bool {
-        self.ctx
-            .host()
-            .network_generation(&self.network_interface, self.network_address)
-            == Some(self.network_generation)
+        self.network_handle.is_live()
             && self
                 .security
                 .as_ref()

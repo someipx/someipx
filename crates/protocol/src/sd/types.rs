@@ -1,7 +1,7 @@
 use super::timing::{Lease, OfferScheduler, OfferTrigger};
 use crate::id::{
-    AssociationGeneration, AssociationKey, ProviderRegistration, ProviderTransport,
-    SdSubscriptionAttempt, SdSubscriptionGeneration, ServiceKey, TransmitId,
+    AssociationGeneration, AssociationKey, ProviderRegistration, ProviderTransport, SdAttemptId,
+    ServiceKey,
 };
 use crate::time::{MonoDuration, MonoTime};
 use someipx_wire::Error as WireError;
@@ -74,6 +74,16 @@ pub enum SubscriptionRejection {
     LocalEventCapacity,
 }
 
+impl SubscriptionRejection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PeerNack => "peer_nack",
+            Self::InvalidAck => "invalid_ack",
+            Self::LocalEventCapacity => "local_event_capacity",
+        }
+    }
+}
+
 /// Consumer-side subscription lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubscriptionState {
@@ -98,14 +108,13 @@ pub enum SdEvent {
     MulticastEndpoint {
         key: ServiceKey,
         group: u16,
-        generation: SdSubscriptionGeneration,
+        attempt: SdAttemptId,
         endpoint: Option<SocketAddr>,
     },
     Subscription {
         key: ServiceKey,
         group: u16,
-        generation: SdSubscriptionGeneration,
-        attempt: SdSubscriptionAttempt,
+        attempt: SdAttemptId,
         state: SubscriptionState,
     },
     Subscribed {
@@ -128,7 +137,7 @@ pub enum SdEvent {
 /// and whether that attempt has completed wire transmission while awaiting ACK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SdSubscriptionAttemptState {
-    pub attempt: SdSubscriptionAttempt,
+    pub attempt: SdAttemptId,
     pub pre_ack_eligible: bool,
 }
 
@@ -155,18 +164,6 @@ pub struct OfferedGroupSpec {
 pub struct ProviderRegistrationInfo {
     pub registration: ProviderRegistration,
     pub lease: Lease,
-    pub requires_udp_ready: bool,
-    pub required_associations: Vec<(AssociationKey, AssociationGeneration)>,
-}
-
-/// Pure transport-readiness dependencies captured when a provider subscription
-/// was admitted.
-///
-/// The daemon uses this read-only snapshot to bind queued notification checks
-/// directly to the exact underlying transport writer generations without
-/// injecting external closures into [`super::SdMachine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderSubscriptionDeps {
     pub requires_udp_ready: bool,
     pub required_associations: Vec<(AssociationKey, AssociationGeneration)>,
 }
@@ -275,17 +272,6 @@ impl DecodedSdMessage {
     }
 }
 
-/// Prepared outbound SD wire datagram awaiting actual write outcome confirmation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransmitAttempt {
-    pub id: TransmitId,
-    pub target: SocketAddr,
-    pub reply: bool,
-    pub session_id: u16,
-    pub reboot: bool,
-    pub bytes: Vec<u8>,
-}
-
 /// Driver-reported write error category for [`TransmitOutcome::Failed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransmitErrorKind {
@@ -295,7 +281,7 @@ pub enum TransmitErrorKind {
     Other,
 }
 
-/// Outcome of attempting to write a [`TransmitAttempt`] to the transport.
+/// Outcome of attempting to write an outbound SD datagram to the transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransmitOutcome {
     Sent,
@@ -303,14 +289,13 @@ pub enum TransmitOutcome {
     Failed(TransmitErrorKind),
 }
 
-/// Result of committing a [`TransmitOutcome`] to [`super::SdMachine`].
+/// Result of committing a [`TransmitOutcome`] in [`super::SdMachine::flush_next`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransmitCommit {
     Sent,
     Deferred,
     ReplyBackedOff,
     Dropped,
-    IgnoredStale,
 }
 
 /// Reason a provider-side Subscribe was rejected with NACK.
@@ -465,6 +450,269 @@ pub enum SdDiagnostic {
     },
 }
 
+/// Diagnostic severity level for driver-side structured logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdDiagnosticLevel {
+    Debug,
+    Warn,
+}
+
+/// Rate-limit bucket for driver-side structured logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum SdDiagnosticBucket {
+    AckDowngrade = 0,
+    Transmit = 1,
+    Decode = 2,
+    PeerCapacity = 3,
+    Offer = 4,
+    SubscribeNack = 5,
+    AckReject = 6,
+    EntryDrop = 7,
+    PeerReboot = 8,
+    BadOptions = 9,
+    RetryExhausted = 10,
+    AckMismatch = 11,
+}
+
+impl SdDiagnosticBucket {
+    pub const COUNT: usize = 12;
+}
+
+impl SdDiagnostic {
+    pub const fn log_meta(&self) -> (SdDiagnosticLevel, SdDiagnosticBucket) {
+        use SdDiagnosticBucket as B;
+        use SdDiagnosticLevel::{Debug, Warn};
+        match self {
+            Self::AckDowngradedToNack { .. } => (Warn, B::AckDowngrade),
+            Self::TransmitFailed { .. } => (Warn, B::Transmit),
+            Self::DatagramFilteredInterface { .. } | Self::DatagramFilteredDestination { .. } => {
+                (Debug, B::Decode)
+            }
+            Self::DecodeDiscardHeader { .. }
+            | Self::DecodeDiscardPacket { .. }
+            | Self::MalformedSubscribeNack { .. } => (Warn, B::Decode),
+            Self::PeerCapacityDrop { .. } => (Warn, B::PeerCapacity),
+            Self::PacketIgnoredUnicastFlagZero { .. } => (Debug, B::EntryDrop),
+            Self::PeerRebooted { .. } => (Warn, B::PeerReboot),
+            Self::EntryIgnoredMulticastSubscription { .. } => (Warn, B::EntryDrop),
+            Self::FindIgnoredInvalidOptions { .. }
+            | Self::OfferIgnoredInvalidOptions { .. }
+            | Self::StopSubscribeIgnoredInvalidOptions { .. } => (Warn, B::BadOptions),
+            Self::OfferRejectedUnusableEndpoint { .. }
+            | Self::OfferRejectedCapacity { .. }
+            | Self::OfferRejectedPeerConflict { .. } => (Warn, B::Offer),
+            Self::SubscribeNack { .. } => (Warn, B::SubscribeNack),
+            Self::SubscribeAckIgnoredUnknownOrExpiredRemote { .. } => (Debug, B::AckMismatch),
+            Self::SubscribeAckIgnoredMismatch { .. } => (Warn, B::AckMismatch),
+            Self::SubscribeRejected { .. } => (Warn, B::AckReject),
+            Self::SubscribeRetriesExhausted { .. } => (Warn, B::RetryExhausted),
+        }
+    }
+}
+
+struct FmtSvc(ServiceKey);
+
+impl fmt::Display for FmtSvc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "svc=0x{:04x} inst=0x{:04x} major={}",
+            self.0.service, self.0.instance, self.0.major
+        )
+    }
+}
+
+impl fmt::Display for SdDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AckDowngradedToNack {
+                peer,
+                key,
+                group,
+                counter,
+            } => write!(
+                f,
+                "event=ack_downgraded_to_nack peer={peer} {} eg=0x{group:04x} counter={counter}",
+                FmtSvc(*key)
+            ),
+            Self::TransmitFailed {
+                target,
+                reply,
+                kind,
+            } => write!(
+                f,
+                "event=transmit_failed target={target} reply={reply} kind={kind:?}"
+            ),
+            Self::DatagramFilteredInterface {
+                peer,
+                expected_if,
+                actual_if,
+            } => write!(
+                f,
+                "event=datagram_filtered reason=interface_mismatch peer={peer} expected_if={expected_if} actual_if={actual_if}"
+            ),
+            Self::DatagramFilteredDestination { peer, destination } => write!(
+                f,
+                "event=datagram_filtered reason=destination_mismatch peer={peer} dst={destination}"
+            ),
+            Self::DecodeDiscardHeader { peer, error } => {
+                write!(
+                    f,
+                    "event=decode_discard stage=header peer={peer} error={error}"
+                )
+            }
+            Self::DecodeDiscardPacket {
+                peer,
+                session,
+                error,
+            } => write!(
+                f,
+                "event=decode_discard stage=sd_packet peer={peer} session={session} error={error}"
+            ),
+            Self::MalformedSubscribeNack { peer, count } => write!(
+                f,
+                "event=decode_malformed_subscribe_nack peer={peer} count={count}"
+            ),
+            Self::PeerCapacityDrop {
+                peer,
+                multicast,
+                peers,
+                limit,
+            } => write!(
+                f,
+                "event=peer_capacity_drop peer={peer} multicast={multicast} peers={peers} limit={limit}"
+            ),
+            Self::PacketIgnoredUnicastFlagZero { peer, multicast } => write!(
+                f,
+                "event=packet_ignored reason=unicast_flag_zero peer={peer} multicast={multicast}"
+            ),
+            Self::PeerRebooted {
+                peer,
+                multicast,
+                session,
+                lost_offers,
+                revoked_subs,
+            } => write!(
+                f,
+                "event=peer_rebooted peer={peer} multicast={multicast} session={session} lost_offers={lost_offers} revoked_subs={revoked_subs}"
+            ),
+            Self::EntryIgnoredMulticastSubscription {
+                peer,
+                kind,
+                key,
+                group,
+            } => write!(
+                f,
+                "event=entry_ignored reason=multicast_subscription peer={peer} kind=0x{kind:02x} {} eg=0x{group:04x}",
+                FmtSvc(*key)
+            ),
+            Self::FindIgnoredInvalidOptions { peer, key, error } => write!(
+                f,
+                "event=find_ignored reason=invalid_options peer={peer} {} error={error}",
+                FmtSvc(*key)
+            ),
+            Self::OfferIgnoredInvalidOptions {
+                peer,
+                key,
+                ttl,
+                error,
+            } => write!(
+                f,
+                "event=offer_ignored reason=invalid_options peer={peer} {} ttl={ttl} error={error}",
+                FmtSvc(*key)
+            ),
+            Self::OfferRejectedUnusableEndpoint { key, options } => write!(
+                f,
+                "event=offer_rejected reason=unusable_endpoint {} options={options}",
+                FmtSvc(*key)
+            ),
+            Self::OfferRejectedCapacity { peer, key, limit } => write!(
+                f,
+                "event=offer_rejected reason=capacity_limit peer={peer} {} limit={limit}",
+                FmtSvc(*key)
+            ),
+            Self::OfferRejectedPeerConflict {
+                peer,
+                existing_peer,
+                key,
+            } => write!(
+                f,
+                "event=offer_rejected reason=peer_conflict peer={peer} existing_peer={existing_peer} {}",
+                FmtSvc(*key)
+            ),
+            Self::StopSubscribeIgnoredInvalidOptions {
+                peer,
+                key,
+                group,
+                counter,
+            } => write!(
+                f,
+                "event=stop_subscribe_ignored reason=invalid_options peer={peer} {} eg=0x{group:04x} counter={counter}",
+                FmtSvc(*key)
+            ),
+            Self::SubscribeNack {
+                reason,
+                peer,
+                key,
+                group,
+                counter,
+            } => write!(
+                f,
+                "event=subscribe_nack reason={} peer={peer} {} eg=0x{group:04x} counter={counter}",
+                reason.as_str(),
+                FmtSvc(*key)
+            ),
+            Self::SubscribeAckIgnoredUnknownOrExpiredRemote {
+                peer,
+                key,
+                group,
+                counter,
+            } => write!(
+                f,
+                "event=subscribe_ack_ignored reason=unknown_or_expired_remote peer={peer} {} eg=0x{group:04x} counter={counter}",
+                FmtSvc(*key)
+            ),
+            Self::SubscribeAckIgnoredMismatch {
+                peer,
+                expected_peer,
+                key,
+                group,
+                counter,
+                expected_counter,
+                awaiting_ack,
+                sent_once,
+            } => write!(
+                f,
+                "event=subscribe_ack_ignored reason=state_or_counter_mismatch peer={peer} expected_peer={expected_peer} {} eg=0x{group:04x} counter={counter} expected_counter={expected_counter} awaiting_ack={awaiting_ack} sent_once={sent_once}",
+                FmtSvc(*key)
+            ),
+            Self::SubscribeRejected {
+                reason,
+                peer,
+                key,
+                group,
+                counter,
+            } => write!(
+                f,
+                "event=subscribe_rejected reason={} peer={peer} {} eg=0x{group:04x} counter={counter}",
+                reason.as_str(),
+                FmtSvc(*key)
+            ),
+            Self::SubscribeRetriesExhausted {
+                peer,
+                key,
+                group,
+                retries,
+            } => write!(
+                f,
+                "event=subscribe_retries_exhausted peer={peer} {} eg=0x{group:04x} retries={retries}",
+                FmtSvc(*key)
+            ),
+        }
+    }
+}
+
 /// Per-domain SD control resource status.
 ///
 /// A peer is the logical SD IP/port endpoint, including an applicable SD
@@ -480,7 +728,7 @@ pub struct SdStatus {
     pub send_errors: u64,
 }
 
-/// Reply-queue quota usage across all queued and in-flight reply packets.
+/// Reply-queue quota usage across all queued reply packets.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplyUsage {
     pub packets: usize,
@@ -510,7 +758,6 @@ pub struct SdInspection {
     pub scheduled_finds: usize,
     pub queued_events: usize,
     pub outbound_packets: usize,
-    pub in_flight_transmits: usize,
     pub reply_usage: ReplyUsage,
 }
 
@@ -540,8 +787,8 @@ pub(super) enum SubscriptionClose {
 }
 
 pub(super) struct WantedSubscription {
-    pub(super) generation: SdSubscriptionGeneration,
-    pub(super) attempt: SdSubscriptionAttempt,
+    pub(super) base_attempt: SdAttemptId,
+    pub(super) attempt: SdAttemptId,
     pub(super) peer: SocketAddr,
     pub(super) group: u16,
     pub(super) counter: u8,
@@ -602,34 +849,62 @@ impl ProviderSubscription {
     }
 }
 
-pub(super) type FindIdentity = (u16, u16, u8, u32);
-pub(super) type FindSchedule = (MonoTime, u32, u64, u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct FindQuery {
+    pub(super) service: u16,
+    pub(super) instance: u16,
+    pub(super) major: u8,
+    pub(super) minor: u32,
+}
+
+impl FindQuery {
+    #[inline]
+    pub(super) const fn from_tuple((service, instance, major, minor): (u16, u16, u8, u32)) -> Self {
+        Self {
+            service,
+            instance,
+            major,
+            minor,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn as_tuple(self) -> (u16, u16, u8, u32) {
+        (self.service, self.instance, self.major, self.minor)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FindSchedule {
+    pub(super) deadline: MonoTime,
+    pub(super) sent: u32,
+    pub(super) base_ms: u64,
+    pub(super) repetitions: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct FindState {
+    pub(super) active: bool,
+    pub(super) schedule: Option<FindSchedule>,
+}
 
 pub(super) enum Delayed {
     Offer(ServiceKey, u64, SocketAddr, bool),
-    Subscribe(ServiceKey, u16, u8, SdSubscriptionGeneration, bool),
+    Subscribe(ServiceKey, u16, u8, SdAttemptId, bool),
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum SentTimer {
     Offer(ServiceKey, u64, OfferTrigger),
     StopOffer(ServiceKey, u64),
-    Find(FindIdentity, u64, FindSchedule),
-    Subscribe(
-        ServiceKey,
-        u16,
-        u8,
-        SdSubscriptionGeneration,
-        SdSubscriptionAttempt,
-        bool,
-    ),
-    StopSubscribe(ServiceKey, u16, u8, SdSubscriptionGeneration),
+    Find(FindQuery, FindSchedule),
+    Subscribe(ServiceKey, u16, u8, SdAttemptId, bool),
+    StopSubscribe(ServiceKey, u16, u8, SdAttemptId),
 }
 
 pub(super) struct PendingPacket {
     pub(super) target: SocketAddr,
     pub(super) reply: bool,
-    pub(super) in_flight: Option<TransmitId>,
     pub(super) packet: Packet,
     pub(super) after_send: Vec<SdEvent>,
     pub(super) timers: Vec<(usize, SentTimer)>,
@@ -675,7 +950,6 @@ pub(super) struct SendSession {
     pub(super) reboot: bool,
     pub(super) sent: bool,
     pub(super) retry_at: Option<MonoTime>,
-    pub(super) in_flight: Option<TransmitId>,
 }
 
 impl Default for SendSession {
@@ -685,7 +959,6 @@ impl Default for SendSession {
             reboot: true,
             sent: false,
             retry_at: None,
-            in_flight: None,
         }
     }
 }

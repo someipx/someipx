@@ -147,7 +147,7 @@ fn remote_proxy_cannot_complete_local_offer_and_domains_are_isolated() {
         &mut actions,
     )
     .unwrap();
-    let period = reg.service_interests()[&s_a];
+    let period = reg.service_interest(&s_a).unwrap();
     reg.ensure_session(
         proxy,
         SessionRole::RemoteProxy {
@@ -281,7 +281,7 @@ fn effective_event_groups_drive_unconfigured_session_demand_periods_and_reclaim_
     );
 
     // Sync authoritative platform effective_event_groups: G1={0x8001, 0x8003}, G2={0x8002}.
-    let updates = reg.set_effective_event_groups(
+    reg.set_effective_event_groups(
         BTreeMap::from([(
             service.clone(),
             BTreeMap::from([
@@ -292,7 +292,6 @@ fn effective_event_groups_drive_unconfigured_session_demand_periods_and_reclaim_
         )]),
         &mut actions,
     );
-    assert!(updates.is_empty());
 
     let g1 = reg.resolve_subscription_groups(unconfigured, &service, &BTreeSet::from([0x8001]));
     let g2 = reg.resolve_subscription_groups(unconfigured, &service, &BTreeSet::from([0x8002]));
@@ -386,29 +385,19 @@ fn late_effective_event_groups_reconciles_live_subscriptions_and_handles_replace
     )
     .unwrap();
     assert!(reg.service_group_demand_periods(&service).is_empty());
-    assert_eq!(reg.group_demand_footprint(), (0, 0, 0));
 
     // 1. Late effective config arrives: Event 0x8001 -> groups {1, 2}.
     actions.clear();
-    let updates = reg.set_effective_event_groups(
+    reg.set_effective_event_groups(
         BTreeMap::from([(
             service.clone(),
             BTreeMap::from([(0x8001, BTreeSet::from([1, 2]))]),
         )]),
         &mut actions,
     );
-    assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0].handle, HandleId(64));
-    assert_eq!(updates[0].added_groups, BTreeSet::from([1, 2]));
-    assert!(reg.apply_subscription_group_additions(
-        updates[0].handle,
-        updates[0].added_groups.clone(),
-        &mut actions,
-    ));
     assert!(actions.contains(&ServiceAction::ControlChanged));
     let p1_initial = reg.eventgroup_demand_period(&service, 1).unwrap();
     let p2_initial = reg.eventgroup_demand_period(&service, 2).unwrap();
-    assert_eq!(reg.group_demand_footprint(), (1, "secure".len(), 2));
 
     // Mark handle Active over network for 0x8001.
     actions.clear();
@@ -423,7 +412,7 @@ fn late_effective_event_groups_reconciles_live_subscriptions_and_handles_replace
     // 2. Replace contract: Event 0x8001 -> groups {1, 3}.
     // Group 1 MUST preserve p1_initial; group 2 MUST end immediately; group 3 gets fresh period.
     actions.clear();
-    let updates = reg.set_effective_event_groups(
+    reg.set_effective_event_groups(
         BTreeMap::from([(
             service.clone(),
             BTreeMap::from([(0x8001, BTreeSet::from([1, 3]))]),
@@ -432,24 +421,14 @@ fn late_effective_event_groups_reconciles_live_subscriptions_and_handles_replace
     );
     assert_eq!(reg.eventgroup_demand_period(&service, 1), Some(p1_initial));
     assert_eq!(reg.eventgroup_demand_period(&service, 2), None);
-    assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0].added_groups, BTreeSet::from([3]));
-    assert!(reg.apply_subscription_group_additions(
-        updates[0].handle,
-        updates[0].added_groups.clone(),
-        &mut actions,
-    ));
-    assert_eq!(reg.eventgroup_demand_period(&service, 1), Some(p1_initial));
     let p3 = reg.eventgroup_demand_period(&service, 3).unwrap();
     assert_ne!(p3, p2_initial);
 
-    // 3. Remove contract completely -> groups {1, 3} end, demand footprint drops to 0,
-    // and stale Active network status transitions back to WaitingService.
+    // 3. Remove contract completely -> groups {1, 3} end and stale Active
+    // network status transitions back to WaitingService.
     actions.clear();
-    let updates = reg.set_effective_event_groups(BTreeMap::new(), &mut actions);
-    assert!(updates.is_empty());
+    reg.set_effective_event_groups(BTreeMap::new(), &mut actions);
     assert!(reg.service_group_demand_periods(&service).is_empty());
-    assert_eq!(reg.group_demand_footprint(), (0, 0, 0));
     assert!(actions.contains(&ServiceAction::ControlChanged));
     assert!(actions.iter().any(|a| matches!(
         a,
@@ -462,171 +441,13 @@ fn late_effective_event_groups_reconciles_live_subscriptions_and_handles_replace
 
     // 4. Re-attach contract -> group 1 gets a brand new EventgroupDemandPeriod != p1_initial.
     actions.clear();
-    let updates = reg.set_effective_event_groups(
+    reg.set_effective_event_groups(
         BTreeMap::from([(
             service.clone(),
             BTreeMap::from([(0x8001, BTreeSet::from([1]))]),
         )]),
         &mut actions,
     );
-    assert!(reg.apply_subscription_group_additions(
-        updates[0].handle,
-        updates[0].added_groups.clone(),
-        &mut actions,
-    ));
     let p1_reborn = reg.eventgroup_demand_period(&service, 1).unwrap();
     assert_ne!(p1_reborn, p1_initial);
-}
-
-#[test]
-fn rejected_config_expansion_excludes_handle_from_intents_status_and_delivery_until_recovered() {
-    let mut reg = ServiceRegistry::new(64);
-    let s1 = SessionId(1);
-    let s2 = SessionId(2);
-    let service = DomainServiceKey::new("secure", 0x1234, 1, 1);
-    let empty = BTreeSet::new();
-    let mut actions = Vec::new();
-
-    reg.ensure_session(s1, SessionRole::Local, BTreeMap::new(), BTreeMap::new());
-    reg.ensure_session(s2, SessionRole::Local, BTreeMap::new(), BTreeMap::new());
-    reg.register_subscription(
-        HandleId(64),
-        s1,
-        service.clone(),
-        BTreeSet::from([0x8001]),
-        BTreeSet::new(),
-        None,
-        &empty,
-        &empty,
-        &mut actions,
-    )
-    .unwrap();
-    reg.register_subscription(
-        HandleId(128),
-        s2,
-        service.clone(),
-        BTreeSet::from([0x8001]),
-        BTreeSet::new(),
-        None,
-        &empty,
-        &empty,
-        &mut actions,
-    )
-    .unwrap();
-
-    let contract = BTreeMap::from([(
-        service.clone(),
-        BTreeMap::from([(0x8001, (1u16..=80).collect::<BTreeSet<u16>>())]),
-    )]);
-    actions.clear();
-    let updates = reg.set_effective_event_groups(contract.clone(), &mut actions);
-    assert_eq!(updates.len(), 2);
-    assert_eq!(updates[0].handle, HandleId(64));
-    assert_eq!(updates[1].handle, HandleId(128));
-
-    // Admit H1 (64), reject H2 (128) due to budget exhaustion.
-    assert!(reg.apply_subscription_group_additions(
-        updates[0].handle,
-        updates[0].added_groups.clone(),
-        &mut actions,
-    ));
-    reg.reject_subscription_group_expansion(updates[1].handle, &mut actions);
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        ServiceAction::SubscriptionStateChanged {
-            handle: HandleId(128),
-            state: SubscriptionStatus::Rejected,
-            ..
-        }
-    )));
-
-    // subscription_intents MUST include ONLY H1 (64).
-    let intents: Vec<HandleId> = reg
-        .subscription_intents()
-        .into_iter()
-        .map(|i| i.handle)
-        .collect();
-    assert_eq!(intents, vec![HandleId(64)]);
-
-    // Network Active projection MUST activate ONLY H1 (64), never H2 (128).
-    actions.clear();
-    reg.network_subscription_status(
-        &service,
-        &[0x8001],
-        SubscriptionStatus::Active,
-        None,
-        &mut actions,
-    );
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        ServiceAction::SubscriptionStateChanged {
-            handle: HandleId(64),
-            state: SubscriptionStatus::Active,
-            ..
-        }
-    )));
-    assert!(!actions.iter().any(|a| matches!(
-        a,
-        ServiceAction::SubscriptionStateChanged {
-            handle: HandleId(128),
-            ..
-        }
-    )));
-
-    // Network notification delivery MUST reach ONLY H1 (64).
-    let recips: Vec<HandleId> = reg
-        .network_notification_recipients(&service, 0x8001, None)
-        .into_iter()
-        .map(|r| r.handle)
-        .collect();
-    assert_eq!(recips, vec![HandleId(64)]);
-
-    // Release H1 -> shared group demand drops to 0 cleanly; H2 still excluded.
-    actions.clear();
-    reg.release(s1, HandleId(64), &empty, &empty, &mut actions)
-        .unwrap();
-    assert!(reg.service_group_demand_periods(&service).is_empty());
-    assert!(reg.subscription_intents().is_empty());
-
-    // Subsequent effective config sync once capacity is free recovers H2 cleanly.
-    actions.clear();
-    let retry = reg.set_effective_event_groups(contract, &mut actions);
-    assert_eq!(retry.len(), 1);
-    assert_eq!(retry[0].handle, HandleId(128));
-    assert!(reg.apply_subscription_group_additions(
-        retry[0].handle,
-        retry[0].added_groups.clone(),
-        &mut actions,
-    ));
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        ServiceAction::SubscriptionStateChanged {
-            handle: HandleId(128),
-            state: SubscriptionStatus::WaitingService,
-            ..
-        }
-    )));
-    assert_eq!(reg.service_group_demand_periods(&service).len(), 80);
-    assert_eq!(
-        reg.subscription_intents()
-            .into_iter()
-            .map(|i| i.handle)
-            .collect::<Vec<_>>(),
-        vec![HandleId(128)]
-    );
-    actions.clear();
-    reg.network_subscription_status(
-        &service,
-        &[0x8001],
-        SubscriptionStatus::Active,
-        None,
-        &mut actions,
-    );
-    assert_eq!(
-        reg.network_notification_recipients(&service, 0x8001, None)
-            .into_iter()
-            .map(|r| r.handle)
-            .collect::<Vec<_>>(),
-        vec![HandleId(128)]
-    );
 }

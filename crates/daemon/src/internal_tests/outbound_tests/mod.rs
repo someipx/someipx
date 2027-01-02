@@ -22,11 +22,10 @@ fn definition(ctx: &Rc<WorkerContext>, port: u16) -> Definition {
         tcp_keepalive: doc.domains[0].tcp_keepalive,
         multicast_ttl: doc.domains[0].multicast_ttl,
         network_interface: iface.into(),
-        network_generation: ctx
+        network_handle: ctx
             .host()
-            .network_generation(iface, "127.0.0.1".parse().unwrap())
+            .network_handle(iface, "127.0.0.1".parse().unwrap())
             .unwrap(),
-        network_address: "127.0.0.1".parse().unwrap(),
         client_id_prefix: Default::default(),
         interface: doc.services[0].contract.clone(),
         target: SocketAddr::from(([127, 0, 0, 1], port)),
@@ -123,10 +122,29 @@ impl OffloadTestHarness {
     }
 
     fn outbound_for(&self, service_id: u16, port: u16, tp_separation_m1_us: u32) -> Outbound {
+        self.outbound_with_events(service_id, port, tp_separation_m1_us, true)
+    }
+
+    fn outbound_rr_only(&self, service_id: u16, port: u16) -> Outbound {
+        self.outbound_with_events(service_id, port, 0, false)
+    }
+
+    fn outbound_with_events(
+        &self,
+        service_id: u16,
+        port: u16,
+        tp_separation_m1_us: u32,
+        with_udp_event: bool,
+    ) -> Outbound {
         let iface = if cfg!(target_os = "macos") {
             "lo0"
         } else {
             "lo"
+        };
+        let events_section = if with_udp_event {
+            "groups = [1]\n[[remote_services.events]]\nid = 32769\ntransport = \"udp\"\ngroups = [1]\n"
+        } else {
+            ""
         };
         let text = format!(
             r#"
@@ -142,7 +160,7 @@ instance_id = 1
 major = 1
 address = "127.0.0.1"
 udp_port = {port}
-[[remote_services.methods]]
+{events_section}[[remote_services.methods]]
 id = 1
 transport = "udp"
 tp_separation_time_us = {tp_separation_m1_us}

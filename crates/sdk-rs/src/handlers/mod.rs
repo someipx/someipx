@@ -11,7 +11,7 @@ use someipx_ipc::protocol::{message_type, return_code};
 #[allow(unused_imports)]
 use std::time::{Duration, Instant};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     sync::{
         Arc,
@@ -19,14 +19,18 @@ use std::{
     },
 };
 
-static NEXT_REPLY_SLOT: AtomicU64 = AtomicU64::new(1);
+// Allocated once per worker thread so thread-local slot IDs never bounce a
+// shared cache line yet cannot collide if an ApplicationRequest moves threads.
+static NEXT_THREAD_TAG: AtomicU64 = AtomicU64::new(1);
 
 enum SlotState {
     Inline {
+        owner_thread: u64,
         id: u64,
         sender: Option<ResponseSender>,
     },
     Shared {
+        owner_thread: u64,
         id: u64,
         slot: Arc<Mutex<Option<ResponseSender>>>,
     },
@@ -38,6 +42,8 @@ enum ReturnedSlot {
 }
 
 thread_local! {
+    static THREAD_TAG: u64 = NEXT_THREAD_TAG.fetch_add(1, Ordering::Relaxed);
+    static NEXT_REPLY_SLOT: Cell<u64> = const { Cell::new(1) };
     // Active invoke() frames on this thread, paired with any sender handed back
     // when an un-cloned ApplicationRequest drops at the end of a sync handler.
     static ACTIVE_SLOTS: RefCell<Vec<(u64, Option<ReturnedSlot>)>> = const { RefCell::new(Vec::new()) };
@@ -85,8 +91,9 @@ impl Drop for InvokeSlotGuard {
 pub(super) struct ResponseCap(Mutex<Option<SlotState>>);
 
 impl ResponseCap {
-    fn inline(id: u64, sender: ResponseSender) -> Self {
+    fn inline(owner_thread: u64, id: u64, sender: ResponseSender) -> Self {
         Self(Mutex::new(Some(SlotState::Inline {
+            owner_thread,
             id,
             sender: Some(sender),
         })))
@@ -123,16 +130,29 @@ impl ResponseCap {
 impl Clone for ResponseCap {
     fn clone(&self) -> Self {
         let mut guard = self.0.lock();
-        let (id, shared) = match guard.take() {
-            Some(SlotState::Shared { id, slot }) => (id, slot),
-            Some(SlotState::Inline { id, sender }) => (id, Arc::new(Mutex::new(sender))),
+        let (owner_thread, id, shared) = match guard.take() {
+            Some(SlotState::Shared {
+                owner_thread,
+                id,
+                slot,
+            }) => (owner_thread, id, slot),
+            Some(SlotState::Inline {
+                owner_thread,
+                id,
+                sender,
+            }) => (owner_thread, id, Arc::new(Mutex::new(sender))),
             None => return Self(Mutex::new(None)),
         };
         *guard = Some(SlotState::Shared {
+            owner_thread,
             id,
             slot: shared.clone(),
         });
-        Self(Mutex::new(Some(SlotState::Shared { id, slot: shared })))
+        Self(Mutex::new(Some(SlotState::Shared {
+            owner_thread,
+            id,
+            slot: shared,
+        })))
     }
 }
 
@@ -140,8 +160,17 @@ impl Drop for ResponseCap {
     fn drop(&mut self) {
         let state = self.0.get_mut().take();
         let Some(state) = state else { return };
+        let current_thread = THREAD_TAG.with(|&tag| tag);
         match state {
-            SlotState::Inline { id, sender } => {
+            SlotState::Inline {
+                owner_thread,
+                id,
+                sender,
+            } => {
+                if owner_thread != current_thread {
+                    drop(sender);
+                    return;
+                }
                 let returned = ACTIVE_SLOTS.with(|slots| {
                     let mut slots = slots.borrow_mut();
                     if let Some((_, entry)) = slots.iter_mut().rev().find(|(s, _)| *s == id) {
@@ -153,7 +182,14 @@ impl Drop for ResponseCap {
                 });
                 drop(returned);
             }
-            SlotState::Shared { id, slot } => {
+            SlotState::Shared {
+                owner_thread,
+                id,
+                slot,
+            } => {
+                if owner_thread != current_thread {
+                    return;
+                }
                 ACTIVE_SLOTS.with(|slots| {
                     let mut slots = slots.borrow_mut();
                     if let Some((_, entry)) = slots.iter_mut().rev().find(|(s, _)| *s == id)
@@ -244,9 +280,14 @@ where
     F: Fn(ApplicationRequest) -> R,
     R: Into<HandlerResult>,
 {
-    let id = NEXT_REPLY_SLOT.fetch_add(1, Ordering::Relaxed);
+    let owner_thread = THREAD_TAG.with(|&tag| tag);
+    let id = NEXT_REPLY_SLOT.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1).max(1));
+        id
+    });
     let guard = InvokeSlotGuard::push(id);
-    request.response = Some(ResponseCap::inline(id, response));
+    request.response = Some(ResponseCap::inline(owner_thread, id, response));
     let result = handler(request).into();
     let sender = guard.take_sender();
     if let (Some(sender), HandlerResult::Response(response)) = (sender, result) {

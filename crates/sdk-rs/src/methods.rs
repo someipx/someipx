@@ -14,7 +14,7 @@ use someipx_protocol::time::MonoTime;
 use someipx_wire::e2e::E2eStatus;
 use someipx_wire::protocol::message_type;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -111,12 +111,58 @@ fn classify_reply_input(result: &Result<Reply, Error>) -> SdkReplyInput {
     }
 }
 
+/// Dedicated lightweight direct-connection deadline table, decoupled from
+/// centralized `Client.inner.submit` so direct submits/replies never contend
+/// with centralized IPC operations.
+#[derive(Default)]
+pub(super) struct DirectDeadlines {
+    deadlines: BTreeMap<(Instant, u64), Weak<DirectConnection>>,
+    armed: Option<Instant>,
+}
+
+enum DirectDeadlinePoll {
+    Wait(Option<Instant>),
+    Expired(u64, Weak<DirectConnection>),
+}
+
+impl DirectDeadlines {
+    #[cfg(any(unix, test))]
+    pub(super) fn add(&mut self, deadline: Instant, id: u64, conn: Weak<DirectConnection>) -> bool {
+        self.deadlines.insert((deadline, id), conn);
+        self.armed.is_none_or(|armed| deadline < armed)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn remove(&mut self, deadline: Instant, id: u64) {
+        self.deadlines.remove(&(deadline, id));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.deadlines.clear();
+        self.armed = None;
+    }
+
+    fn poll(&mut self, now: Instant) -> DirectDeadlinePoll {
+        self.armed = self.deadlines.keys().next().map(|(d, _)| *d);
+        let Some(&(deadline, op_id)) = self.deadlines.keys().next() else {
+            return DirectDeadlinePoll::Wait(None);
+        };
+        if deadline > now {
+            return DirectDeadlinePoll::Wait(Some(deadline));
+        }
+        let conn = self
+            .deadlines
+            .remove(&(deadline, op_id))
+            .unwrap_or_default();
+        DirectDeadlinePoll::Expired(op_id, conn)
+    }
+}
+
 pub(super) struct Submission {
     pub(super) next: u64,
     origin: Instant,
     table: SdkWaitTable,
     pub(super) pending: HashMap<u64, Pending>,
-    direct_conns: HashMap<u64, Weak<DirectConnection>>,
 }
 
 impl Submission {
@@ -126,7 +172,6 @@ impl Submission {
             origin: Instant::now(),
             table: SdkWaitTable::new(PENDING_RECORDS_BYTES),
             pending: HashMap::new(),
-            direct_conns: HashMap::new(),
         }
     }
 
@@ -217,7 +262,6 @@ impl Submission {
 
     pub(super) fn disconnect(&mut self) -> Vec<(u64, Pending)> {
         let ids = self.table.disconnect();
-        self.direct_conns.clear();
         let mut drained = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(p) = self.pending.remove(&id) {
@@ -230,9 +274,8 @@ impl Submission {
     fn next_deadline(&mut self, now: Instant) -> Timer {
         match self.table.poll_deadline(self.mono_from_instant(now)) {
             SdkDeadlinePoll::Wait(end) => Timer::Wait(end.map(|t| self.instant_from_mono(t))),
-            SdkDeadlinePoll::DirectExpired { op_id } => {
-                let conn = self.direct_conns.remove(&op_id).unwrap_or_default();
-                Timer::Direct(op_id, conn)
+            SdkDeadlinePoll::DirectExpired { .. } => {
+                unreachable!("direct deadlines live in DirectDeadlines")
             }
             SdkDeadlinePoll::CentralizedExpired { op_id, e2e_effect } => {
                 let Some(Pending::Method(call)) = self.pending.remove(&op_id) else {
@@ -260,7 +303,6 @@ impl Submission {
 }
 
 enum Timer {
-    Direct(u64, Weak<DirectConnection>),
     Wait(Option<Instant>),
     Expired { id: u64, resolved: ResolvedPending },
 }
@@ -287,8 +329,9 @@ impl Client {
         self.inner.submit.lock().table.is_method_pending(id)
     }
 
-    // Direct submit may enter the session timer lock. The timer must drop
-    // that lock before entering a connection to expire a call.
+    // Direct submit uses its own lightweight deadline lock, decoupled from
+    // centralized `Client.inner.submit`. The timer drops that lock before
+    // entering a connection to expire a call.
     #[cfg(unix)]
     pub(super) fn add_direct_deadline(
         &self,
@@ -296,32 +339,34 @@ impl Client {
         id: u64,
         conn: Weak<DirectConnection>,
     ) {
-        let mut state = self.inner.submit.lock();
-        let dl = state.mono_from_instant(deadline);
-        state.direct_conns.insert(id, conn);
-        if state.table.add_direct_deadline(dl, id) {
+        if self.inner.direct_deadlines.lock().add(deadline, id, conn) {
             self.inner.earlier_deadline.notify_one();
         }
     }
 
     #[cfg(unix)]
     pub(super) fn remove_direct_deadline(&self, deadline: Instant, id: u64) {
-        let mut state = self.inner.submit.lock();
-        let dl = state.mono_from_instant(deadline);
-        state.table.remove_direct_deadline(dl, id);
-        state.direct_conns.remove(&id);
+        self.inner.direct_deadlines.lock().remove(deadline, id);
     }
 
     pub(super) async fn run_deadlines(self: Arc<Self>) {
         let mut stop = self.inner.stop.subscribe();
         while !*stop.borrow() {
-            let next = self.inner.submit.lock().next_deadline(Instant::now());
-            match next {
-                Timer::Direct(id, conn) => {
+            let now = Instant::now();
+            let direct_poll = self.inner.direct_deadlines.lock().poll(now);
+            let central_poll = self.inner.submit.lock().next_deadline(now);
+            let mut progressed = false;
+            let direct_wait = match direct_poll {
+                DirectDeadlinePoll::Expired(id, conn) => {
                     if let Some(conn) = conn.upgrade() {
-                        conn.expire_call(id)
+                        conn.expire_call(id);
                     }
+                    progressed = true;
+                    None
                 }
+                DirectDeadlinePoll::Wait(end) => end,
+            };
+            let central_wait = match central_poll {
                 Timer::Expired { id, resolved } => {
                     if let Err(e) = self.submit(Command::Cancel {
                         operation: id,
@@ -341,20 +386,28 @@ impl Client {
                         }
                     }
                     resolved.deliver(id);
+                    progressed = true;
+                    None
                 }
-                Timer::Wait(end) => {
-                    let wait = async move {
-                        match end {
-                            Some(end) => tokio::time::sleep_until(end.into()).await,
-                            None => std::future::pending().await,
-                        }
-                    };
-                    tokio::select! {
-                        _ = stop.changed() => break,
-                        _ = self.inner.earlier_deadline.notified() => {},
-                        _ = wait => {},
-                    }
+                Timer::Wait(end) => end,
+            };
+            if progressed {
+                continue;
+            }
+            let next_end = match (direct_wait, central_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let wait = async move {
+                match next_end {
+                    Some(end) => tokio::time::sleep_until(end.into()).await,
+                    None => std::future::pending().await,
                 }
+            };
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = self.inner.earlier_deadline.notified() => {},
+                _ = wait => {},
             }
         }
     }
@@ -368,20 +421,15 @@ mod tests {
 
     #[test]
     fn direct_deadlines_share_the_session_timer_and_do_not_hold_connections() {
-        let mut state = Submission::new();
+        let mut direct = DirectDeadlines::default();
         let now = Instant::now();
         let id = DIRECT_OP_BIT | 1;
-        let dl = state.mono_from_instant(now);
-        state.direct_conns.insert(id, Weak::new());
-        state.table.add_direct_deadline(dl, id);
+        assert!(direct.add(now, id, Weak::new()));
         assert!(
-            matches!(state.next_deadline(now), Timer::Direct(n, conn) if n == id && conn.upgrade().is_none())
+            matches!(direct.poll(now), DirectDeadlinePoll::Expired(n, conn) if n == id && conn.upgrade().is_none())
         );
-        assert_eq!(
-            state.table.poll_deadline(MonoTime::ZERO),
-            SdkDeadlinePoll::Wait(None)
-        );
-        assert!(state.direct_conns.is_empty());
+        assert!(matches!(direct.poll(now), DirectDeadlinePoll::Wait(None)));
+        assert!(direct.deadlines.is_empty());
     }
 
     #[test]

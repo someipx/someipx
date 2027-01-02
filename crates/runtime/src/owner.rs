@@ -28,15 +28,25 @@ pub(crate) struct Mailbox {
     queued_ns: AtomicU64,
     max_ns: AtomicU64,
     cleanup: AtomicU64,
-    // At most one pending refresh per Service ID, independent of the data lane.
-    resumes: parking_lot::Mutex<std::collections::BTreeSet<u16>>,
-    refresh: tokio::sync::Notify,
 }
 
 impl Mailbox {
-    pub(crate) fn schedule_resume(&self, id: u16) {
-        self.resumes.lock().insert(id);
-        self.refresh.notify_one();
+    /// Submit a fire-and-forget job onto the shard's standard job lane without
+    /// blocking a reactor thread. If the channel is momentarily full, spills to
+    /// an async send when inside a Tokio runtime or blocks on a sync thread.
+    pub(crate) fn submit_background(&self, job: Job) {
+        let entry = (Instant::now(), job);
+        match self.jobs.try_send(entry) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(entry)) => {
+                let tx = self.jobs.clone();
+                let _ = thread::Builder::new()
+                    .name("someipx-shard-spill".into())
+                    .spawn(move || {
+                        let _ = tx.blocking_send(entry);
+                    });
+            }
+        }
     }
 
     pub(crate) fn local(&self) -> bool {
@@ -54,12 +64,12 @@ impl Mailbox {
             "received": self.remote.load(Ordering::Relaxed),
             "wait_ns": self.queued_ns.load(Ordering::Relaxed),
             "max_wait_ns": self.max_ns.load(Ordering::Relaxed),
-            "queued": self.jobs.max_capacity()-self.jobs.capacity(),
+            "queued": self.jobs.max_capacity() - self.jobs.capacity(),
             "capacity": self.jobs.max_capacity(),
             "bytes": someipx_ipc::IPC_QUEUE_BYTES - self.data.available_permits(),
             "cleanups": self.cleanup.load(Ordering::Relaxed),
-            "closing": self.closes.max_capacity()-self.closes.capacity(),
-            "stopped":self.stopped(),
+            "closing": self.closes.max_capacity() - self.closes.capacity(),
+            "stopped": self.stopped(),
         })
     }
 }
@@ -77,14 +87,10 @@ impl ShardDriver {
     pub async fn step(&mut self) {
         let mailbox = self.runtime.shards[self.index].owner.get().unwrap();
         tokio::select! {
-            _=mailbox.refresh.notified()=>{
-                let ids=std::mem::take(&mut *mailbox.resumes.lock());
-                for id in ids{self.runtime.restore_trace_shard(self.index,id);}
-            }
-            Some((session,reason)) = self.closes.recv() => {
+            Some((session, reason)) = self.closes.recv() => {
                 self.runtime.clean_one(self.index, &session.0, reason);
             }
-            Some((at,job)) = self.jobs.recv() => {
+            Some((at, job)) = self.jobs.recv() => {
                 let wait = at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 mailbox.remote.fetch_add(1, Ordering::Relaxed);
                 mailbox.queued_ns.fetch_add(wait, Ordering::Relaxed);
@@ -123,8 +129,6 @@ impl Runtime {
         // session table retains its slot until the last acknowledgement.
         let (close_tx, closes) = mpsc::channel(self.max_sessions() + MAX_NETWORK_SESSIONS);
         let mailbox = Mailbox {
-            resumes: Default::default(),
-            refresh: tokio::sync::Notify::new(),
             thread: thread::current().id(),
             jobs: tx,
             closes: close_tx,
@@ -185,6 +189,29 @@ impl Runtime {
             ))
             .map_err(|_| stopped())?;
         rx.blocking_recv().map_err(|_| stopped())
+    }
+
+    /// Async control dispatch onto shard `index` without blocking any OS thread.
+    pub(crate) async fn control_async<T: Send + 'static>(
+        &self,
+        index: usize,
+        op: impl FnOnce(&Runtime) -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        let Some(owner) = self.remote_owner(index) else {
+            return Ok(op(self));
+        };
+        let (tx, rx) = oneshot::channel();
+        owner
+            .jobs
+            .send((
+                Instant::now(),
+                Box::new(move |rt| {
+                    let _ = tx.send(op(rt));
+                }),
+            ))
+            .await
+            .map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())
     }
 
     pub(crate) async fn on_owner<T: Send + 'static>(

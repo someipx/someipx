@@ -344,7 +344,7 @@ async fn fixed_udp_ids_survive_wrap_and_owner_recreation_without_late_results() 
         ctx.endpoints().prepare(store.effective()).unwrap();
         let domain=&document.domains[0]; let route=crate::remote::Route::from_config(&document.remote_services[0]).unwrap();
         let outbound=Outbound::new(ctx.clone(),route.clone(),domain, None);
-        let def=Definition { ctx: ctx.clone(), socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), tcp_keepalive: domain.tcp_keepalive, multicast_ttl: domain.multicast_ttl, network_interface:domain.interface.clone(), network_generation:ctx.host().generation(domain).unwrap(), network_address:domain.address, client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
+        let def=Definition { ctx: ctx.clone(), socket_buffers: domain.socket_buffers, socket_qos: domain.qos.udp(), tcp_keepalive: domain.tcp_keepalive, multicast_ttl: domain.multicast_ttl, network_interface:domain.interface.clone(), network_handle:ctx.host().handle(domain).unwrap(), client_id_prefix:domain.client_id_prefix, interface:route.interface.clone(),target:peer.local_addr().unwrap(),local,tp_timeout_ms:domain.tp_reassembly_timeout_ms,receive_return_code:crate::host::receive_return_code(domain),budget:1416,security:None,transport:Transport::Udp };
         let association=new_association(def,65535).unwrap();
         association.shared.members.write().push(Arc::downgrade(&outbound.inner.service));
         ctx.outbound().associations.borrow_mut().push(Rc::downgrade(&association));
@@ -485,9 +485,9 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                     )
                     .unwrap();
                     let acceptor =
-                        someipx_platform::security::tls_acceptor(&identity, None).unwrap();
+                        someipx_platform::security_material::tls_acceptor(&identity, None).unwrap();
                     connections.spawn_local(async move {
-                        let mut tls = someipx_platform::async_security::tls_accept(
+                        let tls = someipx_platform::async_security::tls_accept(
                             &acceptor,
                             stream,
                             Default::default(),
@@ -495,9 +495,11 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                         )
                         .await
                         .unwrap();
+                        let (mut tls_read, mut tls_write) =
+                            someipx_platform::async_security::split_tls(tls, ());
                         loop {
                             let mut header = [0; 16];
-                            if tls.read_exact(&mut header).await.is_err() {
+                            if tls_read.read_exact(&mut header).await.is_err() {
                                 break;
                             }
                             let mut body = vec![
@@ -506,7 +508,7 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                                     as usize
                                     - 8
                             ];
-                            tls.read_exact(&mut body).await.unwrap();
+                            tls_read.read_exact(&mut body).await.unwrap();
                             let notice = Message {
                                 service_id: 4660,
                                 method_id: 32769,
@@ -520,7 +522,8 @@ async fn tls_services_share_current_context_but_reloaded_ca_requires_a_new_conne
                             .encode()
                             .unwrap();
                             header[14] = message_type::RESPONSE;
-                            tls.write_all(&[notice, header.to_vec(), body].concat())
+                            tls_write
+                                .write_all(&[notice, header.to_vec(), body].concat())
                                 .await
                                 .unwrap();
                         }

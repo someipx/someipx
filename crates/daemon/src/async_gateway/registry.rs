@@ -1,10 +1,13 @@
 //! Gateway registration table, connection takeover ownership, and notification fan-out.
 
 use super::codec_reply::{datagram_wire_bytes, encode_send};
-use super::writer::{SupersessionState, WriteBody, WriteScope, Writer};
+use super::writer::{WriteBody, WriteScope, Writer};
 use super::writer_datagram::continue_after_datagram_error;
-use super::{LivenessFlag, NotificationTarget, invalid, key, peer_unreachable};
+use super::{
+    LivenessFlag, NotificationParticipant, NotificationTarget, invalid, key, peer_unreachable,
+};
 use crate::context::WorkerContext;
+use crate::stream_send::SmallDatagramBuf;
 use someipx_config::{EffectiveProvidedService, Transport};
 use someipx_ipc::ServiceKey;
 use someipx_wire::protocol::message_type;
@@ -64,33 +67,19 @@ impl Notification {
             datagram,
             fixed_session,
             tp_separation,
-            WriteScope::Publication(validity.clone(), target.failures.clone()),
+            WriteScope::Publication(validity.clone(), target.participants.clone()),
         )
     }
 }
 
 pub(super) type TcpAcceptHook = Rc<dyn Fn(&ServiceKey)>;
 
-struct ActiveRegistrationTask {
-    generation: u64,
-    superseded: std::rc::Weak<RefCell<SupersessionState>>,
-}
-
-impl ActiveRegistrationTask {
-    fn is_live(&self) -> bool {
-        self.superseded
-            .upgrade()
-            .is_some_and(|s| s.borrow().active.is_alive())
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct GatewayRegistry {
     pub(super) entries: RefCell<HashMap<(ServiceKey, SocketAddr, Transport), Notification>>,
-    /// Live registration tasks per `(peer, transport)` holding only `Weak`
-    /// references to writer history and liveness. Pruned on
-    /// `unregister` and `register` so memory stays bounded by active tasks.
-    active_tasks: RefCell<HashMap<(SocketAddr, Transport), Vec<ActiveRegistrationTask>>>,
+    /// Secondary O(1) index from UDP `ServiceKey` to its registered socket address.
+    udp_peers: RefCell<HashMap<ServiceKey, SocketAddr>>,
+    readiness_revision: Rc<Cell<u64>>,
     tcp_acceptors: RefCell<BTreeMap<u64, TcpAcceptHook>>,
     next_acceptor_id: Cell<u64>,
 }
@@ -129,6 +118,7 @@ fn notification_unavailable() -> io::Error {
 fn try_direct_udp_batch_linux(
     entry: &Notification,
     udp: &tokio::net::UdpSocket,
+    fixed_session: bool,
     header: [u8; 16],
     payload: &[u8],
     slice: &[NotificationTarget],
@@ -143,13 +133,24 @@ fn try_direct_udp_batch_linux(
     loop {
         let mut count = 0usize;
         for (offset, target) in iter.by_ref() {
-            if !target.failures.is_empty() && !target.failures.iter().any(|f| (f.valid)()) {
+            if !target.participants.is_empty()
+                && !target
+                    .participants
+                    .iter()
+                    .any(NotificationParticipant::is_valid)
+            {
                 sent_offset = offset + 1;
                 continue;
             }
-            batch[count] = (target.address, Some(sid));
+            let session_override = if fixed_session {
+                None
+            } else {
+                let assigned = sid;
+                sid = next_sid(sid);
+                Some(assigned)
+            };
+            batch[count] = (target.address, session_override);
             offsets[count] = offset;
-            sid = next_sid(sid);
             count += 1;
             if count == batch.len() {
                 break;
@@ -163,17 +164,19 @@ fn try_direct_udp_batch_linux(
         }
         match someipx_transport::datagram::try_send_to_many(udp, header, payload, &batch[..count]) {
             Some(Ok(sent)) => {
-                let mut cur = entry.writer.notification_session.get();
-                for _ in 0..sent {
-                    cur = next_sid(cur);
+                if !fixed_session {
+                    let mut cur = entry.writer.notification_session.get();
+                    for _ in 0..sent {
+                        cur = next_sid(cur);
+                    }
+                    entry.writer.notification_session.set(cur);
+                    sid = cur;
                 }
-                entry.writer.notification_session.set(cur);
                 if sent == count {
                     sent_offset = offsets[count - 1] + 1;
                     if sent_offset >= slice.len() {
                         return None;
                     }
-                    sid = cur;
                 } else {
                     sent_offset = offsets[sent];
                     break;
@@ -192,6 +195,7 @@ fn try_direct_udp_batch_linux(
 }
 
 /// Fast-path direct UDP fan-out when the writer queue is completely idle.
+/// Supports both daemon-assigned sessions and fixed E2E session IDs.
 /// Returns `Ok(None)` when all targets have been handled, or `Ok(Some(skip))`
 /// with the offset where queued fallback must resume.
 fn try_direct_udp_notify(
@@ -202,8 +206,7 @@ fn try_direct_udp_notify(
     start: usize,
     validity: &someipx_runtime::PublicationValidity,
 ) -> io::Result<Option<usize>> {
-    if fixed_session
-        || entry.writer.bytes.get() != 0
+    if entry.writer.bytes.get() != 0
         || entry.writer.tx.capacity() != entry.writer.tx.max_capacity()
         || !entry.writer.ready()
         || message.payload.len() > 1400
@@ -224,17 +227,21 @@ fn try_direct_udp_notify(
     let mut sent_offset = 0usize;
     #[cfg(target_os = "linux")]
     if slice.len() > 1 {
-        let Some(next_offset) =
-            try_direct_udp_batch_linux(entry, udp.as_ref(), header, &message.payload, slice, start)
-        else {
+        let Some(next_offset) = try_direct_udp_batch_linux(
+            entry,
+            udp.as_ref(),
+            fixed_session,
+            header,
+            &message.payload,
+            slice,
+            start,
+        ) else {
             return Ok(None);
         };
         sent_offset = next_offset;
     }
-    let mut packet = [0u8; 1416];
-    let n = 16 + message.payload.len();
-    packet[..16].copy_from_slice(&header);
-    packet[16..n].copy_from_slice(&message.payload);
+    let mut packet = SmallDatagramBuf::encode(&header, &message.payload);
+    let n = packet.as_slice().len();
     for (offset, target) in slice[start..]
         .iter()
         .chain(&slice[..start])
@@ -242,18 +249,36 @@ fn try_direct_udp_notify(
         .skip(sent_offset)
     {
         if !validity.is_valid()
-            || (!target.failures.is_empty() && !target.failures.iter().any(|f| (f.valid)()))
+            || (!target.participants.is_empty()
+                && !target
+                    .participants
+                    .iter()
+                    .any(NotificationParticipant::is_valid))
         {
             continue;
         }
-        let sid = entry.writer.notification_session.get();
-        packet[10..12].copy_from_slice(&sid.to_be_bytes());
-        match udp.try_send_to(&packet[..n], target.address) {
+        let sid = if fixed_session {
+            None
+        } else {
+            let sid = entry.writer.notification_session.get();
+            packet.set_session_id(sid);
+            Some(sid)
+        };
+        let send_result = loop {
+            match udp.try_send_to(packet.as_slice(), target.address) {
+                Err(ref error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                other => break other,
+            }
+        };
+        match send_result {
             Ok(sent) if sent == n => {
-                entry
-                    .writer
-                    .notification_session
-                    .set(if sid == u16::MAX { 1 } else { sid + 1 });
+                if let Some(sid) = sid {
+                    entry.writer.notification_session.set(if sid == u16::MAX {
+                        1
+                    } else {
+                        sid + 1
+                    });
+                }
             }
             Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
                 return Ok(Some(offset));
@@ -266,8 +291,8 @@ fn try_direct_udp_notify(
             }
             Err(error) => {
                 if peer_unreachable(&error) {
-                    for failure in &target.failures {
-                        (failure.fail)();
+                    for participant in &target.participants {
+                        participant.fail();
                     }
                 }
                 if !continue_after_datagram_error(target.address, &error) {
@@ -326,7 +351,7 @@ fn notify_udp_targets(
             None,
             target.address,
             tp_separation,
-            WriteScope::Publication(validity.clone(), target.failures.clone()),
+            WriteScope::Publication(validity.clone(), target.participants.clone()),
         );
         if let Err(error) = result {
             if error.kind() == io::ErrorKind::WouldBlock {
@@ -339,6 +364,17 @@ fn notify_udp_targets(
 }
 
 impl GatewayRegistry {
+    #[inline]
+    pub(crate) fn readiness_revision(&self) -> u64 {
+        self.readiness_revision.get()
+    }
+
+    #[inline]
+    fn bump_readiness_revision(&self) {
+        self.readiness_revision
+            .set(self.readiness_revision.get().wrapping_add(1));
+    }
+
     pub(super) fn register_tcp_acceptor(
         &self,
         ctx: Rc<WorkerContext>,
@@ -397,47 +433,37 @@ impl GatewayRegistry {
     }
 
     pub fn udp_ready(&self, service: &ServiceKey) -> bool {
-        self.entries.borrow().iter().any(|((k, _, t), entry)| {
-            k == service
-                && *t == Transport::Udp
-                && entry.writer.ready()
-                && entry.registered.is_alive()
-        })
+        let Some(&peer) = self.udp_peers.borrow().get(service) else {
+            return false;
+        };
+        self.entries
+            .borrow()
+            .get(&(service.clone(), peer, Transport::Udp))
+            .is_some_and(|entry| entry.writer.ready() && entry.registered.is_alive())
     }
 
     /// Capture live transport-readiness flags (`entry.registered` and
     /// `entry.writer.active`) for every transport dependency recorded when an
     /// SD provider subscription was admitted, pinned to each registration's
     /// exact monotonic generation.
-    ///
-    /// Because `AssociationGuard::drop` revokes `writer.active` synchronously on
-    /// the worker thread and `GatewayRegistry::register` / `unregister`
-    /// synchronously revoke `entry.registered` whenever a registration is
-    /// replaced, filtered out, or removed (without harming unrelated services
-    /// sharing the same `Writer` or same-generation refreshes), any queued or
-    /// already-pending notification on a sibling transport observes invalidation
-    /// immediately before the next SD discovery poll runs, closing the
-    /// stale-delivery window in both disconnect-first and replace-first orders.
     pub fn capture_transport_liveness(
         &self,
         domain: &str,
         service: &ServiceKey,
-        deps: &someipx_protocol::sd::ProviderSubscriptionDeps,
+        deps: &someipx_protocol::sd::ProviderRegistrationInfo,
     ) -> Option<Vec<LivenessFlag>> {
         let entries = self.entries.borrow();
         let mut flags = Vec::with_capacity(
             (usize::from(deps.requires_udp_ready) + deps.required_associations.len()) * 2,
         );
         if deps.requires_udp_ready {
-            let (registered, active) = entries.iter().find_map(|((k, _, t), entry)| {
-                (k == service
-                    && *t == Transport::Udp
-                    && entry.writer.ready()
-                    && entry.registered.is_alive())
-                .then(|| (entry.registered.clone(), entry.writer.active.clone()))
-            })?;
-            flags.push(registered);
-            flags.push(active);
+            let peer = *self.udp_peers.borrow().get(service)?;
+            let entry = entries.get(&(service.clone(), peer, Transport::Udp))?;
+            if !entry.writer.ready() || !entry.registered.is_alive() {
+                return None;
+            }
+            flags.push(entry.registered.clone());
+            flags.push(entry.writer.active.clone());
         }
         for (assoc_key, expected_gen) in &deps.required_associations {
             let transport = match assoc_key.transport {
@@ -487,6 +513,7 @@ impl GatewayRegistry {
         )
     }
 
+    #[cfg(test)]
     pub fn send_tcp_notification(
         &self,
         service: &ServiceKey,
@@ -503,17 +530,6 @@ impl GatewayRegistry {
             Some(Transport::Tcp),
             validity,
         )
-    }
-
-    pub fn send_secure_notification(
-        &self,
-        service: &ServiceKey,
-        message: &Message,
-        fixed_session: bool,
-        targets: &[NotificationTarget],
-        validity: &someipx_runtime::PublicationValidity,
-    ) -> io::Result<()> {
-        self.notify(fixed_session, service, message, targets, None, validity)
     }
 
     pub fn notify(
@@ -538,35 +554,74 @@ impl GatewayRegistry {
         if transport == Some(Transport::Udp) {
             // All UDP destinations share a single writer and the same wire size.
             // No slot or bytes can be released until this synchronous pass returns.
+            let peer = *self
+                .udp_peers
+                .borrow()
+                .get(service)
+                .ok_or_else(notification_unavailable)?;
             let entry = registry
-                .iter()
-                .find(|((k, _, t), entry)| {
-                    k == service && *t == Transport::Udp && entry.supports(message.method_id, t)
-                })
-                .map(|(_, entry)| entry)
+                .get(&(service.clone(), peer, Transport::Udp))
+                .filter(|entry| entry.supports(message.method_id, &Transport::Udp))
                 .ok_or_else(notification_unavailable)?;
             return notify_udp_targets(entry, fixed_session, message, targets, validity);
         }
         let mut first_error = None;
+        let udp_peer = transport
+            .is_none()
+            .then(|| self.udp_peers.borrow().get(service).copied())
+            .flatten();
+        let mut lookup = (
+            service.clone(),
+            targets[0].address,
+            transport.clone().unwrap_or(Transport::Tls),
+        );
         for target in targets {
-            let result = registry
-                .iter()
-                .find(|((k, p, t), entry)| {
-                    k == service
-                        && (*t == Transport::Udp || *p == target.address)
-                        && transport.as_ref().is_none_or(|want| want == t)
-                        && entry.supports(message.method_id, t)
-                })
-                .ok_or_else(notification_unavailable)
-                .and_then(|((_, _, t), entry)| {
-                    entry.enqueue_notification(
-                        message,
-                        target,
-                        matches!(t, Transport::Udp | Transport::Dtls),
-                        fixed_session,
-                        validity,
-                    )
-                });
+            let found = if let Some(ref wanted) = transport {
+                lookup.1 = target.address;
+                lookup.2 = wanted.clone();
+                registry
+                    .get(&lookup)
+                    .filter(|entry| entry.supports(message.method_id, wanted))
+                    .map(|entry| (matches!(wanted, Transport::Udp | Transport::Dtls), entry))
+            } else {
+                lookup.1 = target.address;
+                let mut matched = None;
+                for candidate in [Transport::Tls, Transport::Dtls, Transport::Tcp] {
+                    lookup.2 = candidate.clone();
+                    if let Some(entry) = registry
+                        .get(&lookup)
+                        .filter(|entry| entry.supports(message.method_id, &candidate))
+                    {
+                        matched = Some((matches!(candidate, Transport::Dtls), entry));
+                        break;
+                    }
+                }
+                if matched.is_none()
+                    && let Some(peer) = udp_peer
+                {
+                    lookup.1 = peer;
+                    lookup.2 = Transport::Udp;
+                    if let Some(entry) = registry
+                        .get(&lookup)
+                        .filter(|entry| entry.supports(message.method_id, &Transport::Udp))
+                    {
+                        matched = Some((true, entry));
+                    }
+                }
+                matched
+            };
+            let result =
+                found
+                    .ok_or_else(notification_unavailable)
+                    .and_then(|(datagram, entry)| {
+                        entry.enqueue_notification(
+                            message,
+                            target,
+                            datagram,
+                            fixed_session,
+                            validity,
+                        )
+                    });
             if let Err(error) = result {
                 first_error.get_or_insert(error);
             }
@@ -591,23 +646,24 @@ impl GatewayRegistry {
         self.unregister(generation);
     }
 
-    #[cfg(test)]
-    pub(crate) fn active_task_count_for_test(&self) -> usize {
-        self.active_tasks.borrow().values().map(Vec::len).sum()
-    }
-
     pub(super) fn unregister(&self, generation: u64) {
-        self.entries.borrow_mut().retain(|_, v| {
+        let mut entries = self.entries.borrow_mut();
+        let mut udp_peers = self.udp_peers.borrow_mut();
+        let mut changed = false;
+        entries.retain(|k, v| {
             let keep = v.generation != generation;
             if !keep {
+                changed = true;
                 v.registered.revoke();
+                if k.2 == Transport::Udp && udp_peers.get(&k.0) == Some(&k.1) {
+                    udp_peers.remove(&k.0);
+                }
             }
             keep
         });
-        self.active_tasks.borrow_mut().retain(|_, tasks| {
-            tasks.retain(|task| task.generation != generation && task.is_live());
-            !tasks.is_empty()
-        });
+        if changed {
+            self.bump_readiness_revision();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -623,55 +679,108 @@ impl GatewayRegistry {
         generation: u64,
     ) {
         let mut r = self.entries.borrow_mut();
-        let mut active_tasks = self.active_tasks.borrow_mut();
+        let mut udp_peers = self.udp_peers.borrow_mut();
+        let mut changed = false;
         if !writer.ready() {
-            r.retain(|_, v| {
+            r.retain(|k, v| {
                 let keep = v.generation != generation;
                 if !keep {
+                    changed = true;
                     v.registered.revoke();
+                    if k.2 == Transport::Udp && udp_peers.get(&k.0) == Some(&k.1) {
+                        udp_peers.remove(&k.0);
+                    }
                 }
                 keep
             });
-            active_tasks.retain(|_, tasks| {
-                tasks.retain(|task| task.generation != generation && task.is_live());
-                !tasks.is_empty()
-            });
+            if changed {
+                self.bump_readiness_revision();
+            }
             return;
         }
-        let peer_tasks = active_tasks.entry((peer, t.clone())).or_default();
-        peer_tasks.retain(ActiveRegistrationTask::is_live);
-        let current_task = ActiveRegistrationTask {
-            generation,
-            superseded: writer.downgrade_superseded(),
-        };
-        if let Some(existing_task) = peer_tasks
-            .iter_mut()
-            .find(|task| task.generation == generation)
-        {
-            *existing_task = current_task;
+
+        // Check whether a newer generation already owns this `(peer, transport)`
+        // (for connection-oriented transports) or any UDP service in `table`.
+        let incoming_stale = if *t == Transport::Udp {
+            table.iter().any(|s| {
+                let sk = key(s);
+                udp_peers
+                    .get(&sk)
+                    .and_then(|&old_peer| r.get(&(sk, old_peer, Transport::Udp)))
+                    .is_some_and(|existing| existing.generation > generation)
+            })
         } else {
-            peer_tasks.push(current_task);
+            r.iter().any(|((_, p, tr), existing)| {
+                *p == peer && tr == t && existing.generation > generation
+            })
+        };
+        if incoming_stale {
+            writer.active.revoke();
+            r.retain(|k, v| {
+                let keep = v.generation != generation;
+                if !keep {
+                    changed = true;
+                    v.registered.revoke();
+                    if k.2 == Transport::Udp && udp_peers.get(&k.0) == Some(&k.1) {
+                        udp_peers.remove(&k.0);
+                    }
+                }
+                keep
+            });
+            if changed {
+                self.bump_readiness_revision();
+            }
+            return;
         }
+
+        // For connection-oriented transports, retire any older generation still
+        // registered on the same `(peer, transport)` before installing the new one.
+        if *t != Transport::Udp {
+            r.retain(|(_, p, tr), existing| {
+                if *p == peer && tr == t && existing.generation < generation {
+                    changed = true;
+                    existing.registered.revoke();
+                    if !existing.writer.active.ptr_eq(&writer.active) {
+                        existing.writer.active.revoke();
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        // Drop services that were removed from this generation's active table.
         r.retain(|k, v| {
             let keep = v.generation != generation || table.iter().any(|s| key(s) == k.0);
             if !keep {
+                changed = true;
                 v.registered.revoke();
+                if k.2 == Transport::Udp && udp_peers.get(&k.0) == Some(&k.1) {
+                    udp_peers.remove(&k.0);
+                }
             }
             keep
         });
+
+        writer.active.attach_revision(&self.readiness_revision);
+
         for s in table {
-            let entry_key = (key(s), peer, t.clone());
-            if writer.superseded.borrow().keys.contains(&entry_key) {
-                continue;
-            }
-            let registered = match r.get(&entry_key) {
-                Some(existing) if existing.generation > generation => {
-                    writer.superseded.borrow_mut().mark_superseded(&entry_key);
-                    if !writer.active.is_alive() {
-                        break;
-                    }
-                    continue;
+            let sk = key(s);
+            if *t == Transport::Udp
+                && let Some(&old_peer) = udp_peers.get(&sk)
+                && old_peer != peer
+                && let Some(old) = r.remove(&(sk.clone(), old_peer, Transport::Udp))
+            {
+                changed = true;
+                old.registered.revoke();
+                if !old.writer.active.ptr_eq(&writer.active) {
+                    old.writer.active.revoke();
                 }
+                udp_peers.remove(&sk);
+            }
+            let entry_key = (sk.clone(), peer, t.clone());
+            let registered = match r.get(&entry_key) {
                 Some(existing)
                     if existing.generation == generation
                         && existing.writer.active.ptr_eq(&writer.active)
@@ -680,21 +789,24 @@ impl GatewayRegistry {
                     existing.registered.clone()
                 }
                 Some(existing) => {
+                    changed = true;
                     existing.registered.revoke();
-                    // The live-task walk below also covers the previous owner.
-                    LivenessFlag::new()
+                    if !existing.writer.active.ptr_eq(&writer.active) {
+                        existing.writer.active.revoke();
+                    }
+                    let flag = LivenessFlag::new();
+                    flag.attach_revision(&self.readiness_revision);
+                    flag
                 }
-                None => LivenessFlag::new(),
+                None => {
+                    changed = true;
+                    let flag = LivenessFlag::new();
+                    flag.attach_revision(&self.readiness_revision);
+                    flag
+                }
             };
-            // Mark every still-live older connection task on the same
-            // `(peer, transport)` as superseded for `entry_key`, even when that
-            // older task had temporarily filtered `entry_key` out of `entries`.
-            for task in peer_tasks.iter() {
-                if task.generation < generation
-                    && let Some(superseded) = task.superseded.upgrade()
-                {
-                    superseded.borrow_mut().mark_superseded(&entry_key);
-                }
+            if *t == Transport::Udp {
+                udp_peers.insert(sk, peer);
             }
             r.insert(
                 entry_key,
@@ -709,6 +821,9 @@ impl GatewayRegistry {
                     budget,
                 },
             );
+        }
+        if changed {
+            self.bump_readiness_revision();
         }
     }
 }

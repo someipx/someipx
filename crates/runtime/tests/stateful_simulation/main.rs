@@ -385,17 +385,17 @@ fn run_seeded_runtime_simulation(
     let mut setup_rng = Prng::new(seed ^ 0x517c_c1b7_2722_0a95);
     let boot = 1000 + (setup_rng.next_u64() % 100_000);
     let tight_quota = (setup_rng.next_u64() & 1) == 0;
-    let (reg_quota, calls_quota) = if tight_quota {
-        (4096 + setup_rng.range(3072), 3584 + setup_rng.range(3072))
+    let (max_regs, calls_quota) = if tight_quota {
+        (24 + setup_rng.range(24), 3584 + setup_rng.range(3072))
     } else {
-        (16 * 1024, 12 * 1024)
+        (256, 12 * 1024)
     };
     let base_dom = setup_rng.range(contracts.domains.len());
     let collab_dom = (base_dom + 1) % contracts.domains.len();
 
     let mut rng = Prng::new(seed);
     let mut replay = ReplayRecorder::new(seed, tie_order);
-    let mut world = SimWorld::new(boot, contracts.clone(), reg_quota, calls_quota, 1024);
+    let mut world = SimWorld::new(boot, contracts.clone(), max_regs, calls_quota, 1024);
 
     // Seed initial multi-role topology across shards (sole provider + collaborative pair + consumers)
     // so direct bypass grants, collaborative offers, and cross-shard calls start active immediately.
@@ -489,7 +489,7 @@ fn run_seeded_runtime_simulation(
         boot,
         base_dom,
         collab_dom,
-        reg_quota,
+        reg_quota: max_regs,
         calls_quota,
         trace: world.trace,
         submitted_calls: world.ledger.submitted.len(),
@@ -543,7 +543,7 @@ fn collaborative_provide_field_cache_shared_subscriptions_and_calls_quota_satura
     let contracts = SimContracts::build(domains);
     // Tight `calls_quota_bytes = 2560` (`chunk = 1024`) forces pending-call ShardedQuota
     // saturation across shards after ~7 concurrent pending RR calls, while allowing registry setup.
-    let mut world = SimWorld::new(777, contracts.clone(), 64 * 1024, 2560, 1024);
+    let mut world = SimWorld::new(777, contracts.clone(), 512, 2560, 1024);
 
     // 1. Collaborative two-application provider on Shard 1 (`collab_services[1]`):
     //    App A registers Method 1 + Event 0x8001; App B registers Method 3 + Field 1 (cached initial).

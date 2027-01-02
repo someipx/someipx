@@ -2,15 +2,16 @@
 
 use super::OperationContext;
 use crate::Runtime;
-use crate::direct::{DirectAttachment, to_proto_resource_ref};
+use crate::direct::to_proto_resource_ref;
 use crate::global::{AppRole, GlobalState, SessionRecord};
 use crate::registry::{
-    from_proto_service, map_service_error, session_field_has_e2e, to_proto_query, to_proto_service,
+    as_service_ref, from_proto_service, map_service_error, session_field_has_e2e, to_proto_query,
+    to_proto_service,
 };
-use crate::shard::{DomainShard, RetainedFieldPayload};
+use crate::shard::{DomainShard, HandleMeta, RetainedFieldPayload};
 
 use someipx_ipc::*;
-use someipx_observability::resource::{ResourceKind, ResourceReason};
+use someipx_observability::resource::{RESOURCE_TARGET, ResourceReason};
 use someipx_protocol::call::{CentralizedCleanupScope, TerminalKind};
 use someipx_protocol::direct::DirectRevokeScope;
 use someipx_protocol::id::{HandleId, SessionId};
@@ -25,11 +26,10 @@ impl DomainShard {
         caller: &Arc<SessionRecord>,
         operation: u64,
         c: Command,
-        context: &OperationContext,
-        attachments: &mut Vec<DirectAttachment>,
+        context: &mut OperationContext,
     ) -> Result<Option<Reply>, Error> {
         self.refresh_service_interests_if_needed(global);
-        let result = self.execute_scoped(global, caller, operation, c, None, context, attachments);
+        let result = self.execute_scoped(global, caller, operation, c, None, context);
         self.refresh_service_interests_if_needed(global);
         result
     }
@@ -42,14 +42,20 @@ impl DomainShard {
         operation: u64,
         c: Command,
         access: Option<u64>,
-        context: &OperationContext,
-        attachments: &mut Vec<DirectAttachment>,
+        context: &mut OperationContext,
     ) -> Result<Option<Reply>, Error> {
-        self.preflight_scoped_command(global, caller, operation, &c, access, context)?;
+        if let Err(err) =
+            self.preflight_scoped_command(global, caller, operation, &c, access, context)
+        {
+            if let Command::Call { service, .. } = c {
+                context.failed_call_service = Some(service);
+            }
+            return Err(err);
+        }
         let app = caller.id();
         let reply = match c {
             Command::AcquireService { service, minor } => {
-                self.exec_acquire_service(global, caller, service, minor, attachments)?
+                self.exec_acquire_service(global, caller, service, minor)?
             }
             Command::CallWithToken {
                 handle,
@@ -59,7 +65,13 @@ impl DomainShard {
                 wire_prefix,
             } => {
                 let service = self.access_service(app, handle)?;
-                let fire_and_forget = self.method_mode(caller, &service, method)?;
+                let fire_and_forget = match self.method_mode(caller, &service, method) {
+                    Ok(ff) => ff,
+                    Err(err) => {
+                        context.failed_call_service = Some(service);
+                        return Err(err);
+                    }
+                };
                 return self.execute_scoped(
                     global,
                     caller,
@@ -74,7 +86,6 @@ impl DomainShard {
                     },
                     Some(handle),
                     context,
-                    attachments,
                 );
             }
             Command::SubscribeWithToken { handle, events } => {
@@ -86,7 +97,6 @@ impl DomainShard {
                     Command::Subscribe { service, events },
                     Some(handle),
                     context,
-                    attachments,
                 );
             }
             Command::Find {
@@ -104,9 +114,7 @@ impl DomainShard {
                 major,
                 minor,
             )?,
-            Command::Provide { service } => {
-                self.exec_provide(global, caller, service, attachments)?
-            }
+            Command::Provide { service } => self.exec_provide(global, caller, service)?,
             Command::Use { service } => self.exec_use(global, caller, service)?,
             Command::RegisterMethod { service, method } => {
                 let reply = self.alloc_registration(
@@ -118,7 +126,7 @@ impl DomainShard {
                     },
                     None,
                 )?;
-                self.maybe_propose_direct_for_service(global, &service, attachments);
+                self.maybe_propose_direct_for_service(global, &service);
                 reply
             }
             Command::RegisterEvent { service, event } => {
@@ -131,7 +139,7 @@ impl DomainShard {
                     },
                     None,
                 )?;
-                self.maybe_propose_direct_for_service(global, &service, attachments);
+                self.maybe_propose_direct_for_service(global, &service);
                 reply
             }
             Command::RegisterField {
@@ -154,14 +162,11 @@ impl DomainShard {
                 },
                 initial,
                 initial_wire_prefix,
-                attachments,
             )?,
             Command::Subscribe { service, events } => {
-                self.exec_subscribe(global, caller, service, events, access, attachments)?
+                self.exec_subscribe(global, caller, service, events, access)?
             }
-            Command::Release { handle } => {
-                self.exec_release(global, caller, handle, attachments)?
-            }
+            Command::Release { handle } => self.exec_release(global, caller, handle)?,
             Command::Publish {
                 handle,
                 payload,
@@ -202,15 +207,7 @@ impl DomainShard {
                 payload,
                 notify,
                 wire_prefix,
-            } => self.exec_update_field(
-                global,
-                caller,
-                handle,
-                payload,
-                notify,
-                wire_prefix,
-                attachments,
-            )?,
+            } => self.exec_update_field(global, caller, handle, payload, notify, wire_prefix)?,
             Command::Call {
                 service,
                 method,
@@ -255,16 +252,12 @@ impl DomainShard {
                     wire_prefix,
                 );
             }
-            Command::DirectAttachAck { key, generation } => {
-                self.handle_direct_attach_ack(app, key, generation);
+            Command::DirectAttachAck { key } => {
+                self.handle_direct_attach_ack(global, app, key);
                 return Ok(None);
             }
-            Command::DirectDetach {
-                key,
-                generation,
-                reason,
-            } => {
-                self.handle_direct_detach(global, app, key, generation, reason)?;
+            Command::DirectDetach { key, reason } => {
+                self.handle_direct_detach(global, app, key, reason)?;
                 Reply::Accepted
             }
             _ => unreachable!("non-shard command dispatched to DomainShard"),
@@ -311,7 +304,7 @@ impl DomainShard {
                 "service domain must contain 1..128 bytes",
             ));
         }
-        self.authorize(global, caller, operation, c, context)?;
+        let authorized = self.authorize(global, caller, operation, c, context)?;
         self.refresh_service_interests_if_needed(global);
         if !self.proxy_interest_current(caller)
             && !matches!(
@@ -327,14 +320,17 @@ impl DomainShard {
                 "remote interest period ended",
             ));
         }
-        if context
-            .deadline
-            .is_some_and(|deadline| deadline <= global.now())
-        {
-            return Err(GlobalState::err(
-                ErrorCode::Timeout,
-                "deadline elapsed before dispatch",
-            ));
+        if let Some(deadline) = context.deadline {
+            let needs_clock_check = context.timeout_is_zero
+                || context.crossed_mailbox
+                || authorized
+                || global.clock.is_some();
+            if needs_clock_check && deadline <= global.now() {
+                return Err(GlobalState::err(
+                    ErrorCode::Timeout,
+                    "deadline elapsed before dispatch",
+                ));
+            }
         }
         Ok(())
     }
@@ -345,7 +341,6 @@ impl DomainShard {
         caller: &Arc<SessionRecord>,
         service: ServiceKey,
         minor: u32,
-        attachments: &mut Vec<DirectAttachment>,
     ) -> Result<Reply, Error> {
         if self.service_minor(global, &service) != Some(minor)
             || !self.available(&service)
@@ -357,27 +352,29 @@ impl DomainShard {
             ));
         }
         let app = caller.id();
-        let proto_svc = to_proto_service(&service);
-        let kind = RegistrationKind::Use(proto_svc.clone());
-        let prepared = self.prepare_handle_allocation(global, caller, &kind, true)?;
-        let handle = prepared.handle();
+        let handle = self.reserve_handle(global, caller)?;
         let active_remote = self.active_remote_call_services(global.mono_now());
         let live_contracts = self.live_contract_services(global);
         let mut actions = Vec::new();
-        if let Err(err) = self.registry.acquire_service_token(
+        let meta = HandleMeta {
+            owner: Arc::clone(caller),
+            field_payload: None,
+        };
+        if let Err(err) = self.registry.acquire_service_token_with_meta(
             HandleId(handle),
             SessionId(app),
-            proto_svc,
+            to_proto_service(&service),
+            meta,
             &active_remote,
             &live_contracts,
             &mut actions,
         ) {
-            self.abort_handle_allocation(global, prepared);
+            global.release_registrations(1);
             return Err(map_service_error(err));
         }
-        self.commit_handle_allocation(global, caller, prepared, None);
+        self.post_register_handle(global, caller, handle);
         self.apply_service_actions(global, actions);
-        self.maybe_propose_direct_for_token(global, caller, handle, &service, minor, attachments);
+        self.maybe_propose_direct_for_token(global, caller, handle, &service, minor);
         Ok(Reply::Handle { handle })
     }
 
@@ -413,25 +410,27 @@ impl DomainShard {
             major,
             minor,
         };
-        let proto_query = to_proto_query(&query);
-        let kind = RegistrationKind::Find(proto_query.clone());
-        let prepared = self.prepare_handle_allocation(global, caller, &kind, false)?;
-        let handle = prepared.handle();
+        let handle = self.reserve_handle(global, caller)?;
         let active_remote = self.active_remote_call_services(global.mono_now());
         let live_contracts = self.live_contract_services(global);
         let mut actions = Vec::new();
-        if let Err(err) = self.registry.register_find(
+        let meta = HandleMeta {
+            owner: Arc::clone(caller),
+            field_payload: None,
+        };
+        if let Err(err) = self.registry.register_find_with_meta(
             HandleId(handle),
             SessionId(app),
-            proto_query,
+            to_proto_query(&query),
+            meta,
             &active_remote,
             &live_contracts,
             &mut actions,
         ) {
-            self.abort_handle_allocation(global, prepared);
+            global.release_registrations(1);
             return Err(map_service_error(err));
         }
-        self.commit_handle_allocation(global, caller, prepared, None);
+        self.post_register_handle(global, caller, handle);
         self.apply_service_actions(global, actions);
         Ok(Reply::Handle { handle })
     }
@@ -441,33 +440,34 @@ impl DomainShard {
         global: &GlobalState,
         caller: &Arc<SessionRecord>,
         service: ServiceKey,
-        attachments: &mut Vec<DirectAttachment>,
     ) -> Result<Reply, Error> {
         let app = caller.id();
-        let proto_svc = to_proto_service(&service);
-        let kind = RegistrationKind::Provide(proto_svc.clone());
-        let prepared = self.prepare_handle_allocation(global, caller, &kind, false)?;
-        let handle = prepared.handle();
+        let handle = self.reserve_handle(global, caller)?;
         let active_remote = self.active_remote_call_services(global.mono_now());
         let live_contracts = self.live_contract_services(global);
         let mut removed = Vec::new();
         let mut actions = Vec::new();
-        if let Err(err) = self.registry.register_provide(
+        let meta = HandleMeta {
+            owner: Arc::clone(caller),
+            field_payload: None,
+        };
+        if let Err(err) = self.registry.register_provide_with_meta(
             HandleId(handle),
             SessionId(app),
-            proto_svc,
+            to_proto_service(&service),
+            meta,
             &active_remote,
             &live_contracts,
             &mut removed,
             &mut actions,
         ) {
-            self.abort_handle_allocation(global, prepared);
+            global.release_registrations(1);
             return Err(map_service_error(err));
         }
-        self.commit_handle_allocation(global, caller, prepared, None);
+        self.post_register_handle(global, caller, handle);
         self.apply_service_actions(global, actions);
         self.finalize_removed_handles(global, removed);
-        self.maybe_propose_direct_for_service(global, &service, attachments);
+        self.maybe_propose_direct_for_service(global, &service);
         Ok(Reply::Handle { handle })
     }
 
@@ -508,11 +508,9 @@ impl DomainShard {
         spec: FieldSpec,
         initial: Option<Payload>,
         initial_wire_prefix: Option<[u8; 8]>,
-        attachments: &mut Vec<DirectAttachment>,
     ) -> Result<Reply, Error> {
-        let proto_svc = to_proto_service(&service);
         self.registry
-            .validate_field_registration(&proto_svc, field, spec)
+            .validate_field_registration(as_service_ref(&service), field, spec)
             .map_err(map_service_error)?;
         let initial = initial
             .map(|value| global.retain_payload(caller, value))
@@ -525,7 +523,7 @@ impl DomainShard {
             global,
             caller,
             RegistrationKind::Field {
-                service: proto_svc,
+                service: to_proto_service(&service),
                 field_id: field,
                 spec,
                 initialized,
@@ -537,7 +535,7 @@ impl DomainShard {
                 wire_prefix: value_wire_prefix,
             }),
         )?;
-        self.maybe_propose_direct_for_service(global, &service, attachments);
+        self.maybe_propose_direct_for_service(global, &service);
         Ok(reply)
     }
 
@@ -548,7 +546,6 @@ impl DomainShard {
         service: ServiceKey,
         mut events: Vec<u16>,
         access: Option<u64>,
-        attachments: &mut Vec<DirectAttachment>,
     ) -> Result<Reply, Error> {
         if events.is_empty() || events.len() > 1024 {
             return Err(GlobalState::err(
@@ -560,41 +557,38 @@ impl DomainShard {
         events.sort_unstable();
         events.dedup();
         let event_set: BTreeSet<u16> = events.into_iter().collect();
-        let proto_svc = to_proto_service(&service);
         let parent_token = access.map(HandleId);
-        caller.mark_shard_touched(self.shard_index())?;
-        self.sync_session(caller);
+        let handle = self.reserve_handle(global, caller)?;
+        let proto_svc = to_proto_service(&service);
         let groups =
             self.registry
                 .resolve_subscription_groups(SessionId(app), &proto_svc, &event_set);
-        let kind = RegistrationKind::Subscribe {
-            service: proto_svc.clone(),
-            events: event_set.clone(),
-            groups: groups.clone(),
-            parent_token,
-        };
-        let prepared = self.prepare_handle_allocation(global, caller, &kind, false)?;
-        let handle = prepared.handle();
         let active_remote = self.active_remote_call_services(global.mono_now());
         let live_contracts = self.live_contract_services(global);
         let mut actions = Vec::new();
-        if let Err(err) = self.registry.register_subscription(
+        let meta = HandleMeta {
+            owner: Arc::clone(caller),
+            field_payload: None,
+        };
+        if let Err(err) = self.registry.register_subscription_with_meta(
             HandleId(handle),
             SessionId(app),
-            proto_svc,
+            proto_svc.clone(),
             event_set,
             groups,
             parent_token,
+            meta,
             &active_remote,
             &live_contracts,
             &mut actions,
         ) {
-            self.abort_handle_allocation(global, prepared);
+            global.release_registrations(1);
             return Err(map_service_error(err));
         }
-        self.commit_handle_allocation(global, caller, prepared, None);
+        self.post_register_handle(global, caller, handle);
         self.apply_service_actions(global, actions);
-        self.maybe_propose_direct_for_service(global, &service, attachments);
+        self.maybe_propose_direct_for_service(global, &service);
+        self.sync_direct_event_fanout_for_service(global, &proto_svc);
         Ok(Reply::Handle { handle })
     }
 
@@ -603,7 +597,6 @@ impl DomainShard {
         global: &GlobalState,
         caller: &Arc<SessionRecord>,
         handle: u64,
-        attachments: &mut Vec<DirectAttachment>,
     ) -> Result<Reply, Error> {
         let app = caller.id();
         let app_session = caller.session;
@@ -689,26 +682,38 @@ impl DomainShard {
                 TerminalKind::Unavailable,
                 now_mono,
             );
-            for term in terminated {
-                if let Some(res) = self.release_call_resources(global, &term.record, true) {
-                    self.finish_call(
-                        global,
-                        &term.record,
-                        &res,
-                        Err(GlobalState::err(ErrorCode::Unavailable, "handler released")),
-                        "lifecycle",
-                    );
-                }
+            for mut term in terminated {
+                self.release_call_resources(global, &term.record, &mut term.meta, true);
+                self.finish_call(
+                    global,
+                    &term.record,
+                    &term.meta,
+                    Err(GlobalState::err(ErrorCode::Unavailable, "handler released")),
+                    "lifecycle",
+                );
             }
         }
 
         self.apply_service_actions(global, actions);
+        let mut fanout_services: BTreeSet<someipx_protocol::id::DomainServiceKey> = BTreeSet::new();
+        if let RegistrationKind::Subscribe { service, .. } = &outcome.released {
+            fanout_services.insert(service.clone());
+        }
+        for (_, _, kind, _) in &outcome.removed_handles {
+            if let RegistrationKind::Subscribe { service, .. } = kind {
+                fanout_services.insert(service.clone());
+            }
+        }
         self.finalize_removed_handles(global, outcome.removed_handles);
         if let Some(s) = outcome.affected_service {
             let svc = from_proto_service(&s);
             if self.local_available(&svc) {
-                self.maybe_propose_direct_for_service(global, &svc, attachments);
+                self.maybe_propose_direct_for_service(global, &svc);
             }
+            fanout_services.insert(s);
+        }
+        for s in &fanout_services {
+            self.sync_direct_event_fanout_for_service(global, s);
         }
         Ok(Reply::Accepted)
     }
@@ -733,11 +738,11 @@ impl DomainShard {
             }
             Err(err)
         };
-        let (proto_svc, e, _origin) = match self
+        let (s, e) = match self
             .registry
             .check_publish_event(SessionId(app), HandleId(handle))
         {
-            Ok(ok) => ok,
+            Ok((proto_svc, e, _origin)) => (from_proto_service(proto_svc), e),
             Err(ServiceError::AlreadyReleased) => {
                 return reject(GlobalState::err(ErrorCode::StaleHandle, "publisher"));
             }
@@ -752,7 +757,6 @@ impl DomainShard {
             }
             Err(other) => return reject(map_service_error(other)),
         };
-        let s = from_proto_service(&proto_svc);
         let pub_bytes = crate::service_state::publication_weight(&payload);
         let pub_session_memory = if caller.role == AppRole::Local {
             match caller.session_quota.try_reserve_memory(pub_bytes) {
@@ -763,9 +767,9 @@ impl DomainShard {
                     } else {
                         ResourceReason::BytesExhausted
                     };
-                    caller.rejections.record_rejection(
-                        ResourceKind::DaemonCentralizedCalls,
+                    caller.call_rejections.record_rejection(
                         reason,
+                        RESOURCE_TARGET,
                         format_args!(
                             "boot={} session={app} operation={operation} app={} stage=publish_admission used={} limit={} requested={}",
                             global.boot, caller.name, rej.used, rej.limit, rej.requested
@@ -820,7 +824,6 @@ impl DomainShard {
         payload: Payload,
         notify: bool,
         wire_prefix: Option<[u8; 8]>,
-        attachments: &mut Vec<DirectAttachment>,
     ) -> Result<Reply, Error> {
         let app = caller.id();
         let map_field_err = |err: ServiceError| match err {
@@ -841,17 +844,16 @@ impl DomainShard {
             .registry
             .commit_field_update(SessionId(app), HandleId(handle), notify, &mut actions)
             .map_err(map_field_err)?;
-        self.field_payloads.insert(
-            handle,
-            RetainedFieldPayload {
+        if let Some(meta) = self.registry.meta_mut(HandleId(handle)) {
+            meta.field_payload = Some(Box::new(RetainedFieldPayload {
                 value: Some(payload.clone()),
                 wire_prefix,
-            },
-        );
+            }));
+        }
         self.apply_service_actions(global, actions);
         let s = from_proto_service(&decision.service);
         if decision.became_initialized && self.local_available(&s) {
-            self.maybe_propose_direct_for_service(global, &s, attachments);
+            self.maybe_propose_direct_for_service(global, &s);
         }
         if let Some(n) = decision.notify_event {
             self.publish(

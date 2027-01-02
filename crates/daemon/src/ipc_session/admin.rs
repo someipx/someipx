@@ -206,12 +206,10 @@ async fn run_trace_window(
     include_direct: bool,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<Result<Reply, Error>> {
-    let rt = runtime.clone();
-    let start = tokio::task::spawn_blocking(move || {
-        rt.start_request_trace(service_id, method, seconds, include_direct)
-    })
-    .await;
-    match start.unwrap_or_else(|e| Err(error(ErrorCode::Unavailable, &e.to_string()))) {
+    match runtime
+        .start_request_trace_async(service_id, method, seconds, include_direct)
+        .await
+    {
         Ok(trace) => {
             // Trace connections are one-shot. EOF or shutdown drops `trace`
             // immediately, disarming capture and restoring direct channels.
@@ -667,22 +665,14 @@ pub(super) async fn reply_observer(
         drop(permit);
         return;
     }
-    let mut permit = runtime.try_acquire_observer_snapshot_permit();
-    let result = if let Some(held) = permit.take() {
-        let rt = Arc::clone(&runtime);
-        let res = match tokio::task::spawn_blocking(move || {
-            (rt.capture_observer_snapshot(id, peer.as_ref()), held)
-        })
-        .await
-        {
-            Ok((snapshot, held)) => {
-                permit = Some(held);
-                snapshot.map(|data| Reply::Snapshot {
-                    value: data.into_value(),
-                })
-            }
-            Err(e) => Err(error(ErrorCode::Unavailable, &e.to_string())),
-        };
+    let permit = runtime.try_acquire_observer_snapshot_permit();
+    let result = if permit.is_some() {
+        let res = runtime
+            .capture_observer_snapshot_async(id, peer.as_ref())
+            .await
+            .map(|data| Reply::Snapshot {
+                value: data.into_value(),
+            });
         if let Err(err) = &res
             && err.code == ErrorCode::NotOwner
         {

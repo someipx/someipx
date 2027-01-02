@@ -93,6 +93,25 @@ pub(crate) struct LineFormat {
     zone: TimeZone,
 }
 
+struct LimitedInlineWriter<'a> {
+    out: &'a mut Vec<u8>,
+    raw_len: usize,
+    limit: usize,
+}
+
+impl fmt::Write for LimitedInlineWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let part = prefix(s, self.limit - self.raw_len);
+        self.raw_len += part.len();
+        write_inline_bytes(self.out, part, false);
+        if part.len() == s.len() {
+            Ok(())
+        } else {
+            Err(fmt::Error)
+        }
+    }
+}
+
 impl LineFormat {
     pub(crate) fn new() -> Self {
         Self {
@@ -100,27 +119,11 @@ impl LineFormat {
         }
     }
 
-    /// Format a bounded, sanitized single log line; returns `(bytes, truncated)`.
-    pub(crate) fn format_args(
-        &self,
-        level: log::Level,
-        target: &str,
-        args: fmt::Arguments<'_>,
-        limit: usize,
-    ) -> io::Result<(Vec<u8>, bool)> {
-        let (text, clamped_target, truncated) = format_bounded(target, args, limit);
-        let mut line = Vec::with_capacity(128 + text.len());
-        self.write(&mut line, level, clamped_target, &text, truncated)?;
-        Ok((line, truncated))
-    }
-
-    pub(crate) fn write(
+    fn write_header(
         &self,
         out: &mut impl Write,
         level: log::Level,
         target: &str,
-        text: &str,
-        truncated: bool,
     ) -> io::Result<()> {
         let now = Timestamp::now().to_zoned(self.zone.clone());
         write!(
@@ -137,6 +140,49 @@ impl LineFormat {
         if let Some(name) = std::thread::current().name() {
             write!(out, " thread={}", Inline(prefix(name, 64), true))?;
         }
+        Ok(())
+    }
+
+    /// Format a bounded, sanitized single log line directly into one pre-sized
+    /// buffer; returns `(bytes, truncated)`.
+    pub(crate) fn format_args(
+        &self,
+        level: log::Level,
+        target: &str,
+        args: fmt::Arguments<'_>,
+        limit: usize,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        let target_truncated = target.len() > MAX_TARGET_BYTES;
+        let clamped_target = prefix(target, MAX_TARGET_BYTES);
+        let mut line = Vec::with_capacity(256);
+        self.write_header(&mut line, level, clamped_target)?;
+        let sep_pos = line.len();
+        if target_truncated {
+            line.extend_from_slice(b" truncated=true");
+        }
+        line.extend_from_slice(b" - ");
+        let mut writer = LimitedInlineWriter {
+            out: &mut line,
+            raw_len: 0,
+            limit,
+        };
+        let msg_truncated = fmt::write(&mut writer, args).is_err();
+        if msg_truncated && !target_truncated {
+            line.splice(sep_pos..sep_pos, *b" truncated=true");
+        }
+        line.push(b'\n');
+        Ok((line, target_truncated || msg_truncated))
+    }
+
+    pub(crate) fn write(
+        &self,
+        out: &mut impl Write,
+        level: log::Level,
+        target: &str,
+        text: &str,
+        truncated: bool,
+    ) -> io::Result<()> {
+        self.write_header(out, level, target)?;
         if truncated {
             out.write_all(b" truncated=true")?;
         }
@@ -198,6 +244,29 @@ fn clock_ms(clock_id: libc::clockid_t) -> u64 {
     }
 }
 
+fn write_inline_bytes(out: &mut Vec<u8>, s: &str, escape_whitespace: bool) {
+    let mut start = 0;
+    for (at, ch) in s.char_indices() {
+        if ch.is_control()
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+            || (escape_whitespace && ch.is_whitespace())
+        {
+            out.extend_from_slice(&s.as_bytes()[start..at]);
+            match ch {
+                ' ' => out.extend_from_slice(b"\\x20"),
+                '\u{2028}' | '\u{2029}' => {
+                    let _ = write!(out, "{}", ch.escape_unicode());
+                }
+                _ => {
+                    let _ = write!(out, "{}", ch.escape_debug());
+                }
+            }
+            start = at + ch.len_utf8();
+        }
+    }
+    out.extend_from_slice(&s.as_bytes()[start..]);
+}
+
 // Never let a user-supplied name or event create a second line or a terminal escape.
 struct Inline<'a>(&'a str, bool);
 impl fmt::Display for Inline<'_> {
@@ -222,7 +291,16 @@ impl fmt::Display for Inline<'_> {
 }
 
 /// OS thread number matching debugger output (unlike Rust `ThreadId` or `pthread_t`).
+/// Cached per thread to avoid issuing `SYS_gettid` / `pthread_threadid_np` per log line.
 pub fn current_thread_id() -> Option<u64> {
+    thread_local! {
+        static TID: Option<u64> = fetch_thread_id();
+    }
+    TID.try_with(|&tid| tid)
+        .unwrap_or_else(|_| fetch_thread_id())
+}
+
+fn fetch_thread_id() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).ok()

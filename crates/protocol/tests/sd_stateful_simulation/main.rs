@@ -14,15 +14,14 @@
 //!   recovery (`PRS_SOMEIPSD_00122`, `PRS_SOMEIPSD_00463`);
 //! - 1024 logical peer capacity ceiling assault (`PRS_SOMEIPSD_00549`,
 //!   `PRS_SOMEIPSD_00556`), preserving admitted active peers and exact TTL deadlines;
-//! - Blocked sends (`WouldBlock`), hard failures (`Failed`), duplicate/stale
-//!   `TransmitId` completion suppression, simultaneous-event tie-order
-//!   permutations, and cross-process identical deterministic replay.
+//! - Blocked sends (`WouldBlock`), hard failures (`Failed`), simultaneous-event
+//!   tie-order permutations, and cross-process identical deterministic replay.
 
 mod capacity_assault_tests;
 mod protocol_edge_tests;
 mod seeded_simulation;
 
-use someipx_protocol::id::{ProviderRegistration, ServiceKey, TransmitId};
+use someipx_protocol::id::{ProviderRegistration, ServiceKey};
 use someipx_protocol::sd::{
     DelaySampler, FindTiming, OfferConfig, OfferTiming, RemoteLoss, SdDatagram, SdError, SdEvent,
     SdMachine, SubscriptionRejection, SubscriptionState, TransmitCommit, TransmitErrorKind,
@@ -114,14 +113,17 @@ impl SimSdHost {
 
     fn flush_all(&mut self) -> Result<(), SdError> {
         let now = self.now();
-        while let Some(attempt) = self.machine.prepare_transmit(now)? {
-            let target = attempt.target;
-            let bytes = attempt.bytes;
-            let commit = self
-                .machine
-                .complete_transmit(attempt.id, TransmitOutcome::Sent, now)?;
+        loop {
+            let mut captured = None;
+            let Some(commit) = self.machine.flush_next(now, |target, bytes| {
+                captured = Some((target, bytes.to_vec()));
+                TransmitOutcome::Sent
+            })?
+            else {
+                break;
+            };
             assert_eq!(commit, TransmitCommit::Sent);
-            self.sent.push((target, bytes));
+            self.sent.push(captured.unwrap());
         }
         Ok(())
     }

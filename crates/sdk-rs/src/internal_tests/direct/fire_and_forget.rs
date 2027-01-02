@@ -159,7 +159,6 @@ fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions
     peer.set_nonblocking(true).unwrap();
     let event_grant = DirectGrant {
         key: test_grant_key(91),
-        generation: 91,
         role: DirectRole::Caller,
         service: ServiceKey {
             domain: "local".into(),
@@ -237,7 +236,6 @@ fn event_path_reports_all_unavailable_reasons_and_direct_centralized_transitions
     // 8. Revoking direct event grant falls back cleanly to Centralized while Active.
     app.inner.direct.handle_direct_revoke(
         test_grant_key(91),
-        91,
         err(ErrorCode::Cancelled, "direct policy revoked"),
     );
     assert_eq!(
@@ -338,25 +336,27 @@ fn queued_fire_and_forget_survives_peer_eof_but_aborts_on_authority_revocation()
         book.requests.insert((test_service(), 1), (1, rr_handler));
         book.requests.insert((test_service(), 4), (1, ff_handler));
     }
-    conn_eof.provider.lock().install_slot(
-        1,
+    conn_eof.provider.as_deref().unwrap().lock().install_slot(
         test_grant_key(301),
         test_service(),
         &[1, 4].into_iter().collect(),
     );
-    conn_revoked.provider.lock().install_slot(
-        2,
-        test_grant_key(302),
-        test_service(),
-        &[4].into_iter().collect(),
-    );
+    conn_revoked
+        .provider
+        .as_deref()
+        .unwrap()
+        .lock()
+        .install_slot(
+            test_grant_key(302),
+            test_service(),
+            &[4].into_iter().collect(),
+        );
 
     let ld = local_deadline(Duration::from_secs(5));
     // Hold the single business worker inside the first RR invocation.
     conn_eof.handle_request(
         false,
         &app,
-        1,
         DIRECT_OP_BIT | 1,
         1,
         ld,
@@ -371,7 +371,6 @@ fn queued_fire_and_forget_survives_peer_eof_but_aborts_on_authority_revocation()
     conn_eof.handle_request(
         true,
         &app,
-        1,
         DIRECT_OP_BIT | 2,
         4,
         ld,
@@ -383,7 +382,6 @@ fn queued_fire_and_forget_survives_peer_eof_but_aborts_on_authority_revocation()
     conn_eof.handle_request(
         false,
         &app,
-        1,
         DIRECT_OP_BIT | 3,
         1,
         ld,
@@ -398,7 +396,6 @@ fn queued_fire_and_forget_survives_peer_eof_but_aborts_on_authority_revocation()
     conn_revoked.handle_request(
         true,
         &app,
-        2,
         DIRECT_OP_BIT | 4,
         4,
         ld,
@@ -471,7 +468,6 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
         let key = test_grant_key(401);
         let grant = DirectGrant {
             key,
-            generation: 1,
             role: DirectRole::Provider,
             service: ServiceKey {
                 domain: "local".into(),
@@ -515,7 +511,7 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
 
         // Deliver DirectDetach on control plane BEFORE the reader sees the FF frame + EOF.
         let is_caller_release = reason.code == ErrorCode::StaleHandle;
-        manager.handle_direct_revoke(key, 1, reason);
+        manager.handle_direct_revoke(key, reason);
         if is_caller_release {
             // Kept in `grants` while draining until EOF so hard revocation can still abort it.
             assert_eq!(manager.grant_count(), 1);
@@ -524,7 +520,6 @@ fn caller_detach_drains_in_flight_fire_and_forget_while_policy_revoke_aborts() {
         }
 
         let frame_msg = DirectMessage::Request {
-            generation: 1,
             operation_id: DIRECT_OP_BIT | 9,
             method: 4,
             flags: FLAG_ONE_WAY,
@@ -566,34 +561,8 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
         },
         test_pools(),
     ));
-    // `make_pair_on_reactor` spawns only the writer task (no reader task), so
-    // dropping `dead_peer` guarantees the very next synchronous write inside
-    // `publish_local` observes `EPIPE` (`ErrorCode::Transport`) before any
-    // reader EOF handler can transition the connection to `Disconnected`.
-    let (conn_dead, dead_peer, _app_dead) = make_pair_on_reactor(
-        &manager,
-        DirectRole::Provider,
-        Session {
-            boot: 1,
-            id: 10,
-            generation: 1,
-        },
-        "sub-departing",
-    );
-    let (conn_live, mut live_peer, _app_live) = make_pair_on_reactor(
-        &manager,
-        DirectRole::Provider,
-        Session {
-            boot: 1,
-            id: 11,
-            generation: 1,
-        },
-        "sub-live",
-    );
-
-    let make_grant = |grant_id: u64, generation: u64, peer_id: u64, sub_handle: u64| DirectGrant {
+    let make_grant = |grant_id: u64, peer_id: u64, sub_handle: u64| DirectGrant {
         key: test_grant_key(grant_id),
-        generation,
         role: DirectRole::Provider,
         service: ServiceKey {
             domain: "local".into(),
@@ -631,15 +600,30 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
         },
     };
 
-    let grant_dead = Arc::new(make_grant(501, 1, 10, 701));
-    let grant_live = Arc::new(make_grant(502, 2, 11, 702));
-    conn_dead.submit.lock().grant = Some(grant_dead.clone());
-    conn_live.submit.lock().grant = Some(grant_live.clone());
+    let grant_dead = make_grant(501, 10, 701);
+    let grant_live = make_grant(502, 11, 702);
+    // `make_pair_with_grant_on_reactor` spawns only the writer task (no EOF watcher),
+    // so dropping `dead_peer` guarantees the very next synchronous write inside
+    // `publish_local` observes `EPIPE` (`ErrorCode::Transport`).
+    let (conn_dead, dead_peer, _app_dead) =
+        make_pair_with_grant_on_reactor(&manager, grant_dead.clone());
+    let (conn_live, mut live_peer, _app_live) =
+        make_pair_with_grant_on_reactor(&manager, grant_live.clone());
+    conn_dead
+        .submit
+        .lock()
+        .core
+        .install_grant(to_proto_grant_key(grant_dead.key), None);
+    conn_live
+        .submit
+        .lock()
+        .core
+        .install_grant(to_proto_grant_key(grant_live.key), None);
     {
         let mut st = manager.state.lock();
         st.daemon_online = true;
         st.grants.insert(
-            (grant_dead.key, 1),
+            grant_dead.key,
             GrantRecord {
                 subscription: Some(701),
                 role: DirectRole::Provider,
@@ -650,7 +634,7 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
             },
         );
         st.grants.insert(
-            (grant_live.key, 2),
+            grant_live.key,
             GrantRecord {
                 subscription: Some(702),
                 role: DirectRole::Provider,
@@ -662,11 +646,12 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
         );
     }
 
-    // Close the departing subscriber peer socket; `publish_local` must detach
-    // `conn_dead`, omit `701` from `delivered` (so centralized fallback can
-    // deliver if still subscribed), deliver to `702`, and return `failure = None`.
+    // Even if direct-only mode is active, EPIPE on a departing subscriber must
+    // set `skip_remaining = false` so centralized fallback can still deliver if
+    // the peer only closed direct while staying subscribed.
+    manager.handle_event_fanout(test_service(), 0x8001, false);
     drop(dead_peer);
-    let (delivered, failure) = manager
+    let (delivered, skip_remaining, failure) = manager
         .publish_local(
             test_service(),
             0x8001,
@@ -677,17 +662,36 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
         .unwrap();
     assert_eq!(delivered, vec![702]);
     assert!(
+        !skip_remaining,
+        "partial direct delivery after EPIPE must not skip PublishRemaining"
+    );
+    assert!(
         failure.is_none(),
         "unexpected publish_local failure: {failure:?}"
     );
     assert!(conn_dead.closed.load(Ordering::Acquire));
+
+    // Next publish with only `conn_live` healthy and `has_non_direct == false`
+    // MUST set `skip_remaining = true`!
+    let (delivered2, skip_remaining2, failure2) = manager
+        .publish_local(
+            test_service(),
+            0x8001,
+            None,
+            &Payload::from(b"direct-only-payload".as_slice()),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(delivered2, vec![702]);
+    assert!(skip_remaining2);
+    assert!(failure2.is_none());
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let msg = rt
-        .block_on(read_direct_frame_async(&mut live_peer, MAX_FRAME))
+        .block_on(read_direct_frame_test(&mut live_peer, MAX_FRAME))
         .unwrap();
     match msg {
         someipx_ipc::direct::DirectMessage::Request {
@@ -698,12 +702,24 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
         }
         other => panic!("expected direct event frame, got {other:?}"),
     }
+    let msg2 = rt
+        .block_on(read_direct_frame_test(&mut live_peer, MAX_FRAME))
+        .unwrap();
+    match msg2 {
+        someipx_ipc::direct::DirectMessage::Request {
+            method, payload, ..
+        } => {
+            assert_eq!(method, 0x8001);
+            assert_eq!(payload.as_slice(), b"direct-only-payload");
+        }
+        other => panic!("expected second direct event frame, got {other:?}"),
+    }
 
     // Also verify when ONLY a departing subscriber was registered: `delivered`
     // is empty and `failure` is `None` so `publish_direct` returns `Ok(false)`
     // and falls through to full centralized `Command::Publish`.
     drop(live_peer);
-    let (delivered_after, failure_after) = manager
+    let (delivered_after, skip_after, failure_after) = manager
         .publish_local(
             test_service(),
             0x8001,
@@ -713,5 +729,6 @@ fn publish_local_ignores_broken_pipe_on_departing_subscriber_and_detaches() {
         )
         .unwrap();
     assert!(delivered_after.is_empty());
+    assert!(!skip_after);
     assert!(failure_after.is_none());
 }

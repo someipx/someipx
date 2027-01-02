@@ -1,12 +1,12 @@
 use super::ServiceRegistry;
 use super::types::{
     DomainRevokeReason, RegistrationKind, RemoteCallFailReason, ServiceAction, ServiceError,
-    SubscriptionStatus, TokenEndReason,
+    ServiceRef, SubscriptionStatus, TokenEndReason,
 };
 use crate::id::{DomainServiceKey, HandleId, SessionId};
 use std::collections::BTreeSet;
 
-impl ServiceRegistry {
+impl<H> ServiceRegistry<H> {
     /// Update the dynamic discovery cache for `(service, minor)` and emit
     /// `Discovered` notifications to matching `Find` owners in ascending `SessionId` order.
     #[allow(clippy::too_many_arguments)]
@@ -21,19 +21,19 @@ impl ServiceRegistry {
         removed_handles_out: &mut Vec<(HandleId, SessionId, RegistrationKind, &'static str)>,
         actions: &mut Vec<ServiceAction>,
     ) -> Result<isize, ServiceError> {
-        let previous = self.found.get(&service).copied();
+        let previous = self.found_minor(&service);
         let mut delta = 0isize;
         if available {
             if previous == Some(minor) {
                 return Ok(0);
             }
             if previous.is_none()
-                && (!external_cache_admitted || self.found.len() >= self.max_discovered)
+                && (!external_cache_admitted || self.found_count >= self.max_discovered)
             {
                 return Err(ServiceError::DiscoveryCacheFull);
             }
             if let Some(prev_minor) = previous {
-                if self.discovery.get(&service) == Some(&true) {
+                if self.discovery_flag(&service) == Some(true) {
                     self.discovery_status(
                         service.clone(),
                         false,
@@ -43,17 +43,22 @@ impl ServiceRegistry {
                         actions,
                     );
                 }
-                self.found.insert(service.clone(), minor);
+                self.domain_mut(&service.domain)
+                    .found
+                    .insert(service.service, minor);
                 self.emit_discovered_event(&service, prev_minor, false, actions);
             } else {
-                self.found.insert(service.clone(), minor);
+                self.domain_mut(&service.domain)
+                    .found
+                    .insert(service.service, minor);
+                self.found_count += 1;
                 delta = 1;
             }
         } else {
             if previous != Some(minor) {
                 return Ok(0);
             }
-            if self.discovery.get(&service) == Some(&true) {
+            if self.discovery_flag(&service) == Some(true) {
                 self.discovery_status(
                     service.clone(),
                     false,
@@ -63,8 +68,15 @@ impl ServiceRegistry {
                     actions,
                 );
             }
-            if self.found.remove(&service).is_some() {
+            if self
+                .domains
+                .get_mut(&service.domain)
+                .and_then(|dt| dt.found.remove(&service.service))
+                .is_some()
+            {
+                self.found_count = self.found_count.saturating_sub(1);
                 delta = -1;
+                self.prune_domain_if_empty(&service.domain);
             }
         }
         self.emit_discovered_event(&service, minor, available, actions);
@@ -110,7 +122,10 @@ impl ServiceRegistry {
         removed_handles_out: &mut Vec<(HandleId, SessionId, RegistrationKind, &'static str)>,
         actions: &mut Vec<ServiceAction>,
     ) -> bool {
-        let previous = self.discovery.insert(service.clone(), discovered);
+        let previous = self
+            .domain_mut(&service.domain)
+            .discovery
+            .insert(service.service, discovered);
         let changed = previous != Some(discovered);
         if changed {
             actions.push(ServiceAction::ControlChanged);
@@ -121,7 +136,9 @@ impl ServiceRegistry {
             && !self.local_available(&service)
         {
             let inc = self.alloc_incarnation();
-            self.service_incarnations.insert(service.clone(), inc);
+            self.domain_mut(&service.domain)
+                .service_incarnations
+                .insert(service.service, inc);
             self.reconcile_lifecycle(
                 active_remote_call_services,
                 live_contract_services,
@@ -130,7 +147,9 @@ impl ServiceRegistry {
             );
         }
         if !discovered {
-            self.transport_ready.insert(service.clone(), false);
+            self.domain_mut(&service.domain)
+                .transport_ready
+                .insert(service.service, false);
             actions.push(ServiceAction::FailRemoteServiceCalls {
                 service: service.clone(),
                 reason: RemoteCallFailReason::ServiceWithdrawn,
@@ -149,8 +168,9 @@ impl ServiceRegistry {
                 self.network_active.remove(&h);
             }
         }
+        let local_avail = self.local_available(&service);
         actions.push(ServiceAction::ServiceStateChanged {
-            discovered: discovered || self.local_available(&service),
+            discovered: discovered || local_avail,
             service,
         });
         self.refresh_service_interests(
@@ -170,22 +190,21 @@ impl ServiceRegistry {
         actions: &mut Vec<ServiceAction>,
     ) {
         let effective_ready = ready
-            && self.discovery.get(&service) != Some(&false)
+            && self.discovery_flag(&service) != Some(false)
             && !self.domain_effectively_offline(&service.domain);
-        if self.transport_ready.get(&service) == Some(&effective_ready) {
+        if self.transport_ready_flag(&service) == Some(effective_ready) {
             return;
         }
         let before = self.ready(&service, connection_healthy);
-        self.transport_ready
-            .insert(service.clone(), effective_ready);
+        self.domain_mut(&service.domain)
+            .transport_ready
+            .insert(service.service, effective_ready);
         if before == self.ready(&service, connection_healthy) {
             return;
         }
         let discovered = self.local_available(&service)
             || self
-                .discovery
-                .get(&service)
-                .copied()
+                .discovery_flag(&service)
                 .unwrap_or_else(|| self.available(&service));
         actions.push(ServiceAction::ServiceStateChanged {
             service,
@@ -196,17 +215,20 @@ impl ServiceRegistry {
 
     /// Return all known services belonging to `domain` in canonical order.
     pub fn domain_services(&self, domain: &str) -> BTreeSet<DomainServiceKey> {
-        self.discovery
-            .keys()
-            .chain(self.transport_ready.keys())
-            .cloned()
-            .chain(
-                self.registrations
-                    .values()
-                    .filter_map(|reg| reg.kind.service().cloned()),
-            )
-            .filter(|s| s.domain == domain)
-            .collect()
+        let mut out = BTreeSet::new();
+        if let Some(dt) = self.domain(domain) {
+            for &service in dt.discovery.keys().chain(dt.transport_ready.keys()) {
+                out.insert(ServiceRef::new(domain, service).to_owned());
+            }
+        }
+        for reg in self.registrations.values() {
+            if let Some(s) = reg.kind.service()
+                && s.domain == domain
+            {
+                out.insert(s.clone());
+            }
+        }
+        out
     }
 
     fn deactivate_domain(
@@ -219,12 +241,13 @@ impl ServiceRegistry {
         actions: &mut Vec<ServiceAction>,
     ) {
         actions.push(ServiceAction::ControlChanged);
-        self.suspended_services.extend(
-            self.live_services
-                .iter()
-                .filter(|s| s.domain == domain)
-                .cloned(),
-        );
+        if let Some(dt) = self.domains.get_mut(domain) {
+            dt.suspended_services
+                .extend(dt.live_services.iter().copied());
+            for ready in dt.transport_ready.values_mut() {
+                *ready = false;
+            }
+        }
         actions.push(ServiceAction::RevokeDomainDirectGrants {
             domain: domain.to_owned(),
             reason: revoke_reason,
@@ -242,17 +265,6 @@ impl ServiceRegistry {
             self.network_active.remove(&h);
             self.subscription_states
                 .insert(h, SubscriptionStatus::WaitingService);
-        }
-        let keys: Vec<DomainServiceKey> = self
-            .transport_ready
-            .keys()
-            .filter(|s| s.domain == domain)
-            .cloned()
-            .collect();
-        for key in keys {
-            // Note: connection_healthy is conservatively false on deactivation,
-            // and domain_services broadcast follows immediately below.
-            self.transport_ready.insert(key, false);
         }
         actions.push(ServiceAction::FailRemoteDomainCalls {
             domain: domain.to_owned(),
@@ -280,28 +292,37 @@ impl ServiceRegistry {
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
     ) -> bool {
-        let changed = self.offline_domains.contains(domain) == online;
+        let was_offline = self.domain_offline(domain);
+        let changed = was_offline == online;
         if online {
-            if self.offline_domains.remove(domain) && !self.paused_domains.contains(domain) {
-                self.suspended_services.retain(|s| {
-                    s.domain != domain
-                        || self
-                            .providers_by_service
-                            .get(s)
-                            .is_none_or(|by_owner| by_owner.is_empty())
-                });
-                for service in self.domain_services(domain) {
-                    let discovered = self.available(&service);
-                    actions.push(ServiceAction::ServiceStateChanged {
-                        service,
-                        discovered,
-                    });
+            if was_offline {
+                let is_paused = if let Some(dt) = self.domains.get_mut(domain) {
+                    dt.offline = false;
+                    if !dt.paused {
+                        let providers = &dt.providers_by_service;
+                        dt.suspended_services.retain(|s| {
+                            providers.get(s).is_none_or(|by_owner| by_owner.is_empty())
+                        });
+                    }
+                    dt.paused
+                } else {
+                    false
+                };
+                if !is_paused {
+                    for service in self.domain_services(domain) {
+                        let discovered = self.available(&service);
+                        actions.push(ServiceAction::ServiceStateChanged {
+                            service,
+                            discovered,
+                        });
+                    }
+                    actions.push(ServiceAction::ControlChanged);
                 }
-                actions.push(ServiceAction::ControlChanged);
+                self.prune_domain_if_empty(domain);
             }
             return changed;
         }
-        self.offline_domains.insert(domain.to_owned());
+        self.domain_mut(domain).offline = true;
         self.deactivate_domain(
             domain,
             DomainRevokeReason::Offline,
@@ -321,9 +342,11 @@ impl ServiceRegistry {
         live_contract_services: &BTreeSet<DomainServiceKey>,
         actions: &mut Vec<ServiceAction>,
     ) -> bool {
-        if !self.paused_domains.insert(domain.to_owned()) {
+        let dt = self.domain_mut(domain);
+        if dt.paused {
             return false;
         }
+        dt.paused = true;
         self.deactivate_domain(
             domain,
             DomainRevokeReason::Paused,
@@ -341,18 +364,18 @@ impl ServiceRegistry {
         domain: &str,
         actions: &mut Vec<ServiceAction>,
     ) -> (bool, bool) {
-        if !self.paused_domains.remove(domain) {
-            return (false, !self.offline_domains.contains(domain));
+        let Some(dt) = self.domains.get_mut(domain) else {
+            return (false, true);
+        };
+        if !dt.paused {
+            return (false, !dt.offline);
         }
-        let online = !self.offline_domains.contains(domain);
+        dt.paused = false;
+        let online = !dt.offline;
         if online {
-            self.suspended_services.retain(|s| {
-                s.domain != domain
-                    || self
-                        .providers_by_service
-                        .get(s)
-                        .is_none_or(|by_owner| by_owner.is_empty())
-            });
+            let providers = &dt.providers_by_service;
+            dt.suspended_services
+                .retain(|s| providers.get(s).is_none_or(|by_owner| by_owner.is_empty()));
             for service in self.domain_services(domain) {
                 let discovered = self.available(&service);
                 actions.push(ServiceAction::ServiceStateChanged {
@@ -361,6 +384,7 @@ impl ServiceRegistry {
                 });
             }
         }
+        self.prune_domain_if_empty(domain);
         actions.push(ServiceAction::ControlChanged);
         (true, online)
     }
@@ -398,22 +422,14 @@ impl ServiceRegistry {
                 actions,
             );
         }
-        self.offline_domains.remove(domain);
-        let was_paused = self.paused_domains.remove(domain);
-        self.discovery.retain(|s, _| s.domain != domain);
-        self.transport_ready.retain(|s, _| s.domain != domain);
-        let before_found = self.found.len();
-        self.found.retain(|s, _| s.domain != domain);
-        let removed_found = before_found - self.found.len();
-        self.service_incarnations.retain(|s, _| s.domain != domain);
-        self.suspended_services.retain(|s| s.domain != domain);
-        self.live_services.retain(|s| s.domain != domain);
-        self.service_interests.retain(|s, _| s.domain != domain);
-        self.service_subscription_periods
-            .retain(|s, _| s.domain != domain);
-        self.group_demands.retain(|s, _| s.domain != domain);
-        self.effective_event_groups
-            .retain(|s, _| s.domain != domain);
+        let (removed_found, was_paused) = if let Some(dt) = self.domains.get_mut(domain) {
+            let res = dt.clear_domain_state();
+            self.found_count = self.found_count.saturating_sub(res.0);
+            res
+        } else {
+            (0, false)
+        };
+        self.prune_domain_if_empty(domain);
         (removed_found, was_paused)
     }
 }

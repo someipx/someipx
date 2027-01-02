@@ -1,17 +1,23 @@
 //! Session attachment, payload retention, non-blocking IPC delivery, and
-//! runtime failure recording on [`GlobalState`].
+//! typed runtime failure recording on [`GlobalState`].
 
 use super::{
     AdmissionState, AppRole, GlobalState, SessionHandle, SessionQuota, SessionRecord, SessionTable,
 };
 use crate::channel::*;
 use crate::client_id::ClientIdLease;
-use crate::file_diagnostics;
+use crate::file_diagnostics::{
+    self, CallFailureDetails, FailureDetails, FailureRecord, RegisteredHandlerInfo,
+    UndeliveredFailureDetails,
+};
 use crate::limits::*;
+use crate::metrics::Metric;
 use crate::routing::CallSite;
 use parking_lot::{Mutex, RwLock};
 use someipx_ipc::*;
-use someipx_observability::resource::{RejectionTracker, ResourceKind, ResourceReason};
+use someipx_observability::resource::{
+    KindRejectionTracker, RESOURCE_TARGET, ResourceKind, ResourceReason,
+};
 use someipx_wire::protocol::return_code;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -20,26 +26,42 @@ use std::sync::{
 };
 use std::time::Duration;
 
+fn document_has_any_e2e(doc: &someipx_config::ConfigDocument) -> bool {
+    doc.contracts().any(|c| {
+        c.methods.iter().any(|m| c.member_e2e(m.id).is_some())
+            || c.events.iter().any(|e| c.member_e2e(e.id).is_some())
+            || c.fields.iter().any(|f| {
+                [f.getter, f.setter, f.notifier]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| c.member_e2e(id).is_some())
+            })
+    })
+}
+
 fn record_queue_recovery(application: &SessionRecord, cleared: u8) {
     if cleared == 0 {
         return;
     }
     if cleared & QUEUE_REJECT_ITEMS != 0 {
-        application.rejections.record_recovered(
-            ResourceKind::DaemonSessionQueue,
+        application.queue_rejections.record_recovery(
             ResourceReason::ItemsExhausted,
+            RESOURCE_TARGET,
+            format_args!(""),
         );
     }
     if cleared & QUEUE_REJECT_BYTES != 0 {
-        application.rejections.record_recovered(
-            ResourceKind::DaemonSessionQueue,
+        application.queue_rejections.record_recovery(
             ResourceReason::BytesExhausted,
+            RESOURCE_TARGET,
+            format_args!(""),
         );
     }
     if cleared & QUEUE_REJECT_OVERSIZE != 0 {
-        application.rejections.record_recovered(
-            ResourceKind::DaemonSessionQueue,
+        application.queue_rejections.record_recovery(
             ResourceReason::SingleItemTooLarge,
+            RESOURCE_TARGET,
+            format_args!(""),
         );
     }
 }
@@ -54,8 +76,8 @@ impl GlobalState {
         if role == AppRole::NetworkIngress {
             if table.network_sessions >= MAX_NETWORK_SESSIONS {
                 table.rejections.record_rejection(
-                    ResourceKind::DaemonSessions,
                     ResourceReason::ItemsExhausted,
+                    RESOURCE_TARGET,
                     format_args!(
                         "boot={} app={name} stage=network_session_attach used={} limit={MAX_NETWORK_SESSIONS} requested=1",
                         self.boot, table.network_sessions
@@ -70,8 +92,8 @@ impl GlobalState {
             let application_sessions = table.apps.len().saturating_sub(table.network_sessions);
             if application_sessions >= self.max_sessions {
                 table.rejections.record_rejection(
-                    ResourceKind::DaemonSessions,
                     ResourceReason::ItemsExhausted,
+                    RESOURCE_TARGET,
                     format_args!(
                         "boot={} app={name} stage=session_attach used={application_sessions} limit={} requested=1",
                         self.boot, self.max_sessions
@@ -84,14 +106,16 @@ impl GlobalState {
             }
         }
         if table.rejections.has_active() {
-            table
-                .rejections
-                .record_recovered(ResourceKind::DaemonSessions, ResourceReason::ItemsExhausted);
+            table.rejections.record_recovery(
+                ResourceReason::ItemsExhausted,
+                RESOURCE_TARGET,
+                format_args!(""),
+            );
         }
         if table
             .apps
             .values()
-            .any(|a| a.name == name && a.role == role)
+            .any(|a| &*a.name == name && a.role == role)
         {
             return Err(Self::err(
                 ErrorCode::Conflict,
@@ -165,8 +189,8 @@ impl GlobalState {
                 .allocate(domain.client_id_prefix, quarantine)
                 .map_err(|io_err| {
                     table.rejections.record_rejection(
-                        ResourceKind::DaemonSessions,
                         ResourceReason::IdSpaceExhausted,
+                        RESOURCE_TARGET,
                         format_args!(
                             "boot={} app={name} domain={domain_name} stage=e2e_client_id reason={:?}",
                             self.boot,
@@ -209,8 +233,8 @@ impl GlobalState {
             tries += 1;
             if tries >= usize::from(u16::MAX) {
                 table.rejections.record_rejection(
-                    ResourceKind::DaemonSessions,
                     ResourceReason::IdSpaceExhausted,
+                    RESOURCE_TARGET,
                     format_args!(
                         "boot={} app={name} stage=local_client_id used={} limit={}",
                         self.boot,
@@ -268,6 +292,7 @@ impl GlobalState {
             SESSION_QUEUE_BYTES
         };
         let session_memory = ByteBudget::new(session_memory_limit);
+        let has_any_e2e = config.as_ref().is_some_and(document_has_any_e2e);
         let record = Arc::new(SessionRecord {
             role,
             remote_interest,
@@ -276,7 +301,8 @@ impl GlobalState {
             session,
             local_client_id,
             e2e_client_ids: RwLock::new(e2e_client_ids),
-            name,
+            name: Arc::from(name),
+            has_any_e2e,
             tx: RwLock::new(Some(tx)),
             last_ipc_written_by_shard: std::array::from_fn(|_| AtomicU64::new(0)),
             require_service_tokens: AtomicBool::new(false),
@@ -285,7 +311,10 @@ impl GlobalState {
             admission: Mutex::new(AdmissionState::default()),
             cancel_epoch: AtomicU64::new(0),
             config: config.map(Arc::new),
-            rejections: RejectionTracker::new(),
+            call_rejections: KindRejectionTracker::new(ResourceKind::DaemonCentralizedCalls),
+            field_rejections: KindRejectionTracker::new(ResourceKind::DaemonRetainedField),
+            queue_rejections: KindRejectionTracker::new(ResourceKind::DaemonSessionQueue),
+            ipc_rejections: KindRejectionTracker::new(ResourceKind::DaemonIpcReceive),
             alive: AtomicBool::new(true),
             touched_shards: AtomicU16::new(0),
             marked_failed: AtomicBool::new(false),
@@ -336,14 +365,16 @@ impl GlobalState {
             .retain(payload.into_bytes(), 128)
         {
             Ok(bytes) => {
-                if application.rejections.has_active() {
-                    application.rejections.record_recovered(
-                        ResourceKind::DaemonRetainedField,
+                if application.field_rejections.has_active() {
+                    application.field_rejections.record_recovery(
                         ResourceReason::BytesExhausted,
+                        RESOURCE_TARGET,
+                        format_args!(""),
                     );
-                    application.rejections.record_recovered(
-                        ResourceKind::DaemonRetainedField,
+                    application.field_rejections.record_recovery(
                         ResourceReason::SingleItemTooLarge,
+                        RESOURCE_TARGET,
+                        format_args!(""),
                     );
                 }
                 Ok(Payload::from(bytes))
@@ -354,9 +385,9 @@ impl GlobalState {
                 } else {
                     ResourceReason::BytesExhausted
                 };
-                application.rejections.record_rejection(
-                    ResourceKind::DaemonRetainedField,
+                application.field_rejections.record_rejection(
                     reason,
+                    RESOURCE_TARGET,
                     format_args!(
                         "boot={} session={} app={} stage=field_retain used={} limit={} requested={}",
                         self.boot,
@@ -372,35 +403,26 @@ impl GlobalState {
         }
     }
 
-    pub(crate) fn try_send_to(
-        &self,
-        metric_shard: usize,
-        application: &Arc<SessionRecord>,
-        message: ServerMessage,
-    ) -> Result<(), Error> {
-        self.try_send_to_with_permit(metric_shard, application, message, None)
-    }
-
-    pub(crate) fn try_send_to_with_permit(
+    fn try_send_inner(
         &self,
         metric_shard: usize,
         application: &Arc<SessionRecord>,
         message: ServerMessage,
         snapshot_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), (Error, Option<Box<ServerMessage>>)> {
         if !application.is_alive_relaxed() {
-            return Err(Self::err(
-                ErrorCode::Disconnected,
-                "application unavailable",
+            return Err((
+                Self::err(ErrorCode::Disconnected, "application unavailable"),
+                Some(Box::new(message)),
             ));
         }
         let app = application.id();
         let send_outcome = {
             let tx_guard = application.tx.read();
             let Some(tx) = tx_guard.as_ref() else {
-                return Err(Self::err(
-                    ErrorCode::Disconnected,
-                    "application unavailable",
+                return Err((
+                    Self::err(ErrorCode::Disconnected, "application unavailable"),
+                    Some(Box::new(message)),
                 ));
             };
             tx.try_send_detailed(message, snapshot_permit)
@@ -410,63 +432,93 @@ impl GlobalState {
                 record_queue_recovery(application, cleared);
                 Ok(())
             }
-            Err((reject, _)) => {
+            Err((reject, returned)) => {
                 self.metrics
-                    .inc_shard(metric_shard, "session_queue_failure");
-                match reject {
-                    QueueReject::Closed => Err(Self::err(
-                        ErrorCode::Disconnected,
-                        "application receive queue closed",
-                    )),
+                    .inc_shard(metric_shard, Metric::SessionQueueFailure);
+                let err = match reject {
+                    QueueReject::Closed => {
+                        Self::err(ErrorCode::Disconnected, "application receive queue closed")
+                    }
                     QueueReject::Items { limit } => {
-                        application.rejections.record_rejection(
-                            ResourceKind::DaemonSessionQueue,
+                        application.queue_rejections.record_rejection(
                             ResourceReason::ItemsExhausted,
+                            RESOURCE_TARGET,
                             format_args!(
                                 "boot={} session={app} app={} stage=handler_queue limit={limit} requested=1",
                                 self.boot, application.name
                             ),
                         );
-                        Err(Self::err_resource(
+                        Self::err_resource(
                             ResourceReason::ItemsExhausted,
                             "application receive queue exhausted",
-                        ))
+                        )
                     }
                     QueueReject::Bytes {
                         used,
                         limit,
                         requested,
                     } => {
-                        application.rejections.record_rejection(
-                            ResourceKind::DaemonSessionQueue,
+                        application.queue_rejections.record_rejection(
                             ResourceReason::BytesExhausted,
+                            RESOURCE_TARGET,
                             format_args!(
                                 "boot={} session={app} app={} stage=handler_queue used={used} limit={limit} requested={requested}",
                                 self.boot, application.name
                             ),
                         );
-                        Err(Self::err_resource(
+                        Self::err_resource(
                             ResourceReason::BytesExhausted,
                             "application receive queue exhausted",
-                        ))
+                        )
                     }
                     QueueReject::SingleItemTooLarge { limit, requested } => {
-                        application.rejections.record_rejection(
-                            ResourceKind::DaemonSessionQueue,
+                        application.queue_rejections.record_rejection(
                             ResourceReason::SingleItemTooLarge,
+                            RESOURCE_TARGET,
                             format_args!(
                                 "boot={} session={app} app={} stage=handler_queue limit={limit} requested={requested}",
                                 self.boot, application.name
                             ),
                         );
-                        Err(Self::err_resource(
+                        Self::err_resource(
                             ResourceReason::SingleItemTooLarge,
                             "application receive queue exhausted",
-                        ))
+                        )
                     }
-                }
+                };
+                Err((err, Some(returned)))
             }
         }
+    }
+
+    pub(crate) fn try_send_to(
+        &self,
+        metric_shard: usize,
+        application: &Arc<SessionRecord>,
+        message: ServerMessage,
+    ) -> Result<(), Error> {
+        self.try_send_inner(metric_shard, application, message, None)
+            .map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn try_send_to_recover(
+        &self,
+        metric_shard: usize,
+        application: &Arc<SessionRecord>,
+        message: ServerMessage,
+    ) -> Result<(), (Error, Option<Box<ServerMessage>>)> {
+        self.try_send_inner(metric_shard, application, message, None)
+    }
+
+    pub(crate) fn try_send_to_with_permit(
+        &self,
+        metric_shard: usize,
+        application: &Arc<SessionRecord>,
+        message: ServerMessage,
+        snapshot_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<(), Error> {
+        self.try_send_inner(metric_shard, application, message, snapshot_permit)
+            .map_err(|(err, _)| err)
     }
 
     pub(crate) fn event_to(&self, metric_shard: usize, application: &Arc<SessionRecord>, e: Event) {
@@ -501,9 +553,9 @@ impl GlobalState {
                 let cause = match reject {
                     QueueReject::Closed => "queue_closed",
                     QueueReject::Items { limit } => {
-                        application.rejections.record_rejection(
-                            ResourceKind::DaemonSessionQueue,
+                        application.queue_rejections.record_rejection(
                             ResourceReason::ItemsExhausted,
+                            RESOURCE_TARGET,
                             format_args!(
                                 "boot={} session={app} app={} stage=event_delivery limit={limit} requested=1",
                                 self.boot, application.name
@@ -516,9 +568,9 @@ impl GlobalState {
                         limit,
                         requested,
                     } => {
-                        application.rejections.record_rejection(
-                            ResourceKind::DaemonSessionQueue,
+                        application.queue_rejections.record_rejection(
                             ResourceReason::BytesExhausted,
+                            RESOURCE_TARGET,
                             format_args!(
                                 "boot={} session={app} app={} stage=event_delivery used={used} limit={limit} requested={requested}",
                                 self.boot, application.name
@@ -527,9 +579,9 @@ impl GlobalState {
                         "queue_bytes_exhausted"
                     }
                     QueueReject::SingleItemTooLarge { limit, requested } => {
-                        application.rejections.record_rejection(
-                            ResourceKind::DaemonSessionQueue,
+                        application.queue_rejections.record_rejection(
                             ResourceReason::SingleItemTooLarge,
+                            RESOURCE_TARGET,
                             format_args!(
                                 "boot={} session={app} app={} stage=event_delivery limit={limit} requested={requested}",
                                 self.boot, application.name
@@ -539,7 +591,7 @@ impl GlobalState {
                     }
                 };
                 self.metrics
-                    .inc_shard(metric_shard, "session_queue_failure");
+                    .inc_shard(metric_shard, Metric::SessionQueueFailure);
                 if self.mark_session_failed(application)
                     && let ServerMessage::Event(event) = *message
                 {
@@ -555,42 +607,30 @@ impl GlobalState {
         }
     }
 
-    pub(crate) fn record_failure_on_shard(
-        &self,
-        metric_shard: usize,
-        kind: &'static str,
-        details: serde_json::Value,
-    ) {
+    pub(crate) fn record_failure_on_shard(&self, metric_shard: usize, details: FailureDetails) {
         static FAILURE_RATE: someipx_observability::KeyedRateLimiter<8> =
             someipx_observability::KeyedRateLimiter::protocol();
-        self.metrics.inc_shard(metric_shard, kind);
-        let slot = match kind {
-            "call_failures" => 0,
-            "subscription_failures" => 1,
-            "delivery_failures" => 2,
-            _ => 3,
-        };
-        let formatted = FAILURE_RATE.check(slot).map(|suppressed| {
-            (
-                file_diagnostics::fmt_failure_kv(self.boot, kind, &details),
-                suppressed,
-            )
-        });
-        let event = serde_json::json!({
-            "unix_millis": std::time::SystemTime::now()
+        self.metrics.inc_shard(metric_shard, details.metric());
+        let kind = details.kind();
+        let slot = details.rate_slot();
+        let record = FailureRecord {
+            unix_millis: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis(),
-            "boot": self.boot,
-            "kind": kind,
-            "details": details,
-        });
+            boot: self.boot,
+            kind,
+            details,
+        };
+        let formatted = FAILURE_RATE
+            .check(slot)
+            .map(|suppressed| (record.to_string(), suppressed));
         {
             let mut history = self.recent_failures.lock();
             if history.len() == 64 {
                 history.pop_front();
             }
-            history.push_back(event);
+            history.push_back(record);
         }
         if let Some((formatted, suppressed)) = formatted {
             log::warn!(
@@ -612,7 +652,7 @@ impl GlobalState {
         reason: Option<&'static str>,
         response: Option<u8>,
         site: Option<&CallSite>,
-        registered_handler: Option<&serde_json::Value>,
+        registered_handler: Option<&RegisteredHandlerInfo>,
     ) {
         if let Some(site) = site
             && site.trace_id != 0
@@ -620,33 +660,33 @@ impl GlobalState {
             self.request_trace.local_result_enqueued(site.trace_id);
         }
         let counter = match (code, response) {
-            (Some(ErrorCode::Timeout), _) => Some("timeout"),
-            (Some(ErrorCode::Cancelled), _) => Some("cancelled"),
-            (Some(_), _) => Some("operation_error"),
-            (None, Some(return_code::OK)) => Some("call_success"),
-            (None, Some(_)) => Some("call_error"),
+            (Some(ErrorCode::Timeout), _) => Some(Metric::Timeout),
+            (Some(ErrorCode::Cancelled), _) => Some(Metric::Cancelled),
+            (Some(_), _) => Some(Metric::OperationError),
+            (None, Some(return_code::OK)) => Some(Metric::CallSuccess),
+            (None, Some(_)) => Some(Metric::CallError),
             _ => None,
         };
-        if let Some(name) = counter {
-            self.metrics.inc_shard(metric_shard, name);
+        if let Some(metric) = counter {
+            self.metrics.inc_shard(metric_shard, metric);
         }
         if code.is_some() || response.is_some_and(|rc| rc != return_code::OK) {
             if let Some(site) = site {
-                let mut details = serde_json::json!({
-                    "app": app,
-                    "operation": id,
-                    "stage": stage,
-                    "error": code,
-                    "reason": reason,
-                    "return_code": response,
-                    "call": site,
-                });
-                if reason == Some("no_handler")
-                    && let Some(handler_info) = registered_handler
-                {
-                    details["registered_handler"] = handler_info.clone();
-                }
-                self.record_failure_on_shard(metric_shard, "call_failures", details);
+                self.record_failure_on_shard(
+                    metric_shard,
+                    FailureDetails::Call(CallFailureDetails {
+                        app,
+                        operation: id,
+                        stage,
+                        error: code.cloned(),
+                        reason,
+                        return_code: response,
+                        call: site.clone(),
+                        registered_handler: (reason == Some("no_handler"))
+                            .then(|| registered_handler.cloned())
+                            .flatten(),
+                    }),
+                );
             } else if stage != "dispatch" {
                 static RESULT_RATE: someipx_observability::RateLimiter =
                     someipx_observability::RateLimiter::protocol();
@@ -686,13 +726,16 @@ impl GlobalState {
         id: u64,
         mut result: Result<Reply, Error>,
         site: Option<&CallSite>,
-        registered_handler: Option<serde_json::Value>,
+        registered_handler: Option<RegisteredHandlerInfo>,
         mut stage: &'static str,
         mut snapshot_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
         let app = application.id();
         loop {
-            let reason = result.as_ref().err().and_then(crate::Runtime::call_reason);
+            let reason = result
+                .as_ref()
+                .err()
+                .and_then(file_diagnostics::error_reason);
             let code = result.as_ref().err().map(|e| e.code.clone());
             let response = match &result {
                 Ok(Reply::Response { return_code, .. }) => Some(*return_code),
@@ -730,17 +773,16 @@ impl GlobalState {
                 Err(error) => {
                     self.record_failure_on_shard(
                         metric_shard,
-                        "undelivered_failures",
-                        serde_json::json!({
-                            "app": app,
-                            "operation": id,
-                            "stage": "result_delivery",
-                            "error": error.code,
-                            "attempted_stage": stage,
-                            "result_error": code,
-                            "reason": reason,
-                            "return_code": response,
-                            "call": site,
+                        FailureDetails::Undelivered(UndeliveredFailureDetails {
+                            app,
+                            operation: id,
+                            stage: "result_delivery",
+                            error: error.code,
+                            attempted_stage: stage,
+                            result_error: code,
+                            reason,
+                            return_code: response,
+                            call: site.cloned(),
                         }),
                     );
                     self.mark_session_failed(application);
@@ -758,7 +800,7 @@ impl GlobalState {
         err: &Error,
     ) {
         self.metrics
-            .inc_shard(metric_shard, "publish_remaining_rejected");
+            .inc_shard(metric_shard, Metric::PublishRemainingRejected);
         if let Some(suppressed) = self.publish_remaining_rate.check() {
             log::warn!(
                 target: "runtime.event",

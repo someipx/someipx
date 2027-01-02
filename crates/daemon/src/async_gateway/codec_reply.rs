@@ -194,12 +194,17 @@ pub(super) fn try_idle_udp_response(
     let header = message
         .encode_header()
         .map_err(|e| invalid(&e.to_string()))?;
-    let mut packet = [0u8; 1416];
-    let n = 16 + message.payload.len();
-    packet[..16].copy_from_slice(&header);
-    packet[16..n].copy_from_slice(&message.payload);
+    let packet = crate::stream_send::SmallDatagramBuf::encode(&header, &message.payload);
+    let wire = packet.as_slice();
+    let n = wire.len();
     scope.writing();
-    match socket.try_send(&packet[..n], target) {
+    let send_result = loop {
+        match socket.try_send(wire, target) {
+            Some(Err(ref e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
+    match send_result {
         None => Ok(false),
         Some(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
         Some(Ok(sent)) if sent == n => {
@@ -251,9 +256,14 @@ pub(super) fn try_idle_tcp_response(
         &parts[..]
     };
     scope.writing();
-    match stream.try_write_vectored(active) {
+    let write_result = loop {
+        match stream.try_write_vectored(active) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
+    match write_result {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Some(scope)),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(Some(scope)),
         Err(e) => Err(e),
         Ok(0) => Err(io::Error::new(
             io::ErrorKind::WriteZero,

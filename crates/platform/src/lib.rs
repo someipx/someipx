@@ -7,7 +7,6 @@ pub mod async_dtls;
 pub mod async_security;
 pub mod interface_events;
 mod multicast;
-pub mod security;
 pub mod security_material;
 mod socket;
 pub mod udp_diagnostics;

@@ -474,7 +474,6 @@ fn every_variant_roundtrip_and_truncation() {
     };
     let grant = DirectGrant {
         key: grant_key,
-        generation: 2,
         role: DirectRole::Caller,
         service: key(),
         minor: 3,
@@ -488,17 +487,13 @@ fn every_variant_roundtrip_and_truncation() {
     check(Request {
         id: 87,
         session: Some(session()),
-        command: Command::DirectAttachAck {
-            key: grant_key,
-            generation: 2,
-        },
+        command: Command::DirectAttachAck { key: grant_key },
     });
     check(Request {
         id: 88,
         session: Some(session()),
         command: Command::DirectDetach {
             key: grant_key,
-            generation: 2,
             reason: Error::new(ErrorCode::NotOwner, "peer mismatch"),
         },
     });
@@ -588,8 +583,17 @@ fn every_variant_roundtrip_and_truncation() {
         },
         Event::DirectDetach {
             key: grant_key,
-            generation: 2,
             reason: Error::new(ErrorCode::Unavailable, "revoked"),
+        },
+        Event::DirectEventFanout {
+            service: key(),
+            event: 0x8001,
+            has_non_direct: false,
+        },
+        Event::DirectEventFanout {
+            service: key(),
+            event: 0x8001,
+            has_non_direct: true,
         },
     ] {
         check(ServerMessage::Event(event));

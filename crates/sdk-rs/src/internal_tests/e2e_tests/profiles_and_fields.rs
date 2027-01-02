@@ -278,7 +278,8 @@ fn pure_local_ordinary_field_uses_local_client_id() {
     let local_client = Mutex::new(E2eState::default());
     local_client.lock().set_client_ids(42, BTreeMap::new());
     let server = Mutex::new(E2eState::default());
-    server.lock().register_field(
+    let mut fields = super::super::super::FieldRegistry::default();
+    fields.register(
         service_id(),
         FieldAccessors {
             getter: Some(3),
@@ -287,6 +288,7 @@ fn pure_local_ordinary_field_uses_local_client_id() {
         },
         1,
         Some(Payload::from([19u8].as_slice())),
+        None,
     );
 
     let (g_prefix, g_req, g_check) = prepare_request(
@@ -325,9 +327,8 @@ fn pure_local_ordinary_field_uses_local_client_id() {
         panic!("pure-local getter must verify");
     };
     assert!(g_body.is_empty());
-    let g_val = server
-        .lock()
-        .get_field_value(
+    let g_val = fields
+        .get_value(
             service_id(),
             FieldAccessors {
                 getter: Some(3),

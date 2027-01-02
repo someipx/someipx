@@ -211,15 +211,26 @@ impl Harness {
     fn flush(&mut self) -> Result<(), SdError> {
         let mut first_err = None;
         for _ in 0..32 {
-            let Some(attempt) = self.m.prepare_transmit(self.now)? else {
+            let outcome = self
+                .outcomes
+                .front()
+                .copied()
+                .unwrap_or(TransmitOutcome::Sent);
+            let mut sent_packet = None;
+            let Some(commit) = self.m.flush_next(self.now, |target, bytes| {
+                let actual = self.outcomes.pop_front().unwrap_or(TransmitOutcome::Sent);
+                if actual == TransmitOutcome::Sent {
+                    sent_packet = Some((target, bytes.to_vec()));
+                }
+                actual
+            })?
+            else {
                 break;
             };
-            let outcome = self.outcomes.pop_front().unwrap_or(TransmitOutcome::Sent);
-            let commit = self.m.complete_transmit(attempt.id, outcome, self.now)?;
             match outcome {
                 TransmitOutcome::Sent => {
                     assert_eq!(commit, TransmitCommit::Sent);
-                    self.sent.push_back((attempt.target, attempt.bytes));
+                    self.sent.push_back(sent_packet.unwrap());
                 }
                 TransmitOutcome::WouldBlock => {
                     assert_eq!(commit, TransmitCommit::Deferred);

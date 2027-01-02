@@ -184,38 +184,72 @@ pub(super) fn sync_domain_policy(
     driver.sync_offered_group_specs(all_group_specs);
 }
 
-fn sync_gateway_readiness(
-    domain: &Domain,
-    offered: &NetworkOfferTracker,
-    ctx: &crate::context::WorkerContext,
-    machine: &mut SdMachine,
-) {
-    let ready = offered
-        .offered_keys()
-        .map(|wk| {
-            let k = key(&domain.name, *wk);
-            (*wk, ctx.gateway().udp_ready(&api(&k)))
-        })
-        .collect();
-    machine.sync_service_udp_ready(ready);
-    machine.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
+#[derive(Default)]
+pub(super) struct GatewayReadinessCache {
+    last_key: Option<(u64, u64, u64, u64)>,
+    offered_revision: u64,
 }
 
-pub(super) fn sync_driver_gateway_readiness(
-    domain: &Domain,
-    offered: &NetworkOfferTracker,
-    ctx: &crate::context::WorkerContext,
-    driver: &mut DiscoveryDriver,
-) {
-    let ready = offered
-        .offered_keys()
-        .map(|wk| {
-            let k = key(&domain.name, *wk);
-            (*wk, ctx.gateway().udp_ready(&api(&k)))
-        })
-        .collect();
-    driver.sync_service_udp_ready(ready);
-    driver.sync_provider_associations(ctx.gateway().active_associations_for_domain(&domain.name));
+impl GatewayReadinessCache {
+    pub(super) fn bump_offered(&mut self) {
+        self.offered_revision = self.offered_revision.wrapping_add(1);
+    }
+
+    fn collect_if_changed(
+        &mut self,
+        domain: &Domain,
+        offered: &NetworkOfferTracker,
+        ctx: &crate::context::WorkerContext,
+    ) -> Option<(
+        BTreeMap<WireService, bool>,
+        BTreeMap<someipx_protocol::id::AssociationKey, someipx_protocol::id::AssociationGeneration>,
+    )> {
+        let key_tuple = (
+            ctx.gateway().readiness_revision(),
+            ctx.endpoints().binding_revision(),
+            ctx.host().revision(),
+            self.offered_revision,
+        );
+        if self.last_key == Some(key_tuple) {
+            return None;
+        }
+        self.last_key = Some(key_tuple);
+        let ready = offered
+            .offered_keys()
+            .map(|wk| {
+                let k = key(&domain.name, *wk);
+                (*wk, ctx.gateway().udp_ready(&api(&k)))
+            })
+            .collect();
+        let associations = ctx.gateway().active_associations_for_domain(&domain.name);
+        Some((ready, associations))
+    }
+
+    pub(super) fn sync_machine(
+        &mut self,
+        domain: &Domain,
+        offered: &NetworkOfferTracker,
+        ctx: &crate::context::WorkerContext,
+        machine: &mut SdMachine,
+    ) {
+        if let Some((ready, associations)) = self.collect_if_changed(domain, offered, ctx) {
+            machine.sync_service_udp_ready(ready);
+            machine.sync_provider_associations(associations);
+        }
+    }
+
+    pub(super) fn sync_driver(
+        &mut self,
+        domain: &Domain,
+        offered: &NetworkOfferTracker,
+        ctx: &crate::context::WorkerContext,
+        driver: &mut DiscoveryDriver,
+    ) {
+        if let Some((ready, associations)) = self.collect_if_changed(domain, offered, ctx) {
+            driver.sync_service_udp_ready(ready);
+            driver.sync_provider_associations(associations);
+        }
+    }
 }
 
 pub(super) struct DaemonSync<'a> {
@@ -224,11 +258,13 @@ pub(super) struct DaemonSync<'a> {
     pub(super) ctx: &'a crate::context::WorkerContext,
     pub(super) runtime: &'a Arc<someipx_runtime::Runtime>,
     pub(super) bridge: &'a crate::event_bridge::Bridge,
+    pub(super) readiness_cache: &'a mut GatewayReadinessCache,
 }
 
 impl DriverSync for DaemonSync<'_> {
     fn sync_before_transmit(&mut self, machine: &mut SdMachine) {
-        sync_gateway_readiness(self.domain, self.offered, self.ctx, machine);
+        self.readiness_cache
+            .sync_machine(self.domain, self.offered, self.ctx, machine);
     }
 
     fn sync_before_apply(&mut self, machine: &mut SdMachine, message: &DecodedSdMessage) {
@@ -238,7 +274,8 @@ impl DriverSync for DaemonSync<'_> {
                 let service = key(&self.domain.name, svc);
                 self.ctx.gateway().drain_pending_tcp_accepts(&api(&service));
             }
-            sync_gateway_readiness(self.domain, self.offered, self.ctx, machine);
+            self.readiness_cache
+                .sync_machine(self.domain, self.offered, self.ctx, machine);
         }
         if message.has_ack_entries() {
             self.bridge
@@ -302,11 +339,10 @@ fn execute_offer_start(
     wk: WireService,
     local_offer_period: LocalOfferPeriod,
     service: &someipx_config::EffectiveProvidedService,
-    udp_ready: bool,
     spec: &NetworkOfferSpec,
     offer_tracker: &mut NetworkOfferTracker,
     driver: &mut DiscoveryDriver,
-) {
+) -> bool {
     let k = key(&domain.name, wk);
     let mut endpoints = Vec::new();
     if let Some(port) = service.udp_port {
@@ -316,7 +352,7 @@ fn execute_offer_start(
         endpoints.push(OptionValue::ip(domain.address, port, true, false));
     }
     if endpoints.is_empty() {
-        return;
+        return false;
     }
     let policy = &service.offer_timing;
     let initial_ms = match someipx_transport::discovery::random_delay(
@@ -338,7 +374,7 @@ fn execute_offer_start(
                     someipx_observability::Suppressed(suppressed)
                 );
             }
-            return;
+            return false;
         }
     };
     let timing = OfferTiming {
@@ -349,8 +385,6 @@ fn execute_offer_start(
     };
     // While an earlier Stop is queued or failed, provide refuses reuse of
     // its slot. The new Initial Wait begins only after actual Stop delivery.
-    driver.set_offered_group_specs(wk, offered_group_specs_for_service(service));
-    driver.set_service_udp_ready(wk, udp_ready);
     match driver.provide(
         wk,
         service.minor,
@@ -377,6 +411,7 @@ fn execute_offer_start(
                 policy.cyclic_offer_ms
             );
             offer_tracker.commit_offer_accepted(wk, local_offer_period, spec.clone());
+            true
         }
         Err(error) => {
             static PROVIDE_RATE: someipx_observability::RateLimiter =
@@ -392,6 +427,7 @@ fn execute_offer_start(
                     someipx_observability::Suppressed(suppressed)
                 );
             }
+            false
         }
     }
 }
@@ -401,6 +437,7 @@ fn execute_offer_start(
 /// Protocol eligibility, local incarnation changes, relevant spec changes, and
 /// withdraw-before-reoffer ordering are decided solely by `offer_tracker`; this
 /// function executes `DiscoveryDriver::withdraw`/`provide` and commits outcomes.
+/// Returns `true` when the offered set changed.
 pub(super) fn reconcile_offers(
     domain: &Domain,
     domain_available: bool,
@@ -414,7 +451,7 @@ pub(super) fn reconcile_offers(
     >,
     offer_tracker: &mut NetworkOfferTracker,
     driver: &mut DiscoveryDriver,
-) {
+) -> bool {
     let desired: BTreeMap<WireService, DesiredNetworkOffer> = desired_configs
         .iter()
         .map(|(k, (local_offer_period, config, udp_ready))| {
@@ -429,6 +466,7 @@ pub(super) fn reconcile_offers(
         })
         .collect();
     let actions = offer_tracker.plan(domain_available, &desired);
+    let mut changed = false;
     for action in actions {
         match action {
             NetworkOfferAction::Withdraw(wk) => {
@@ -444,6 +482,7 @@ pub(super) fn reconcile_offers(
                             k.major
                         );
                         offer_tracker.commit_withdraw_accepted(wk);
+                        changed = true;
                     }
                     Err(error) => {
                         static WITHDRAW_RATE: someipx_observability::RateLimiter =
@@ -472,20 +511,37 @@ pub(super) fn reconcile_offers(
                     continue;
                 }
                 let k = key(&domain.name, wk);
-                let Some((_, service, udp_ready)) = desired_configs.get(&k) else {
+                let Some((_, service, _)) = desired_configs.get(&k) else {
                     continue;
                 };
-                execute_offer_start(
+                if execute_offer_start(
                     domain,
                     wk,
                     local_offer_period,
                     service,
-                    *udp_ready,
                     &desired[&wk].spec,
                     offer_tracker,
                     driver,
-                );
+                ) {
+                    changed = true;
+                }
             }
         }
     }
+    if changed {
+        let mut group_specs = BTreeMap::new();
+        let mut udp_ready = BTreeMap::new();
+        for (k, (_, service, ready)) in desired_configs {
+            let wk = wire(k);
+            if offer_tracker.is_offered(&wk) {
+                for (group, spec) in offered_group_specs_for_service(service) {
+                    group_specs.insert((wk, group), spec);
+                }
+                udp_ready.insert(wk, *ready);
+            }
+        }
+        driver.sync_offered_group_specs(group_specs);
+        driver.sync_service_udp_ready(udp_ready);
+    }
+    changed
 }

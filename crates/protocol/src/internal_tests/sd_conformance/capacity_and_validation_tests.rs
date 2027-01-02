@@ -279,17 +279,14 @@ fn readiness_and_subscription_or_event_capacity_failures_nack() {
     for reason in [0, 1, 2] {
         let mut h = Harness::provided(32);
         if reason == 0 {
-            h.m.set_offered_group_specs(
-                key(),
-                BTreeMap::from([(
-                    1,
-                    OfferedGroupSpec {
-                        transports: BTreeSet::from([ProviderTransport::Udp]),
-                        has_udp_field: true,
-                    },
-                )]),
-            );
-            h.m.set_service_udp_ready(key(), false);
+            h.m.sync_offered_group_specs(BTreeMap::from([(
+                (key(), 1),
+                OfferedGroupSpec {
+                    transports: BTreeSet::from([ProviderTransport::Udp]),
+                    has_udp_field: true,
+                },
+            )]));
+            h.m.sync_service_udp_ready(BTreeMap::from([(key(), false)]));
         }
         if reason == 1 {
             h.m.max_objects = 1;
@@ -697,10 +694,10 @@ fn reboot_without_offer_stops_find_but_retains_passive_interest() {
     .unwrap();
     h.advance_ms(101);
     h.tick().unwrap();
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
     h.receive(packet(vec![], vec![]), peer_a(), 1, false)
         .unwrap();
     assert!(!h.m.remote.contains_key(&key()));
     assert!(h.m.remote_service(h.now, key()).is_none());
-    assert!(h.m.find_schedule.is_empty());
+    assert!(h.m.finds.values().all(|f| f.schedule.is_none()));
 }

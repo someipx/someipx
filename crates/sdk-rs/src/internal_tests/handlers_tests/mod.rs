@@ -463,7 +463,7 @@ fn exact_overrides_any_and_unregister_restores_the_same_daemon_route() {
 
 #[test]
 fn cloned_request_shares_one_shot_response_capability() {
-    let (sender, mut peer, conn, _manager) = direct_sender(3, 7, Duration::from_secs(1));
+    let (sender, mut peer, conn, _manager) = direct_sender(7, Duration::from_secs(1));
     let req = request();
     let (clone_tx, clone_rx) = std::sync::mpsc::channel();
     invoke(
@@ -480,7 +480,6 @@ fn cloned_request_shares_one_shot_response_capability() {
     assert!(matches!(
         read_direct_reply(&conn, &mut peer),
         someipx_ipc::direct::DirectMessage::Reply {
-            generation: 3,
             operation_id: 7,
             return_code: 0,
             payload,
@@ -496,18 +495,23 @@ fn read_direct_reply(
     let handle = conn.io_handle_for_test();
     let _enter = handle.enter();
     block_on(async {
+        let buffers = someipx_ipc::ReceiveBuffers::new(someipx_ipc::IPC_QUEUE_BYTES);
         tokio::time::timeout(
             Duration::from_secs(2),
-            someipx_ipc::direct::read_direct_frame_async(peer, someipx_ipc::IPC_QUEUE_BYTES),
+            someipx_ipc::direct::read_direct_frame_budgeted(
+                peer,
+                &buffers,
+                someipx_ipc::IPC_QUEUE_BYTES,
+            ),
         )
         .await
         .unwrap()
         .unwrap()
+        .message
     })
 }
 
 fn direct_sender(
-    generation: u64,
     op_id: u64,
     control_timeout: Duration,
 ) -> (
@@ -516,8 +520,7 @@ fn direct_sender(
     Arc<super::super::direct::DirectConnection>,
     Arc<super::super::direct::DirectManager>,
 ) {
-    let (target, peer, conn, manager) =
-        super::super::direct::DirectReplyTarget::for_test(generation, op_id);
+    let (target, peer, conn, manager) = super::super::direct::DirectReplyTarget::for_test(op_id);
     let sender = ResponseSender {
         observation: None,
         timing: None,

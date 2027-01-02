@@ -5,10 +5,11 @@ use super::timing::{
     validate_delay_range,
 };
 use super::types::{
-    Delayed, FindIdentity, MulticastDelivery, Offered, RemoteLoss, SEND_RETRY_BACKOFF, SdError,
-    SdEvent, SentTimer, SubscriptionClose, SubscriptionState, WantedSubscription,
+    Delayed, FindQuery, FindSchedule, FindState, MulticastDelivery, Offered, RemoteLoss,
+    SEND_RETRY_BACKOFF, SdError, SdEvent, SentTimer, SubscriptionClose, SubscriptionState,
+    WantedSubscription,
 };
-use crate::id::{SdSubscriptionAttempt, SdSubscriptionGeneration, ServiceKey};
+use crate::id::{SdAttemptId, ServiceKey};
 use crate::time::MonoTime;
 use someipx_wire::Error as WireError;
 use someipx_wire::sd::{Entry, MAX_TTL, OptionValue, Packet, entry_type};
@@ -131,7 +132,7 @@ impl SdMachine {
         // not advertise availability after this transition. Keep unrelated
         // coalesced Entries and their timer/registration positions intact.
         for pending in &mut self.outbound {
-            if pending.in_flight.is_some() {
+            if pending.reply {
                 continue;
             }
             pending.retain_entries(|_, entry| {
@@ -218,10 +219,11 @@ impl SdMachine {
             return Err(WireError::Configuration.into());
         }
         self.find_timing = timing;
-        for query in self.finds.clone() {
+        let queries: Vec<FindQuery> = self.finds.keys().copied().collect();
+        for query in queries {
             self.cancel_find(query);
             if !self.remote.iter().any(|(key, remote)| {
-                remote.lease.valid(now) && Self::offer_identity_matches(query, *key)
+                remote.lease.valid(now) && Self::offer_identity_matches(query.as_tuple(), *key)
             }) {
                 self.start_find(now, query, sampler)?;
             }
@@ -232,26 +234,25 @@ impl SdMachine {
     pub(super) fn start_find(
         &mut self,
         now: MonoTime,
-        query: FindIdentity,
+        query: FindQuery,
         sampler: &mut impl DelaySampler,
     ) -> Result<(), SdError> {
+        self.cancel_find(query);
+        let Some(state) = self.finds.get_mut(&query) else {
+            return Ok(());
+        };
         if let Some(t) = self.find_timing {
             let delay = timing::sample_delay(t.initial_min_ms, t.initial_max_ms, sampler)?;
-            let find_gen = self.next_find_generation;
-            self.next_find_generation = self.next_find_generation.wrapping_add(1);
-            self.active_find_generation.insert(query, find_gen);
-            self.find_schedule.insert(
-                query,
-                (
-                    now.saturating_add(delay),
-                    0,
-                    t.repetition_base_ms,
-                    t.repetitions,
-                ),
-            );
+            state.active = true;
+            state.schedule = Some(FindSchedule {
+                deadline: now.saturating_add(delay),
+                sent: 0,
+                base_ms: t.repetition_base_ms,
+                repetitions: t.repetitions,
+            });
         } else {
-            self.active_find_generation.remove(&query);
-            self.find_schedule.remove(&query);
+            state.active = false;
+            state.schedule = None;
         }
         Ok(())
     }
@@ -265,18 +266,28 @@ impl SdMachine {
         minor: u32,
         sampler: &mut impl DelaySampler,
     ) -> Result<(), SdError> {
-        let query = (service, instance, major, minor);
-        if !self.finds.contains(&query) && self.finds.len() >= self.max_objects {
-            return Err(SdError::ResourceExhausted);
-        }
-        if !self.finds.contains(&query) {
-            self.finds.push(query);
-            self.start_find(now, query, sampler)?;
+        let query = FindQuery {
+            service,
+            instance,
+            major,
+            minor,
+        };
+        if !self.finds.contains_key(&query) {
+            if self.finds.len() >= self.max_objects {
+                return Err(SdError::ResourceExhausted);
+            }
+            self.finds.insert(query, FindState::default());
+            if let Err(err) = self.start_find(now, query, sampler) {
+                self.finds.remove(&query);
+                return Err(err);
+            }
         }
         let known: Vec<_> = self
             .remote
             .iter()
-            .filter(|(k, r)| r.lease.valid(now) && Self::offer_identity_matches(query, **k))
+            .filter(|(k, r)| {
+                r.lease.valid(now) && Self::offer_identity_matches(query.as_tuple(), **k)
+            })
             .map(|(_, r)| r.clone())
             .collect();
         for remote in known {
@@ -286,17 +297,21 @@ impl SdMachine {
     }
 
     pub fn forget_query(&mut self, query: (u16, u16, u8, u32)) {
-        self.finds.retain(|q| *q != query);
+        let query = FindQuery::from_tuple(query);
+        self.finds.remove(&query);
         self.cancel_find(query);
     }
 
-    fn cancel_find(&mut self, query: FindIdentity) {
-        self.find_schedule.remove(&query);
-        self.active_find_generation.remove(&query);
+    fn cancel_find(&mut self, query: FindQuery) {
+        if let Some(state) = self.finds.get_mut(&query) {
+            state.active = false;
+            state.schedule = None;
+        }
         // A Find queued before Offer/StopOffer must not escape after the client
         // has left Searching. Other Entries retain their order and options.
+        let tuple = query.as_tuple();
         for pending in &mut self.outbound {
-            if pending.in_flight.is_some() {
+            if pending.reply {
                 continue;
             }
             pending.retain_entries(|_, entry| {
@@ -306,7 +321,7 @@ impl SdMachine {
                         entry.instance,
                         entry.major,
                         u32::from_be_bytes(entry.tail),
-                    ) != query
+                    ) != tuple
             });
         }
         self.prune_empty_outbound();
@@ -315,9 +330,9 @@ impl SdMachine {
     pub(super) fn stop_finding(&mut self, key: ServiceKey) {
         let queries: Vec<_> = self
             .finds
-            .iter()
+            .keys()
             .copied()
-            .filter(|query| Self::offer_identity_matches(*query, key))
+            .filter(|query| Self::offer_identity_matches(query.as_tuple(), key))
             .collect();
         for query in queries {
             self.cancel_find(query);
@@ -341,8 +356,8 @@ impl SdMachine {
         }
         if !self
             .finds
-            .iter()
-            .any(|query| Self::offer_identity_matches(*query, key))
+            .keys()
+            .any(|query| Self::offer_identity_matches(query.as_tuple(), key))
             && self.remote.contains_key(&key)
         {
             self.lose_remote(now, key, RemoteLoss::Released, sampler)?;
@@ -364,16 +379,14 @@ impl SdMachine {
         endpoints: Vec<OptionValue>,
         allow_multicast: bool,
         sampler: &mut impl DelaySampler,
-    ) -> Result<SdSubscriptionGeneration, SdError> {
+    ) -> Result<SdAttemptId, SdError> {
         let (peer, monitor_ack, endpoints) =
             self.validate_subscribe_request(now, key, group, counter, ttl, endpoints)?;
-        let wanted_generation = SdSubscriptionGeneration(self.next_wanted_generation);
-        self.next_wanted_generation = self.next_wanted_generation.wrapping_add(1).max(1);
-        let initial_attempt = SdSubscriptionAttempt(1);
+        let initial_attempt = self.alloc_attempt_id();
         self.wanted.insert(
             (key, group),
             WantedSubscription {
-                generation: wanted_generation,
+                base_attempt: initial_attempt,
                 attempt: initial_attempt,
                 peer,
                 group,
@@ -408,11 +421,10 @@ impl SdMachine {
         self.emit(SdEvent::Subscription {
             key,
             group,
-            generation: wanted_generation,
             attempt: initial_attempt,
             state: SubscriptionState::Pending,
         })?;
-        Ok(wanted_generation)
+        Ok(initial_attempt)
     }
 
     fn validate_subscribe_request(
@@ -481,16 +493,16 @@ impl SdMachine {
             .ok_or(WireError::Configuration)?
             .initial_requested = initial;
         if multicast && self.subscription_response_range != (0, 0) {
-            let (counter, generation) = {
+            let (counter, base_attempt) = {
                 let s = self
                     .wanted
                     .get(&(key, group))
                     .ok_or(WireError::Configuration)?;
-                (s.counter, s.generation)
+                (s.counter, s.base_attempt)
             };
             if let Some((_, Delayed::Subscribe(_, _, _, _, pending_initial))) =
                 self.delayed.iter_mut().find(|(_, a)| {
-                    matches!(a, Delayed::Subscribe(k, g, c, wanted_gen, _) if *k == key && *g == group && *c == counter && *wanted_gen == generation)
+                    matches!(a, Delayed::Subscribe(k, g, c, base, _) if *k == key && *g == group && *c == counter && *base == base_attempt)
                 })
             {
                 *pending_initial |= initial;
@@ -502,7 +514,7 @@ impl SdMachine {
             );
             self.defer(
                 now,
-                Delayed::Subscribe(key, group, counter, generation, initial),
+                Delayed::Subscribe(key, group, counter, base_attempt, initial),
                 sampler,
             )?;
             self.wanted.get_mut(&(key, group)).unwrap().next_retry = None;
@@ -551,11 +563,11 @@ impl SdMachine {
         } else {
             vec![entry]
         };
-        let (counter, generation, attempt) = (s.counter, s.generation, s.attempt);
+        let (counter, attempt) = (s.counter, s.attempt);
         self.queue_normal(entries, opts, peer)?;
         self.track_send(
             peer,
-            SentTimer::Subscribe(key, group, counter, generation, attempt, retry),
+            SentTimer::Subscribe(key, group, counter, attempt, retry),
         );
         self.wanted.get_mut(&(key, group)).unwrap().next_retry = None;
         Ok(())
@@ -568,11 +580,15 @@ impl SdMachine {
         group: u16,
     ) -> Result<(), SdError> {
         // PRS_SOMEIPSD_00122/00463: a tracked Stop/Subscribe exchange.
-        let s = self
+        if self
             .wanted
-            .get_mut(&(key, group))
-            .filter(|wanted| wanted.closing.is_none())
-            .ok_or(WireError::Configuration)?;
+            .get(&(key, group))
+            .is_none_or(|wanted| wanted.closing.is_some())
+        {
+            return Err(WireError::Configuration.into());
+        }
+        let next_attempt = self.alloc_attempt_id();
+        let s = self.wanted.get_mut(&(key, group)).unwrap();
         let previous = (
             s.awaiting_ack,
             s.retries,
@@ -583,7 +599,7 @@ impl SdMachine {
             s.initial_requested,
         );
         let (counter, peer) = (s.counter, s.peer);
-        s.attempt = s.attempt.next();
+        s.attempt = next_attempt;
         s.awaiting_ack = true;
         s.retries = 0;
         s.retry_exhausted_logged = false;
@@ -622,7 +638,7 @@ impl SdMachine {
         peer: SocketAddr,
     ) {
         for pending in &mut self.outbound {
-            if pending.target != peer || pending.in_flight.is_some() {
+            if pending.target != peer || pending.reply {
                 continue;
             }
             let paired_stops: Vec<_> = pending
@@ -631,7 +647,7 @@ impl SdMachine {
                 .filter_map(|(index, timer)| {
                     if matches!(
                         timer,
-                        SentTimer::Subscribe(k, g, c, _, _, _)
+                        SentTimer::Subscribe(k, g, c, _, _)
                             if *k == key && *g == group && *c == counter
                     ) && *index > 0
                     {
@@ -665,16 +681,19 @@ impl SdMachine {
     }
 
     fn begin_unsubscribe(&mut self, key: ServiceKey, group: u16) {
-        let Some(wanted) = self.wanted.get_mut(&(key, group)) else {
-            return;
-        };
-        if wanted.closing.is_some() {
+        if self
+            .wanted
+            .get(&(key, group))
+            .is_none_or(|wanted| wanted.closing.is_some())
+        {
             return;
         }
+        let close_attempt = self.alloc_attempt_id();
+        let wanted = self.wanted.get_mut(&(key, group)).unwrap();
         wanted.closing = Some(SubscriptionClose::Pending);
         wanted.awaiting_ack = false;
         wanted.pre_ack_eligible = false;
-        wanted.attempt = wanted.attempt.next();
+        wanted.attempt = close_attempt;
         wanted.next_retry = None;
         wanted.lease = Lease::Expired;
         wanted.multicast_endpoint = None;
@@ -699,10 +718,10 @@ impl SdMachine {
         if wanted.closing == Some(SubscriptionClose::Pending)
             && wanted.next_retry.is_none_or(|at| now >= at)
         {
-            let (peer, counter, generation, endpoints) = (
+            let (peer, counter, attempt, endpoints) = (
                 wanted.peer,
                 wanted.counter,
-                wanted.generation,
+                wanted.attempt,
                 wanted.endpoints.clone(),
             );
             let mut entry = Entry::eventgroup(
@@ -716,25 +735,21 @@ impl SdMachine {
             )?;
             entry.first_count = endpoints.len() as u8;
             self.queue_normal(vec![entry], endpoints, peer)?;
-            self.track_send(
-                peer,
-                SentTimer::StopSubscribe(key, group, counter, generation),
-            );
+            self.track_send(peer, SentTimer::StopSubscribe(key, group, counter, attempt));
             let wanted = self.wanted.get_mut(&(key, group)).unwrap();
             wanted.closing = Some(SubscriptionClose::Queued);
             wanted.next_retry = None;
         }
-        if let Some((generation, attempt)) = self
+        if let Some(attempt) = self
             .wanted
             .get(&(key, group))
             .filter(|wanted| wanted.closing == Some(SubscriptionClose::Sent))
-            .map(|wanted| (wanted.generation, wanted.attempt))
+            .map(|wanted| wanted.attempt)
         {
             if notify {
                 self.emit(SdEvent::Subscription {
                     key,
                     group,
-                    generation,
                     attempt,
                     state: SubscriptionState::Closed,
                 })?;
