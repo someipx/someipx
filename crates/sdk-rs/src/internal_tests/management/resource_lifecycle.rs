@@ -257,14 +257,22 @@ fn late_old_offer_result_cannot_release_a_new_offer() {
 fn timed_out_release_can_finish_then_retry_confirms_already_released() {
     let registry = Arc::new(Mutex::new(Registry::default()));
     let state = registry.clone();
+    let (allow_reply_tx, allow_reply_rx) = std::sync::mpsc::channel::<()>();
+    let (reply_sent_tx, reply_sent_rx) = std::sync::mpsc::channel::<()>();
     let mut delayed = false;
-    let mock = Mock::start(Duration::from_millis(80), move |peer, request| {
+    let mock = Mock::start(Duration::from_millis(200), move |peer, request| {
         let result = state.lock().execute(&request.command);
-        if matches!(request.command, Command::Release { .. }) && !delayed {
+        let was_delayed = if matches!(request.command, Command::Release { .. }) && !delayed {
             delayed = true;
-            std::thread::sleep(Duration::from_millis(180));
-        }
+            let _ = allow_reply_rx.recv_timeout(Duration::from_secs(5));
+            true
+        } else {
+            false
+        };
         respond(peer, request.id, result);
+        if was_delayed {
+            let _ = reply_sent_tx.send(());
+        }
     });
     register_field(&mock.app).unwrap();
     assert_eq!(
@@ -282,7 +290,10 @@ fn timed_out_release_can_finish_then_retry_confirms_already_released() {
             .fields
             .contains_key(&(service(), field()))
     );
-    std::thread::sleep(Duration::from_millis(200));
+    let _ = allow_reply_tx.send(());
+    reply_sent_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("delayed release reply must complete");
     mock.app.unregister_field(service(), field()).unwrap();
     register_field(&mock.app).unwrap();
     mock.app.unregister_field(service(), field()).unwrap();

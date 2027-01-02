@@ -262,7 +262,21 @@ transport='tcp'
             .contains_key(&(test_grant_key(i), i));
         if admitted {
             admitted_gens.push_back(i);
-            caller_app.release_service(&tok).unwrap();
+            let release_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match caller_app.release_service(&tok) {
+                    Ok(()) => break,
+                    Err(e)
+                        if e.code == ErrorCode::ResourceExhausted
+                            && Instant::now() < release_deadline =>
+                    {
+                        // Tight bursts of rejected attaches above queue async `DirectDetach`
+                        // frames on the control lane; let the I/O task drain before retrying.
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("unexpected release_service error for gen {i}: {e:?}"),
+                }
+            }
             prov_app.inner.dispatch(
                 &prov_app.inner.client().inner,
                 Event::DirectDetach {
